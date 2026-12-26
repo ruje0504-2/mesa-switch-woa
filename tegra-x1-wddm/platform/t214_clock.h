@@ -45,6 +45,12 @@ struct tg_gpu_clock {
     uint32_t measured_khz;
     uint32_t target_khz;
     uint32_t rail_uv;
+    /* Rail voltage whose NA calibration (DFS coefficient, external
+     * calibration) the running PLL was last programmed and verified with.
+     * rail_uv can be higher: after a V-up whose PLL step was deferred or
+     * rolled back, and between an F-down and its V-down. Zero until a start
+     * has verified one, and for the T210 PLL, which has none. */
+    uint32_t pll_uv;
     uint32_t counter;
     uint32_t stage;
     int32_t adc_slope_uv;
@@ -52,6 +58,15 @@ struct tg_gpu_clock {
     int32_t external_calibration;
     uint32_t gpu_speedo;
 };
+
+/* The clock already runs at this rate with the calibration of this voltage.
+ * An equal frequency and rail alone do not show that. */
+static inline bool tg_gpu_clock_rate_matches(const struct tg_gpu_clock *c,
+    uint32_t target_khz, uint32_t required_uv)
+{
+    return c->running && c->target_khz == target_khz &&
+           c->rail_uv == required_uv && c->pll_uv == required_uv;
+}
 
 /* Requires an idle GPU just acquired by power_up, no live DMA and exclusive
  * register ownership. Zero state first. Uses the C1 NA PLL path, as required
@@ -80,10 +95,13 @@ enum tg_gpu_clock_result tg_gpu_clock_set_rate(const struct tg_gpu_power_io *io,
  * completion has its own one-second budget per request. set_rate is exactly
  * begin, program, finish. Between begin and program the rail is never lower
  * than both the current and the target requirement, so abandoning a begun
- * transition is safe and needs no undo; program refuses (BAD_STATE, without
- * register access) a clock whose rate or rail changed after begin. */
+ * transition is safe and needs no undo. It can leave the rail above pll_uv:
+ * the same request is then still a transition, without a second V-up, whose
+ * program step recalibrates the PLL. program refuses (BAD_STATE, without
+ * register access) a clock whose rate, rail or calibration changed after
+ * begin. */
 struct tg_gpu_clock_transition {
-    uint32_t target_khz, required_uv, old_khz, old_uv;
+    uint32_t target_khz, required_uv, old_khz, old_uv, old_pll_uv;
     uint32_t coeff, dfs_coeff, old_coeff, old_dvfs0;
     int32_t ext_cal, old_cal;
     bool needed, programmed;

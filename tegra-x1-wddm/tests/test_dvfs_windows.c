@@ -183,6 +183,12 @@ static NTSTATUS NTAPI DvfsRegPnp(IO_NOTIFICATION_EVENT_CATEGORY c,ULONG f,PVOID 
 {UNREFERENCED_PARAMETER(c);UNREFERENCED_PARAMETER(f);UNREFERENCED_PARAMETER(d);UNREFERENCED_PARAMETER(drv);model.provider_notify=cb;model.provider_context=ctx;*e=(PVOID)1;return STATUS_SUCCESS;}
 static NTSTATUS NTAPI DvfsUnregPnp(PVOID e){UNREFERENCED_PARAMETER(e);return STATUS_SUCCESS;}
 static void notify_provider(BOOLEAN removed);
+/* C1 NA DFS coefficient for a rail voltage: round((195374 - 172.55 * mV) / 1000). */
+static UINT32 napll_coeff(UINT32 uv)
+{
+    const UINT32 scaled=(172550u*(uv/1000u)+500u)/1000u;
+    return (195374u-scaled+500u)/1000u;
+}
 static NTSTATUS FASTCALL DvfsCallDriver(PDEVICE_OBJECT dev,PIRP irp)
 {
     PIO_STACK_LOCATION sp=IoGetNextIrpStackLocation(irp);
@@ -227,6 +233,9 @@ static NTSTATUS FASTCALL DvfsCallDriver(PDEVICE_OBJECT dev,PIRP irp)
         CHECK(op->write==1 && !model.gate_depth && !queue.Current.Engine && !engine.Channel.referenced);
         CHECK(op->value==model.emc_vote && hardware.Clock.running &&
               250000u+5000u*model.rail>=TG_GPU_EMC_VOTE_UV(op->value));
+        /* The acknowledged rail is the one the NAPLL is calibrated for. A
+         * rail left raised by a deferred or rolled-back PLL step is not. */
+        CHECK((gpu_regs[0x137010u/4]&0x7fu)==napll_coeff(250000u+5000u*model.rail));
         model.emc_ack=op->value;
     }
     else if(op->reg==TG_GPU_PMIC_REPORT_EMC_FAILURE){
@@ -1116,6 +1125,29 @@ void start(void)
     model.qpc_ticks+=1100000ULL;
     CHECK(TgGpuDvfsStep(&hardware,&queue,FALSE)==STATUS_SUCCESS &&
           platform.IoStatus==STATUS_SUCCESS && model.reported_uv==250000u+5000u*model.rail);
+
+    /* Fixed mode asks for the boot rail at the frequency already running,
+     * and another DispatchGate owner outlasts the wait after that V-up. The
+     * rail then equals the boot voltage while the NAPLL keeps its 590 mV
+     * calibration. The next step still owes the PLL step, before a policy
+     * poll is due and with no second regulator write. */
+    model.policy=TG_GPU_DVFS_POLICY_PACK(0,460800u,460800u,12);
+    gate_wait_status=STATUS_TIMEOUT;
+    const UINT writes_before_raise=model.pmic_writes;
+    const UINT32 transitions_before_raise=hardware.Dvfs.Transitions;
+    model.qpc_ticks+=300000ULL;
+    CHECK(TgGpuDvfsStep(&hardware,&queue,FALSE)==STATUS_SUCCESS && !model.gate_depth);
+    CHECK(hardware.Dvfs.Mode==TgGpuDvfsFixed && hardware.Clock.target_khz==460800u &&
+          hardware.Clock.rail_uv==800000u && model.pmic_writes==writes_before_raise+1u);
+    CHECK((gpu_regs[0x137010u/4]&0x7fu)==napll_coeff(590000u) &&
+          hardware.Dvfs.Transitions==transitions_before_raise);
+    gate_wait_status=STATUS_SUCCESS;
+    model.qpc_ticks+=100000ULL;
+    CHECK(TgGpuDvfsStep(&hardware,&queue,FALSE)==STATUS_SUCCESS && !model.gate_depth);
+    CHECK((gpu_regs[0x137010u/4]&0x7fu)==napll_coeff(800000u) &&
+          hardware.Dvfs.Transitions==transitions_before_raise+1u);
+    CHECK(hardware.Clock.target_khz==460800u && hardware.Clock.rail_uv==800000u &&
+          model.pmic_writes==writes_before_raise+1u);
 
     /* Force fatal double counter loss -> STATUS_DEVICE_DATA_ERROR. */
     model.policy=TG_GPU_DVFS_POLICY_PACK(1,153600u,460800u,3);

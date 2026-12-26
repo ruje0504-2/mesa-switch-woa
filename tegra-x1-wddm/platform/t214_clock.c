@@ -339,6 +339,7 @@ enum tg_gpu_clock_result tg_gpu_clock_start(const struct tg_gpu_power_io *io,
     uint32_t i, fuse, coeff, value, required_uv, mv;
     uint8_t rail, enabled;
     struct tg_gpu_identity id;
+    enum tg_gpu_clock_result res;
     if (!io || !power || !c || !io->read32 || !io->write32 ||
         !io->read_pmic || !io->write_pmic || !io->delay_us || !power->ready || c->owned ||
         (target != TG_GPU_FIXED_KHZ && target != TG_GPU_LOW_POWER_KHZ &&
@@ -445,7 +446,9 @@ enum tg_gpu_clock_result tg_gpu_clock_start(const struct tg_gpu_power_io *io,
         return TG_GPU_CLOCK_READBACK_ERROR;
     c->stage = 4;
     c->running = true;
-    return tg_gpu_clock_measure(io, c);
+    res = tg_gpu_clock_measure(io, c);
+    if (res == TG_GPU_CLOCK_OK) c->pll_uv = required_uv;
+    return res;
 }
 
 enum tg_gpu_clock_result tg_gpu_clock_measure(const struct tg_gpu_power_io *io,
@@ -597,7 +600,10 @@ enum tg_gpu_clock_result tg_gpu_clock_begin_rate(const struct tg_gpu_power_io *i
     dfs_coeff = (uint32_t)div_nearest(div_nearest(-172550 * (int32_t)mv, 1000) + 195374, 1000);
     if (ext_cal <= -64 || ext_cal >= 64 || dfs_coeff > 127u)
         return TG_GPU_CLOCK_CALIBRATION_ERROR;
-    if (target == c->target_khz && required_uv == c->rail_uv)
+    /* A V-up that was abandoned before its PLL step, or whose PLL step was
+     * rolled back, left the rail at required_uv with the old calibration:
+     * that request still has its PLL step to do. */
+    if (tg_gpu_clock_rate_matches(c, target, required_uv))
         return TG_GPU_CLOCK_OK;
 
     t->target_khz = target;
@@ -608,6 +614,7 @@ enum tg_gpu_clock_result tg_gpu_clock_begin_rate(const struct tg_gpu_power_io *i
     t->old_khz = c->target_khz;
     t->old_uv = c->rail_uv;
     t->old_cal = c->external_calibration;
+    t->old_pll_uv = c->pll_uv;
     t->old_coeff = clk_read(io, COEFF) & 0x3fffff;
     t->old_dvfs0 = clk_read(io, DVFS0) & 0x7f7f;
 
@@ -633,7 +640,7 @@ enum tg_gpu_clock_result tg_gpu_clock_program_rate(const struct tg_gpu_power_io 
      * the rollback below returns to the old one without touching voltage. */
     rail = t->required_uv > t->old_uv ? t->required_uv : t->old_uv;
     if (c->target_khz != t->old_khz || c->rail_uv != rail ||
-        c->external_calibration != t->old_cal)
+        c->external_calibration != t->old_cal || c->pll_uv != t->old_pll_uv)
         return TG_GPU_CLOCK_BAD_STATE;
 
     /* 2. Reprogram NA GPCPLL under bypass and verify live GPCCLK counter. */
@@ -653,6 +660,9 @@ enum tg_gpu_clock_result tg_gpu_clock_program_rate(const struct tg_gpu_power_io 
             c->running = false;
         return res;
     }
+    /* Only a verified step moves the calibrated voltage. The rollback above
+     * restored the old calibration, whatever the rail is by now. */
+    c->pll_uv = t->required_uv;
     t->programmed = true;
     return TG_GPU_CLOCK_OK;
 }
@@ -662,7 +672,7 @@ enum tg_gpu_clock_result tg_gpu_clock_finish_rate(const struct tg_gpu_power_io *
     struct tg_gpu_clock_transition *t)
 {
     if (!t || !t->needed || !t->programmed || !live_rate_state(io, power, c) ||
-        c->target_khz != t->target_khz)
+        c->target_khz != t->target_khz || c->pll_uv != t->required_uv)
         return TG_GPU_CLOCK_BAD_STATE;
     t->needed = false;
     /* 3. Voltage DOWN only AFTER register readback and live counter confirm F-down. */
