@@ -102,7 +102,7 @@ enum tg_gpu_clock_result tg_gpu_clock_set_rate(const struct tg_gpu_power_io *io,
  * begin. */
 struct tg_gpu_clock_transition {
     uint32_t target_khz, required_uv, old_khz, old_uv, old_pll_uv;
-    uint32_t coeff, dfs_coeff, old_coeff, old_dvfs0;
+    uint32_t coeff, dfs_coeff;
     int32_t ext_cal, old_cal;
     bool needed, programmed;
 };

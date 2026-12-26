@@ -195,9 +195,13 @@ static int self_holds_gate(void)
     int held=queue.DispatchGate.depth && pthread_equal(queue.DispatchGate.owner,pthread_self());
     pthread_mutex_unlock(&dispatcher);return held;
 }
+/* The two rollback registers belong to the PLL programming step. */
+static unsigned rollback_reads_outside_gate;
 static uint32_t read_reg(void *ctx,uint32_t address)
 {
     (void)ctx;
+    if ((address == 0x57137004 || address == 0x57137010) && !self_holds_gate())
+        ++rollback_reads_outside_gate;
     if(address==0x7000f930)return 1659u;
     if(address==0x7000fb04)return 0u;
     if(address>=0x7000fb88 && address<=0x7000fb90)return (3u>>((address-0x7000fb88)/4))&1u;
@@ -373,6 +377,8 @@ static void setup(uint32_t from_khz,uint32_t from_uv,uint32_t to_khz,uint32_t to
     d->Configured=1;
     pmic_transactions=pmic_under_gate=platform_requests=platform_under_gate=emc_acks=0;
     pmic_hold_armed=pmic_held=pmic_release=close_on_pll_select=pll_selected=0;pmic_after_select=0;
+    /* Exclude the boot and initial clock setup above. */
+    rollback_reads_outside_gate=0;
     fail_counter_khz=0;
     gate_timeouts=gate_acquisitions=0;recoveries=0;recovery_reason=STATUS_SUCCESS;dvfs_steps=0;
 }
@@ -603,6 +609,7 @@ static void scenario_emc_resume_after_raise(void)
     assert(pthread_join(attempt,NULL)==0);
     (VOID)KeReleaseMutex(&queue.DispatchGate,FALSE);
     assert(gate_timeouts==1 && !emc_acks && !pll_selected);
+    assert(!rollback_reads_outside_gate);
     assert(hardware.Clock.rail_uv==floor && hardware.Clock.external_calibration==original);
     const unsigned calls=pmic_transactions;
     assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
@@ -610,6 +617,7 @@ static void scenario_emc_resume_after_raise(void)
             hardware.Clock.rail_uv,original,hardware.Clock.external_calibration,pll_selected,emc_acks);
     assert(pll_selected && hardware.Clock.external_calibration!=original);
     assert(emc_acks==1 && hardware.Dvfs.Transitions==1 && hardware.Clock.measured_khz==KHZ_LOW);
+    assert(!rollback_reads_outside_gate);
     assert(!pmic_under_gate && !platform_under_gate && pmic_transactions==calls);
     assert(step_clock(&hardware,&queue,FALSE,now_us(),FALSE,FALSE)==STATUS_SUCCESS);
     assert(emc_acks==1 && hardware.Dvfs.Transitions==1 && pmic_transactions==calls);
@@ -632,6 +640,7 @@ static int32_t raise_then_hold(void)
     assert(pthread_join(attempt,NULL)==0);
     set_channel_referenced(FALSE);
     assert(gate_acquisitions==1 && !gate_timeouts && !pll_selected && !emc_acks && !platform_requests);
+    assert(!rollback_reads_outside_gate);
     assert(hardware.Clock.rail_uv==UV_FLOOR && rail_code==(UV_FLOOR-250000u)/5000u);
     assert(hardware.Clock.external_calibration==original && !hardware.Dvfs.Transitions);
     return original;

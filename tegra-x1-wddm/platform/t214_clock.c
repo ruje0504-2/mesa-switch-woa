@@ -615,8 +615,6 @@ enum tg_gpu_clock_result tg_gpu_clock_begin_rate(const struct tg_gpu_power_io *i
     t->old_uv = c->rail_uv;
     t->old_cal = c->external_calibration;
     t->old_pll_uv = c->pll_uv;
-    t->old_coeff = clk_read(io, COEFF) & 0x3fffff;
-    t->old_dvfs0 = clk_read(io, DVFS0) & 0x7f7f;
 
     /* 1. Voltage UP first (with PMIC readback + ramp delay) before frequency UP. */
     if (required_uv > t->old_uv) {
@@ -643,6 +641,11 @@ enum tg_gpu_clock_result tg_gpu_clock_program_rate(const struct tg_gpu_power_io 
         c->external_calibration != t->old_cal || c->pll_uv != t->old_pll_uv)
         return TG_GPU_CLOCK_BAD_STATE;
 
+    /* Snapshot the rollback registers under the same dispatch ownership
+     * as the PLL writes, after the caller has rechecked that the GPU is idle. */
+    const uint32_t old_coeff = clk_read(io, COEFF) & 0x3fffff;
+    const uint32_t old_dvfs0 = clk_read(io, DVFS0) & 0x7f7f;
+
     /* 2. Reprogram NA GPCPLL under bypass and verify live GPCCLK counter. */
     if (!program_pll_under_bypass(io, t->coeff, t->dfs_coeff, t->ext_cal)) {
         res = TG_GPU_CLOCK_READBACK_ERROR;
@@ -655,7 +658,7 @@ enum tg_gpu_clock_result tg_gpu_clock_program_rate(const struct tg_gpu_power_io 
         /* Roll back PLL to the prior verified clock without lowering voltage. */
         c->target_khz = t->old_khz;
         c->external_calibration = t->old_cal;
-        if (!program_pll_under_bypass(io, t->old_coeff, t->old_dvfs0, t->old_cal) ||
+        if (!program_pll_under_bypass(io, old_coeff, old_dvfs0, t->old_cal) ||
             tg_gpu_clock_measure(io, c) != TG_GPU_CLOCK_OK)
             c->running = false;
         return res;
