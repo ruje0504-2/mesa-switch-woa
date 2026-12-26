@@ -24,6 +24,7 @@ static TG_GPU_HARDWARE hardware;
 enum {FailNone,FailPower,FailFrontend,FailClock,FailBoot,FailMap,FailTemplate};
 static struct {
     UINT fail_stage,allocs,fail_after,reads,drains,clock_stops,downs,frees;
+    UINT clamp_reads,reset_reads;
     HANDLE fail_free;
     BOOLEAN fail_drain,fail_down,fail_isolation,fail_clock_stop,clock_started,execute_stopped,mapped;
 } model;
@@ -115,8 +116,8 @@ static UINT32 Read(void *p,UINT32 address)
     CHECK(p==&model && level==PASSIVE_LEVEL);++model.reads;
     /* Cold start/stop must never access the PRI timer configuration or TIME words. */
     CHECK(address!=0x57009200 && address!=0x57009210 && address!=0x57009400 && address!=0x57009410);
-    if(address==0x7000e6d4)return model.fail_isolation?0:1;
-    CHECK(address==0x6000628c);return model.fail_isolation?0:0x01000000;
+    if(address==0x7000e6d4){++model.clamp_reads;return model.fail_isolation?0:1;}
+    CHECK(address==0x6000628c);++model.reset_reads;return model.fail_isolation?0:0x01000000;
 }
 static void Write(void *p,UINT32 a,UINT32 v){(void)p;(void)a;(void)v;CHECK(FALSE);}
 static void Delay(void *p,UINT32 us){(void)p;(void)us;CHECK(FALSE);}
@@ -251,9 +252,20 @@ static void TestReset(void)
         CHECK(!queue.Engine && !engine.QueueOwner && !lost.Root.Valid && lost.GraphicsGeneration==1);
         CHECK(engine.GraphicsGeneration==2 && engine.LastCompletedFence==7 && engine.Marker==2 && !model.frees);
         CHECK(used[0] && used[1] && used[2] && commands[0]==0xa5);
-        before=model.reads+model.drains+model.downs+model.clock_stops;
+        /* A repeated reset rechecks both isolation signals. It must never
+         * drain, stop clocks or return a power rail a second time. */
+        const UINT clamps=model.clamp_reads,resets=model.reset_reads;
+        before=model.drains+model.downs+model.clock_stops;
+        if(!failure) {
+            model.fail_isolation=TRUE;
+            CHECK(TgGpuResetBackend(&engine,&queue,&hardware,&worker)==STATUS_DEVICE_DATA_ERROR);
+            CHECK(!model.frees && engine.GraphicsGeneration==2 && !worker.Thread);
+            model.fail_isolation=FALSE;
+        }
         CHECK(TgGpuResetBackend(&engine,&queue,&hardware,&worker)==STATUS_SUCCESS);
-        CHECK(before==model.reads+model.drains+model.downs+model.clock_stops);
+        const UINT attempts=failure?1u:2u;
+        CHECK(model.clamp_reads==clamps+attempts && model.reset_reads==resets+attempts);
+        CHECK(before==model.drains+model.downs+model.clock_stops && engine.GraphicsGeneration==2);
         if(failure==4)model.fail_free=(HANDLE)2;
         if(failure==5)model.fail_free=(HANDLE)3;
         if(failure==6)fail_thread=TRUE;
