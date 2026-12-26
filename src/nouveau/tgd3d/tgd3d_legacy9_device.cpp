@@ -834,9 +834,9 @@ static HRESULT present_single(HANDLE h, const D3DDDIARG_PRESENT *arg, UINT sourc
       if (presented) presented->shadowCurrent = false;
       if (hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
          device->lost = hr;
-      // A nested DDI may also have lost the device. As in the DXGI Present,
-      // a successful callback then reports that loss, before any pacing wait.
-      // The callback's own failure is returned unchanged.
+      // A nested DDI may also have lost the device. A successful callback then
+      // reports that loss, as the DXGI Present does, and here before any
+      // pacing wait. The callback's own failure is returned unchanged.
       if (SUCCEEDED(hr) && FAILED(device->lost)) hr = device->lost;
       if (SUCCEEDED(hr)) {
          const HRESULT paced = device->framePacer.finish();
