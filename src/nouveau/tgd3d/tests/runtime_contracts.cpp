@@ -1269,19 +1269,37 @@ static void displayable_owner_contract(UINT interface_version)
       auto &res = *new (surface.image) Resource(); res.dev = &producer;
       res.storage.runtime = p;
       static unsigned presentCalls;
-      presentCalls = 0;
+      static D3DKMT_HANDLE presentSource;
+      static HRESULT presentResult;
+      static Device *presentReset;
+      static legacy9::LegacyDevice *presentLegacy;
+      static const D3DDDI_DEVICEFUNCS *presentTable;
+      presentCalls = 0; presentSource = 0x60; presentResult = S_OK; presentReset = nullptr;
       legacy.present = [](HANDLE device, D3DDDICB_PRESENT *args) APIENTRY -> HRESULT {
          CHECK(device == rt_device(0) && args->hContext == (HANDLE)(uintptr_t)0x300);
-         CHECK(args->hSrcAllocation == 0x60 && !args->hDstAllocation);
-         ++presentCalls; return S_OK;
+         CHECK(args->hSrcAllocation == presentSource && !args->hDstAllocation);
+         ++presentCalls;
+         if (presentReset) {
+            // The runtime re-enters the driver before PresentCb returns: a
+            // failing nested DDI latches the reset and the next one reports it.
+            presentReset->lost = DXGI_ERROR_DEVICE_RESET;
+            D3DDDIARG_QUERYRESOURCERESIDENCY none{nullptr, 0};
+            CHECK(presentTable->pfnQueryResourceResidency(presentLegacy, &none) == DXGI_ERROR_DEVICE_RESET);
+         }
+         return presentResult;
       };
       const auto savedContext = producer.hContext;
       producer.hContext = (HANDLE)(uintptr_t)0x300;
       D3DDDI_DEVICEFUNCS table{}; legacy9::install_resource_functions(&table);
-      CHECK(table.pfnPresent1);
+      CHECK(table.pfnPresent1 && table.pfnQueryResourceResidency);
+      presentLegacy = &legacy; presentTable = &table;
       D3DDDIARG_PRESENTSURFACE source{&surface, 0};
       D3DDDIARG_PRESENT1 present{}; present.phSrcResources = &source;
       present.SrcResources = 1; present.Flags.Flip = 1;
+      // Naming this device as its owner is not enough: only a surface that is
+      // registered with the device is presented.
+      CHECK(table.pfnPresent1(&legacy, &present) == D3DERR_INVALIDCALL && !presentCalls);
+      legacy9::register_surface(&legacy, &surface);
       CHECK(table.pfnPresent1(&legacy, &present) == S_OK && presentCalls == 1);
       surface.lockedLevels = 1;
       CHECK(table.pfnPresent1(&legacy, &present) == D3DERR_INVALIDCALL && presentCalls == 1);
@@ -1289,8 +1307,69 @@ static void displayable_owner_contract(UINT interface_version)
       CHECK(table.pfnPresent1(&legacy, &present) == D3DERR_INVALIDCALL && presentCalls == 1);
       surface.levels = 1; res.storage.runtime = nullptr;
       CHECK(table.pfnPresent1(&legacy, &present) == D3DERR_INVALIDCALL && presentCalls == 1);
+      res.storage.runtime = p;
+      // Windowed Present1 as retained from the device: Blt to the destination
+      // the runtime selects, from two back buffers in turn. The second buffer
+      // has its own runtime owner and allocation.
+      const auto savedAllocate = producer.kt.pfnAllocateCb;
+      const auto savedResident = producer.kt.pfnMakeResidentCb;
+      const auto savedDeallocate = producer.kt.pfnDeallocateCb;
+      producer.kt.pfnAllocateCb = [](HANDLE h, D3DDDICB_ALLOCATE *a) APIENTRY -> HRESULT {
+         CHECK(h == rt_device(0) && a->hResource == (HANDLE)0x202 && a->NumAllocations == 1);
+         a->pAllocationInfo2->hAllocation = 0x62; a->hKMResource = 0x92; ++allocations; return S_OK;
+      };
+      producer.kt.pfnMakeResidentCb = [](HANDLE h, D3DDDI_MAKERESIDENT *a) APIENTRY -> HRESULT {
+         CHECK(h == rt_device(0) && a->hPagingQueue == 0x40 && a->NumAllocations == 1 &&
+               *a->AllocationList == 0x62);
+         a->PagingFenceValue = 0; return S_OK;
+      };
+      producer.kt.pfnDeallocateCb = [](HANDLE h, const D3DDDICB_DEALLOCATE *a) APIENTRY -> HRESULT {
+         CHECK(h == rt_device(0) && a->hResource == (HANDLE)0x202 && !a->NumAllocations && !a->HandleList);
+         ++deallocations; return S_OK;
+      };
+      RuntimeResource *q = nullptr;
+      CHECK(runtime_shared_create(&producer, &desc, {(HANDLE)0x202}, &q, &pitch) == S_OK);
+      producer.kt.pfnAllocateCb = savedAllocate;
+      producer.kt.pfnMakeResidentCb = savedResident;
+      producer.kt.pfnDeallocateCb = savedDeallocate;
+      CHECK(runtime_is_displayable(q) && runtime_allocation(q) == 0x62);
+      legacy9::Surface other{}; other.owner = &legacy;
+      other.format = desc.Format; other.target = true; other.levels = 1;
+      other.texture.reset(new legacy9::TextureLevel[1]());
+      auto &otherRes = *new (other.image) Resource(); otherRes.dev = &producer;
+      otherRes.storage.runtime = q;
+      legacy9::register_surface(&legacy, &other);
+      present.Flags.Value = 0; present.Flags.Blt = 1;
+      const auto rotate = [&](unsigned frame) {
+         source.hResource = frame & 1 ? &other : &surface;
+         presentSource = frame & 1 ? 0x62 : 0x60;
+         return table.pfnPresent1(&legacy, &present);
+      };
+      for (unsigned frame = 0; frame < 4; ++frame)
+         CHECK(rotate(frame) == S_OK && presentCalls == frame + 2);
+      // PresentCb's failure is the result. One that is not a removal leaves
+      // the device usable for the next buffer.
+      presentResult = E_OUTOFMEMORY;
+      CHECK(rotate(4) == E_OUTOFMEMORY && presentCalls == 6 && SUCCEEDED(producer.lost));
+      presentResult = S_OK;
+      CHECK(rotate(5) == S_OK && presentCalls == 7);
+      // A DDI nested in PresentCb finds the device reset while PresentCb still
+      // succeeds. That frame is not reported as presented, and the other
+      // buffer is then refused before the callback.
+      presentReset = &producer;
+      CHECK(rotate(6) == DXGI_ERROR_DEVICE_RESET && presentCalls == 8);
+      presentReset = nullptr;
+      CHECK(rotate(7) == DXGI_ERROR_DEVICE_RESET && presentCalls == 8);
+      producer.lost = S_OK;
       producer.hContext = savedContext;
+      presentLegacy = nullptr;
+      presentTable = nullptr;
+      legacy.surfaceIndex.clear();
+      legacy.surfaces = nullptr;
+      otherRes.storage.runtime = res.storage.runtime = nullptr;
+      otherRes.~Resource();
       res.~Resource(); // Borrowed owner p is released by the existing contract below.
+      CHECK(runtime_destroy(q) == S_OK);
    }
    VkDeviceMemory memory = VK_NULL_HANDLE; uint32_t written = 0;
    for (displayableReply = 0; displayableReply <= 2; ++displayableReply) {

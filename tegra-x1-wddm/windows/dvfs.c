@@ -253,7 +253,8 @@ static VOID acknowledge_emc(TG_GPU_DVFS *d, const TG_GPU_HARDWARE *h)
 {
     struct tg_gpu_pmic_request op;
     if (!d->EmcVoteSupported || !d->EmcVoteWord || d->EmcVoteWord == d->EmcAckWord ||
-        !h->Clock.running || h->Clock.rail_uv < d->EmcFloorUv) return;
+        !h->Clock.running || h->Clock.rail_uv < d->EmcFloorUv ||
+        h->Clock.pll_uv != h->Clock.rail_uv) return;
     op = (struct tg_gpu_pmic_request){0, TG_GPU_PMIC_REPORT_EMC_ACK, 1, d->EmcVoteWord};
     if (NT_SUCCESS(dvfs_request(d, &op, &d->EmcProviderGeneration))) {
         d->EmcAckWord = d->EmcVoteWord;
@@ -708,7 +709,11 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
         if (want_khz > h->Clock.target_khz) want_khz = h->Clock.target_khz;
         want_uv = h->Clock.rail_uv;
     }
-    unchanged = want_khz == h->Clock.target_khz && want_uv == h->Clock.rail_uv;
+    /* A rail already at want_uv is not an unchanged clock while the PLL is
+     * calibrated for another voltage: an earlier V-up was deferred at
+     * DispatchGate or its PLL step rolled back. That step is still due, and a
+     * counter sample cannot stand in for it before an EMC ACK. */
+    unchanged = tg_gpu_clock_rate_matches(&h->Clock, want_khz, want_uv);
     d->AboveFloor = !stable && d->Mode == TgGpuDvfsHighOpt && h->Clock.target_khz > idle_floor_khz;
     d->ClockRetryDueUs = 0;
     if (unchanged && !emc_pending &&
@@ -820,8 +825,8 @@ NTSTATUS TgGpuDvfsStep(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN woke_fo
             legacy_report(d, h, now);
         }
         if (d->Mode == TgGpuDvfsFixed && !InterlockedCompareExchange(&d->StablePowerRequested, 0, 0) &&
-            d->EmcVoteWord == d->EmcAckWord && h->Clock.target_khz == d->BootKhz &&
-            h->Clock.rail_uv == d->BootUv &&
+            d->EmcVoteWord == d->EmcAckWord &&
+            tg_gpu_clock_rate_matches(&h->Clock, d->BootKhz, d->BootUv) &&
             (!d->PolicyBridgeSupported || (now - d->LastPollUs) < TG_DVFS_POLL_INTERVAL_US))
             return STATUS_SUCCESS;
         if (!d->LastPollUs || (now - d->LastPollUs) >= TG_DVFS_POLL_INTERVAL_US)

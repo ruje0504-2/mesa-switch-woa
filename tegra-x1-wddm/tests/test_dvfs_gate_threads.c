@@ -182,7 +182,7 @@ static uint32_t registers[0x140000/4];
 static uint8_t rail_code=110;
 static uint32_t pmic_transactions,pmic_under_gate,platform_requests,platform_under_gate,emc_acks;
 static int pmic_hold_armed,pmic_held,pmic_release,close_on_pll_select;
-static uint32_t pmic_after_select;
+static uint32_t pmic_after_select,fail_counter_khz;
 static int pll_selected;
 static TG_GPU_HARDWARE hardware;
 static TG_GPU_WORK_QUEUE queue;
@@ -195,9 +195,13 @@ static int self_holds_gate(void)
     int held=queue.DispatchGate.depth && pthread_equal(queue.DispatchGate.owner,pthread_self());
     pthread_mutex_unlock(&dispatcher);return held;
 }
+/* The two rollback registers belong to the PLL programming step. */
+static unsigned rollback_reads_outside_gate;
 static uint32_t read_reg(void *ctx,uint32_t address)
 {
     (void)ctx;
+    if ((address == 0x57137004 || address == 0x57137010) && !self_holds_gate())
+        ++rollback_reads_outside_gate;
     if(address==0x7000f930)return 1659u;
     if(address==0x7000fb04)return 0u;
     if(address>=0x7000fb88 && address<=0x7000fb90)return (3u>>((address-0x7000fb88)/4))&1u;
@@ -221,7 +225,8 @@ static void write_reg(void *ctx,uint32_t address,uint32_t value)
         uint32_t coeff=registers[0x137004/4];
         uint32_t m=coeff&0xff,n=(coeff>>8)&0xff,p=(coeff>>16)&0x3f;
         assert(m==1 && p);
-        registers[0x134128/4]=38400u*n/m/p/2u/48u;
+        const uint32_t khz=38400u*n/m/p/2u;
+        registers[0x134128/4]=khz==fail_counter_khz?100u:khz/48u;
     }
 }
 static void pmic_transaction(void)
@@ -372,6 +377,9 @@ static void setup(uint32_t from_khz,uint32_t from_uv,uint32_t to_khz,uint32_t to
     d->Configured=1;
     pmic_transactions=pmic_under_gate=platform_requests=platform_under_gate=emc_acks=0;
     pmic_hold_armed=pmic_held=pmic_release=close_on_pll_select=pll_selected=0;pmic_after_select=0;
+    /* Exclude the boot and initial clock setup above. */
+    rollback_reads_outside_gate=0;
+    fail_counter_khz=0;
     gate_timeouts=gate_acquisitions=0;recoveries=0;recovery_reason=STATUS_SUCCESS;dvfs_steps=0;
 }
 static void await(int *flag)
@@ -559,6 +567,169 @@ static void scenario_emc_ack_unchanged(void)
 #endif
 }
 
+#if !TG_EXPECT_BASELINE
+/* ---- A V-up whose PLL step did not follow ----
+ * A raised EMC floor at an unchanged frequency is a V-up before DispatchGate
+ * and a PLL step under it that only recalibrates. When the PLL step does not
+ * run, or runs and is rolled back, the rail already equals the request while
+ * the PLL keeps the calibration of the lower voltage. */
+#define KHZ_MID 614400u
+#define UV_FLOOR 630000u
+#define UV_FLOOR_HIGH 740000u
+static void vote_floor(uint32_t sequence,uint32_t uv)
+{
+    hardware.Dvfs.EmcFloorUv=uv;
+    hardware.Dvfs.EmcVoteWord=(sequence<<8)|((uv-250000u)/5000u);
+}
+static void set_channel_referenced(BOOLEAN referenced)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&engine.Lock,&irql);engine.Channel.referenced=referenced;
+    KeReleaseSpinLock(&engine.Lock,irql);
+}
+static void *try_emc_floor(void *unused)
+{
+    (void)unused;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
+    return NULL;
+}
+
+/* A pending memory-clock vote can raise the rail without changing GPCCLK.
+ * If another owner held the gate, only the PMIC step was completed. */
+static void scenario_emc_resume_after_raise(void)
+{
+    pthread_t attempt;
+    setup(KHZ_LOW,UV_LOW,KHZ_LOW,UV_LOW);
+    const uint32_t floor=tg_gpu_clock_emc_floor_uv(1659u,2500000u);
+    assert(floor==UV_FLOOR);
+    vote_floor(7u,floor);
+    const int32_t original=hardware.Clock.external_calibration;
+    assert(TgGpuWaitForGate(&queue.DispatchGate,NULL)==STATUS_SUCCESS);
+    assert(pthread_create(&attempt,NULL,try_emc_floor,NULL)==0);
+    assert(pthread_join(attempt,NULL)==0);
+    (VOID)KeReleaseMutex(&queue.DispatchGate,FALSE);
+    assert(gate_timeouts==1 && !emc_acks && !pll_selected);
+    assert(!rollback_reads_outside_gate);
+    assert(hardware.Clock.rail_uv==floor && hardware.Clock.external_calibration==original);
+    const unsigned calls=pmic_transactions;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
+    fprintf(stderr,"EMC retry: rail=%u, calibration=%d -> %d, PLL selected=%d, ACKs=%u\n",
+            hardware.Clock.rail_uv,original,hardware.Clock.external_calibration,pll_selected,emc_acks);
+    assert(pll_selected && hardware.Clock.external_calibration!=original);
+    assert(emc_acks==1 && hardware.Dvfs.Transitions==1 && hardware.Clock.measured_khz==KHZ_LOW);
+    assert(!rollback_reads_outside_gate);
+    assert(!pmic_under_gate && !platform_under_gate && pmic_transactions==calls);
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),FALSE,FALSE)==STATUS_SUCCESS);
+    assert(emc_acks==1 && hardware.Dvfs.Transitions==1 && pmic_transactions==calls);
+}
+
+/* The same state without a gate timeout: a channel becomes referenced while
+ * the regulator write is pending, so the check under the gate holds the
+ * clock after the V-up. Returns the calibration that is still programmed. */
+static int32_t raise_then_hold(void)
+{
+    pthread_t attempt;
+    setup(KHZ_LOW,UV_LOW,KHZ_LOW,UV_LOW);
+    vote_floor(7u,UV_FLOOR);
+    const int32_t original=hardware.Clock.external_calibration;
+    pmic_hold_armed=1;
+    assert(pthread_create(&attempt,NULL,try_emc_floor,NULL)==0);
+    await(&pmic_held);
+    set_channel_referenced(TRUE);
+    release_pmic();
+    assert(pthread_join(attempt,NULL)==0);
+    set_channel_referenced(FALSE);
+    assert(gate_acquisitions==1 && !gate_timeouts && !pll_selected && !emc_acks && !platform_requests);
+    assert(!rollback_reads_outside_gate);
+    assert(hardware.Clock.rail_uv==UV_FLOOR && rail_code==(UV_FLOOR-250000u)/5000u);
+    assert(hardware.Clock.external_calibration==original && !hardware.Dvfs.Transitions);
+    return original;
+}
+
+static void scenario_emc_resume_after_hold(void)
+{
+    const int32_t original=raise_then_hold();
+    /* The raised rail alone does not answer the vote. */
+    acknowledge_emc(&hardware.Dvfs,&hardware);
+    assert(!emc_acks && !platform_requests);
+    const unsigned calls=pmic_transactions;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
+    assert(pll_selected && hardware.Clock.external_calibration!=original);
+    assert(emc_acks==1 && hardware.Dvfs.EmcAckWord==hardware.Dvfs.EmcVoteWord);
+    assert(hardware.Dvfs.Transitions==1 && hardware.Clock.measured_khz==KHZ_LOW);
+    assert(pmic_transactions==calls && !pmic_under_gate && !platform_under_gate);
+}
+
+/* The provider goes away with the raised rail in place. Local control keeps
+ * that rail and only programs the local PLL: it recalibrates for the rail
+ * with no PMIC or provider request and acknowledges nothing. With the
+ * provider back the clock is unchanged, and the vote is answered. */
+static void scenario_local_recalibration(void)
+{
+    const int32_t original=raise_then_hold();
+    TG_GPU_DVFS *d=&hardware.Dvfs;
+    const unsigned calls=pmic_transactions;
+    d->ProviderDown=TRUE;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),FALSE,FALSE)==STATUS_SUCCESS);
+    assert(pll_selected && hardware.Clock.external_calibration!=original && d->Transitions==1);
+    assert(hardware.Clock.rail_uv==UV_FLOOR && pmic_transactions==calls);
+    assert(!platform_requests && !emc_acks && !pmic_under_gate);
+    d->ProviderDown=FALSE;
+    pll_selected=0;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
+    assert(!pll_selected && emc_acks==1 && d->Transitions==1 && pmic_transactions==calls);
+    assert(!platform_under_gate);
+}
+
+/* An F-up carries the V-up of a pending EMC floor. Its PLL step fails the
+ * counter check and is rolled back under the raised rail; the vote is
+ * rejected. The policy then returns to the old frequency and the provider
+ * votes for the same floor again: the rail is already there. */
+static void scenario_emc_revote_after_rollback(void)
+{
+    setup(KHZ_LOW,UV_LOW,KHZ_MID,UV_LOW);
+    TG_GPU_DVFS *d=&hardware.Dvfs;
+    vote_floor(7u,UV_FLOOR_HIGH);
+    const uint32_t rejected=d->EmcVoteWord;
+    const int32_t original=hardware.Clock.external_calibration;
+    fail_counter_khz=KHZ_MID;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
+    fail_counter_khz=0;
+    assert(d->Rollbacks==1 && !d->Transitions && !emc_acks && !pmic_under_gate);
+    assert(d->EmcFailedWord==rejected && d->EmcVoteWord==d->EmcAckWord);
+    assert(hardware.Clock.running && hardware.Clock.target_khz==KHZ_LOW &&
+           hardware.Clock.measured_khz==KHZ_LOW && hardware.Clock.rail_uv==UV_FLOOR_HIGH);
+    assert(hardware.Clock.external_calibration==original);
+    d->BootKhz=KHZ_LOW;
+    vote_floor(8u,UV_FLOOR_HIGH);
+    pll_selected=0;
+    const unsigned calls=pmic_transactions;
+    assert(step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE)==STATUS_SUCCESS);
+    fprintf(stderr,"EMC revote after rollback: rail=%u, calibration=%d -> %d, PLL selected=%d, ACKs=%u\n",
+            hardware.Clock.rail_uv,original,hardware.Clock.external_calibration,pll_selected,emc_acks);
+    assert(pll_selected && hardware.Clock.external_calibration!=original);
+    assert(emc_acks==1 && d->EmcAckWord==d->EmcVoteWord && d->Transitions==1 && d->Rollbacks==1);
+    assert(hardware.Clock.target_khz==KHZ_LOW && hardware.Clock.measured_khz==KHZ_LOW);
+    assert(pmic_transactions==calls && !pmic_under_gate && !platform_under_gate);
+}
+
+/* Stop wins at the gate after the V-up as well. This generation ends with
+ * the raised rail, the PLL untouched and the vote unanswered. */
+static void scenario_stop_after_raise(void)
+{
+    setup(KHZ_LOW,UV_LOW,KHZ_LOW,UV_LOW);
+    vote_floor(7u,UV_FLOOR);
+    const int32_t original=hardware.Clock.external_calibration;
+    assert(TgGpuWaitForGate(&queue.DispatchGate,NULL)==STATUS_SUCCESS);
+    (VOID)KeSetEvent(&queue.Stop,IO_NO_INCREMENT,FALSE);
+    NTSTATUS status=step_clock(&hardware,&queue,FALSE,now_us(),TRUE,FALSE);
+    (VOID)KeReleaseMutex(&queue.DispatchGate,FALSE);
+    assert(status==STATUS_CANCELLED && !pll_selected && !emc_acks && !platform_requests);
+    assert(hardware.Clock.rail_uv==UV_FLOOR && hardware.Clock.external_calibration==original);
+    assert(rail_code==(UV_FLOOR-250000u)/5000u && !hardware.Dvfs.Transitions);
+}
+#endif
+
 /* Uncontended ladder through the worker: V-up/F-up, then F-down/V-down. */
 static void scenario_normal_path(void)
 {
@@ -591,6 +762,13 @@ int main(void)
     scenario_recovery_pending();
     scenario_stop_wins();
     scenario_emc_ack_unchanged();
+#if !TG_EXPECT_BASELINE
+    scenario_emc_resume_after_raise();
+    scenario_emc_resume_after_hold();
+    scenario_local_recalibration();
+    scenario_emc_revote_after_rollback();
+    scenario_stop_after_raise();
+#endif
     scenario_normal_path();
     printf("DVFS DispatchGate interleavings passed (%s expectations, host substitutes).\n",
            TG_EXPECT_BASELINE ? "pre-fix baseline" : "fixed");

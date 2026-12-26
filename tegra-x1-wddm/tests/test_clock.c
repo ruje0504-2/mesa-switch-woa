@@ -163,6 +163,12 @@ static void delay(void *ctx, uint32_t us)
     push_out_trace(TR_DELAY_US, us);
 }
 
+/* The NA calibration as the PLL registers hold it: DFS coefficient (DVFS0)
+ * and 7-bit external calibration (DVFS2). With the model's 10 mV slope and
+ * 600 mV intercept, 590/595/615/630 mV give 94/93/89/87 and -1/-1/2/3. */
+static uint32_t pll_dfs_coeff(void) { return registers[0x137010 / 4] & 0x7f; }
+static uint32_t pll_ext_cal(void) { return registers[0x132820 / 4] & 0x7f; }
+
 static void reset(void)
 {
     memset(registers, 0, sizeof(registers));
@@ -425,6 +431,19 @@ static void test_partial_pmic_failure(void)
     assert(c.running && c.rail_uv == 590000u);
     pmic_fail_after_write = false;
     assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_OK);
+
+    /* The same for a V-up at an unchanged frequency. The rail is reconciled
+     * to the new voltage and the PLL was never reached, so the repeated
+     * request is not a completed one: it runs the PLL step, without PMIC. */
+    pmic_fail_after_write = true;
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 630000u, &c) == TG_GPU_CLOCK_RAIL_ERROR);
+    assert(c.running && c.target_khz == 844800u && c.rail_uv == 630000u && c.pll_uv == 615000u);
+    assert(pll_dfs_coeff() == 89u && pll_ext_cal() == 2u);
+    pmic_fail_after_write = false;
+    event_count = 0;
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 630000u, &c) == TG_GPU_CLOCK_OK);
+    assert(event_count == 3 && events[0].kind == EV_PLL_BYPASS && events[2].kind == EV_COUNTER);
+    assert(c.rail_uv == 630000u && c.pll_uv == 630000u && pll_dfs_coeff() == 87u && pll_ext_cal() == 3u);
 
     /* If readback remains unavailable, do not continue submitting or boost
      * using an assumed voltage. Recovery must reinitialize the clock. */
@@ -730,9 +749,11 @@ static void test_split_transition_boundary(void)
     assert(pmic_calls == before && event_count == 3);
     assert(events[0].kind == EV_PLL_BYPASS && events[2].kind == EV_COUNTER);
     assert(c.target_khz == 153600u && c.rail_uv == 800000u); /* higher rail until finish */
+    assert(c.pll_uv == 590000u && !tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
     assert(tg_gpu_clock_finish_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_OK);
     assert(pmic_calls > before && c.rail_uv == 590000u);
     assert(event_count == 4 && events[3].kind == EV_PMIC_WRITE && events[3].value == 590000u);
+    assert(tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
     assert(tg_gpu_clock_finish_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE);
 
     /* F-up: begin is V-up only, program touches no PMIC, finish has no I/O. */
@@ -759,8 +780,10 @@ static void test_split_transition_boundary(void)
     assert(tg_gpu_clock_finish_rate(&io, &p, &c, &again) == TG_GPU_CLOCK_OK);
     assert(pmic_calls == before && c.target_khz == 844800u && c.measured_khz == 844800u);
 
-    /* program refuses, without GPU register access, a clock whose rail or rate
-     * changed after begin; a stale record is never replayed. */
+    /* program refuses, without GPU register access, a clock whose rail, rate
+     * or calibrated voltage changed after begin; a stale record is never
+     * replayed. finish does not lower the rail under a PLL that the record
+     * did not calibrate. */
     assert(tg_gpu_clock_begin_rate(&io, &p, 460800u, 590000u, &c, &t) == TG_GPU_CLOCK_OK);
     c.rail_uv = 600000u;
     writes_before = writes;
@@ -769,11 +792,19 @@ static void test_split_transition_boundary(void)
     c.target_khz = 768000u;
     assert(tg_gpu_clock_program_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE && writes == writes_before);
     c.target_khz = 844800u;
+    c.pll_uv = 590000u;
+    assert(tg_gpu_clock_program_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE && writes == writes_before);
+    c.pll_uv = 615000u;
     assert(tg_gpu_clock_finish_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE && writes == writes_before);
     assert(tg_gpu_clock_program_rate(&io, &p, &c, NULL) == TG_GPU_CLOCK_BAD_STATE);
     assert(tg_gpu_clock_program_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_OK);
+    before = pmic_calls;
+    c.pll_uv = 615000u;
+    assert(tg_gpu_clock_finish_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE);
+    assert(pmic_calls == before && c.rail_uv == 615000u);
+    c.pll_uv = 590000u;
     assert(tg_gpu_clock_finish_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_OK);
-    assert(c.target_khz == 460800u && c.rail_uv == 590000u);
+    assert(c.target_khz == 460800u && c.rail_uv == 590000u && c.pll_uv == 590000u);
 
     /* No transition when nothing changes; invalid requests do no I/O. */
     before = pmic_calls;
@@ -784,6 +815,37 @@ static void test_split_transition_boundary(void)
     assert(tg_gpu_clock_begin_rate(&io, &p, 460800u, 590000u, &c, NULL) == TG_GPU_CLOCK_BAD_STATE);
     assert(pmic_calls == before && writes == writes_before);
 
+    /* A V-up at an unchanged frequency (a raised EMC floor), abandoned before
+     * its PLL step. The rail then equals the request while the PLL keeps the
+     * 590 mV calibration. The repeated request is still a transition: no
+     * second V-up, and its PLL step programs the 630 mV calibration. */
+    assert(c.pll_uv == 590000u && pll_dfs_coeff() == 94u && pll_ext_cal() == 0x7fu);
+    assert(tg_gpu_clock_begin_rate(&io, &p, 460800u, 630000u, &c, &t) == TG_GPU_CLOCK_OK && t.needed);
+    mid = pmic_calls;
+    writes_before = writes;
+    assert(c.rail_uv == 630000u && c.pll_uv == 590000u && c.external_calibration != t.ext_cal);
+    assert(!tg_gpu_clock_rate_matches(&c, 460800u, 630000u));
+    assert(tg_gpu_clock_begin_rate(&io, &p, 460800u, 630000u, &c, &again) == TG_GPU_CLOCK_OK);
+    assert(again.needed && pmic_calls == mid && writes == writes_before);
+    assert(tg_gpu_clock_program_rate(&io, &p, &c, &again) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_finish_rate(&io, &p, &c, &again) == TG_GPU_CLOCK_OK);
+    assert(c.external_calibration == t.ext_cal && pmic_calls == mid);
+    assert(c.rail_uv == 630000u && c.pll_uv == 630000u && pll_dfs_coeff() == 87u && pll_ext_cal() == 3u);
+    assert(tg_gpu_clock_begin_rate(&io, &p, 460800u, 630000u, &c, &again) == TG_GPU_CLOCK_OK && !again.needed);
+    assert(tg_gpu_clock_set_rate(&io, &p, 460800u, 590000u, &c) == TG_GPU_CLOCK_OK);
+
+    /* 590 and 595 mV share one external calibration here, not one DFS
+     * coefficient: what decides is the calibrated voltage. The abandoned
+     * record still equals the clock in rate, rail and calibration word after
+     * another transition has done its PLL step, and is refused. */
+    assert(tg_gpu_clock_begin_rate(&io, &p, 460800u, 595000u, &c, &t) == TG_GPU_CLOCK_OK && t.needed);
+    assert(c.rail_uv == 595000u && c.pll_uv == 590000u && c.external_calibration == t.ext_cal);
+    assert(tg_gpu_clock_set_rate(&io, &p, 460800u, 595000u, &c) == TG_GPU_CLOCK_OK);
+    assert(c.pll_uv == 595000u && pll_dfs_coeff() == 93u && pll_ext_cal() == 0x7fu);
+    writes_before = writes;
+    assert(tg_gpu_clock_program_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE && writes == writes_before);
+    assert(tg_gpu_clock_set_rate(&io, &p, 460800u, 590000u, &c) == TG_GPU_CLOCK_OK);
+
     /* A failed F-up PLL step rolls back the PLL and keeps the raised rail;
      * there is nothing left for finish to do. */
     assert(tg_gpu_clock_begin_rate(&io, &p, 844800u, 615000u, &c, &t) == TG_GPU_CLOCK_OK);
@@ -793,6 +855,13 @@ static void test_split_transition_boundary(void)
     assert(pmic_calls == mid && c.running && c.target_khz == 460800u && c.rail_uv == 615000u);
     assert(tg_gpu_clock_finish_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_BAD_STATE && pmic_calls == mid);
     fail_counter_for_khz = 0;
+    /* The rollback restored the 590 mV calibration under the 615 mV rail.
+     * An equal rail does not mean the restored frequency is calibrated for
+     * it: 460.8 MHz / 615 mV is a transition of the PLL step alone. */
+    assert(c.pll_uv == 590000u && pll_dfs_coeff() == 94u && pll_ext_cal() == 0x7fu);
+    assert(tg_gpu_clock_set_rate(&io, &p, 460800u, 615000u, &c) == TG_GPU_CLOCK_OK);
+    assert(c.external_calibration == t.ext_cal && pmic_calls == mid);
+    assert(c.pll_uv == 615000u && pll_dfs_coeff() == 89u && pll_ext_cal() == 2u);
     assert(tg_gpu_clock_stop(&io, &c) == TG_GPU_CLOCK_OK);
 }
 
@@ -814,6 +883,7 @@ int main(void)
     assert(tg_gpu_clock_start(&io, &p, target_khz, &c) == TG_GPU_CLOCK_OK);
     assert(c.measured_khz == TG_GPU_FIXED_KHZ && c.counter == 15200);
     assert(c.external_calibration == 20 && c.stage == 5);
+    assert(c.pll_uv == c.rail_uv && tg_gpu_clock_rate_matches(&c, TG_GPU_FIXED_KHZ, 800000u));
     assert(registers[0x20798 / 4] == 0x105);
     assert(registers[0x20160 / 4] == 0); /* persists beyond the counter sample */
     assert(tg_gpu_clock_stop(&io, &c) == TG_GPU_CLOCK_OK);
@@ -833,7 +903,7 @@ int main(void)
     assert(registers[0x20160 / 4] == 0x00220000);
     reset(); memset(&c, 0, sizeof(c)); counter_bad = true;
     assert(tg_gpu_clock_start(&io, &p, target_khz, &c) == TG_GPU_CLOCK_COUNTER_ERROR);
-    assert(c.owned);
+    assert(c.owned && !c.pll_uv); /* only a verified start records its calibration */
     assert(tg_gpu_clock_stop(&io, &c) == TG_GPU_CLOCK_OK);
     reset(); memset(&c, 0, sizeof(c)); calibration_timeout = true;
     assert(tg_gpu_clock_start(&io, &p, target_khz, &c) == TG_GPU_CLOCK_CALIBRATION_ERROR);
