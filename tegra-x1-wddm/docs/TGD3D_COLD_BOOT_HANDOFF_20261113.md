@@ -1,6 +1,12 @@
 # GM20B 图形与 H.264 硬解基线
 
-## 当前正式日用基线（2026-11-29）
+## Switch Lite 当前日用基线（2026-12-27）
+
+采用 [KMD 0.1.0.163 和 tgd3d](graphics-baseline.json)，源码为 `8c9ed60e`，NVK 保留 `b2272ede`。启动 `160457` 的 11 个设备均为 Code 0，DWM 与资源管理器加载的 6 个模块匹配。[永久许可读回](owner-baseline-163-20261227/permanent-readback.json)与 10 项组件一致，一次性许可已清除。[后续启动 160532](owner-baseline-163-20261227/subsequent-boot-160532.json) 仍为 Code 0 且永久许可有效。用户报告《魔兽争霸 3》异常，系统记录了意外关机，正常冷启动尚未验证。[.162 的批准记录](owner-baseline-162-20261227/accepted-device-baseline.json)保留用于回退。
+
+[本次验收范围](owner-baseline-163-20261227/qualification.json)限于桌面启动和组件身份。此前小组件的 `0x133` 仍在[故障表](open-faults.json)中。WebGL 和《魔兽争霸 3》的停止码未确认，桌面验收不涵盖上述工作负载。
+
+## 历史日用基线（2026-11-29）
 
 日用源码 `5feeedc4d58a88fbf96f4069ebdbd441a554e665`，永久启动boot122138/Code0，无一次许可。Q32已修复DWM虚拟账户缺失LocalAppData造成的持久缓存失效；按实际SID使用私有目录，现有父目录和SYSTEM profile权限不变。同key受控miss→真实写回→后续成功导入已闭环，暖轮45hit/0miss；没有游戏FPS声明。Q20/Q24/Q21/Q22a/b/Q23a等已有优化全部保留。当前八组件、三种实现ABI、五个NVK入口、外设及缓存配置见[正式选择](q32-dwm-account-cache-20261129/daily-selection.json)和[启用/清理](q32-dwm-account-cache-20261129/activation.json)。
 

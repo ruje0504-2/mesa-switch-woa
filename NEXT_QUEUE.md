@@ -1,7 +1,19 @@
 # Next queue after owner baseline selection
 
+## Current GPU baseline · 2026-12-27
+
+Use [KMD .163 and tgd3d at `8c9ed60e`](tegra-x1-wddm/docs/graphics-baseline.json)
+for new comparisons on Switch Lite. The [permanent grant](tegra-x1-wddm/docs/owner-baseline-163-20261227/permanent-grant.json)
+was verified on the same boot as the desktop trial. Keep .162 available for rollback.
+Boot 160532 retained the grant after an unexpected shutdown. Investigate the
+Warcraft III loading failure and PAL4 rendering on native tgd3d. WebGL and
+the earlier workload with 147 preemptions remain unresolved. The earlier Widgets watchdog
+stays open. See the [desktop evidence](tegra-x1-wddm/docs/owner-baseline-163-20261227/qualification.json).
+
+## Earlier platform and GPU decisions · 2026-12-04
+
 The owner instruction on December 4, 2026 was: “不用了，全部确认验收，晋升基线”.
-The current closeout selects KMD 0.1.0.161, tgd3d4358074b, SwitchSio0.2.8.1,
+That closeout selected KMD 0.1.0.161, tgd3d4358074b, SwitchSio0.2.8.1,
 Tegra210I2c1.0.0.12 and nvtsdhc0.5.1.12. Further closeout workload tests are
 waived. This changes the acceptance basis, not the recorded measurements.
 
@@ -24,4 +36,4 @@ Q31 public WOW D3D11, Q28 remaining DXVK failures and Q29 Zink follow-up.
 Those are future work, not passed tests in this closeout. Q30 remains
 hardware-blocked. Do not restart the waived suites automatically.
 
-Final owner-restart boot159477:11/11Code0 and permanent permission.85 temporary tasks and3 temp directories removed; no trial token or E2 helper service remains. The prior three-root archive is retained on the host with SHA-256 `9ab6b3be8f7d41f9fabae972934a9aa422430e166036d8ddbb50c46b4170f829`.
+Historical owner-restart boot 159477 recorded 11/11Code0 and permanent permission.85 temporary tasks and3 temp directories removed; no trial token or E2 helper service remains. The prior three-root archive is retained on the host with SHA-256 `9ab6b3be8f7d41f9fabae972934a9aa422430e166036d8ddbb50c46b4170f829`.

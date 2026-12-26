@@ -2,10 +2,10 @@
 
 This repository contains the GM20B WDDM kernel driver, the `tgd3d` Direct3D user-mode driver and the Mesa NVK Vulkan driver for Windows 11 ARM64 on Nintendo Switch. On the tested Switch Lite configuration, DWM uses `tgd3d` from the `tgd3d-vulkan` branch to render through NVK on the Tegra X1 GPU. This configuration uses WinX firmware and ACPI tables. The companion Windows driver project supplies its board drivers and NVDEC clocks. [WinX firmware](https://github.com/ruje0504-2/winx) · [Windows board drivers](https://github.com/ruje0504-2/Windows-for-Switch-Drivers)
 
-## Game progress
+## Earlier game tests
 
-**PAL4 (Chinese Paladin 4 / 仙剑奇侠传四)** now starts and reaches a game scene
-on the tested Switch Lite. **Warcraft III** reaches a map through Mesa NVK on
+**PAL4 (Chinese Paladin 4 / 仙剑奇侠传四)** started and reached a game scene
+on the tested Switch Lite. **Warcraft III** reached a map through Mesa NVK on
 GM20B. **Frame rates still need optimization**: CPU/D3D translation overhead
 and NVK/KMD driver performance remain to be distinguished. PAL4 game audio
 also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/game-runs-20261127/README.md).
@@ -14,36 +14,39 @@ also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/ga
 
 ### Switch Lite (HDH-001): selected daily GPU baseline
 
-The owner confirmed acceptance of **KMD 0.1.0.161 (`5b390fa9`) and tgd3d
-`4358074b`**, and waived the remaining workload suites on December 4, 2026.
-The source integration is `4f6d7dfa`. One-use activation **159314** reached
-**11/11 Code 0**; DWM/Explorer responded with six matching native module
-paths and full hashes. All **26 files and four directories** passed explicit
-ACL checks, and the ICD JSON points into the selected permanent directory.
-Permanent boot **159404** also reached **11/11 Code 0**, with matching desktop
-modules and all 30 ACL objects. Permanent permission is active; trial tokens
-and the trial bookmark are absent. The recorded interval has no abnormal
-events. [Permanent readback](tegra-x1-wddm/docs/owner-baseline-20261204/permanent-readback.json).
-[Owner selection](tegra-x1-wddm/docs/owner-baseline-20261204/qualification.json) ·
-[Current baseline](tegra-x1-wddm/docs/graphics-baseline.json)
+**KMD 0.1.0.163 and tgd3d from `8c9ed60e`** are the selected Switch Lite
+desktop baseline. NVK stays at `b2272ede`. The package includes GPU worker
+scheduling, preemption, T214 clock handling and D3D9 Present changes.
 
-After the owner reported a manual restart, boot **159477** retained **11/11 Code 0** and permanent permission. **85 temporary tasks and all three task temp directories were removed** after a SHA-256-verified host archive. Pacecar, Switch Power and WindowsUpdateLock remain. [Final readback](tegra-x1-wddm/docs/owner-baseline-20261204/owner-restart-readback.json) · [Cleanup](tegra-x1-wddm/docs/owner-baseline-20261204/cleanup.json)
+Windows boot **160457** reached Code 0 on all 11 checked devices. DWM and
+Explorer each loaded three modules matching the selected hashes. The owner
+approved persistent boot on that same boot. The [readback](tegra-x1-wddm/docs/owner-baseline-163-20261227/permanent-readback.json)
+matches all ten components and shows no one-use permit or pending approval.
+[Boot 160532](tegra-x1-wddm/docs/owner-baseline-163-20261227/subsequent-boot-160532.json)
+retained the grant and Code 0 after an unexpected shutdown. A clean cold
+boot remains unverified. The previous accepted package
+[.162](tegra-x1-wddm/docs/owner-baseline-162-20261227/accepted-device-baseline.json)
+is retained for rollback.
 
-| Component | Implementation / entry | SHA-256 prefix |
+[Selected baseline](tegra-x1-wddm/docs/graphics-baseline.json) ·
+[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-163-20261227/qualification.json) ·
+[Boot approval](tegra-x1-wddm/docs/owner-baseline-163-20261227/permanent-grant.json)
+
+| Component | Implementation | SHA-256 prefix |
 | --- | --- | --- |
-| WDDM kernel driver **0.1.0.161** | Integrated event-driven DVFS and WDDM 2.6 repairs | `db7d5743d288` |
-| tgd3d **4358074b** | Complete ARM64X with native ARM64 and ARM64EC implementations | `442910bd889c` |
-| NVK native ARM64 | `tg_nvk_arm64.dll`, reused accepted implementation | `c119460f005b` |
-| NVK x64 / ARM64EC clients | ARM64EC implementation in `tg_nvk_x64.dll` | `f2a8739e4e50` |
-| NVK system entry | Existing ARM64X routing `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
-| Private x86 tgd3d / NVK | Existing private ICD entry | `85f93a0ce204` / `cccce2d2d9bd` |
+| WDDM kernel driver | 0.1.0.163 | `f21e7775c4f0` |
+| tgd3d | ARM64X with ARM64 and ARM64EC implementations | `ca457ed9039a` |
+| NVK native ARM64 | `tg_nvk_arm64.dll` | `c890a346311e` |
+| NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` | `eaf5ce44ea5e` |
+| NVK system entry | `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
+| Private x86 tgd3d and NVK | Private D3D and Vulkan drivers | `b37c02c84c64` / `5bf82fea4def` |
 
-This is **owner-confirmed acceptance**, not a measured D3D9Ex 5/5 pass or a
-proven same-clock FTE performance improvement. The standalone KMD 161 graphics
-matrix and remaining ABI/game checks were waived. All **86 fault records**
-remain, including **75 open faults**: historical `4358074b` watchdog/restart
-observations and the SIO 0.2.8.0 War3 restart are not closed by this decision.
-[Complete fault ledger](tegra-x1-wddm/docs/open-faults.json) · [Next queue](NEXT_QUEUE.md)
+The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-163-20261227/selection-faults.json) retained 87 records, including
+76 open faults at the time of the grant. The [0x133 watchdog record](tegra-x1-wddm/docs/owner-baseline-163-20261227/incident-159857.json)
+belongs to the earlier .162 Widgets crash. The WebGL and Warcraft III stop
+codes remain unconfirmed. After the grant, the owner reported a Warcraft III failure near the end of loading.
+Windows recorded events 41 and 6008 without a stop code. See the
+[current fault ledger](tegra-x1-wddm/docs/open-faults.json). [Outstanding work](NEXT_QUEUE.md)
 
 The platform baseline is SD 0.5.1.12, SIO 0.2.8.1, I²C 1.0.0.12, Fan 1.0.0.38
 and the retained Stage 1 v2 drivers/Pacecar. SD dump capture remains unverified
