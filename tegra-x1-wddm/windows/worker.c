@@ -11,14 +11,15 @@ static VOID run(PVOID context)
     PVOID busy[3]={&w->Stop,&w->Queue->Wake,poll_timer};
     LARGE_INTEGER timeout,dvfs_timeout;NTSTATUS status=STATUS_SUCCESS;BOOLEAN pending=FALSE;
     LONGLONG precise_due=-10000;
+    TG_GPU_SUBMISSION_TIMING storage,*timing;
     timeout.QuadPart=-10000; /* dispatcher fallback and subsequent pending waits */
     for(;;) {
-        TG_GPU_SUBMISSION_TIMING storage,*timing=TgGpuBeginTiming(&storage,TgGpuTimingLoop);
+        timing=TgGpuBeginTiming(&storage,TgGpuTimingLoop);
         BOOLEAN dvfs=InterlockedCompareExchange(&w->Hardware->Dvfs.Configured,0,0)!=0;
         BOOLEAN ready=dvfs && w->Hardware->Ready && w->Queue->Engine;
-        /* Dxgkrnl schedules nothing on this node until a queued preemption
-         * marker is answered. The answer needs no clock, rail or provider,
-         * so it never waits behind a bridge open or a platform request. */
+        /* Service a visible preemption marker before starting idle platform
+         * work. A marker arriving during a call must still wait for it and
+         * any active packet. Check again when the wait returns. */
         if (ready && (pending || !TgGpuPreemptPending(w->Queue)))
             TgGpuDvfsArmPlatformEvent(&w->Hardware->Dvfs,&w->PlatformSignal,pending);
         TgGpuMarkTiming(timing,1);
@@ -66,6 +67,8 @@ static VOID run(PVOID context)
         }
         TgGpuEndTiming(timing,status);
     }
+    /* A failed wait, policy step or service pass also has a duration. */
+    if(!NT_SUCCESS(status))TgGpuEndTiming(timing,status);
     if(poll_timer)(VOID)ExDeleteTimer(poll_timer,TRUE,TRUE,NULL);
     if(!NT_SUCCESS(status)) {
         KIRQL irql;

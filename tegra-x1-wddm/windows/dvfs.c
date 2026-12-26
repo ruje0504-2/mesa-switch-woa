@@ -10,11 +10,10 @@
 #define TG_DVFS_HEAVY_SLICE_US         4000ULL
 #define TG_DVFS_HEARTBEAT_US        1000000ULL
 #define TG_DVFS_ROLLBACK_COOLDOWN_US 2000000ULL
-/* Packets and preemption markers wait for a step on the same thread, against
- * Dxgkrnl's two-second TDR delay. Once the platform requests of one step took
- * this long together, no other starts until the GPU had an interval without
- * any. A hung provider then costs one request timeout at a time, not one per
- * query, rail access and report. */
+/* The same thread handles packets, preemption and clock policy. Check the
+ * elapsed platform time between requests so a slow provider cannot hold the
+ * worker for a whole round of queries and reports. An admitted rail change
+ * still finishes its write and readback, including any reconciliation. */
 #define TG_DVFS_STEP_BUDGET_US       500000ULL
 #define TG_DVFS_STALL_HOLDOFF_US    2000000ULL
 #define TG_DVFS_THROTTLE_ENTER_C         80
@@ -95,12 +94,10 @@ static VOID load_registry_overrides(TG_GPU_DVFS *d)
     (VOID)ZwClose(key);
 }
 
-/* May the current step start another platform request? Stop, suspend and
- * reset close Configured and then join this worker within one second, which a
- * single request can take. A step that passed its entry check therefore
- * finishes the request in flight and starts no other, also in the legacy mode
- * that a bind refused by the same close falls back to. Only attach pulls
- * state before it publishes Configured. */
+/* Stop, suspend and reset close Configured before joining the worker.
+ * Check admission again between platform calls, including after a failed
+ * event bind falls back to polling. Only the initial attach may pull state
+ * before publishing Configured. */
 static BOOLEAN platform_open(TG_GPU_DVFS *d)
 {
     return (d->Attaching || InterlockedCompareExchange(&d->Configured, 0, 0)) &&
