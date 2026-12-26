@@ -24,3 +24,60 @@ MustBlock {Assert-SwitchPromotion $changed $e.Data $e.Sha256 $e.Data.components 
 $missing=Clone $ledger;$missing.faults=@($missing.faults|Select-Object -Skip 1)
 MustBlock {Assert-SwitchPromotion $missing $e.Data $e.Sha256 $e.Data.components $e.Data.directory $previous '' $path}
 'PASS exact owner closeout; changed qualification, code, components, scope and fault history rejected'
+
+# Both desktop selections retain the previous accepted profile and the open incident.
+foreach ($version in 162,163) {
+    $d=Join-Path $PSScriptRoot "../../../docs/owner-baseline-$version-20261227"
+    $path=Join-Path $d 'qualification.json'
+    $e=Read-SwitchEvidence $path
+    $ledger=Read-SwitchPolicyJson (Join-Path $d 'selection-faults.json')
+    foreach($kind in 'repository','device'){
+        $previous=Read-SwitchPolicyJson (Join-Path $d ('previous-'+$kind+'-baseline.json'))
+        Assert-SwitchPromotion $ledger $e.Data $e.Sha256 $e.Data.components $e.Data.directory $previous '' $path
+        Assert-SwitchChangedComponentLoads $previous.components $e.Data.components $e.Data
+    }
+    $missing=Clone $ledger
+    $missing.faults=@($missing.faults|Where-Object id -cne 'GM20B-162-WIDGETS-DPC-159857')
+    MustBlock {Assert-SwitchPromotion $missing $e.Data $e.Sha256 $e.Data.components $e.Data.directory $previous '' $path}
+    $changed=Clone $e.Data
+    $changed.trial.boot_record=159857
+    MustBlock {Assert-SwitchPromotion $ledger $changed $e.Sha256 $changed.components $changed.directory $previous '' $path}
+    $changed=Clone $e.Data
+    $changed.acceptance.selection_scope='owner-confirmed-closeout'
+    MustBlock {Assert-SwitchPromotion $ledger $changed $e.Sha256 $changed.components $changed.directory $previous '' $path}
+    $copy=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+    try {
+        $null=New-Item -ItemType Directory -Path $copy -ErrorAction Stop
+        Copy-Item (Join-Path $d '*.json') $copy
+        $other=Join-Path $copy 'qualification.json'
+        Assert-SwitchPromotion $ledger $e.Data $e.Sha256 $e.Data.components $e.Data.directory $previous '' $other
+        [IO.File]::AppendAllText((Join-Path $copy 'incident-159857.json'),' ')
+        MustBlock {Assert-SwitchPromotion $ledger $e.Data $e.Sha256 $e.Data.components $e.Data.directory $previous '' $other}
+    } finally {
+        if(Test-Path -LiteralPath $copy){Remove-Item -LiteralPath $copy -Recurse -Force}
+    }
+    $receipt=Read-SwitchPolicyJson (Join-Path $d 'accepted-device-baseline.json')
+    $readback=Read-SwitchPolicyJson (Join-Path $d 'permanent-readback.json')
+    $approval=Read-SwitchPolicyJson (Join-Path $d 'permanent-grant.json')
+    if ($receipt.qualification_sha256 -cne $e.Sha256 -or
+        $receipt.source_commit -cne $e.Data.source_commit -or
+        $receipt.directory -cne $e.Data.directory -or
+        $receipt.boot_record -ne $e.Data.trial.boot_record -or
+        $readback.start_boot -ne $receipt.boot_record -or $readback.end_boot -ne $receipt.boot_record -or
+        $readback.version -cne "0.1.0.$version" -or $readback.code -ne 0 -or $readback.driver -cne 'Running' -or
+        $readback.permanent -ne $true -or $readback.pending -ne $false -or $readback.once -ne $false -or
+        $readback.token -ne $false -or $approval.grant.PersistentNativeBoot -ne $true -or
+        $approval.grant.OneUsePermit -ne $false -or $approval.grant.Directory -cne $receipt.directory -or
+        $readback.policy -cne $approval.deployment.revision -or
+        $readback.grant.ApprovalPolicy -cne $readback.policy -or
+        $readback.grant.ApprovedImages -cne $approval.grant.Images -or
+        !(Test-SwitchSameProfile $previous.components $readback.recovery.components)) {
+        throw "Permanent selection or rollback receipt differs for .$version"
+    }
+    foreach ($profile in $readback.package, $receipt.components, $readback.accepted.components) {
+        if (!(Test-SwitchSameProfile $e.Data.components $profile)) {
+            throw "Permanent component identity differs for .$version"
+        }
+    }
+    "PASS .$version desktop, evidence, permanent selection, rollback and retained Widgets fault"
+}

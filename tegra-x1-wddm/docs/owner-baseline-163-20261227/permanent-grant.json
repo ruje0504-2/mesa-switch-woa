@@ -1,0 +1,23 @@
+{
+  "preflight": "PASS policy, .162 rollback, signatures, ten components, DWM, Explorer, power=Offline and trial 160457 through record 160530",
+  "deployment": {
+    "entry": "C:\\Program Files\\SwitchWOA-GpuBoot\\Native-Boot.ps1",
+    "revision": "e8827af63d57ad4b3ab1119ec0d820458cf720527c69ec4507d990232250de54",
+    "open_faults": 76,
+    "gpu_permission_modified": false
+  },
+  "grant": {
+    "Mode": "Accept",
+    "Approval": "QualifiedPromotion",
+    "Directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163",
+    "Images": "F21E7775C4F07F0B71C999BE4CAF5DC08D1F491935E0E4797E01D20E03F721A1/CA457ED9039A916A34A81825961EF8873F1E66CE2210CB03EAB24463828FF6D7/3CA2D9EB0FDFD6AFF8A7B667CB364F605629CB3E97DD7A4FE9AC924B10A6A8AB",
+    "PersistentNativeBoot": true,
+    "OneUsePermit": false
+  },
+  "recovery": [
+    "Grant approved and checked. Fallback C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162",
+    "Checked .162 package, rollback receipt, driver store, signatures and .163 policy. No changes."
+  ],
+  "recovery_activated": false,
+  "subsequent_cold_boot_tested": false
+}
