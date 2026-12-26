@@ -877,6 +877,47 @@ static void script_slow(void)
     at(START+MS(610),raise_floor,630000);
     at(START+MS(7000),stop,0);
 }
+/* Interrupt the enable read for the higher EMC floor. A queued marker
+ * precedes the write, a stop prevents it, and a write already issued
+ * must still be read back. The position comes from a complete control. */
+static void rail_boundary(void)
+{
+    script_slow();drive();
+    unsigned i=0;
+    while(i<requested && (requests[i].started<START+MS(610) || requests[i].reg!=0x06))++i;
+    assert(i+2<requested && requests[i+1].reg==0x23 && requests[i+2].reg==0x23);
+    LONGLONG read_at=requests[i].started,write_at=requests[i+1].started;
+    assert(write_at-read_at==MS(1));
+    script_slow();at(read_at+US(500),preempt,0);drive();
+    assert(marker_count==1 && markers[1].answered==requests[i].done);
+    assert(requests[i+1].reg==0x06 && requests[i+1].started>=markers[1].answered);
+    check_accounts();check_settled();assert(provider.ack==provider.vote && !provider.failed);
+
+    script_slow();at(read_at+US(500),stop,0);drive();
+    assert(requested==i+1 && !after_close && !recoveries && hardware.Clock.running);
+    assert(provider.ack!=provider.vote && !provider.failed);
+    script_slow();at(write_at+US(500),stop,0);drive();
+    assert(requested==i+3 && after_close==1 && requests[i+2].reg==0x23);
+    assert(!recoveries && hardware.Clock.running && hardware.Clock.rail_uv==630000u);
+    assert(provider.ack!=provider.vote && !provider.failed);
+    /* A failed readback in a closing generation invalidates the clock.
+     * A marker alone must never suppress the recovery reads. */
+    for(unsigned closing=0;closing<2;++closing) {
+        script_slow();hang(write_at+MS(1),MS(100));
+        at(write_at+MS(1)+US(500),closing?stop:preempt,0);drive();
+        assert(requests[i+2].reg==0x23 && requests[i+2].done-requests[i+2].started==MS(1000));
+        if(closing) {
+            assert(requested==i+3 && !after_close && !recoveries);
+            assert(!hardware.Clock.running && !hardware.Clock.rail_uv);
+            assert(thread.status==STATUS_DEVICE_DATA_ERROR && provider.ack!=provider.vote);
+        } else {
+            assert(requested>=i+5 && requests[i+3].reg==0x06 && requests[i+4].reg==0x23);
+            assert(!recoveries && hardware.Clock.running && markers[1].answers==1);
+            assert(markers[1].answered>=requests[i+4].done && hardware.Clock.rail_uv==250000u+5000u*provider.rail);
+        }
+    }
+    puts("rail boundary: yield before write, finish readback after write, no premature vote response");
+}
 static void holdoff(void)
 {
     unsigned before=0,runs=0;
@@ -975,9 +1016,8 @@ static void every_position(void)
 #if TG_EXPECT_BASELINE
         assert(failed);
 #else
-        /* The request about to start when the stop got in, here the enable
-         * read of a rail change, and then its write and readback. */
-        assert(!failed && most<=3 && join<=MS(5));
+        /* Once the write is admitted, it and its readback can still run. */
+        assert(!failed && most<=2 && join<=MS(5));
 #endif
     }
 }
@@ -1048,6 +1088,7 @@ int main(void)
     hung_provider(Polling,"polling");
 #if !TG_EXPECT_BASELINE
     holdoff();
+    rail_boundary();
 #endif
     first_pull();
     every_position();

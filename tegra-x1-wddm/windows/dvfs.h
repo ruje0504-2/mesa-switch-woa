@@ -50,6 +50,7 @@ typedef struct _TG_GPU_DVFS {
     UCHAR LegacyInitial; /* tries left for the first pull of the legacy mode */
     BOOLEAN ProviderDown, AboveFloor, AbiReported, BridgeReady;
     BOOLEAN WaitArmed, BusyWait, LevelCompletion;
+    BOOLEAN RailDeferred; /* no further platform calls this step */
     BOOLEAN Attaching; /* attach thread only: its legacy pull precedes Configured */
     UINT32 PendingReasons, ReconnectUs;
     ULONGLONG ReconnectDueUs, HandshakeDueUs, LevelRetryDueUs;

@@ -12,8 +12,8 @@
 #define TG_DVFS_ROLLBACK_COOLDOWN_US 2000000ULL
 /* The same thread handles packets, preemption and clock policy. Check the
  * elapsed platform time between requests so a slow provider cannot hold the
- * worker for a whole round of queries and reports. An admitted rail change
- * still finishes its write and readback, including any reconciliation. */
+ * worker for a whole round of queries and reports. A successful rail write
+ * still finishes its readback, even during teardown. */
 #define TG_DVFS_STEP_BUDGET_US       500000ULL
 #define TG_DVFS_STALL_HOLDOFF_US    2000000ULL
 #define TG_DVFS_THROTTLE_ENTER_C         80
@@ -642,6 +642,26 @@ static BOOLEAN clock_closing(TG_GPU_DVFS *d, TG_GPU_WORK_QUEUE *q, TG_GPU_CONTEX
     return closing;
 }
 
+struct rail_admission {
+    TG_GPU_DVFS *Dvfs;
+    TG_GPU_WORK_QUEUE *Queue;
+    ULONGLONG StartedUs;
+};
+
+/* Outside DispatchGate. Yield to a marker only before the write.
+ * A failed transaction needs reconciliation even with a marker pending.
+ * Only teardown can refuse those retries, which invalidates the clock. */
+static bool allow_rail_step(void *context, enum tg_gpu_rail_step step)
+{
+    const struct rail_admission *a = context;
+    TG_GPU_DVFS *d = a->Dvfs;
+    if (step == TG_GPU_RAIL_RETRY)
+        return InterlockedCompareExchange(&d->Configured, 0, 0) != 0;
+    ULONGLONG elapsed = query_now_us() - a->StartedUs;
+    return d->StepPlatformUs + elapsed < TG_DVFS_STEP_BUDGET_US &&
+           !clock_closing(d, a->Queue, a->Queue->Engine) && !TgGpuPreemptPending(a->Queue);
+}
+
 /* Publish a rate attempt; a closing generation answers no EMC vote. */
 static NTSTATUS clock_result(TG_GPU_DVFS *d, TG_GPU_HARDWARE *h, ULONGLONG now,
                              enum tg_gpu_clock_result res, BOOLEAN local_only,
@@ -651,6 +671,13 @@ static NTSTATUS clock_result(TG_GPU_DVFS *d, TG_GPU_HARDWARE *h, ULONGLONG now,
     h->Status.target_khz = h->Clock.target_khz;
     h->Status.measured_khz = h->Clock.measured_khz;
     h->Status.rail_uv = h->Clock.rail_uv;
+    if (res == TG_GPU_CLOCK_DEFERRED) {
+        /* No write, no vote response. The lower clock may already be live
+         * under the previous higher rail. Recompute at the next idle step. */
+        d->RailDeferred = TRUE;
+        d->ClockRetryDueUs = d->PlatformHoldUntilUs ? d->PlatformHoldUntilUs : (now ? now : 1);
+        return STATUS_SUCCESS;
+    }
     h->Status.clock_result = res;
     if (res == TG_GPU_CLOCK_OK) {
         ++d->Transitions;
@@ -681,7 +708,7 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
      * keep the local control of an absent provider, including thermal F-down,
      * and leave an EMC vote pending. */
     BOOLEAN local_only = !platform_open(d) || (d->EventDriven && (d->ProviderDown || !d->EvtSeq));
-    ULONGLONG started;
+    struct rail_admission admission = {d, q, 0};
     enum tg_gpu_clock_result res;
     NTSTATUS wait;
     if (local_only) emc_pending = FALSE;
@@ -785,9 +812,10 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
         /* Reset closes admission before it pauses the queue. A platform
          * poll or policy calculation may have outlived the initial check. */
         if (!InterlockedCompareExchange(&d->Configured, 0, 0)) return STATUS_SUCCESS;
-        started = query_now_us();
-        res = tg_gpu_clock_begin_rate(&h->Io, &h->Power, want_khz, want_uv, &h->Clock, &transition);
-        platform_done(d, started);
+        admission.StartedUs = query_now_us();
+        res = tg_gpu_clock_begin_rate_guarded(&h->Io, &h->Power, want_khz, want_uv,
+            &h->Clock, &transition, allow_rail_step, &admission);
+        platform_done(d, admission.StartedUs);
         h->Status.rail_uv = h->Clock.rail_uv;
         if (res != TG_GPU_CLOCK_OK)
             return clock_result(d, h, now, res, local_only, clock_closing(d, q, e),
@@ -841,9 +869,10 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
      * this worker. */
     BOOLEAN closing = clock_closing(d, q, e);
     if (res == TG_GPU_CLOCK_OK && !closing) {
-        started = query_now_us();
-        res = tg_gpu_clock_finish_rate(&h->Io, &h->Power, &h->Clock, &transition);
-        platform_done(d, started);
+        admission.StartedUs = query_now_us();
+        res = tg_gpu_clock_finish_rate_guarded(&h->Io, &h->Power, &h->Clock, &transition,
+            allow_rail_step, &admission);
+        platform_done(d, admission.StartedUs);
         /* V-down may have waited for a PMIC write and readback. Never use
          * the pre-I/O snapshot to start another request after teardown. */
         closing = clock_closing(d, q, e);
@@ -862,6 +891,7 @@ NTSTATUS TgGpuDvfsStep(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN woke_fo
     }
     ULONGLONG now = query_now_us();
     d->StepPlatformUs = 0;
+    d->RailDeferred = FALSE;
     if (now >= d->PlatformHoldUntilUs) d->PlatformHoldUntilUs = 0; /* its end is a wait deadline */
     UINT32 prior_vote = d->EmcVoteWord, prior_rail = h->Clock.rail_uv;
     if (d->WorkerSignal) {
@@ -927,7 +957,7 @@ NTSTATUS TgGpuDvfsStep(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN woke_fo
     if (!local_only && !reasons && retry && d->EmcFailureReportPending) report_emc_failure(d);
     NTSTATUS status = step_clock(h, q, woke_for_work, now,
         emc_pending && (new_vote || !d->RetryDueUs || retry), hud_due);
-    if (!InterlockedCompareExchange(&d->Configured, 0, 0)) return status;
+    if (d->RailDeferred || !InterlockedCompareExchange(&d->Configured, 0, 0)) return status;
     if (!d->AboveFloor) d->DecayDueUs = 0;
     else if (!d->DecayDueUs || d->DecayDueUs <= now || woke_for_work)
         d->DecayDueUs = now + TG_DVFS_IDLE_HOLDOFF_US;

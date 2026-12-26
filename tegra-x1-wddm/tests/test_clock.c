@@ -464,6 +464,13 @@ static void test_partial_pmic_failure(void)
     assert(tg_gpu_clock_stop(&io, &c) == TG_GPU_CLOCK_OK);
 }
 
+static bool defer_write(void *context, enum tg_gpu_rail_step step)
+{
+    assert(step == TG_GPU_RAIL_WRITE);
+    ++*(unsigned *)context;
+    return false;
+}
+
 /* The bridge does not answer the enable read ahead of a rail write, as while
  * its provider hangs or restarts. Nothing was asked of the regulator: the
  * rail is still the last verified one, the clock stays usable, and no second
@@ -481,6 +488,14 @@ static void test_rail_access_not_started(void)
     live_mode = true;
     assert(tg_gpu_clock_set_rate(&io, &p, 153600u, 590000u, &c) == TG_GPU_CLOCK_OK);
 
+    struct tg_gpu_clock_transition t;
+    unsigned calls = 0;
+    pmic_calls = event_count = 0;
+    assert(tg_gpu_clock_begin_rate_guarded(&io, &p, 844800u, 615000u, &c, &t,
+        defer_write, &calls) == TG_GPU_CLOCK_DEFERRED);
+    assert(calls == 1 && pmic_calls == 1 && !event_count && !t.needed);
+    assert(c.running && tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+
     /* V-up: the PLL step was not reached either. */
     pmic_enable_failures = 2;
     pmic_calls = event_count = 0;
@@ -490,6 +505,18 @@ static void test_rail_access_not_started(void)
     pmic_enable_failures = 0;
     assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_OK);
     assert(c.target_khz == 844800u && c.rail_uv == 615000u && c.pll_uv == 615000u);
+
+    pmic_calls = 0;
+    assert(tg_gpu_clock_begin_rate(&io, &p, 153600u, 590000u, &c, &t) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_program_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_finish_rate_guarded(&io, &p, &c, &t,
+        defer_write, &calls) == TG_GPU_CLOCK_DEFERRED);
+    assert(calls == 2 && pmic_calls == 1 && !t.needed && c.running);
+    assert(c.target_khz == 153600u && c.rail_uv == 615000u && c.pll_uv == 590000u);
+    assert(!tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+    assert(tg_gpu_clock_set_rate(&io, &p, 153600u, 590000u, &c) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_OK);
 
     /* V-down: the lower clock is verified under the higher rail, which stays
      * until the repeated request lowers it. */
