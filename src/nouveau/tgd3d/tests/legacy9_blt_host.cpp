@@ -25,7 +25,7 @@ constexpr HRESULT S_OK = 0, E_INVALIDARG = int32_t(0x80070057), E_OUTOFMEMORY = 
                   D3DERR_NOTAVAILABLE = int32_t(0x8876086a), D3DERR_INVALIDCALL = int32_t(0x8876086c),
                   DXGI_ERROR_UNSUPPORTED = int32_t(0x887a0004), DXGI_ERROR_INVALID_CALL = int32_t(0x887a0001),
                   DXGI_ERROR_DEVICE_REMOVED = int32_t(0x887a0005), DXGI_ERROR_DEVICE_RESET = int32_t(0x887a0007),
-                  D3DDDIERR_DEVICEREMOVED = int32_t(0x88760870);
+                  D3DDDIERR_DEVICEREMOVED = int32_t(0x88760870), S_PRESENT_OCCLUDED = 0x08760878, E_FAIL = int32_t(0x80004005);
 enum { TGD3D_TRACE_LEGACY9 = 31, D3DDDI_FLIPINTERVAL_FOUR = 4 };
 static struct { UINT count; HRESULT hr; uint64_t key, data; } event;
 static void trace(UINT id, HRESULT hr, uint64_t key, uint64_t data) {
@@ -66,11 +66,16 @@ static bool runtime_is_displayable(RuntimeResource *r) { return r != nullptr; }
 struct Device {
    HRESULT lost{}; UINT hContext{1};
    struct { HANDLE handle{}; } hRTDevice;
-   struct { HRESULT prepare() { return S_OK; } HRESULT finish() { return S_OK; } } framePacer;
+   struct {
+      HRESULT ready{}, paced{}; UINT waits{};
+      HRESULT prepare() { return ready; }
+      HRESULT finish() { ++waits; return paced; }
+   } framePacer;
 };
-static UINT frameSamples;
-static HRESULT flush_present(Device *) { return S_OK; }
-static void trace_frame(Device *, HRESULT) { ++frameSamples; }
+static UINT frameSamples, flushes;
+static HRESULT frameResult, flushResult;
+static HRESULT flush_present(Device *) { ++flushes; return flushResult; }
+static void trace_frame(Device *, HRESULT hr) { ++frameSamples; frameResult = hr; }
 struct D3D10_DDI_BOX { LONG left, top, front, right, bottom, back; };
 struct D3D10DDI_MAPPED_SUBRESOURCE { void *pData; UINT RowPitch; };
 struct D3DDDIARG_UPDATESUBRESOURCEUP {
@@ -240,6 +245,117 @@ static void test_present_handles(LegacyDevice &dev, Surface &src, Surface &dst) 
    src.storage.runtime = dst.storage.runtime = nullptr; dev.present = nullptr;
 }
 
+// What PresentCb does below. The runtime can call back into this device's
+// DDIs on the same thread before PresentCb returns.
+static struct {
+   LegacyDevice *dev;
+   UINT calls, source, target;   // callbacks so far; the allocations each must name
+   UINT flushed, waited;         // flushes and pacing waits already done when it ran
+   HRESULT result, nested;       // PresentCb's result; loss latched by a DDI nested in it
+   Surface *destroys;            // destination freed by a nested DestroyResource
+} script;
+
+static HRESULT scripted_present(HANDLE runtime, D3DDDICB_PRESENT *cb) {
+   LegacyDevice &dev = *script.dev;
+   Device *device = dev.slot.state;
+   assert(runtime == device->hRTDevice.handle && cb->hContext == device->hContext);
+   assert(cb->hSrcAllocation == script.source && cb->hDstAllocation == script.target);
+   ++script.calls; script.flushed = flushes; script.waited = device->framePacer.waits;
+   if (Surface *gone = script.destroys) {                    // as destroy_resource
+      dev.surfaceIndex.erase(gone);
+      Surface **link = &dev.surfaces;
+      while (*link != gone) link = &(*link)->next;
+      *link = gone->next;
+      delete gone; script.destroys = nullptr;
+   }
+   if (FAILED(script.nested)) device->lost = script.nested; // as the failing nested DDI latches it
+   return script.result;
+}
+
+// Windowed x86 Present1 as retained from the device: one thread, Blt to the
+// runtime-selected destination, and two back buffers presented in turn, each
+// through its own allocation.
+static void test_present_rotation(LegacyDevice &dev, Surface &first, Surface &second) {
+   Device *const device = dev.slot.state;
+   auto &pacer = device->framePacer;
+   RuntimeResource owners[2]{{0x40000cc0}, {0x40000dc0}}, targetOwner{0x40000ec0};
+   Surface *const chain[2]{&first, &second};
+   first.storage.runtime = &owners[0]; second.storage.runtime = &owners[1];
+   device->hRTDevice.handle = owners;
+   script = {}; script.dev = &dev; dev.present = scripted_present;
+   D3DDDIARG_PRESENTSURFACE surface{};
+   D3DDDIARG_PRESENT1 one{}; one.phSrcResources = &surface; one.SrcResources = 1; one.Flags.Blt = 1;
+   using Steps = std::array<UINT,4>;           // flush, PresentCb, pacing wait, frame sample
+   const Steps presented{{1,1,1,1}}, failed{{1,1,0,1}}, refused{{0,0,0,0}};
+   const auto steps = [&] { return Steps{{flushes, script.calls, pacer.waits, frameSamples}}; };
+   // One Present1 of a back buffer: its result, its single trace record and
+   // how far it went. PresentCb follows that present's flush and precedes its
+   // pacing wait.
+   const auto run = [&](UINT buffer, HRESULT expected, const Steps &reached) {
+      const Steps before = steps(); const UINT traces = event.count;
+      surface.hResource = chain[buffer]; script.source = owners[buffer].allocation;
+      assert(present1(&dev,&one) == expected && event.count == traces+1 && event.hr == expected);
+      const Steps after = steps();
+      for (UINT i = 0; i < 4; ++i) assert(after[i] == before[i]+reached[i]);
+      if (reached[1]) assert(script.flushed == before[0]+1 && script.waited == before[2]);
+      if (reached[3]) assert(frameResult == expected);
+      if (SUCCEEDED(expected)) assert(event.key == ((uint64_t(5)<<32)|0x80000001u) &&
+                                      event.data == ((uint64_t(script.source)<<32)|script.target));
+      else assert(event.key == ((uint64_t(5)<<32)|1) && event.data == uint64_t(1)<<32);
+   };
+   // Success: the buffers keep alternating and each names its own allocation.
+   // A status from PresentCb is the result as well.
+   for (UINT frame = 0; frame < 4; ++frame) run(frame & 1, S_OK, presented);
+   script.result = S_PRESENT_OCCLUDED; run(0, S_PRESENT_OCCLUDED, presented);
+   // Failure: PresentCb's error is returned as it is, without a pacing wait.
+   // One that is not a removal leaves the device usable for the next buffer.
+   script.result = E_OUTOFMEMORY; run(1, E_OUTOFMEMORY, failed);
+   script.result = S_OK; assert(SUCCEEDED(device->lost)); run(0, S_OK, presented);
+   // A removal reported by PresentCb is latched: the next buffer is refused
+   // before any flush or callback.
+   script.result = D3DDDIERR_DEVICEREMOVED; run(1, D3DDDIERR_DEVICEREMOVED, failed);
+   script.result = S_OK; assert(device->lost == D3DDDIERR_DEVICEREMOVED); run(0, D3DDDIERR_DEVICEREMOVED, refused);
+   device->lost = S_OK;
+   // Device reset: a DDI nested in PresentCb loses the device and PresentCb
+   // still succeeds. That frame is not reported as presented, nothing waits
+   // for pacing, and neither buffer reaches flush or callback afterwards.
+   for (HRESULT status : {S_OK, S_PRESENT_OCCLUDED}) {
+      run(0, S_OK, presented);
+      script.result = status; script.nested = DXGI_ERROR_DEVICE_RESET; run(1, DXGI_ERROR_DEVICE_RESET, failed);
+      script.result = script.nested = S_OK;
+      run(0, DXGI_ERROR_DEVICE_RESET, refused); run(1, DXGI_ERROR_DEVICE_RESET, refused);
+      device->lost = S_OK;
+   }
+   // PresentCb's own failure is not replaced by that loss, which stays latched.
+   script.result = E_OUTOFMEMORY; script.nested = DXGI_ERROR_DEVICE_REMOVED; run(0, E_OUTOFMEMORY, failed);
+   script.result = script.nested = S_OK; run(1, DXGI_ERROR_DEVICE_REMOVED, refused);
+   device->lost = S_OK;
+   // A failed flush or pacing setup never reaches PresentCb.
+   flushResult = DXGI_ERROR_DEVICE_REMOVED; run(0, DXGI_ERROR_DEVICE_REMOVED, Steps{{1,0,0,1}}); flushResult = S_OK;
+   pacer.ready = E_INVALIDARG; run(1, E_INVALIDARG, Steps{{0,0,0,1}}); pacer.ready = S_OK;
+   // An explicit destination. Its shadow copy is stale exactly when PresentCb
+   // accepted the present, whatever the DDI then returns.
+   auto *target = new Surface{};                            // as register_surface
+   target->owner = &dev; target->format = DXGI_FORMAT_B8G8R8A8_UNORM; target->storage.runtime = &targetOwner;
+   target->next = dev.surfaces; dev.surfaces = target; dev.surfaceIndex.insert(target);
+   const uintptr_t address = reinterpret_cast<uintptr_t>(target);
+   one.hDstResource = reinterpret_cast<HANDLE>(address); script.target = targetOwner.allocation;
+   const auto shadow = [&](HRESULT expected, const Steps &reached, bool stale) {
+      target->shadowCurrent = true; run(0, expected, reached); assert(target->shadowCurrent == !stale);
+   };
+   script.result = E_OUTOFMEMORY; shadow(E_OUTOFMEMORY, failed, false);
+   script.result = S_OK; shadow(S_OK, presented, true);
+   pacer.paced = E_FAIL; shadow(E_FAIL, presented, true); pacer.paced = S_OK;
+   script.nested = DXGI_ERROR_DEVICE_RESET; shadow(DXGI_ERROR_DEVICE_RESET, failed, true);
+   script.nested = S_OK; device->lost = S_OK;
+   // A nested DestroyResource frees the destination before PresentCb returns.
+   // ASan reports any access through the pointer resolved before the callback.
+   script.destroys = target; run(1, S_OK, presented);
+   assert(!script.destroys && !find_surface(&dev, reinterpret_cast<HANDLE>(address)));
+   first.storage.runtime = second.storage.runtime = nullptr; dev.present = nullptr;
+   device->hRTDevice.handle = nullptr;
+}
+
 static void test_buffer_handles(LegacyDevice &dev, Surface &texture) {
    BYTE from[16], to[16];
    for (UINT i = 0; i < 16; ++i) { from[i] = BYTE(0x10+i); to[i] = 0xee; }
@@ -336,8 +452,10 @@ int main() {
    assert(blt(&dev,&args) == E_INVALIDARG && event.count == before+1 && event.data == a.format);
    test_present(dev,x);
    test_present_handles(dev,x,a);
+   test_present_rotation(dev,x,a);
    test_buffer_handles(dev,x);
    std::puts("PASS: legacy9 op5 Present/Present1 entries and early errors, op11 format/flags/HRESULT, same-format success silent");
    std::puts("PASS: legacy9 Present/Present1/BufferBlt read only this device's registered surfaces: destroyed, foreign, unlisted and interior handles are refused untouched");
+   std::puts("PASS: legacy9 windowed Present1 Blt rotating two back-buffer allocations: PresentCb status/failure/removal, device loss and destination destroy by a nested DDI, flush/pacing order, accepted-destination shadow and refused later presents");
    std::puts("PASS: production pfnBlt/copy_color and VkImage usage, full/offset/reverse, failed draw/retry, unchanged same-format copy and rejected controls");
 }
