@@ -46,15 +46,19 @@ typedef struct _TG_GPU_DVFS {
     BOOLEAN TempValid;
     BOOLEAN ThermalThrottled;
     PRKEVENT WorkerSignal; /* borrowed until worker join */
-    BOOLEAN PlatformEvents, EventDriven, BindingKnown, LegacyInitial;
+    BOOLEAN PlatformEvents, EventDriven, BindingKnown;
+    UCHAR LegacyInitial; /* tries left for the first pull of the legacy mode */
     BOOLEAN ProviderDown, AboveFloor, AbiReported, BridgeReady;
     BOOLEAN WaitArmed, BusyWait, LevelCompletion;
+    BOOLEAN RailDeferred; /* no further platform calls this step */
+    BOOLEAN Attaching; /* attach thread only: its legacy pull precedes Configured */
     UINT32 PendingReasons, ReconnectUs;
     ULONGLONG ReconnectDueUs, HandshakeDueUs, LevelRetryDueUs;
     ULONG EventGeneration, EventBridgeEpoch;
     UINT32 EvtSeq, EvtEpoch, EvtReasons, RetryUs;
     UINT32 ReportedKhz, ReportedUv, ReportedStatus, ReportValid, SampledUv;
     ULONGLONG RetryDueUs, DecayDueUs, ClockRetryDueUs, TelemetryPeriodUs, TelemetryDueUs;
+    ULONGLONG StepPlatformUs, PlatformHoldUntilUs; /* request time of this step; no request starts before */
     ULONGLONG LastPollUs;
     ULONGLONG LastBusyUs;
     ULONGLONG LastServiceStartUs;

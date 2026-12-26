@@ -33,6 +33,8 @@ static uint32_t registers[0x140000 / 4];
 static bool counter_bad, calibration_timeout, slowdown_stuck, live_mode, pmic_fail;
 static bool pmic_fail_after_write, out_restore_stuck, trace_out;
 static uint32_t pmic_read_failures;
+static uint32_t pmic_enable_failures; /* reads of the enable register without an answer */
+static bool regulator_off;
 static uint32_t stuck_reg; /* writes to this register address do not take effect */
 static uint32_t fail_counter_for_khz;
 static uint32_t gpu_speedo_fuse;
@@ -138,7 +140,11 @@ static bool read_pmic(void *ctx, uint8_t address, uint8_t reg, uint8_t *value)
         --pmic_read_failures;
         return false;
     }
-    *value = reg == 0x23 ? rail : 0x41;
+    if (reg == 0x06 && pmic_enable_failures) {
+        --pmic_enable_failures;
+        return false;
+    }
+    *value = reg == 0x23 ? rail : regulator_off ? 0x40 : 0x41;
     return true;
 }
 
@@ -183,7 +189,8 @@ static void reset(void)
     target_khz = TG_GPU_FIXED_KHZ;
     counter_bad = calibration_timeout = slowdown_stuck = live_mode = pmic_fail = false;
     pmic_fail_after_write = out_restore_stuck = trace_out = false;
-    pmic_read_failures = 0;
+    pmic_read_failures = pmic_enable_failures = 0;
+    regulator_off = false;
     stuck_reg = 0;
     fail_counter_for_khz = 0;
     writes = 0;
@@ -453,6 +460,79 @@ static void test_partial_pmic_failure(void)
     event_count = 0;
     assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_BAD_STATE);
     assert(event_count == 0);
+    live_mode = false;
+    assert(tg_gpu_clock_stop(&io, &c) == TG_GPU_CLOCK_OK);
+}
+
+static bool defer_write(void *context, enum tg_gpu_rail_step step)
+{
+    assert(step == TG_GPU_RAIL_WRITE);
+    ++*(unsigned *)context;
+    return false;
+}
+
+/* The bridge does not answer the enable read ahead of a rail write, as while
+ * its provider hangs or restarts. Nothing was asked of the regulator: the
+ * rail is still the last verified one, the clock stays usable, and no second
+ * round of requests waits for the same provider. A regulator that answers
+ * "off" is not such a case. */
+static void test_rail_access_not_started(void)
+{
+    struct tg_gpu_power p = {.owned = true, .ready = true, .pmic_address = 0x33};
+    struct tg_gpu_power_io io = {NULL, read_reg, write_reg, read_pmic, write_pmic, delay, NULL};
+    struct tg_gpu_clock c = {0};
+    reset();
+    gpu_speedo_fuse = 1659u;
+    target_khz = TG_GPU_LOW_POWER_KHZ;
+    assert(tg_gpu_clock_start(&io, &p, target_khz, &c) == TG_GPU_CLOCK_OK);
+    live_mode = true;
+    assert(tg_gpu_clock_set_rate(&io, &p, 153600u, 590000u, &c) == TG_GPU_CLOCK_OK);
+
+    struct tg_gpu_clock_transition t;
+    unsigned calls = 0;
+    pmic_calls = event_count = 0;
+    assert(tg_gpu_clock_begin_rate_guarded(&io, &p, 844800u, 615000u, &c, &t,
+        defer_write, &calls) == TG_GPU_CLOCK_DEFERRED);
+    assert(calls == 1 && pmic_calls == 1 && !event_count && !t.needed);
+    assert(c.running && tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+
+    /* V-up: the PLL step was not reached either. */
+    pmic_enable_failures = 2;
+    pmic_calls = event_count = 0;
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_RAIL_ERROR);
+    assert(c.running && c.target_khz == 153600u && c.rail_uv == 590000u && c.pll_uv == 590000u);
+    assert(pmic_calls == 1 && !event_count && rail == (590000u - 250000u) / 5000u);
+    pmic_enable_failures = 0;
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_OK);
+    assert(c.target_khz == 844800u && c.rail_uv == 615000u && c.pll_uv == 615000u);
+
+    pmic_calls = 0;
+    assert(tg_gpu_clock_begin_rate(&io, &p, 153600u, 590000u, &c, &t) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_program_rate(&io, &p, &c, &t) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_finish_rate_guarded(&io, &p, &c, &t,
+        defer_write, &calls) == TG_GPU_CLOCK_DEFERRED);
+    assert(calls == 2 && pmic_calls == 1 && !t.needed && c.running);
+    assert(c.target_khz == 153600u && c.rail_uv == 615000u && c.pll_uv == 590000u);
+    assert(!tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+    assert(tg_gpu_clock_set_rate(&io, &p, 153600u, 590000u, &c) == TG_GPU_CLOCK_OK);
+    assert(tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_OK);
+
+    /* V-down: the lower clock is verified under the higher rail, which stays
+     * until the repeated request lowers it. */
+    pmic_enable_failures = 2;
+    pmic_calls = 0;
+    assert(tg_gpu_clock_set_rate(&io, &p, 153600u, 590000u, &c) == TG_GPU_CLOCK_RAIL_ERROR);
+    assert(c.running && c.target_khz == 153600u && c.measured_khz == 153600u);
+    assert(c.rail_uv == 615000u && rail == (615000u - 250000u) / 5000u && pmic_calls == 1);
+    assert(!tg_gpu_clock_rate_matches(&c, 153600u, 590000u));
+    pmic_enable_failures = 0;
+    assert(tg_gpu_clock_set_rate(&io, &p, 153600u, 590000u, &c) == TG_GPU_CLOCK_OK);
+    assert(c.rail_uv == 590000u && rail == (590000u - 250000u) / 5000u && c.pll_uv == 590000u);
+
+    regulator_off = true;
+    assert(tg_gpu_clock_set_rate(&io, &p, 844800u, 615000u, &c) == TG_GPU_CLOCK_RAIL_ERROR);
+    assert(!c.running && !c.rail_uv);
     live_mode = false;
     assert(tg_gpu_clock_stop(&io, &c) == TG_GPU_CLOCK_OK);
 }
@@ -935,6 +1015,7 @@ int main(void)
     test_live_dvfs_ordering_and_rollback();
     test_split_transition_boundary();
     test_partial_pmic_failure();
+    test_rail_access_not_started();
     test_vcodiv_pl1_transitions();
     puts("T210 fixed PLL/CVB and T214 C1 NA/HighOPT/DVFS/VCODIV/unwind tests passed (host model).");
     return 0;

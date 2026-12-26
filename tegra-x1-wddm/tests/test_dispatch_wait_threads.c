@@ -177,6 +177,12 @@ NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *q,const struct tg_gpu_power_io
 static NTSTATUS TgGpuRequestEngineRecoveryAt(TG_GPU_CONTEXT_ENGINE *e,NTSTATUS status,int source,
     const DXGKARG_SUBMITCOMMANDVIRTUAL *a){(void)e;(void)status;assert(source==TgGpuRecoveryWorker&&!a);++recoveries;return STATUS_SUCCESS;}
 static void TgGpuStartFaultWork(TG_GPU_CONTEXT_ENGINE *e){assert(e);}
+/* Event 13 is off, as by default. */
+typedef struct { ULONG Flags; } TG_GPU_SUBMISSION_TIMING;
+enum { TgGpuTimingLoopActive=1,TgGpuTimingLoopMarker=2,TgGpuTimingLoopWake=4,TgGpuTimingLoopSignal=8 };
+#define TgGpuBeginTiming(sample,kind) ((void)(sample),(TG_GPU_SUBMISSION_TIMING *)NULL)
+#define TgGpuMarkTiming(sample,slot) ((void)(sample))
+#define TgGpuEndTiming(sample,status) ((void)(sample))
 #include "../windows/worker.c"
 
 static TG_GPU_CONTEXT_ENGINE engine={TRUE};static TG_GPU_HARDWARE hardware;

@@ -11,12 +11,18 @@ static VOID run(PVOID context)
     PVOID busy[3]={&w->Stop,&w->Queue->Wake,poll_timer};
     LARGE_INTEGER timeout,dvfs_timeout;NTSTATUS status=STATUS_SUCCESS;BOOLEAN pending=FALSE;
     LONGLONG precise_due=-10000;
+    TG_GPU_SUBMISSION_TIMING storage,*timing;
     timeout.QuadPart=-10000; /* dispatcher fallback and subsequent pending waits */
     for(;;) {
+        timing=TgGpuBeginTiming(&storage,TgGpuTimingLoop);
         BOOLEAN dvfs=InterlockedCompareExchange(&w->Hardware->Dvfs.Configured,0,0)!=0;
         BOOLEAN ready=dvfs && w->Hardware->Ready && w->Queue->Engine;
-        if (ready)
+        /* Service a visible preemption marker before starting idle platform
+         * work. A marker arriving during a call must still wait for it and
+         * any active packet. Check again when the wait returns. */
+        if (ready && (pending || !TgGpuPreemptPending(w->Queue)))
             TgGpuDvfsArmPlatformEvent(&w->Hardware->Dvfs,&w->PlatformSignal,pending);
+        TgGpuMarkTiming(timing,1);
         PLARGE_INTEGER wait_timeout=pending?&timeout:
             (ready?TgGpuDvfsWaitTimeout(&w->Hardware->Dvfs,&dvfs_timeout):NULL);
         /* A relative dispatcher timeout can defer a completed fence to the
@@ -29,19 +35,24 @@ static VOID run(PVOID context)
             if(wait==STATUS_WAIT_0+2)wait=STATUS_TIMEOUT;
             else (VOID)ExCancelTimer(poll_timer,NULL);
         }
+        TgGpuMarkTiming(timing,2);
         if(wait==STATUS_WAIT_0)break;
         if(wait!=STATUS_WAIT_0+1 && !(!pending && wait==STATUS_WAIT_0+2) && !(wait_timeout && wait==STATUS_TIMEOUT)) {
             status=NT_SUCCESS(wait)?STATUS_UNSUCCESSFUL:wait;break;
         }
         if (!pending && !dvfs && wait==STATUS_WAIT_0+2) KeClearEvent(&w->PlatformSignal);
-        if(!pending && dvfs) {
+        const BOOLEAN preempt=!pending && TgGpuPreemptPending(w->Queue);
+        if(timing)timing->Flags=(pending?TgGpuTimingLoopActive:0)|(preempt?TgGpuTimingLoopMarker:0)|
+            (wait==STATUS_WAIT_0+1?TgGpuTimingLoopWake:0)|(wait==STATUS_WAIT_0+2?TgGpuTimingLoopSignal:0);
+        if(!pending && dvfs && !preempt) {
             status=TgGpuDvfsStep(w->Hardware,w->Queue,wait==STATUS_WAIT_0+1);
+            TgGpuMarkTiming(timing,3);
             if(status==STATUS_CANCELLED && KeReadStateEvent(&w->Queue->Stop)) {
                 status=STATUS_SUCCESS;break;
             }
             if(!NT_SUCCESS(status))break;
         }
-        if(pending || wait==STATUS_WAIT_0+1) {
+        if(pending || preempt || wait==STATUS_WAIT_0+1) {
             if(!pending && dvfs)TgGpuDvfsNoteServiceBegin(&w->Hardware->Dvfs);
             status=TgGpuServiceWorkQueue(w->Queue,&w->Hardware->Io,&w->Hardware->Power);
             if(status==STATUS_CANCELLED && KeReadStateEvent(&w->Queue->Stop)) {
@@ -54,7 +65,10 @@ static VOID run(PVOID context)
             pending=status==STATUS_PENDING;
             if(!pending && dvfs)TgGpuDvfsNoteServiceComplete(&w->Hardware->Dvfs);
         }
+        TgGpuEndTiming(timing,status);
     }
+    /* A failed wait, policy step or service pass also has a duration. */
+    if(!NT_SUCCESS(status))TgGpuEndTiming(timing,status);
     if(poll_timer)(VOID)ExDeleteTimer(poll_timer,TRUE,TRUE,NULL);
     if(!NT_SUCCESS(status)) {
         KIRQL irql;

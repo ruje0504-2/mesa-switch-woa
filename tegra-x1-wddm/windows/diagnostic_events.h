@@ -136,18 +136,26 @@ VOID TgGpuTracePagingRejection(const TG_GPU_PAGING_REJECTION_EVENT *record);
 VOID TgGpuTracePagingDirectory(const TG_GPU_PAGING_REJECTION_EVENT *record);
 
 /* Event 13/v1, verbose keyword 2. One stack-owned record per measured
- * admission, immutable capture or worker pass. Slots contain absolute QPC
- * ticks and are zero for stages not reached. No object addresses are exported.
- * Begin and End are common to all three kinds. Admission slots 1..4 mark
+ * admission, immutable capture, worker pass or worker loop. Slots contain
+ * absolute QPC ticks and are zero for stages not reached. No object addresses
+ * are exported. Begin and End are common to all kinds. Admission slots 1..4 mark
  * gate acquisition, entry allocation, capture end and publication end.
  * Capture slots 1..2 mark allocation end and copy end. Worker slots 1..10
  * mark gate acquisition, dequeue, prepare begin, stage begin, submit begin,
  * submit end, first observe end, retire end, CPU observe end and notify begin.
+ * Loop slots 1..3 mark platform event arm end, wait end and DVFS step end: they
+ * separate the platform work of the worker from its waits and queue passes.
  */
-enum tg_gpu_timing_kind { TgGpuTimingAdmission=1, TgGpuTimingCapture, TgGpuTimingWorker };
+enum tg_gpu_timing_kind { TgGpuTimingAdmission=1, TgGpuTimingCapture, TgGpuTimingWorker, TgGpuTimingLoop };
 enum tg_gpu_timing_worker_flags {
     TgGpuTimingPaging=1, TgGpuTimingSoftware=2, TgGpuTimingPreempt=4,
     TgGpuTimingAttempted=8, TgGpuTimingRetired=16, TgGpuTimingQmd=32, TgGpuTimingIndirect=64
+};
+/* Active: an item was running before the wait. Marker: a queued preemption
+ * marker went before the DVFS step. Wake, Signal: the event that ended the
+ * wait; neither is set for a timer. */
+enum tg_gpu_timing_loop_flags {
+    TgGpuTimingLoopActive=1, TgGpuTimingLoopMarker=2, TgGpuTimingLoopWake=4, TgGpuTimingLoopSignal=8
 };
 typedef struct _TG_GPU_SUBMISSION_TIMING {
     ULONG Kind,Fence,ContextId,Flags,Bytes,Polls;

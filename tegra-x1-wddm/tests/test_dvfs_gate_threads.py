@@ -50,12 +50,15 @@ stable = 'VOID TgGpuDvfsSetStablePower('
 assert dvfs.count(stable) == 1
 step_begin = dvfs.index('\n}\n', dvfs.index(stable)) + 3
 step_end = dvfs.index('NTSTATUS TgGpuDvfsStep(')
+# The request path starts with its admission check where the revision has one.
+admission = 'static BOOLEAN platform_open('
+request = admission if admission in dvfs else 'static NTSTATUS dvfs_request('
 assert 'static NTSTATUS step_clock(' in dvfs[step_begin:step_end]
 fragments = {
     'TG_DVFS_STRUCT_FRAGMENT': fragment('windows/dvfs.h', 'enum tg_gpu_dvfs_mode {', '} TG_GPU_DVFS;', True),
     'TG_DVFS_CONSTANTS_FRAGMENT': fragment('windows/dvfs.c', '#define TG_DVFS_POLL_INTERVAL_US',
                                            'static ULONGLONG query_now_us('),
-    'TG_DVFS_REQUEST_FRAGMENT': fragment('windows/dvfs.c', 'static NTSTATUS dvfs_request(',
+    'TG_DVFS_REQUEST_FRAGMENT': fragment('windows/dvfs.c', request,
                                          'static BOOLEAN send_report('),
     'TG_DVFS_EMC_FAILURE_FRAGMENT': fragment('windows/dvfs.c', 'static VOID report_emc_failure(',
                                              'static NTSTATUS poll_platform_state('),

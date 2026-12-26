@@ -22,7 +22,9 @@ static struct {
     NTSTATUS waits[4];BOOLEAN timed[4],terminated;
     LONGLONG expected_timeout[4];
     BOOLEAN have_timer,armed;
-    UINT busy_arms,timer_allocs,timer_arms,timer_cancels,timer_deletes;
+    UINT arms,busy_arms,timer_allocs,timer_arms,timer_cancels,timer_deletes;
+    BOOLEAN trace_loop;
+    UINT ticks,failed_loops;
     UINT services,wait_count,joins,event_cancels,closes,recovery_requests,dvfs_steps,dvfs_wakes,dvfs_begins,dvfs_completes;
 } model;
 /* No real thread/dispatcher/GPU is used by this native scheduling fixture. */
@@ -110,7 +112,27 @@ NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *q,const struct tg_gpu_power_io
     const struct tg_gpu_power *power)
 {
     CHECK(q==&queue && io==&hardware.Io && power==&hardware.Power && !queue.Lock && !model.terminated);
-    CHECK(model.services<3);return model.service[model.services++];
+    CHECK(model.services<3);if(queue.Preemptions)--queue.Preemptions;
+    return model.service[model.services++];
+}
+/* Trace the iteration that fails during DVFS. A worker exiting for
+ * recovery must publish that iteration even when it never reaches service. */
+TG_GPU_SUBMISSION_TIMING *TgGpuBeginTiming(TG_GPU_SUBMISSION_TIMING *sample,enum tg_gpu_timing_kind kind)
+{
+    CHECK(sample && kind==TgGpuTimingLoop);
+    if(!model.trace_loop)return NULL;
+    *sample=(TG_GPU_SUBMISSION_TIMING){.Kind=kind};
+    sample->Ticks[0]=TgGpuTimingClock();
+    return sample;
+}
+ULONGLONG TgGpuTimingClock(VOID){CHECK(model.trace_loop);return ++model.ticks;}
+VOID TgGpuEndTiming(TG_GPU_SUBMISSION_TIMING *sample,NTSTATUS status)
+{
+    if(!model.trace_loop){CHECK(!sample);return;}
+    CHECK(sample && sample->Kind==TgGpuTimingLoop && status==STATUS_DEVICE_DATA_ERROR);
+    CHECK(sample->Ticks[0]==1 && sample->Ticks[1]==2 && sample->Ticks[2]==3 && sample->Ticks[3]==4);
+    CHECK(!queue.Lock && !model.terminated && !model.services);
+    ++model.failed_loops;
 }
 VOID TgGpuStartFaultWork(TG_GPU_CONTEXT_ENGINE *e)
 {CHECK(e==&engine && worker.Thread && !queue.Lock);}
@@ -124,7 +146,7 @@ NTSTATUS TgGpuRequestEngineRecoveryAt(TG_GPU_CONTEXT_ENGINE *e,NTSTATUS status,
 VOID TgGpuDvfsArmPlatformEvent(TG_GPU_DVFS *d,PRKEVENT signal,BOOLEAN busy)
 {
     CHECK(d==&hardware.Dvfs && signal==&worker.PlatformSignal && d->Configured);
-    if (busy) ++model.busy_arms;
+    ++model.arms;if (busy) ++model.busy_arms;
 }
 VOID TgGpuPlatformEventCancel(struct _TG_GPU_PLATFORM *p)
 {
@@ -156,7 +178,7 @@ static void Setup(void)
 }
 void start(void)
 {
-    static const char pass[]="PASS: pending one-shot, early wake and stop, allocation fallback, DVFS, recovery and worker lifetime (controlled imports)\r\n";
+    static const char pass[]="PASS: pending one-shot, early wake and stop, allocation fallback, DVFS, marker order, recovery and worker lifetime (controlled imports)\r\n";
     ULONG written;
     Setup();hardware.Ready=FALSE;
     CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_INVALID_DEVICE_STATE);
@@ -230,9 +252,10 @@ void start(void)
     CHECK(model.dvfs_begins==1 && model.dvfs_completes==1 && !queue.Paused && !model.recovery_requests);
     CHECK(TgGpuStopWorker(&worker)==STATUS_SUCCESS);
     Setup();hardware.Dvfs.Configured=1;model.timed[0]=TRUE;model.expected_timeout[0]=-2000000LL;
-    model.waits[0]=STATUS_TIMEOUT;model.dvfs_status=STATUS_DEVICE_DATA_ERROR;
+    model.waits[0]=STATUS_TIMEOUT;model.dvfs_status=STATUS_DEVICE_DATA_ERROR;model.trace_loop=TRUE;
     CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_SUCCESS);model.routine(model.context);
     CHECK(model.dvfs_steps==1 && !model.services && queue.Paused && model.recovery_requests==1);
+    CHECK(model.failed_loops==1 && model.ticks==4);
     CHECK(TgGpuStopWorker(&worker)==STATUS_SUCCESS);
     Setup();hardware.Dvfs.Configured=1;
     model.timed[0]=model.timed[1]=TRUE;
@@ -241,6 +264,19 @@ void start(void)
     CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_SUCCESS);model.routine(model.context);
     CHECK(model.dvfs_steps==1 && !model.services && !model.dvfs_wakes && !model.recovery_requests);
     CHECK(TgGpuStopWorker(&worker)==STATUS_SUCCESS);
+    /* A queued marker goes before the platform arm and the DVFS step, whatever
+     * ended the wait. A paused queue answers none: its owner is about to join. */
+    for(UINT paused=0;paused<2;++paused) {
+        Setup();hardware.Dvfs.Configured=1;model.timed[0]=model.timed[1]=TRUE;
+        model.expected_timeout[0]=model.expected_timeout[1]=-2000000LL;
+        model.waits[0]=STATUS_TIMEOUT;model.waits[1]=STATUS_WAIT_0;model.service[0]=STATUS_SUCCESS;
+        CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_SUCCESS);
+        queue.Preemptions=1;queue.Paused=paused!=0;model.routine(model.context);
+        CHECK(model.exit_status==STATUS_SUCCESS && model.wait_count==2 && !model.recovery_requests);
+        CHECK(model.services==!paused && queue.Preemptions==paused && model.dvfs_steps==paused);
+        CHECK(model.arms==1+paused && !model.busy_arms && model.dvfs_begins==!paused);
+        CHECK(TgGpuStopWorker(&worker)==STATUS_SUCCESS);
+    }
     /* Cancellation only means normal exit when this queue is being stopped. */
     for(UINT path=0;path<3;++path) {
         Setup();queue.Stop.Header.SignalState=path!=2;

@@ -34,7 +34,7 @@
 enum tg_gpu_clock_result {
     TG_GPU_CLOCK_OK, TG_GPU_CLOCK_BAD_STATE, TG_GPU_CLOCK_RAIL_ERROR,
     TG_GPU_CLOCK_CALIBRATION_ERROR, TG_GPU_CLOCK_READBACK_ERROR,
-    TG_GPU_CLOCK_COUNTER_ERROR
+    TG_GPU_CLOCK_COUNTER_ERROR, TG_GPU_CLOCK_DEFERRED
 };
 
 struct tg_gpu_clock {
@@ -106,6 +106,19 @@ struct tg_gpu_clock_transition {
     int32_t ext_cal, old_cal;
     bool needed, programmed;
 };
+/* The enable read may block. A live worker can decline the write after
+ * the read. DEFERRED preserves the rail and means the caller must retry
+ * from begin. A successful write always gets its readback. If a write
+ * or verification failed, refusing a retry invalidates the clock. */
+enum tg_gpu_rail_step { TG_GPU_RAIL_WRITE, TG_GPU_RAIL_RETRY };
+typedef bool (*tg_gpu_rail_admit)(void *context, enum tg_gpu_rail_step step);
+enum tg_gpu_clock_result tg_gpu_clock_begin_rate_guarded(const struct tg_gpu_power_io *io,
+    const struct tg_gpu_power *power, uint32_t target_khz, uint32_t required_uv,
+    struct tg_gpu_clock *clock, struct tg_gpu_clock_transition *transition,
+    tg_gpu_rail_admit admit, void *context);
+enum tg_gpu_clock_result tg_gpu_clock_finish_rate_guarded(const struct tg_gpu_power_io *io,
+    const struct tg_gpu_power *power, struct tg_gpu_clock *clock,
+    struct tg_gpu_clock_transition *transition, tg_gpu_rail_admit admit, void *context);
 enum tg_gpu_clock_result tg_gpu_clock_begin_rate(const struct tg_gpu_power_io *io,
     const struct tg_gpu_power *power, uint32_t target_khz, uint32_t required_uv,
     struct tg_gpu_clock *clock, struct tg_gpu_clock_transition *transition);

@@ -149,6 +149,8 @@ subprocess.run(["python3",str(root / "tests/test_reset_isolation.py"),
                 "--cc",args.cc,"--out",str(args.out / "reset-isolation")],check=True)
 subprocess.run(["python3",str(root / "tests/test_dvfs_gate_threads.py"),
                 "--cc",args.cc,"--out",str(args.out / "dvfs-gate-threads")],check=True)
+subprocess.run(["python3",str(root / "tests/test_worker_platform_stall.py"),
+                "--cc",args.cc,"--out",str(args.out / "worker-platform-stall")],check=True)
 subprocess.run(["python3",str(root / "tests/test_memory_admission.py"),
                 "--cc",args.cc,"--out",str(args.out / "memory-admission")],check=True)
 subprocess.run(["python3",str(root / "tests/test_runtime_indirect_submit.py"),

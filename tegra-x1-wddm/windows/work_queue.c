@@ -443,7 +443,17 @@ NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *q,const struct tg_gpu_power_io
         KeReleaseSpinLock(&q->Lock,irql);(VOID)KeReleaseMutex(&q->DispatchGate,FALSE);return STATUS_DEVICE_BUSY;
     }
     if(q->Paused || !NT_SUCCESS(q->Failure)) {
-        status=q->Paused ? STATUS_DEVICE_NOT_READY : q->Failure;
+        /* Stop, suspend and reset pause a healthy queue and then join the
+         * worker; suspend may still abandon that and unpause. This is not a
+         * failure: leave everything as it is until Stop. Only a queue paused
+         * by a recovery request, or a failed one, ends the worker here. */
+        KIRQL engine_irql;
+        KeAcquireSpinLock(&q->Engine->Lock,&engine_irql);
+        const BOOLEAN closing=NT_SUCCESS(q->Failure) &&
+            (q->Engine->Resetting || !q->Engine->RecoveryPending);
+        KeReleaseSpinLock(&q->Engine->Lock,engine_irql);
+        if(closing)status=q->Current.Engine?STATUS_PENDING:STATUS_SUCCESS;
+        else status=q->Paused ? STATUS_DEVICE_NOT_READY : q->Failure;
         KeReleaseSpinLock(&q->Lock,irql);(VOID)KeReleaseMutex(&q->DispatchGate,FALSE);return status;
     }
     q->Servicing=TRUE;w=&q->Current;

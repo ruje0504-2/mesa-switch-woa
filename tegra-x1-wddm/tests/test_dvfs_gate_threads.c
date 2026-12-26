@@ -66,6 +66,7 @@ typedef struct _LIST_ENTRY { struct _LIST_ENTRY *Flink,*Blink; } LIST_ENTRY;
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
 #define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xc0000010)
 #define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xc000009c)
+#define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xc00000a3)
 #define STATUS_IO_TIMEOUT ((NTSTATUS)0xc00000b5)
 #define STATUS_CANCELLED ((NTSTATUS)0xc0000120)
 #define STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xc0000184)
@@ -274,6 +275,8 @@ static NTSTATUS TgGpuPlatformTryEventRequest(TG_GPU_PLATFORM *p,struct tg_gpu_pm
 static VOID legacy_report(TG_GPU_DVFS *d,const TG_GPU_HARDWARE *h,ULONGLONG now)
 {(void)d;(void)h;(void)now;assert(!"event-driven model has no legacy report");}
 
+static ULONGLONG now_us(void);
+#define query_now_us now_us
 #include TG_DVFS_CONSTANTS_FRAGMENT
 #include TG_DVFS_REQUEST_FRAGMENT
 #include TG_DVFS_EMC_FAILURE_FRAGMENT
@@ -281,7 +284,8 @@ static VOID legacy_report(TG_GPU_DVFS *d,const TG_GPU_HARDWARE *h,ULONGLONG now)
 #include TG_DVFS_STEP_FRAGMENT
 
 /* ---- TgGpuDvfsStep model: production event-driven status propagation
- * (Configured/Ready guards, then step_clock's status returned unchanged). ---- */
+ * (Configured/Ready guards, a fresh platform budget, then step_clock's status
+ * returned unchanged). ---- */
 static unsigned dvfs_steps;
 static ULONGLONG now_us(void)
 {
@@ -293,6 +297,9 @@ static NTSTATUS TgGpuDvfsStep(TG_GPU_HARDWARE *h,TG_GPU_WORK_QUEUE *q,BOOLEAN wo
     if(!InterlockedCompareExchange(&h->Dvfs.Configured,0,0))return STATUS_SUCCESS;
     if(!q->Engine || !h->Ready)return STATUS_SUCCESS;
     pthread_mutex_lock(&dispatcher);++dvfs_steps;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&dispatcher);
+#if !TG_EXPECT_BASELINE
+    h->Dvfs.StepPlatformUs=0;
+#endif
     return step_clock(h,q,woke,now_us(),FALSE,FALSE);
 }
 static void TgGpuDvfsArmPlatformEvent(TG_GPU_DVFS *d,PRKEVENT s,BOOLEAN busy){(void)d;(void)s;(void)busy;}
@@ -341,6 +348,12 @@ static BOOLEAN ExSetTimer(PEX_TIMER a,LONGLONG b,LONGLONG c,PEXT_SET_PARAMETERS 
 static BOOLEAN ExCancelTimer(PEX_TIMER a,PEXT_CANCEL_PARAMETERS b){(void)a;(void)b;abort();}
 static BOOLEAN ExDeleteTimer(PEX_TIMER a,BOOLEAN b,BOOLEAN c,PEXT_DELETE_PARAMETERS d)
 {(void)a;(void)b;(void)c;(void)d;abort();}
+/* Event 13 is off, as by default. */
+typedef struct { ULONG Flags; } TG_GPU_SUBMISSION_TIMING;
+enum { TgGpuTimingLoopActive=1,TgGpuTimingLoopMarker=2,TgGpuTimingLoopWake=4,TgGpuTimingLoopSignal=8 };
+#define TgGpuBeginTiming(sample,kind) ((void)(sample),(TG_GPU_SUBMISSION_TIMING *)NULL)
+#define TgGpuMarkTiming(sample,slot) ((void)(sample))
+#define TgGpuEndTiming(sample,status) ((void)(sample))
 #include TG_WORKER_SOURCE
 
 /* ---- Scenarios ---- */
