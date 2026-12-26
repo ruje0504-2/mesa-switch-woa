@@ -10,6 +10,13 @@
 #define TG_DVFS_HEAVY_SLICE_US         4000ULL
 #define TG_DVFS_HEARTBEAT_US        1000000ULL
 #define TG_DVFS_ROLLBACK_COOLDOWN_US 2000000ULL
+/* Packets and preemption markers wait for a step on the same thread, against
+ * Dxgkrnl's two-second TDR delay. Once the platform requests of one step took
+ * this long together, no other starts until the GPU had an interval without
+ * any. A hung provider then costs one request timeout at a time, not one per
+ * query, rail access and report. */
+#define TG_DVFS_STEP_BUDGET_US       500000ULL
+#define TG_DVFS_STALL_HOLDOFF_US    2000000ULL
 #define TG_DVFS_THROTTLE_ENTER_C         80
 #define TG_DVFS_THROTTLE_RELEASE_C       72
 #define TG_DVFS_UNKNOWN_EMC_KHZ     3200000u
@@ -88,12 +95,38 @@ static VOID load_registry_overrides(TG_GPU_DVFS *d)
     (VOID)ZwClose(key);
 }
 
+/* May the current step start another platform request? Stop, suspend and
+ * reset close Configured and then join this worker within one second, which a
+ * single request can take. A step that passed its entry check therefore
+ * finishes the request in flight and starts no other, also in the legacy mode
+ * that a bind refused by the same close falls back to. Only attach pulls
+ * state before it publishes Configured. */
+static BOOLEAN platform_open(TG_GPU_DVFS *d)
+{
+    return (d->Attaching || InterlockedCompareExchange(&d->Configured, 0, 0)) &&
+           query_now_us() >= d->PlatformHoldUntilUs;
+}
+
+static VOID platform_done(TG_GPU_DVFS *d, ULONGLONG started)
+{
+    ULONGLONG now = query_now_us();
+    d->StepPlatformUs += now - started;
+    if (d->StepPlatformUs >= TG_DVFS_STEP_BUDGET_US && now >= d->PlatformHoldUntilUs)
+        d->PlatformHoldUntilUs = now + TG_DVFS_STALL_HOLDOFF_US;
+}
+
 static NTSTATUS dvfs_request(TG_GPU_DVFS *d, struct tg_gpu_pmic_request *op, ULONG *generation)
 {
+    NTSTATUS status;
+    if (!platform_open(d)) return STATUS_DEVICE_NOT_READY;
+    ULONGLONG started = query_now_us();
     if (d->EventDriven)
-        return TgGpuPlatformTryEventRequest(d->Platform, op, d->EventBridgeEpoch, generation);
-    return generation ? TgGpuPlatformTryVoteRequest(d->Platform, op, generation) :
-                        TgGpuPlatformTryRequest(d->Platform, op);
+        status = TgGpuPlatformTryEventRequest(d->Platform, op, d->EventBridgeEpoch, generation);
+    else
+        status = generation ? TgGpuPlatformTryVoteRequest(d->Platform, op, generation) :
+                              TgGpuPlatformTryRequest(d->Platform, op);
+    platform_done(d, started);
+    return status;
 }
 
 static BOOLEAN send_report(TG_GPU_DVFS *d, UINT32 reg, UINT32 value)
@@ -311,8 +344,11 @@ VOID TgGpuDvfsAttach(TG_GPU_HARDWARE *h, TG_GPU_PLATFORM *p, TG_GPU_WORK_QUEUE *
     d->SampledUv = h->Clock.rail_uv;
     d->EventDriven = d->PlatformEvents;
     if (!d->EventDriven) {
+        d->Attaching = TRUE;
         (VOID)poll_platform_state(d, now, TRUE);
         legacy_report(d, h, now);
+        d->LegacyInitial = !platform_open(d);
+        d->Attaching = FALSE;
     }
     (VOID)InterlockedExchange(&d->Configured, 1);
     if (locked) {
@@ -324,7 +360,7 @@ VOID TgGpuDvfsAttach(TG_GPU_HARDWARE *h, TG_GPU_PLATFORM *p, TG_GPU_WORK_QUEUE *
 static VOID use_legacy(TG_GPU_DVFS *d)
 {
     d->EventDriven = FALSE;
-    d->LegacyInitial = TRUE;
+    d->LegacyInitial = 2;
     d->ProviderDown = FALSE;
     d->WaitArmed = d->BusyWait = FALSE;
     d->PendingReasons = 0;
@@ -350,6 +386,7 @@ static VOID backoff_reconnect(TG_GPU_DVFS *d, ULONGLONG now)
     if (!d->ReconnectUs) d->ReconnectUs = 250000;
     else if (d->ReconnectUs < 2000000) d->ReconnectUs *= 2;
     d->ReconnectDueUs = now + d->ReconnectUs;
+    if (d->ReconnectDueUs < d->PlatformHoldUntilUs) d->ReconnectDueUs = d->PlatformHoldUntilUs;
 }
 
 /* Sample the ready bit and the two identities under the same HandleLock.
@@ -365,7 +402,7 @@ static VOID bind_event(TG_GPU_DVFS *d, PRKEVENT signal)
         d->EventBridgeEpoch = epoch;
         d->EventGeneration = generation;
         d->EventDriven = TRUE;
-        d->LegacyInitial = FALSE;
+        d->LegacyInitial = 0;
         d->ProviderDown = !ready;
         d->WaitArmed = d->BusyWait = d->LevelCompletion = FALSE;
         d->EvtSeq = d->EvtEpoch = d->EvtReasons = d->PendingReasons = 0;
@@ -454,7 +491,7 @@ VOID TgGpuDvfsArmPlatformEvent(TG_GPU_DVFS *d, PRKEVENT signal, BOOLEAN busy)
     ULONGLONG now = query_now_us();
     if ((busy && KeReadStateEvent(signal)) || (d->HandshakeDueUs && now >= d->HandshakeDueUs))
         take_event(d, now);
-    if (!busy && (d->PendingReasons || d->LegacyInitial)) {
+    if (!busy && (d->PendingReasons || (d->LegacyInitial && now >= d->PlatformHoldUntilUs))) {
         /* A broad busy subscription kept the consumer live while processing
          * was deferred. Preserve a racing completion for Take; a later edge
          * during the pull is caught by the next arm with our consumed seq. */
@@ -508,6 +545,7 @@ PLARGE_INTEGER TgGpuDvfsWaitTimeout(const TG_GPU_DVFS *d, LARGE_INTEGER *storage
         due = earlier_due(due, d->LevelRetryDueUs);
         due = earlier_due(due, d->DecayDueUs);
         due = earlier_due(due, d->ClockRetryDueUs);
+        due = earlier_due(due, d->PlatformHoldUntilUs);
         if (!d->ProviderDown && d->EvtSeq) {
             due = earlier_due(due, d->RetryDueUs);
             due = earlier_due(due, d->TelemetryPeriodUs ? d->TelemetryDueUs : 0);
@@ -515,6 +553,11 @@ PLARGE_INTEGER TgGpuDvfsWaitTimeout(const TG_GPU_DVFS *d, LARGE_INTEGER *storage
         if (!due) return NULL;
         ULONGLONG now = query_now_us();
         storage->QuadPart = -(LONGLONG)(due > now ? due - now : 1) * 10;
+        return storage;
+    }
+    if (d->LegacyInitial && d->PlatformHoldUntilUs) {
+        ULONGLONG now = query_now_us();
+        storage->QuadPart = -(LONGLONG)(d->PlatformHoldUntilUs > now ? d->PlatformHoldUntilUs - now : 1) * 10;
         return storage;
     }
     if (d->Mode == TgGpuDvfsHighOpt) {
@@ -637,9 +680,14 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
     UINT32 pending_depth = 0, want_khz, want_uv, idle_floor_khz = d->BootKhz;
     BOOLEAN busy_now, quiescent, pending_arrived, unchanged;
     BOOLEAN stable = InterlockedCompareExchange(&d->StablePowerRequested, 0, 0) != 0;
-    BOOLEAN local_only = d->EventDriven && (d->ProviderDown || !d->EvtSeq);
+    /* A rail change is three more platform requests. While none may start,
+     * keep the local control of an absent provider, including thermal F-down,
+     * and leave an EMC vote pending. */
+    BOOLEAN local_only = !platform_open(d) || (d->EventDriven && (d->ProviderDown || !d->EvtSeq));
+    ULONGLONG started;
     enum tg_gpu_clock_result res;
     NTSTATUS wait;
+    if (local_only) emc_pending = FALSE;
     KeAcquireSpinLock(&q->Lock, &q_irql);
     for (link = q->Pending.Flink; link != &q->Pending && pending_depth < 4u; link = link->Flink)
         ++pending_depth;
@@ -740,7 +788,9 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
         /* Reset closes admission before it pauses the queue. A platform
          * poll or policy calculation may have outlived the initial check. */
         if (!InterlockedCompareExchange(&d->Configured, 0, 0)) return STATUS_SUCCESS;
+        started = query_now_us();
         res = tg_gpu_clock_begin_rate(&h->Io, &h->Power, want_khz, want_uv, &h->Clock, &transition);
+        platform_done(d, started);
         h->Status.rail_uv = h->Clock.rail_uv;
         if (res != TG_GPU_CLOCK_OK)
             return clock_result(d, h, now, res, local_only, clock_closing(d, q, e),
@@ -794,7 +844,9 @@ static NTSTATUS step_clock(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN wok
      * this worker. */
     BOOLEAN closing = clock_closing(d, q, e);
     if (res == TG_GPU_CLOCK_OK && !closing) {
+        started = query_now_us();
         res = tg_gpu_clock_finish_rate(&h->Io, &h->Power, &h->Clock, &transition);
+        platform_done(d, started);
         /* V-down may have waited for a PMIC write and readback. Never use
          * the pre-I/O snapshot to start another request after teardown. */
         closing = clock_closing(d, q, e);
@@ -812,6 +864,8 @@ NTSTATUS TgGpuDvfsStep(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN woke_fo
         return STATUS_SUCCESS;
     }
     ULONGLONG now = query_now_us();
+    d->StepPlatformUs = 0;
+    if (now >= d->PlatformHoldUntilUs) d->PlatformHoldUntilUs = 0; /* its end is a wait deadline */
     UINT32 prior_vote = d->EmcVoteWord, prior_rail = h->Clock.rail_uv;
     if (d->WorkerSignal) {
         bind_event(d, d->WorkerSignal);
@@ -819,10 +873,13 @@ NTSTATUS TgGpuDvfsStep(TG_GPU_HARDWARE *h, TG_GPU_WORK_QUEUE *q, BOOLEAN woke_fo
     }
     if (!q->Engine || !h->Ready) return STATUS_SUCCESS;
     if (!d->EventDriven) {
-        if (d->LegacyInitial) {
-            d->LegacyInitial = FALSE;
+        if (d->LegacyInitial && platform_open(d)) {
             (VOID)poll_platform_state(d, now, TRUE);
             legacy_report(d, h, now);
+            /* Fixed mode does not poll before a pull found the policy bridge.
+             * One cut short by a slow request is repeated after the holdoff,
+             * but only once: the provider may never answer. */
+            d->LegacyInitial = platform_open(d) ? 0 : (UCHAR)(d->LegacyInitial - 1);
         }
         if (d->Mode == TgGpuDvfsFixed && !InterlockedCompareExchange(&d->StablePowerRequested, 0, 0) &&
             d->EmcVoteWord == d->EmcAckWord &&

@@ -536,18 +536,22 @@ static bool program_pll_under_bypass(const struct tg_gpu_power_io *io,
            (clk_read(io, OUT) & OUT_VCODIV_MASK) == OUT_VCODIV_BY1;
 }
 
-static bool write_gpu_rail_checked(const struct tg_gpu_power_io *io,
+enum rail_write { RAIL_WRITTEN, RAIL_UNCERTAIN, RAIL_NOT_STARTED };
+
+static enum rail_write write_gpu_rail_checked(const struct tg_gpu_power_io *io,
     uint8_t pmic_address, uint32_t target_uv, uint32_t settle_us)
 {
     uint8_t enabled = 0, readback = 0;
     uint8_t code = (uint8_t)((target_uv - 250000u) / 5000u);
-    if (!io->read_pmic(io->context, pmic_address, 0x06, &enabled) || !(enabled & 1))
-        return false;
-    if (!io->write_pmic(io->context, pmic_address, 0x23, code) ||
+    /* The bridge did not answer, so nothing was asked of the regulator: the
+     * rail is still the one last verified. */
+    if (!io->read_pmic(io->context, pmic_address, 0x06, &enabled))
+        return RAIL_NOT_STARTED;
+    if (!(enabled & 1) || !io->write_pmic(io->context, pmic_address, 0x23, code) ||
         !io->read_pmic(io->context, pmic_address, 0x23, &readback) || readback != code)
-        return false;
+        return RAIL_UNCERTAIN;
     io->delay_us(io->context, settle_us);
-    return true;
+    return RAIL_WRITTEN;
 }
 
 static enum tg_gpu_clock_result reconcile_rail_error(const struct tg_gpu_power_io *io,
@@ -618,7 +622,9 @@ enum tg_gpu_clock_result tg_gpu_clock_begin_rate(const struct tg_gpu_power_io *i
 
     /* 1. Voltage UP first (with PMIC readback + ramp delay) before frequency UP. */
     if (required_uv > t->old_uv) {
-        if (!write_gpu_rail_checked(io, power->pmic_address, required_uv, 1000u))
+        enum rail_write rail = write_gpu_rail_checked(io, power->pmic_address, required_uv, 1000u);
+        if (rail == RAIL_NOT_STARTED) return TG_GPU_CLOCK_RAIL_ERROR;
+        if (rail != RAIL_WRITTEN)
             return reconcile_rail_error(io, power->pmic_address, t->old_uv, c);
         c->rail_uv = required_uv;
     }
@@ -681,7 +687,9 @@ enum tg_gpu_clock_result tg_gpu_clock_finish_rate(const struct tg_gpu_power_io *
     /* 3. Voltage DOWN only AFTER register readback and live counter confirm F-down. */
     if (t->required_uv < t->old_uv) {
         if (c->rail_uv != t->old_uv) return TG_GPU_CLOCK_BAD_STATE;
-        if (!write_gpu_rail_checked(io, power->pmic_address, t->required_uv, 200u))
+        enum rail_write rail = write_gpu_rail_checked(io, power->pmic_address, t->required_uv, 200u);
+        if (rail == RAIL_NOT_STARTED) return TG_GPU_CLOCK_RAIL_ERROR;
+        if (rail != RAIL_WRITTEN)
             return reconcile_rail_error(io, power->pmic_address, t->required_uv, c);
         c->rail_uv = t->required_uv;
     }

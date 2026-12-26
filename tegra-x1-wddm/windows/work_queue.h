@@ -74,6 +74,15 @@ static __inline VOID TgGpuPauseWorkQueue(TG_GPU_WORK_QUEUE *q)
     KeAcquireSpinLock(&q->Lock,&irql);q->Paused=TRUE;KeReleaseSpinLock(&q->Lock,irql);
     (VOID)KeSetEvent(&q->Stop,IO_NO_INCREMENT,FALSE);
 }
+/* A marker still waiting in Pending, not one being answered. Its insertion
+ * precedes its Wake, so a caller that finds one may service the queue at once.
+ * A paused queue answers none: its markers belong to the reset. */
+static __inline BOOLEAN TgGpuPreemptPending(TG_GPU_WORK_QUEUE *q)
+{
+    KIRQL irql;BOOLEAN pending;
+    KeAcquireSpinLock(&q->Lock,&irql);pending=!q->Paused && q->Preemptions!=0;KeReleaseSpinLock(&q->Lock,irql);
+    return pending;
+}
 /* DISPATCH-safe, allocation-free trusted internal/model admission using
  * pDmaBufferPrivateData. The untrusted DDI must use SubmitOrReject and a
  * validated snapshot; it cannot invoke this raw-address internal path.
@@ -97,6 +106,7 @@ NTSTATUS TgGpuDrainRejectedIdle(TG_GPU_WORK_QUEUE *);
  * STATUS_PENDING keeps that item active. The adapter waits for Wake plus an
  * IRQ/timer timeout to call again; it must not spin on STATUS_PENDING.
  * No borrowed private-buffer pointer is touched after notifying Dxgkrnl.
+ * A healthy queue that its owner paused is left as it is, without a failure.
  */
 NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *,const struct tg_gpu_power_io *,
                              const struct tg_gpu_power *);
