@@ -92,7 +92,9 @@ nvk_kmd_core = files(
 nvk_stream_model = static_library(
   'nvk_stream_model',
   ['stream_model.cpp', 'stream_bindings.cpp', 'nvk_probe.c', nvk_kmd_core],
-  include_directories : [inc_include, inc_src, include_directories('../..', '../../../../..')],
+  # An include path at the project root can shadow C++ <version> with
+  # Mesa's VERSION file on case-insensitive filesystems.
+  include_directories : [inc_include, inc_src, include_directories('../..', nvk_kmd_dir)],
   c_args : ['-Wno-pointer-arith'], # the KMD sources build without this warning
   dependencies : [
     declare_dependency(dependencies : nvk_deps).partial_dependency(compile_args : true, includes : true),

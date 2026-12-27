@@ -15,8 +15,8 @@ extern "C" {
 #include "clb1c0.h"
 #include "clb0b5.h"
 #include "mme_sim.h"
-#include "tegra-x1-wddm/core/command_stream.h"
-#include "tegra-x1-wddm/core/submission.h"
+#include "command_stream.h"
+#include "submission.h"
 #include "nouveau/vulkan/nvkmd/windows/exec_transport.h"
 
 const char *P_PARSE_NVB197_MTHD(uint16_t idx);
