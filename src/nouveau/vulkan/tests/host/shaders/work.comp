@@ -3,8 +3,14 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, std140) uniform Params { vec4 c[16]; } params;
 layout(set = 0, binding = 1, std430) buffer Data { vec4 v[]; } data;
+#ifdef PUSH_CONSTANTS
+layout(push_constant) uniform Push { vec4 offset; } pc;
+#endif
 void main()
 {
    uint i = (gl_GlobalInvocationID.y * 64u + gl_GlobalInvocationID.x) & 255u;
    data.v[i] = data.v[i] * params.c[0] + params.c[1];
+#ifdef PUSH_CONSTANTS
+   data.v[i] += pc.offset;
+#endif
 }

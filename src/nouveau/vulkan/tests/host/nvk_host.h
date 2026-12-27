@@ -89,6 +89,7 @@
    X(WaitForFences)                                                           \
    X(CreateQueryPool)                                                         \
    X(DestroyQueryPool)                                                        \
+   X(GetQueryPoolResults)                                                     \
    X(CmdBeginRendering)                                                       \
    X(CmdEndRendering)                                                         \
    X(CmdPipelineBarrier2)                                                     \
@@ -154,6 +155,7 @@
    X(CmdDrawIndirect)                                                         \
    X(CmdDrawIndexedIndirect)                                                  \
    X(CmdDispatch)                                                             \
+   X(CmdDispatchBase)                                                         \
    X(CmdDispatchIndirect)                                                     \
    X(CmdCopyBuffer)                                                           \
    X(CmdUpdateBuffer)                                                         \
@@ -164,11 +166,13 @@
    X(CmdBlitImage)                                                            \
    X(CmdResolveImage)                                                         \
    X(CmdClearColorImage)                                                      \
+   X(CmdClearDepthStencilImage)                                               \
    X(CmdClearAttachments)                                                     \
    X(CmdExecuteCommands)                                                      \
    X(CmdBeginQuery)                                                           \
    X(CmdEndQuery)                                                             \
-   X(CmdResetQueryPool)
+   X(CmdResetQueryPool)                                                       \
+   X(CmdCopyQueryPoolResults)
 
 struct nvk_host {
    void *library;

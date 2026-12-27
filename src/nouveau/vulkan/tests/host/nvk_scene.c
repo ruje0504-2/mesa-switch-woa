@@ -339,21 +339,26 @@ scene_create_compute(struct scene *s, struct nvk_host *host, const char *shader_
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .setLayoutCount = 1,
       .pSetLayouts = &s->compute_set,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &(VkPushConstantRange) {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16},
    }, NULL, &s->compute_layout));
-   size_t compute_size;
-   void *compute_code = read_file(shader_dir, "work.comp", &compute_size);
-   s->compute_module = module(host, compute_code, compute_size);
-   free(compute_code);
-   NVK_HOST_VK(host->CreateComputePipelines(host->device, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo) {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .module = s->compute_module,
-         .pName = "main",
-      },
-      .layout = s->compute_layout,
-   }, NULL, &s->compute));
+   for (unsigned i = 0; i < 2; i++) {
+      size_t size;
+      void *code = read_file(shader_dir, i ? "work_push.comp" : "work.comp", &size);
+      VkShaderModule compute = module(host, code, size);
+      free(code);
+      NVK_HOST_VK(host->CreateComputePipelines(host->device, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo) {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = compute,
+            .pName = "main",
+         },
+         .layout = s->compute_layout,
+      }, NULL, &s->compute[i]));
+      host->DestroyShaderModule(host->device, compute, NULL);
+   }
 
    const VkDescriptorPoolSize sizes[] = {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * SCENE_SETS},
@@ -539,8 +544,8 @@ scene_destroy(struct scene *s)
    host->DestroyDescriptorPool(host->device, s->free_pool, NULL);
    host->DestroyDescriptorPool(host->device, s->reset_pool, NULL);
    host->DestroyDescriptorUpdateTemplate(host->device, s->ubo_template, NULL);
-   host->DestroyPipeline(host->device, s->compute, NULL);
-   host->DestroyShaderModule(host->device, s->compute_module, NULL);
+   for (unsigned i = 0; i < 2; i++)
+      host->DestroyPipeline(host->device, s->compute[i], NULL);
    host->DestroyPipelineLayout(host->device, s->compute_layout, NULL);
    host->DestroyDescriptorSetLayout(host->device, s->compute_set, NULL);
    for (unsigned mode = 0; mode < s->modes; mode++) {

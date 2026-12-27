@@ -65,6 +65,18 @@ foreach s : [
   ['image.frag', 'extra.frag', ['-DIMAGE']],
   ['many.frag', 'many.frag', []],
   ['work.comp', 'work.comp', []],
+  ['work_push.comp', 'work.comp', ['-DPUSH_CONSTANTS']],
+  ['dispatch_count.comp', 'dispatch.comp',
+   ['-DLOCAL_X=8', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DPUSH_FIRST', '-DCOUNT', '-DDATA']],
+  ['dispatch_group.comp', 'dispatch.comp',
+   ['-DLOCAL_X=4', '-DLOCAL_Y=4', '-DLOCAL_Z=2', '-DPUSH_LAST', '-DGROUP', '-DMOVING', '-DSHARED=256']],
+  ['dispatch_index.comp', 'dispatch.comp',
+   ['-DLOCAL_X=16', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DPUSH_ANY', '-DPARAMS', '-DDATA', '-DSCRATCH=64']],
+  ['dispatch_pushed.comp', 'dispatch.comp', ['-DLOCAL_X=8', '-DLOCAL_Y=8', '-DLOCAL_Z=1', '-DPUSHED']],
+  ['dispatch_several.comp', 'dispatch.comp',
+   ['-DLOCAL_X=1', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DSEVERAL', '-DPARAMS', '-DPUSH_FIRST', '-DPUSH_LAST', '-DDATA']],
+  ['dispatch_plain.comp', 'dispatch.comp',
+   ['-DLOCAL_X=32', '-DLOCAL_Y=2', '-DLOCAL_Z=1', '-DPARAMS', '-DDATA']],
 ]
   nvk_host_spirv += custom_target(
     s[0] + '.spv',
@@ -101,12 +113,20 @@ nvk_stream_model = static_library(
     idep_nvidia_headers, idep_nouveau_mme, idep_mesautil,
   ],
 )
+nvk_watch = static_library(
+  'nvk_watch',
+  'nvk_watch.c',
+  include_directories : [inc_include, inc_src],
+  dependencies : [idep_nir, idep_vulkan_runtime_headers, idep_vulkan_util_headers],
+)
 nvk_stream_check = executable(
   'nvk-stream-check',
-  ['nvk_stream_check.cpp', 'nvk_passes.cpp', 'nvk_programs.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
+  ['nvk_stream_check.cpp', 'nvk_dispatches.cpp', 'nvk_internal.cpp', 'nvk_passes.cpp', 'nvk_programs.cpp',
+   'nvk_transfers.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
   include_directories : [inc_include, inc_src],
-  link_with : [nvk_stream_model, nvk_host_streams],
-  dependencies : [dep_dl, idep_nvidia_headers, idep_nouveau_mme, idep_mesautil],
+  link_with : [nvk_watch, nvk_stream_model, nvk_host_streams],
+  dependencies : [dep_dl, idep_nir, idep_nvidia_headers, idep_nouveau_mme, idep_mesautil],
+  link_args : ld_args_gc_sections,
   build_by_default : not with_platform_windows,
 )
 

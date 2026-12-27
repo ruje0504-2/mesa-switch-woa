@@ -4,9 +4,13 @@
 #include "nvk_buffer.h"
 #include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set_layout.h"
+#include "nvk_device.h"
 #include "nvk_image.h"
+#include "nvk_image_view.h"
 #include "nvk_mme.h"
 #include "nvk_shader.h"
+
+#include "vk_pipeline_layout.h"
 
 static struct nvk_probe_shader
 probe(const struct nvk_shader *shader)
@@ -14,7 +18,7 @@ probe(const struct nvk_shader *shader)
    const bool compute = shader->info.stage == MESA_SHADER_COMPUTE;
    return (struct nvk_probe_shader) {
       .shader = shader,
-      .group = compute ? 0 : nvk_cbuf_binding_for_stage(shader->info.stage, false),
+      .group = compute ? NVK_PROBE_COMPUTE_GROUP : nvk_cbuf_binding_for_stage(shader->info.stage, false),
       .program = shader->hdr_addr,
       .registers = shader->info.num_gprs,
       .bindings = shader->cbuf_map.cbuf_count,
@@ -34,6 +38,16 @@ nvk_probe_bound_shader(VkCommandBuffer handle, VkShaderStageFlagBits stage)
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, handle);
    return probe(stage == VK_SHADER_STAGE_COMPUTE_BIT ? cmd->state.cs.shader :
                 cmd->state.gfx.shaders[vk_to_mesa_shader_stage(stage)]);
+}
+
+bool
+nvk_probe_query_copy_shader(VkDevice handle, struct nvk_probe_shader *shader)
+{
+   VK_FROM_HANDLE(nvk_device, dev, handle);
+   if (!dev->copy_queries)
+      return false;
+   *shader = probe(dev->copy_queries);
+   return true;
 }
 
 uint32_t
@@ -84,6 +98,22 @@ nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset
    }
 #endif
    return true;
+}
+
+uint32_t
+nvk_probe_layout_bindings(VkPipelineLayout handle, uint32_t set, struct nvk_probe_binding *bindings, uint32_t max)
+{
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, handle);
+   if (set >= layout->set_count || !layout->set_layouts[set])
+      return 0;
+   const struct nvk_descriptor_set_layout *of = vk_to_nvk_descriptor_set_layout(layout->set_layouts[set]);
+   for (uint32_t b = 0; b < of->binding_count && b < max; b++) {
+      bindings[b] = (struct nvk_probe_binding) {
+         .type = of->binding[b].type, .offset = of->binding[b].offset, .stride = of->binding[b].stride,
+         .count = of->binding[b].array_size,
+      };
+   }
+   return of->binding_count;
 }
 
 uint32_t
@@ -155,6 +185,20 @@ nvk_probe_image_address(VkImage handle)
    return nvk_image_base_address(image, 0);
 }
 
+uint64_t
+nvk_probe_image_bytes(VkImage handle)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   return nvk_image_size_B(image, 0);
+}
+
+uint32_t
+nvk_probe_storage_image(VkImageView handle)
+{
+   VK_FROM_HANDLE(nvk_image_view, view, handle);
+   return view->planes[0].storage_desc_index;
+}
+
 uint32_t
 nvk_probe_root_set(uint32_t set)
 {
@@ -190,6 +234,18 @@ uint32_t
 nvk_probe_root_view_index(void)
 {
    return nvk_root_descriptor_offset(draw.view_index);
+}
+
+uint32_t
+nvk_probe_root_base_group(void)
+{
+   return nvk_root_descriptor_offset(cs.base_group);
+}
+
+uint32_t
+nvk_probe_root_group_count(void)
+{
+   return nvk_root_descriptor_offset(cs.group_count);
 }
 
 uint32_t

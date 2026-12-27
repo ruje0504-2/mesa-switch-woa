@@ -386,6 +386,30 @@ op_dispatch_set(struct bench *b, unsigned i)
    b->vk->CmdDispatch(b->cmd, 8, 8, 1);
 }
 
+/* The usual way to tell apart what several dispatches of a shader work on */
+static void
+op_dispatch_push(struct bench *b, unsigned i)
+{
+   const float offset[4] = {i, 0, 0, 0};
+   if (!i)
+      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute[1]);
+   b->vk->CmdPushConstants(b->cmd, b->s->compute_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(offset), offset);
+   b->vk->CmdDispatch(b->cmd, 8, 8, 1);
+}
+
+static void
+op_dispatch_pipeline(struct bench *b, unsigned i)
+{
+   b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute[i & 1]);
+   b->vk->CmdDispatch(b->cmd, 8, 8, 1);
+}
+
+static void
+op_dispatch_indirect(struct bench *b, unsigned i)
+{
+   b->vk->CmdDispatchIndirect(b->cmd, b->s->storage.handle, (i & 255) * 16);
+}
+
 /* Transfers.  All of them are small, as the GPU does the work for each byte. */
 
 static void
@@ -547,6 +571,9 @@ static const struct bench_case cases[] = {
    {"tgd3d_material", op_shader_object_material, SCENE_UBO_DIRECT, RECORD},
    {"dispatch", op_dispatch, SCENE_UBO_SET, COMPUTE},
    {"dispatch_set", op_dispatch_set, SCENE_UBO_SET, COMPUTE},
+   {"dispatch_push", op_dispatch_push, SCENE_UBO_SET, COMPUTE},
+   {"dispatch_pipeline", op_dispatch_pipeline, SCENE_UBO_SET, COMPUTE},
+   {"dispatch_indirect", op_dispatch_indirect, SCENE_UBO_SET, COMPUTE},
    {"copy_buffer", op_copy_buffer, SCENE_UBO_SET, TRANSFER},
    {"update_buffer", op_update_buffer, SCENE_UBO_SET, TRANSFER},
    {"fill_buffer", op_fill_buffer, SCENE_UBO_SET, TRANSFER},
@@ -568,7 +595,7 @@ begin_case(struct bench *b, const struct bench_case *c)
    if (c->kind == TRANSFER)
       return;
    if (c->kind == COMPUTE) {
-      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute);
+      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute[0]);
       b->vk->CmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute_layout, 0, 1,
                                    &b->s->compute_sets[0], 0, NULL);
       return;

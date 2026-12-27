@@ -205,6 +205,16 @@ stream_ioctl_nvif(int fd, unsigned long request, void *arg)
    return ret;
 }
 
+static int
+stream_ioctl_get_param(int fd, unsigned long request, void *arg)
+{
+   struct drm_nouveau_getparam *param = arg;
+   if (param->param != NOUVEAU_GETPARAM_GRAPH_UNITS)
+      return nouveau_ioctl_get_param(fd, request, arg);
+   param->value = 2 << 8 | 1; /* TPCs and GPCs */
+   return 0;
+}
+
 void
 drm_shim_driver_init(void)
 {
@@ -213,6 +223,7 @@ drm_shim_driver_init(void)
    driver_ioctls[DRM_NOUVEAU_VM_BIND] = stream_ioctl_vm_bind;
    driver_ioctls[DRM_NOUVEAU_EXEC] = stream_ioctl_exec;
    driver_ioctls[DRM_NOUVEAU_NVIF] = stream_ioctl_nvif;
+   driver_ioctls[DRM_NOUVEAU_GETPARAM] = stream_ioctl_get_param;
    if (!os_get_option("NOUVEAU_CHIPSET"))
       device_info.chip_id = 0x12b;
 }

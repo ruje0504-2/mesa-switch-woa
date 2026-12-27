@@ -16,6 +16,10 @@
 extern "C" {
 #endif
 
+/* A dispatch gets its constant buffers from its description in memory.  The
+ * stream model keeps them as if they were a group behind those for draws. */
+#define NVK_PROBE_COMPUTE_GROUP 5
+
 struct nvk_probe_shader {
    const void *shader;
    uint32_t group;     /* constant-buffer group of its stage */
@@ -28,6 +32,9 @@ struct nvk_probe_shader nvk_probe_shader_object(VkShaderEXT handle);
 /* What a command buffer being recorded would draw or dispatch with.  Used to
  * find the shaders inside pipelines. */
 struct nvk_probe_shader nvk_probe_bound_shader(VkCommandBuffer cmd, VkShaderStageFlagBits stage);
+
+/* The one which vkCmdCopyQueryPoolResults runs, once it has been used. */
+bool nvk_probe_query_copy_shader(VkDevice device, struct nvk_probe_shader *shader);
 
 /* What has been recorded into a command buffer, in the pieces in which the
  * driver submits it. */
@@ -47,6 +54,15 @@ const char *nvk_probe_shader_asm(const struct nvk_probe_shader *shader);
 /* Does the driver know that the shader reads these bytes of the root table?
  * True as well if the driver always keeps them current. */
 bool nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset, uint32_t bytes);
+
+struct nvk_probe_binding {
+   VkDescriptorType type;
+   uint32_t offset, stride, count;
+};
+/* Returns how many bindings a set of the layout has, and fills in as many as
+ * fit. */
+uint32_t nvk_probe_layout_bindings(VkPipelineLayout layout, uint32_t set, struct nvk_probe_binding *bindings,
+                                   uint32_t max);
 
 /* Offset of a binding's descriptor within its set's memory. */
 uint32_t nvk_probe_binding_offset(VkDescriptorSetLayout layout, uint32_t binding, uint32_t index);
@@ -69,6 +85,10 @@ bool nvk_probe_macro_keeps_state(uint32_t macro);
 /* Where a bound buffer or the first plane of a bound image lies. */
 uint64_t nvk_probe_buffer_address(VkBuffer buffer);
 uint64_t nvk_probe_image_address(VkImage image);
+/* There, which is less than the memory it needs if that holds other data. */
+uint64_t nvk_probe_image_bytes(VkImage image);
+/* The descriptor which lets shaders write to an image */
+uint32_t nvk_probe_storage_image(VkImageView view);
 
 /* Byte offsets inside the root table bound to slot 0. */
 uint32_t nvk_probe_root_set(uint32_t set);
@@ -79,6 +99,9 @@ uint32_t nvk_probe_root_push(void);
 uint32_t nvk_probe_root_base_vertex(void);
 uint32_t nvk_probe_root_base_instance(void);
 uint32_t nvk_probe_root_view_index(void);
+/* Three words each, what a dispatch starts with and how large it is. */
+uint32_t nvk_probe_root_base_group(void);
+uint32_t nvk_probe_root_group_count(void);
 uint32_t nvk_probe_root_size(void);
 /* How far a read with a dynamic index can get which starts at this offset:
  * to the end of what the driver keeps for draws or of an array. */
