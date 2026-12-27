@@ -2834,7 +2834,18 @@ static void repeated_draw_contract()
    }
    table.pfnSoSetTargets(h, 0, 4, nullptr, nullptr);
    CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
-   table.pfnGsSetShader(h, {}); draw(); CHECK(draw() == one);
+   /* Or with the shader when there already is a target. */
+   table.pfnGsSetShader(h, {}); table.pfnSoSetTargets(h, 1, 3, &so, &offset);
+   draw(); CHECK(draw() == one && dev.passReady);
+   table.pfnGsSetShader(h, {&gs});
+   const Commands captured = draw();
+   CHECK(has(captured, "CmdEndRendering") && has(captured, "CmdPipelineBarrier2") && has(captured, "CmdBeginRendering") &&
+         has(captured, "CmdBeginTransformFeedbackEXT") && !dev.passReady);
+   table.pfnGsSetShader(h, {}); table.pfnSoSetTargets(h, 0, 4, nullptr, nullptr);
+   draw(); CHECK(draw() == one);
+   /* Nothing is drawn while there is no vertex shader. */
+   table.pfnVsSetShader(h, {}); CHECK(draw().empty() && draw().empty());
+   table.pfnVsSetShader(h, {&vs}); draw(); CHECK(draw() == one);
    /* Other state records itself, but no shaders unless it selects others. */
    vs.inputRegisters = 1; vs.variants.push_back({1, handle<VkShaderEXT>(610)}); // an integer in the first register
    ps.outputRegisters = 1; ps.variants.push_back({1, handle<VkShaderEXT>(611)}); // an integer target
