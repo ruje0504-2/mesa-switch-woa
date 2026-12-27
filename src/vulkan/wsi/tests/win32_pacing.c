@@ -285,6 +285,10 @@ int main(void)
    /* The fallback timer stays phase-locked to the compositor: after a paced
     * present it waits out only the remainder of the display period instead
     * of stacking a full timer period on top of the VBlank wait. */
+   /* The earlier 120 Hz loop and the virtual scenarios are unrelated
+    * to this interval. Timestamp the compositor event being simulated.
+    */
+   CHECK(QueryPerformanceCounter(&now));
    wsi_win32_pacer_sync_compositor(&pacer, now.QuadPart);
    CHECK(pacer.next == now.QuadPart + period);
    CHECK(wsi_win32_pacer_wait(&pacer, 0));
