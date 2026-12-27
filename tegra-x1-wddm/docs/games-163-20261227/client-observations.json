@@ -1,0 +1,141 @@
+{
+  "schema": 1,
+  "source_commit": "8c9ed60e820336858d57ee27971c866b2f132fc4",
+  "kmd": "0.1.0.163",
+  "renderer": "native tgd3d, owner confirmed for both games",
+  "boot": 160532,
+  "war3": {
+    "owner_report": [
+      "Settings click exits immediately.",
+      "Loading exits just before entering the map."
+    ],
+    "umd": {
+      "hash": "726147e973893d97745b8a62d64c2660fbc75f6613bfeb11a5e1da2db2ee8526",
+      "events": 54538,
+      "first": 344.0770853,
+      "latest": 477.672136,
+      "unretained_in_sequence_span": 4,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "short_runs": [
+      {
+        "pid": 1728,
+        "qpc_seconds": [
+          344.0908019,
+          350.3451599
+        ],
+        "retained_tgd3d_events": 4797,
+        "legacy9_operations": {
+          "10": 4,
+          "11": 65,
+          "4": 2,
+          "5": 64,
+          "6": 8,
+          "8": 4
+        },
+        "tail": [
+          {
+            "q": 350.3069482,
+            "tid": 1688,
+            "api": "RESOURCE_SLICE_CACHE",
+            "hr": "0x0",
+            "a": "0x4",
+            "b": "0x0"
+          },
+          {
+            "q": 350.3431663,
+            "tid": 1688,
+            "api": "RUNTIME_CONTEXT",
+            "hr": "0x0",
+            "a": "0x6",
+            "b": "0x0"
+          },
+          {
+            "q": 350.3433139,
+            "tid": 1688,
+            "api": "LEGACY9",
+            "hr": "0x0",
+            "a": "0x400000000",
+            "b": "0x65bb"
+          },
+          {
+            "q": 350.3451599,
+            "tid": 1688,
+            "api": "LEGACY9",
+            "hr": "0x0",
+            "a": "0x400000000",
+            "b": "0x65bb"
+          }
+        ]
+      },
+      {
+        "pid": 3428,
+        "qpc_seconds": [
+          359.0166794,
+          382.6661665
+        ],
+        "retained_tgd3d_events": 21221,
+        "legacy9_operations": {
+          "1": 10,
+          "10": 212,
+          "11": 244,
+          "2": 50,
+          "3": 1,
+          "4": 5,
+          "5": 244,
+          "6": 424,
+          "7": 4,
+          "8": 212
+        },
+        "tail": [
+          {
+            "q": 382.6240992,
+            "tid": 3372,
+            "api": "RESOURCE_SLICE_CACHE",
+            "hr": "0x0",
+            "a": "0x4",
+            "b": "0x0"
+          },
+          {
+            "q": 382.6631261,
+            "tid": 3372,
+            "api": "RUNTIME_CONTEXT",
+            "hr": "0x0",
+            "a": "0x6",
+            "b": "0x0"
+          },
+          {
+            "q": 382.6636763,
+            "tid": 3372,
+            "api": "LEGACY9",
+            "hr": "0x0",
+            "a": "0x400000000",
+            "b": "0x65bb"
+          },
+          {
+            "q": 382.6661665,
+            "tid": 3372,
+            "api": "LEGACY9",
+            "hr": "0x0",
+            "a": "0x400000000",
+            "b": "0x65bb"
+          }
+        ]
+      }
+    ],
+    "limits": "Both retained tails contain adapter Close events. Their mapping to the reported actions and exit reasons is unknown."
+  },
+  "pal4": {
+    "owner_report": "The title menu seems to show only the background. Menu images and choices are missing.",
+    "game_log_sha256": "6d88cf417a22077683e3536e5bc3a4d100f34569b28e9bbfe25c08d8e62ade75",
+    "cegui_log_sha256": "3c2e647ba078defcb26fc64f22a9c7f75353f3ad54f2ef9325f65a0fbef5649e",
+    "exception_log_sha256": "805b46016c504fb0f0e9369bd9ca4ac50931f171e3e3636678b9f6bf552861e1",
+    "observations": [
+      "Device selection and RenderWare startup succeeded. The UI frame manager and CEGUI reported initialization success.",
+      "The exception file contained only a header. No PAL4 client DDI events were identified in the retained user-mode trace."
+    ],
+    "limits": "No menu screenshot or draw capture. Initialization does not establish that the menu rendered."
+  },
+  "root_cause_confirmed": false
+}
