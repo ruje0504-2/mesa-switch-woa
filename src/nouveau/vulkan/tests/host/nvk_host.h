@@ -154,6 +154,11 @@
    X(CmdUpdateBuffer)                                                         \
    X(CmdFillBuffer)                                                           \
    X(CmdCopyBufferToImage)                                                    \
+   X(CmdCopyImageToBuffer)                                                    \
+   X(CmdCopyImage)                                                            \
+   X(CmdBlitImage)                                                            \
+   X(CmdResolveImage)                                                         \
+   X(CmdClearColorImage)                                                      \
    X(CmdClearAttachments)                                                     \
    X(CmdExecuteCommands)                                                      \
    X(CmdBeginQuery)                                                           \
@@ -216,6 +221,7 @@ struct nvk_host_buffer nvk_host_buffer_create(struct nvk_host *host, VkDeviceSiz
 void nvk_host_buffer_finish(struct nvk_host *host, struct nvk_host_buffer *buffer);
 struct nvk_host_image nvk_host_image_create(struct nvk_host *host, VkFormat format,
                                             uint32_t width, uint32_t height,
+                                            VkSampleCountFlagBits samples,
                                             VkImageUsageFlags usage);
 void nvk_host_image_finish(struct nvk_host *host, struct nvk_host_image *image);
 

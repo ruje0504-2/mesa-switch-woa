@@ -296,7 +296,7 @@ nvk_host_buffer_finish(struct nvk_host *host, struct nvk_host_buffer *buffer)
 
 struct nvk_host_image
 nvk_host_image_create(struct nvk_host *host, VkFormat format, uint32_t width, uint32_t height,
-                      VkImageUsageFlags usage)
+                      VkSampleCountFlagBits samples, VkImageUsageFlags usage)
 {
    struct nvk_host_image image = {.format = format, .width = width, .height = height};
    NVK_HOST_VK(host->CreateImage(host->device, &(VkImageCreateInfo) {
@@ -306,7 +306,7 @@ nvk_host_image_create(struct nvk_host *host, VkFormat format, uint32_t width, ui
       .extent = {width, height, 1},
       .mipLevels = 1,
       .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = usage,
    }, NULL, &image.handle));

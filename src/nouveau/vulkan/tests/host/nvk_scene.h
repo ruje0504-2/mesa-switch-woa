@@ -26,11 +26,27 @@ enum {
    SCENE_MANY_UBOS = 18,
 };
 
+/* Vertex and fragment shaders */
+enum scene_program {
+   SCENE_BASIC,
+   SCENE_CONSTANTS,  /* with push constants */
+   SCENE_MATERIAL,   /* reads other uniform buffers most */
+   SCENE_PROGRAMS,
+};
+
+enum scene_pipeline {
+   SCENE_PIPELINE_BASIC,
+   SCENE_PIPELINE_BLENDED,  /* SCENE_CONSTANTS, and other state */
+   SCENE_PIPELINE_MATERIAL, /* only has other shaders than the first */
+   SCENE_PIPELINE_FRAGMENT, /* only has another fragment shader */
+   SCENE_PIPELINES,
+};
+
 struct scene_layout {
    VkDescriptorSetLayout ubo, texture;
    VkPipelineLayout pipeline;
-   VkShaderEXT shaders[2][2]; /* [variant][vertex, fragment] */
-   VkPipeline pipelines[2];
+   VkShaderEXT shaders[SCENE_PROGRAMS][2];
+   VkPipeline pipelines[SCENE_PIPELINES];
 };
 
 struct scene_many {
@@ -48,7 +64,7 @@ struct scene {
    VkDescriptorSetLayout compute_set;
    VkPipelineLayout compute_layout;
    VkPipeline compute;
-   VkShaderModule modules[2][2], direct_module, compute_module;
+   VkShaderModule compute_module;
 
    struct nvk_host_buffer constants; /* SCENE_STEP-spaced uniform data */
    struct nvk_host_buffer geometry;
