@@ -112,8 +112,11 @@ struct DrawState {
    UINT sampleMask = UINT_MAX;
    std::array<SamplingState, legacy_sampler_count> samplers{};
    std::unordered_map<SamplerDescription, Sampler, SamplerHash> samplerCache;
-   FixedPixelKey fixedPixel, lastPixelKey;
-   FixedTransformedKey lastVertexKey;
+   FixedPixelKey fixedPixel;
+   // Titles go through the same few combinations of stage state many times per
+   // frame, so the shader source for each is generated once.
+   std::unordered_map<FixedTransformedKey, std::shared_ptr<const ShaderSource>, FixedKeyHash> vertexSources;
+   std::unordered_map<FixedPixelKey, std::shared_ptr<const ShaderSource>, FixedKeyHash> pixelSources;
    FixedShader fixedShaders[2];
    std::array<std::array<float, 256 * 4>, 2> fixedConstants{};
    uint64_t fixedVersions[2]{1, 1};
@@ -128,10 +131,19 @@ struct DrawState {
 };
 
 static void encode_blend(const LegacyDevice *dev, DrawState &s);
+static UINT active_shader_mask(const LegacyDevice *dev, const DrawState &s);
 
 void draw_texture_changed(LegacyDevice *dev, UINT index)
 {
    if (dev->draw && index < fixed_texture_stages) dev->draw->fixedPixelDirty = true;
+}
+
+// For state which only selects a generated pixel shader. It means nothing to
+// application shaders, and changing to or from one leaves everything stale.
+static void fixed_pixel_changed(LegacyDevice *dev)
+{
+   dev->draw->fixedPixelDirty = true;
+   if (!(programmable_shader_mask(dev) & 2)) dev->stale = STALE_ALL;
 }
 
 static void fixed_viewport_constants(DrawState &s)
@@ -775,8 +787,7 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
    case D3DRS_SPECULARENABLE:
       if (s->fixedPixel.specular != bool(args->Value)) {
          s->fixedPixel.specular = args->Value != 0;
-         s->fixedPixelDirty = true;
-         dev->stale = STALE_ALL;
+         fixed_pixel_changed(dev);
       }
       return S_OK;
    case D3DRS_MULTISAMPLEMASK:
@@ -962,7 +973,7 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       if (s->coordinateIndex[index] != coordinate) {
          s->coordinateIndex[index] = coordinate;
          s->fixedVertexDirty = true;
-         dev->stale = STALE_ALL;
+         if (!(active_shader_mask(dev, *s) & 1)) dev->stale = STALE_ALL;
       }
       return S_OK;
    }
@@ -994,8 +1005,7 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
    if (*field != value) {
       *field = value;
       if (fixedField) {
-         s->fixedPixelDirty = true;
-         dev->stale = STALE_ALL;
+         fixed_pixel_changed(dev);
       } else {
          sampling.dirty = true;
          dev->stale |= STALE_TEXTURE << index;
@@ -1288,17 +1298,30 @@ static void prepare_fixed_constants(DrawState &s)
    }
 }
 
+template<typename Sources, typename Key>
+static HRESULT fixed_source(Sources &sources, const Key &key, std::vector<uint32_t> (*generate)(const Key &),
+                            ShaderStage stage, FixedShader &fixed)
+{
+   auto found = sources.find(key);
+   if (found == sources.end()) {
+      const std::vector<uint32_t> code = generate(key);
+      std::shared_ptr<const ShaderSource> source;
+      for (const auto &known : sources) // Another combination may come to the same program: share its shader.
+         if (known.second->code() == code) { source = known.second; break; }
+      if (!source) {
+         ShaderError error;
+         source = ShaderSource::snapshot(code.data(), code.size() * sizeof(uint32_t), stage, error);
+         if (!source) return D3DERR_NOTAVAILABLE;
+      }
+      found = sources.emplace(key, std::move(source)).first;
+   }
+   if (fixed.source != found->second) fixed.source = found->second;
+   return S_OK;
+}
+
 static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shaderMask)
 {
    try {
-      const auto snapshot = [](FixedShader &fixed, const std::vector<uint32_t> &code, ShaderStage stage) {
-         if (fixed.source && fixed.source->code() == code) return S_OK;
-         ShaderError error;
-         auto source = ShaderSource::snapshot(code.data(), code.size() * sizeof(uint32_t), stage, error);
-         if (!source) return D3DERR_NOTAVAILABLE;
-         fixed.source = std::move(source);
-         return S_OK;
-      };
       s.fixedPixelDirty |= ((s.previousFixedMask ^ shaderMask) & 1u) != 0;
       s.previousFixedMask = shaderMask;
       const bool legacyProjection = legacy_pixel_projection(dev);
@@ -1311,20 +1334,14 @@ static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shade
             for (UINT i = 0; i < fixed_texture_stages; ++i)
                if (s.textureTransforms[i] & D3DTTFF_PROJECTED)
                   key.projected[i] = (s.textureTransforms[i] & 7u) ? s.textureTransforms[i] & 7u : 4u;
-         if (!s.fixedShaders[0].source || !(key == s.lastVertexKey)) {
-            const HRESULT hr = snapshot(s.fixedShaders[0], fixed_transformed_vertex_code(key), ShaderStage::Vertex);
-            if (FAILED(hr)) return hr;
-            s.lastVertexKey = key;
-         }
+         const HRESULT hr = fixed_source(s.vertexSources, key, fixed_transformed_vertex_code, ShaderStage::Vertex, s.fixedShaders[0]);
+         if (FAILED(hr)) return hr;
          s.fixedVertexDirty = false;
       }
       if (!(shaderMask & 2) && s.fixedPixelDirty) {
-         const auto key = fixed_pixel_key(dev, s, shaderMask);
-         if (!s.fixedShaders[1].source || !(key == s.lastPixelKey)) {
-            const HRESULT hr = snapshot(s.fixedShaders[1], fixed_pixel_code(key), ShaderStage::Pixel);
-            if (FAILED(hr)) return hr;
-            s.lastPixelKey = key;
-         }
+         const HRESULT hr = fixed_source(s.pixelSources, fixed_pixel_key(dev, s, shaderMask), fixed_pixel_code,
+                                         ShaderStage::Pixel, s.fixedShaders[1]);
+         if (FAILED(hr)) return hr;
          s.fixedPixelDirty = false;
       }
       prepare_fixed_constants(s);

@@ -1704,8 +1704,35 @@ void native_state_reuse()
    unseen(stages, STALE_PIXEL_CONSTANTS, [&] { return stage(0, D3DDDITSS_BUMPENVMAT00, bits(.5f)); }); // Not read here.
    step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
    render(STALE_ALL, DIRTY_SHADERS, D3DRS_SPECULARENABLE, TRUE);
-   unseen(stages, STALE_ALL, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 1); }); // The vertex shader's business here.
+   unseen(stages, 0, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 1); }); // The vertex shader's business here.
+   // Going back to earlier combinations neither generates nor compiles again.
+   // Whatever comes to the same program shares its shader.
+   auto *added = f.device.stage[STAGE_PS].shader;
+   UINT known = creates;
+   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1); });
+   auto *first = f.device.stage[STAGE_PS].shader;
+   CHECK(creates > known);
+   known = creates;
+   unseen(stages, STALE_ALL, [&] { return stage(0, D3DDDITSS_COLORARG2, D3DTA_DIFFUSE); }); // Not an operand of the first.
+   unseen(stages, STALE_ALL, [&] { return stage(1, D3DDDITSS_COLORARG2, D3DTA_TFACTOR); }); // Of a stage that is off.
+   CHECK(f.device.stage[STAGE_PS].shader == first && stage(0, D3DDDITSS_COLORARG2, D3DTA_CONSTANT) == S_OK);
+   for (UINT i = 0; i < 3; ++i) {
+      CHECK(stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD) == S_OK && draw() == S_OK && f.device.stage[STAGE_PS].shader == added);
+      CHECK(stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1) == S_OK && draw() == S_OK && f.device.stage[STAGE_PS].shader == first);
+   }
+   CHECK(creates == known && complete());
+   // The same for generated vertices.
+   const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITIONT, 0};
+   D3DDDIARG_CREATEVERTEXSHADERDECL transformed{};
+   transformed.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &transformed, &element) == S_OK);
+   CHECK(t.pfnSetVertexShaderDecl(device, transformed.ShaderHandle) == S_OK && draw() == S_OK && complete());
+   CHECK(creates > known);
+   known = creates;
+   unseen(stages, STALE_ALL, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 2); }); // The layout has no coordinates.
+   CHECK(creates == known && t.pfnSetVertexShaderDecl(device, layouts[0]) == S_OK && draw() == S_OK && complete());
    CHECK(t.pfnSetPixelShader(device, pixel[0]) == S_OK && draw() == S_OK && complete());
+   unseen(stages, 0, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_MODULATE); }); // Of no use to an application's shader.
    for (UINT slot = 0; slot < covered.size(); ++slot) CHECK(!marks_changes(slot) || covered[slot]);
 
    // Calls that say nothing about themselves leave everything to the next draw,

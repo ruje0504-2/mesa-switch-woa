@@ -59,11 +59,11 @@ struct ShaderState {
    ShaderObject *bound[2]{};
    ShaderConstants constants;
    std::array<std::array<Parameters, shader_buffer_count>, 2> parameters;
-   std::vector<std::unique_ptr<ShaderObject>> generated;
+   // Generated shaders by their source, which each of them keeps alive.
+   std::unordered_map<const ShaderSource *, std::unique_ptr<ShaderObject>> generated;
    ShaderObject *activeFixed[2]{};
    ShaderObject *drawn[2]{}; // The pixel shader as linked.
    bool drawnFixed[2]{};
-   std::shared_ptr<const ShaderSource> activeFixedSource[2];
    std::array<Parameters, 2> fixedFloats;
    std::vector<std::unique_ptr<ShaderObject>> lineGeometries;
    ShaderObject *activeLine = nullptr;
@@ -377,21 +377,19 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
          if (!fixed || !fixed[stage].source || uint32_t(fixed[stage].source->stage()) != stage)
             return D3DERR_NOTAVAILABLE;
          fixedStages[stage] = &fixed[stage];
+         const auto &source = fixed[stage].source;
          auto *object = state->activeFixed[stage];
-         if (!object || state->activeFixedSource[stage] != fixed[stage].source) {
-            object = nullptr;
-            for (const auto &cached : state->generated)
-               if (uint32_t(cached->stage) == stage && cached->shader()->legacy->code() == fixed[stage].source->code()) {
-                  object = cached.get(); break;
-               }
-            if (!object) {
+         if (!object || object->shader()->legacy != source) {
+            const auto known = state->generated.find(source.get());
+            if (known != state->generated.end()) {
+               object = known->second.get();
+            } else {
                std::unique_ptr<ShaderObject> next;
-               if (FAILED(hr = compile_object(dev, fixed[stage].source, next))) return hr;
+               if (FAILED(hr = compile_object(dev, source, next))) return hr;
                object = next.get();
-               state->generated.push_back(std::move(next));
+               state->generated.emplace(source.get(), std::move(next));
             }
             state->activeFixed[stage] = object;
-            state->activeFixedSource[stage] = fixed[stage].source;
          }
          objects[stage] = object;
       }

@@ -4,6 +4,7 @@
 #include "tgd3d_legacy9_shader.h"
 #include "tgd3d_legacy9_constants.h"
 #include "tgd3d_legacy9_buffer.h"
+#include "tgd3d_legacy9_fixed.h"
 #include "tgd3d_legacy9_texture.h"
 #include "tgd3d_legacy9_multisample.h"
 #include "tgd3d_legacy9_sampler.h"
@@ -653,6 +654,70 @@ void register_range_controls() {
    const auto sampled = snapshot(fixture("ps_2_0_texture_modulate"))->reflection();
    require(sampled->usedBytes[uint32_t(ShaderBuffer::Sampler)] == pixel_sampler_count * 28 &&
       sampled->usedBytes[uint32_t(ShaderBuffer::Fog)] == sampled->bufferBytes[uint32_t(ShaderBuffer::Fog)], "whole parameter blocks");
+}
+
+// Generated shaders are found by the state they were generated from: equal keys
+// have to mean one program and one hash, whatever the ignored state holds.
+void fixed_key_controls() {
+   uint32_t seed = 1;
+   const auto below = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+   const FixedKeyHash hash;
+   uint32_t programs = 0, equal = 0, others = 0;
+   for (uint32_t n = 0; n < 40000; ++n) {
+      FixedPixelKey key;
+      for (auto &s : key.stages) {
+         const auto argument = [&] { return below(7) | below(4) << 4; };
+         s.color = {below(5) ? 2 + below(25) : 1, argument(), argument(), argument()};
+         s.alpha = {1 + below(17), argument(), argument(), argument()};
+         s.result = below(2) ? 5 : 1;
+         s.dimension = below(3) ? 2 + below(3) : 0;
+         s.projected = below(3) ? 0 : 2 + below(3);
+      }
+      key.specular = below(2) != 0;
+      const auto code = fixed_pixel_code(key);
+      require(!code.empty(), "valid stage state generates a program");
+      ++programs;
+      const uint32_t active = key.active();
+      for (uint32_t change = 0; change < 4; ++change) {
+         auto other = key;
+         const uint32_t i = below(8);
+         auto &s = other.stages[i];
+         switch (below(5)) {
+         case 0: s.color[below(4)] ^= 1; break;
+         case 1: s.alpha[below(4)] ^= 1; break;
+         case 2: s.result ^= 4; break;
+         case 3: s.projected ^= 2; break;
+         default: other.specular = !other.specular;
+         }
+         const bool ignored = i > active && other.specular == key.specular;
+         require(!ignored || other == key, "stages behind the end of the chain are ignored");
+         if (other == key) {
+            ++equal;
+            require(hash(other) == hash(key) && fixed_pixel_code(other) == code, "equal pixel keys are one program");
+         } else {
+            others += hash(other) != hash(key);
+         }
+      }
+   }
+   require(programs == 40000 && equal > 40000 && others > 20000, "both kinds of changes occur");
+   FixedTransformedKey vertex;
+   std::set<size_t> hashes{hash(vertex)};
+   for (uint32_t i = 0; i < fixed_texture_stages; ++i) {
+      auto other = vertex;
+      other.coordinateIndex[i] ^= 1;
+      require(!(other == vertex) && hashes.insert(hash(other)).second, "coordinate sets are part of the vertex key");
+      other = vertex;
+      other.projected[i] = 3;
+      require(!(other == vertex) && hashes.insert(hash(other)).second, "projection is part of the vertex key");
+   }
+   for (uint32_t i = 0; i < 4; ++i) {
+      auto other = vertex;
+      if (i == 0) other.colors = 1;
+      if (i == 1) other.coordinates = 1;
+      if (i == 2) other.pointSize = true;
+      if (i == 3) other.fog = true;
+      require(!(other == vertex) && hashes.insert(hash(other)).second, "vertex elements are part of the vertex key");
+   }
 }
 
 void constant_controls() {
@@ -1382,6 +1447,7 @@ void legacy9_shader_contracts() {
    multisample_controls();
    register_range_controls();
    constant_controls();
+   fixed_key_controls();
    invalid_controls();
    std::printf("legacy9 shader: %zu CPU assertions passed; no Windows/GPU execution\n", checks);
 }
@@ -1403,6 +1469,7 @@ int main(int argc, char **argv) {
    multisample_controls();
    register_range_controls();
    constant_controls();
+   fixed_key_controls();
    invalid_controls();
    std::printf("legacy9 shader: %zu CPU assertions passed; no Windows/GPU execution\n", checks);
 }
