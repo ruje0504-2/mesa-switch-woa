@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "source_commit": "8c9ed60e820336858d57ee27971c866b2f132fc4",
+  "kmd": "0.1.0.163",
+  "boot": 160532,
+  "next_boot": 160615,
+  "observation": "Owner suspected a WebGL hang. No stop code was observed. The earlier Widgets photograph is a different incident.",
+  "system_window": {
+    "first": 160532,
+    "last": 160692,
+    "count": 161,
+    "events": [
+      {
+        "rid": 160532,
+        "at": "2026-12-27T07:33:10.3120022+08:00",
+        "id": 12,
+        "provider": "Microsoft-Windows-Kernel-General",
+        "lev": 4,
+        "fields": {}
+      },
+      {
+        "rid": 160541,
+        "at": "2026-12-27T07:38:43.2219473+08:00",
+        "id": 6008,
+        "provider": "EventLog",
+        "lev": 2,
+        "fields": {}
+      },
+      {
+        "rid": 160550,
+        "at": "2026-12-27T07:33:14.1411954+08:00",
+        "id": 41,
+        "provider": "Microsoft-Windows-Kernel-Power",
+        "lev": 1,
+        "fields": {
+          "InputSuppressionState": "0",
+          "BugcheckParameter2": "0x0",
+          "Checkpoint": "0",
+          "PowerButtonTimestamp": "0",
+          "LidState": "3",
+          "CheckpointStatus": "0",
+          "BugcheckInfoFromEFI": "false",
+          "BootAppStatus": "0",
+          "LongPowerButtonPressDetected": "false",
+          "CsEntryScenarioInstanceIdV2": "0",
+          "CsEntryScenarioInstanceId": "0",
+          "BugcheckParameter4": "0x0",
+          "BugcheckCode": "0",
+          "SleepInProgress": "0",
+          "SystemSleepTransitionsToOn": "0",
+          "PowerButtonSuppressionState": "0",
+          "LidReliability": "false",
+          "ConnectedStandbyInProgress": "false",
+          "BugcheckParameter1": "0x0",
+          "BugcheckParameter3": "0x0"
+        }
+      },
+      {
+        "rid": 160615,
+        "at": "2026-12-27T07:45:55.9703644+08:00",
+        "id": 12,
+        "provider": "Microsoft-Windows-Kernel-General",
+        "lev": 4,
+        "fields": {}
+      },
+      {
+        "rid": 160624,
+        "at": "2026-12-27T07:53:09.4868944+08:00",
+        "id": 6008,
+        "provider": "EventLog",
+        "lev": 2,
+        "fields": {}
+      },
+      {
+        "rid": 160633,
+        "at": "2026-12-27T07:46:01.2325649+08:00",
+        "id": 41,
+        "provider": "Microsoft-Windows-Kernel-Power",
+        "lev": 1,
+        "fields": {
+          "InputSuppressionState": "0",
+          "BugcheckParameter2": "0x0",
+          "Checkpoint": "0",
+          "PowerButtonTimestamp": "0",
+          "LidState": "3",
+          "CheckpointStatus": "0",
+          "BugcheckInfoFromEFI": "false",
+          "BootAppStatus": "0",
+          "LongPowerButtonPressDetected": "false",
+          "CsEntryScenarioInstanceIdV2": "0",
+          "CsEntryScenarioInstanceId": "0",
+          "BugcheckParameter4": "0x0",
+          "BugcheckCode": "0",
+          "SleepInProgress": "0",
+          "SystemSleepTransitionsToOn": "0",
+          "PowerButtonSuppressionState": "0",
+          "LidReliability": "false",
+          "ConnectedStandbyInProgress": "false",
+          "BugcheckParameter1": "0x0",
+          "BugcheckParameter3": "0x0"
+        }
+      }
+    ]
+  },
+  "dump_matches": 0,
+  "wer_matches": 0,
+  "traces": {
+    "kernel": {
+      "hash": "aec3f411b014e8c68ff89e8d9f0b3e27dbd05512fa5ae486756823d167d57e7e",
+      "events": 610055,
+      "first": 521.4313775,
+      "latest": 781.354355,
+      "unretained_in_sequence_span": 7,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "tgd3d": {
+      "hash": "d3e369faa17e0ad8a5c8b0067ce1ce087fd4a203c07c4f1db22f797522776386",
+      "events": 30545,
+      "first": 586.7950772,
+      "latest": 781.2233609,
+      "unretained_in_sequence_span": 2,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "graphics": {
+      "hash": "700ee5bf4237ce88e2be6a8a010db7009e82917457ed6ff9219da1b29156b671",
+      "events": 364822,
+      "first": 565.2662587,
+      "latest": 781.3547778,
+      "unretained_in_sequence_span": 2,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "loader": {
+      "hash": "1462663db475823748192b2394da62456e72bed87df51a1c4f693e023ee15a12",
+      "events": 1527,
+      "first": 6.2212938,
+      "latest": 768.7359057,
+      "unretained_in_sequence_span": 0,
+      "errors": 0,
+      "reportedLost": 0
+    }
+  },
+  "client": {
+    "name": "msedgewebview2.exe",
+    "pid": 4220,
+    "retained_events": 352,
+    "first": 770.0856371,
+    "last": 771.226334,
+    "last_attributed_dxg_event": 781.3532695,
+    "results": {
+      "0x0": 206,
+      "0x8000000a": 146
+    }
+  },
+  "gpu_provider_counts": {
+    "2": 390,
+    "9": 5
+  },
+  "limits": [
+    "The retained kernel trace shows WidgetService.exe and WebView2 process starts. No msedge.exe image appeared in the retained tgd3d tail. A specific WebView host or WebGL activity cannot be identified from these observations.",
+    "Timestamps are relative to this boot. The ETL buffers are incomplete and 0x8000000a is E_PENDING. No bugcheck value or faulting driver is established."
+  ],
+  "root_cause_confirmed": false
+}

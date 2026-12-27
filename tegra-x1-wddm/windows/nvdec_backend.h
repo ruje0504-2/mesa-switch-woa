@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT
  *
  * Retained Windows NVDEC H.264 backend for coexisting transport integration.
- * Parent-owned register/clock interfaces are required; production DMA and
- * WDDM video allocation wiring remains incomplete. Only 1280x720, 8-bit 4:2:0
- * progressive H.264 is admitted. The replacement probe cannot start it.
+ * Parent-owned register/clock interfaces and WDDM private memory are
+ * required. Progressive 8-bit 4:2:0 decode uses the coded extent, with NV12
+ * output sized independently from the scanout mode.
  */
 #ifndef TGD3D_NVDEC_BACKEND_H
 #define TGD3D_NVDEC_BACKEND_H

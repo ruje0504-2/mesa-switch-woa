@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "source_commit": "8c9ed60e820336858d57ee27971c866b2f132fc4",
+  "kmd": "0.1.0.163",
+  "kind": "owner-observation",
+  "observed": "The owner reports freezes with WebGL hardware acceleration and normal behavior on the software path. The owner requested the issue remain open.",
+  "hardware_trigger_retested": false,
+  "bugcheck_code": null,
+  "dump": null,
+  "incident_count_inferred": false,
+  "related_open_event": "GM20B-163-RESTART-160532",
+  "scope": "Track behavior, without inferring another reboot. Prior Widgets 0x133 and Warcraft III preemption retries do not identify this failure.",
+  "root_cause_confirmed": false
+}

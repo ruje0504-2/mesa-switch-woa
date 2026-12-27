@@ -459,7 +459,9 @@ static NTSTATUS APIENTRY escape(HANDLE adapter, const DXGKARG_ESCAPE *args)
     RtlCopyMemory(&h,args->pPrivateDriverData,sizeof(h));
     UINT32 payload=h.input_bytes>h.output_bytes?h.input_bytes:h.output_bytes;
     if (h.version!=TG_NVDEC_ESCAPE_VERSION || h.reserved || h.result ||
-        h.size!=args->PrivateDriverDataSize || payload>TG_NVDEC_ESCAPE_MAX_PAYLOAD ||
+        h.size!=args->PrivateDriverDataSize || h.input_bytes>TG_NVDEC_ESCAPE_MAX_INPUT ||
+        h.output_bytes>TG_NVDEC_ESCAPE_MAX_OUTPUT ||
+        (h.command!=TG_NVDEC_ESCAPE_DECODE && h.output_bytes>4096u) ||
         h.size!=sizeof(h)+payload) return STATUS_INVALID_PARAMETER;
     TG_GPU_ADAPTER *a=adapter;
     if (!a->Video.Initialized || !a->EngineReady || !a->QueueReady) return STATUS_DEVICE_NOT_READY;

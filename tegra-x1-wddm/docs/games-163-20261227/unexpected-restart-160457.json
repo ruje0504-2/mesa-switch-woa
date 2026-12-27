@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "source_commit": "8c9ed60e820336858d57ee27971c866b2f132fc4",
+  "kmd": "0.1.0.163",
+  "client": "Warcraft III 1.27b x86",
+  "path": "d3d9.dll, TegraGpuD3DVk.dll, libvulkan_nouveau.dll",
+  "boot": 160457,
+  "next_boot": 160532,
+  "previous_grant_sha256": "46def6121712f0f30485b57c62dcc89c1717300eaa08ee3c7cb2314cd3bb90a3",
+  "observation": "Owner reported a blue screen or freeze after opening Warcraft III. No exact last action confirmed for this boot.",
+  "system_window": {
+    "first": 160457,
+    "last": 160614,
+    "count": 158,
+    "events": [
+      {
+        "rid": 160457,
+        "at": "2026-12-27T07:22:57.0383115+08:00",
+        "id": 12,
+        "provider": "Microsoft-Windows-Kernel-General",
+        "lev": 4,
+        "fields": {}
+      },
+      {
+        "rid": 160532,
+        "at": "2026-12-27T07:33:10.3120022+08:00",
+        "id": 12,
+        "provider": "Microsoft-Windows-Kernel-General",
+        "lev": 4,
+        "fields": {}
+      },
+      {
+        "rid": 160541,
+        "at": "2026-12-27T07:38:43.2219473+08:00",
+        "id": 6008,
+        "provider": "EventLog",
+        "lev": 2,
+        "fields": {}
+      },
+      {
+        "rid": 160550,
+        "at": "2026-12-27T07:33:14.1411954+08:00",
+        "id": 41,
+        "provider": "Microsoft-Windows-Kernel-Power",
+        "lev": 1,
+        "fields": {
+          "InputSuppressionState": "0",
+          "BugcheckParameter2": "0x0",
+          "Checkpoint": "0",
+          "PowerButtonTimestamp": "0",
+          "LidState": "3",
+          "CheckpointStatus": "0",
+          "BugcheckInfoFromEFI": "false",
+          "BootAppStatus": "0",
+          "LongPowerButtonPressDetected": "false",
+          "CsEntryScenarioInstanceIdV2": "0",
+          "CsEntryScenarioInstanceId": "0",
+          "BugcheckParameter4": "0x0",
+          "BugcheckCode": "0",
+          "SleepInProgress": "0",
+          "SystemSleepTransitionsToOn": "0",
+          "PowerButtonSuppressionState": "0",
+          "LidReliability": "false",
+          "ConnectedStandbyInProgress": "false",
+          "BugcheckParameter1": "0x0",
+          "BugcheckParameter3": "0x0"
+        }
+      }
+    ]
+  },
+  "dump_matches": 0,
+  "wer_matches": 0,
+  "filtered_application_matches": 0,
+  "traces": {
+    "kernel": {
+      "hash": "701a85542ea62995e78cfd1a3cb3fe3206cbe0357ffac81b914d70d80ab112ae",
+      "events": 567048,
+      "first": 531.1526618,
+      "latest": 776.1554914,
+      "unretained_in_sequence_span": 1,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "tgd3d": {
+      "hash": "dfa6a98abc5a7d7d73e80488953400e00814804682818ebec8f70aabb833dfcb",
+      "events": 65264,
+      "first": 651.3495068,
+      "latest": 776.0209593,
+      "unretained_in_sequence_span": 1,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "graphics": {
+      "hash": "bfc4089f87b9926a66ca245b8304074962ffee9ed359ee0271977d38d62f2aad",
+      "events": 396541,
+      "first": 608.2587681,
+      "latest": 777.0963096,
+      "unretained_in_sequence_span": 3,
+      "errors": 0,
+      "reportedLost": 0
+    },
+    "loader": {
+      "hash": "e0cb8a2d761edc3261971564517d6c48ec15613fddbc9cad8cb59c6439ebc149",
+      "events": 1536,
+      "first": 6.1911546,
+      "latest": 742.9299079,
+      "unretained_in_sequence_span": 0,
+      "errors": 0,
+      "reportedLost": 0
+    }
+  },
+  "client_tail": {
+    "pid": 2200,
+    "qpc_seconds": [
+      710.9608172,
+      775.7051861
+    ],
+    "retained_tgd3d_events": 40283,
+    "legacy9_operations": {
+      "1": 10,
+      "10": 1687,
+      "11": 434,
+      "2": 50,
+      "3": 1,
+      "4": 3,
+      "5": 434,
+      "6": 3374,
+      "7": 4,
+      "8": 1687
+    },
+    "tail": [
+      {
+        "q": 775.7051398,
+        "tid": 3304,
+        "api": "TIMING",
+        "hr": "0x0",
+        "a": "0x365",
+        "b": "0x363"
+      },
+      {
+        "q": 775.7051437,
+        "tid": 3304,
+        "api": "SUBMIT_PHASE",
+        "hr": "0x8000000a",
+        "a": "0x3",
+        "b": "0x365"
+      },
+      {
+        "q": 775.7051762,
+        "tid": 3304,
+        "api": "SUBMIT_PHASE",
+        "hr": "0x0",
+        "a": "0x3",
+        "b": "0x365"
+      },
+      {
+        "q": 775.7051861,
+        "tid": 3304,
+        "api": "TIMING",
+        "hr": "0x8000000a",
+        "a": "0x365",
+        "b": "0x363"
+      }
+    ]
+  },
+  "gpu_provider_counts": {
+    "2": 307,
+    "9": 5
+  },
+  "limits": [
+    "Ring buffers are incomplete. Use record order across boot clock changes. Event 41 supplies no bugcheck code.",
+    "No process exit, KMD recovery, TDR, fault ISR or paging rejection event identified in the retained end of this run. No inference of normal operation outside that interval.",
+    "The earlier Widgets watchdog photograph is unrelated. Neither ordinary client exit is tied to this restart."
+  ],
+  "root_cause_confirmed": false
+}

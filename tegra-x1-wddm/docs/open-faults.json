@@ -4251,6 +4251,131 @@
           "sha256": "efdaea4f8a06810621ed1fa8b2d64496301d1e95e029855d4b5e75427c443249"
         }
       ]
+    },
+    {
+      "id": "GM20B-163-WAR3-RESTART-160457",
+      "status": "open",
+      "kind": "unexpected-restart",
+      "affected_scopes": [
+        "presentation",
+        "wddm",
+        "desktop-stability",
+        "war3"
+      ],
+      "trigger": "Warcraft III ran before the unexpected shutdown on boot 160457. Owner reported a blue screen or freeze.",
+      "cause": "Unattributed. Boot 160532 recorded events 41 and 6008 without a bugcheck code or dump.",
+      "daily_workaround": "Avoid repeating this workload on the unchanged driver. Retain the .162 rollback package.",
+      "close_when": "Identify the triggering path and verify a reviewed fix with controlled workload and restart evidence.",
+      "boot": 160457,
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/games-163-20261227/unexpected-restart-160457.json",
+          "sha256": "d4d37c03aa8eda980694bc59bedeeccea623eecc3d331cac832583a6606a141b"
+        }
+      ]
+    },
+    {
+      "id": "GM20B-163-WAR3-CLIENT-EXIT",
+      "status": "open",
+      "kind": "application-exit",
+      "affected_scopes": [
+        "presentation",
+        "d3d9",
+        "war3"
+      ],
+      "trigger": "Warcraft III 1.27b exits on opening settings or near the end of loading a map.",
+      "cause": "Unattributed. Short client traces include adapter teardown, without a confirmed action-to-process mapping.",
+      "daily_workaround": "Keep the affected settings and loading paths out of stability claims.",
+      "close_when": "Verify both the settings dialog and map entry on the fixed package, including clean exit and desktop stability.",
+      "boot": 160532,
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/games-163-20261227/client-observations.json",
+          "sha256": "ee0ac4c548f732ee10cd98a649a843d91e8a55d28c213ec121f91cb6dab43bb3"
+        }
+      ]
+    },
+    {
+      "id": "GM20B-163-PAL4-MENU",
+      "status": "open",
+      "kind": "incorrect-rendering",
+      "affected_scopes": [
+        "presentation",
+        "d3d9",
+        "pal4"
+      ],
+      "trigger": "PAL4 voice edition title screen shows a background with missing menu options.",
+      "cause": "Unconfirmed. UI initialization was logged. Menu rendering was not captured.",
+      "daily_workaround": "Do not assume a visible background makes menu choices usable.",
+      "close_when": "Verify menu images, labels, selection and transitions on the device with the reviewed fix.",
+      "boot": 160532,
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/games-163-20261227/client-observations.json",
+          "sha256": "ee0ac4c548f732ee10cd98a649a843d91e8a55d28c213ec121f91cb6dab43bb3"
+        }
+      ]
+    },
+    {
+      "id": "GM20B-163-RESTART-160532",
+      "status": "open",
+      "kind": "unexpected-restart",
+      "affected_scopes": [
+        "presentation",
+        "wddm",
+        "desktop-stability"
+      ],
+      "trigger": "Unexpected shutdown on boot 160532. Owner suspected WebGL. WebView2 graphics activity appears near the trace boundary.",
+      "cause": "Unattributed. Boot 160615 recorded events 41 and 6008 with bugcheck zero and no matching dump.",
+      "daily_workaround": "Keep acceleration disabled in the Edge browser and hide the Widgets entry. Neither setting establishes that WebView2 stopped using the GPU.",
+      "close_when": "Identify the triggering path and verify a reviewed fix in isolation, including desktop and boot continuity.",
+      "boot": 160532,
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/games-163-20261227/unexpected-restart-160532.json",
+          "sha256": "e74db44a196f82a8392520a1e4ed9a70e990316c317d2730d892d023b320ca07"
+        }
+      ]
+    },
+    {
+      "id": "GM20B-163-WEBGL-HARDWARE-HANG",
+      "status": "open",
+      "kind": "browser-graphics-hang",
+      "affected_scopes": [
+        "webgl",
+        "browser-graphics",
+        "runtime-continuity"
+      ],
+      "trigger": "The owner reports that hardware-accelerated WebGL still hangs on .163 while the software path works. This records a symptom, not another counted reboot.",
+      "cause": "Unknown. There is no matching bugcheck or dump. The prior Widgets 0x133 and Warcraft III queue trace are separate observations.",
+      "daily_workaround": "Keep WebGL disabled on the handheld. Video-only decode and desktop acceptance do not qualify WebGL.",
+      "close_when": "Confirm the failing path with attributable traces and validate a reviewed fix with the same workload, display continuity and clean shutdown in an isolated test.",
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/games-163-20261227/webgl-hardware-path.json",
+          "sha256": "5c8ac2e44a5f5aeaf364aec60728b96fd06d0401bed1c87b261e33210de0d3e1"
+        }
+      ]
+    },
+    {
+      "id": "GM20B-163-LIVE-PNP-QUERY-REMOVE-160704",
+      "status": "open",
+      "kind": "driver-update-hang",
+      "affected_scopes": [
+        "pnp",
+        "desktop",
+        "driver-update"
+      ],
+      "trigger": "A live update from .163 produced a black display and query-remove timeout 480 on boot 160704. Recovery also timed out while the driver was still running.",
+      "cause": "Unresolved device stack wait. A .164 boot was never armed during this incident. This is separate from the WebGL hang.",
+      "daily_workaround": "Close the startup grant and reboot first. Require a stopped driver before changing the package. Keep the current fault ledger when restoring a prior signed selection.",
+      "close_when": "Isolate the waiting component and verify a reviewed change permits a bounded removal and restart with display, queue and memory ownership intact.",
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json",
+          "sha256": "6137300c77947948fa660e73871f295e71458a81d20e57ea938b6292fa14fbeb"
+        }
+      ]
     }
   ],
   "independent_qualifications": [

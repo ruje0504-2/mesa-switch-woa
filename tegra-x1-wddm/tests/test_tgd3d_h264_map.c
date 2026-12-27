@@ -85,6 +85,9 @@ static void test_map(void)
     in.width_mbs_minus1 = 239;   /* 3840 */
     in.height_mbs_minus1 = 134;  /* 2160 */
     CHECK(tgd3d_h264_map(&in, 3840, 2160, &pic, err, sizeof(err)) ==
+          TGD3D_H264_MAP_OK);
+    in.width_mbs_minus1 = 256;
+    CHECK(tgd3d_h264_map(&in, 4112, 2160, &pic, err, sizeof(err)) ==
           TGD3D_H264_MAP_UNSUPPORTED);
     CHECK(err[0] != 0);
 
@@ -264,10 +267,20 @@ static void test_1080(void)
     CHECK(tgd3d_h264_map(&in, 1920, 1088, &pic, err, sizeof(err)) ==
           TGD3D_H264_MAP_OK);
     CHECK(pic.height == 1088 && pic.coded_height == 1088);
+    CHECK(tg_nvdec_stage1_supported(360, 490, 368, 496, 1, 8));
+    CHECK(tg_nvdec_stage1_supported(854, 480, 864, 480, 1, 8));
+    CHECK(tg_nvdec_stage1_supported(1440, 900, 1440, 912, 1, 8));
+    CHECK(tg_nvdec_stage1_supported(1080, 1920, 1088, 1920, 1, 8));
+    CHECK(!tg_nvdec_stage1_supported(854, 480, 854, 480, 1, 8));
+    CHECK(!tg_nvdec_stage1_supported(854, 480, 848, 480, 1, 8));
+    CHECK(!tg_nvdec_output_size_supported(0, 1080));
+    CHECK(!tg_nvdec_output_size_supported(721, 720));
+    CHECK(!tg_nvdec_output_size_supported(UINT32_MAX - 1u, 16));
     CHECK(!tg_nvdec_stage1_supported(1920, 1080, 1920, 1072, 1, 8));
     CHECK(!tg_nvdec_stage1_supported(1920, 1080, 1920, 1088, 1, 10));
     CHECK(tg_nvdec_stage1_supported(1920, 1080, 1920, 1088, 1, 8));
-    CHECK(!tg_nvdec_stage1_supported(3840, 2160, 3840, 2160, 1, 8));
+    CHECK(tg_nvdec_stage1_supported(3840, 2160, 3840, 2160, 1, 8));
+    CHECK(!tg_nvdec_stage1_supported(4098, 2160, 4112, 2160, 1, 8));
 }
 
 static void test_larger_output_pool(void)

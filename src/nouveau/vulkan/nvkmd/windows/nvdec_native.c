@@ -42,7 +42,8 @@ LONG tg_nvdec_native_call(struct tg_nvdec_native *c,uint32_t command,
 {
    uint32_t payload=input_size>output_size?input_size:output_size;
    if (!c || !c->adapter || !c->device || (input_size && !input) || (output_size && !output) ||
-       payload>TG_NVDEC_ESCAPE_MAX_PAYLOAD || command<TG_NVDEC_ESCAPE_LOAD || command>TG_NVDEC_ESCAPE_CLOSE)
+       input_size>TG_NVDEC_ESCAPE_MAX_INPUT || output_size>TG_NVDEC_ESCAPE_MAX_OUTPUT ||
+       (command!=TG_NVDEC_ESCAPE_DECODE && output_size>4096u) || command<TG_NVDEC_ESCAPE_LOAD || command>TG_NVDEC_ESCAPE_CLOSE)
       return STATUS_INVALID_PARAMETER;
    if (command==TG_NVDEC_ESCAPE_LOAD ? c->session!=0 : c->session==0) return STATUS_INVALID_HANDLE;
    struct tg_nvdec_escape *h=calloc(1,sizeof(*h)+payload);
