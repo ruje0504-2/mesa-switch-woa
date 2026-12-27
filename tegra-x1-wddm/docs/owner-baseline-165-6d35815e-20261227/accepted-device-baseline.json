@@ -1,0 +1,21 @@
+{
+    "schema":  1,
+    "source_commit":  "418afb737ec7c8d8f9a26f2566334f468adca491",
+    "directory":  "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165",
+    "components":  {
+                       "tegragpurender.sys":  "fde144735fb9c3b5e154a4792d9c127d04e243b57b3bdf530d041ab345779123",
+                       "TegraGpuD3DVk.dll":  "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+                       "libvulkan_nouveau.dll":  "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+                       "tg_d3d_arm64.dll":  "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+                       "tg_d3d_x64.dll":  "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+                       "tg_nvk_arm64.dll":  "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad",
+                       "tg_nvk_x64.dll":  "750db6b2a301e4891f7d177f566f270d85de5ed7cb44ff02847c7de3ac79127b",
+                       "private-x86/TegraGpuD3DVk.dll":  "f99529e7b7b6c10afdfdc13c24dcc301eca25dff8940b79f5cc30fec01bfbb59",
+                       "private-x86/libvulkan_nouveau.dll":  "0f9a5ffa4e10071f8a5510d162b4a15eadefcbc60ebc81b128199355315b511a",
+                       "nv_acr_ucode_prod.bin":  "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+                   },
+    "qualification":  "61986bef66bdacebb1541ac06f22035f2a20ee7cdb7a45ba27fe9f7050cde1db",
+    "qualification_sha256":  "61986bef66bdacebb1541ac06f22035f2a20ee7cdb7a45ba27fe9f7050cde1db",
+    "boot_record":  161645,
+    "qualification_boot_record":  161645
+}

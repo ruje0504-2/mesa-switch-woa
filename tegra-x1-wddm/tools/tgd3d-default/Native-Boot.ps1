@@ -67,7 +67,37 @@ try {
         $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($class)
         try{$slots=@($key.GetValue('UserModeDriverName'));$icd=$key.GetValue('VulkanDriverName');$wowPresent=$key.GetValueNames() -contains 'UserModeDriverNameWow';$wowSlots=@();$wowKind='';if($wowPresent){$wowSlots=@($key.GetValue('UserModeDriverNameWow'));$wowKind=[string]$key.GetValueKind('UserModeDriverNameWow')}}finally{$key.Close()}
         $installedVersion=(Get-ItemProperty ('HKLM:\'+$class)).DriverVersion
-        if($m.kmd_version -eq '0.1.0.165'){
+        if($m.kmd_version -eq '0.1.0.165' -and $Directory -ceq 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-6d35815e-165'){
+            # Bind the private integration revision to the exact public UMD, NVK and retained KMD builds.
+            if(!$policy -or $installedVersion -ne '0.1.0.165' -or
+               $Directory -cne 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-6d35815e-165' -or
+               $m.source_commit -cne '6d35815e6445d70d760393ad2701aa7cf5fbbc4f' -or
+               (Get-FileHash "$Directory\trial-components.json").Hash -ne '424eb12108602c9aecf3c64d891d8a80df4bad8dd8508935e6f2909dad1a75a7' -or
+               (Get-FileHash "$Directory\icd-registration.json").Hash -ne 'a8ad40742acbdd9d399884e0dd0555d3c2422872ad7fa2dc8c19e7937a22db4b' -or
+               (Get-FileHash "$env:windir\System32\drivers\tegragpurender.sys").Hash -ne 'fde144735fb9c3b5e154a4792d9c127d04e243b57b3bdf530d041ab345779123'){
+                throw 'Version or selected .165 package differs'
+            }
+            foreach($entry in @('kmd','app','private_x86')){
+                $part=@{kmd='package';app='app';private_x86='private-x86'}[$entry]
+                foreach($f in $m.$entry.PSObject.Properties){
+                    if((Get-FileHash -LiteralPath "$Directory\$part\$($f.Name)").Hash -ne $f.Value.Sha256){throw "Trial component differs: $($f.Name)"}
+                    if($entry -eq 'kmd' -and $f.Name -like '*.bin' -and
+                        (Get-FileHash -LiteralPath "$env:windir\System32\drivers\TegraGpu\$($f.Name)").Hash -ne $f.Value.Sha256){throw 'Trial firmware mismatch'}
+                }
+            }
+            if($Mode -eq 'Accept'){
+                $selected=Read-SwitchPolicyJson (Get-SwitchPolicyFile $policy 'graphics-baseline.json')
+                if($selected.directory -cne $Directory -or $selected.source_commit -cne '418afb737ec7c8d8f9a26f2566334f468adca491' -or
+                   $m.umd_build_source -cne '6d35815e6445d70d760393ad2701aa7cf5fbbc4f' -or $m.nvk_build_source -cne 'cb4221dcebb5ef9b5e4336ee8d7285f8816d814d' -or
+                   $m.kmd_build_source -cne '375d08370f994520b154bb59370d0b15eecf6428' -or
+                   $selected.qualification_sha256 -cne '61986bef66bdacebb1541ac06f22035f2a20ee7cdb7a45ba27fe9f7050cde1db' -or
+                   [string]::IsNullOrWhiteSpace($Qualification) -or
+                   (Get-FileHash -LiteralPath $Qualification).Hash -ne $selected.qualification_sha256){
+                    throw 'Selected .165 owner qualification required'
+                }
+            }
+            $permit=$permit165
+        }elseif($m.kmd_version -eq '0.1.0.165'){
             # Accept only this signed, installed desktop with its exact owner evidence.
             if(!$policy -or $installedVersion -ne '0.1.0.165' -or
                $Directory -cne 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-375d0837-165' -or

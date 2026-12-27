@@ -1,0 +1,24 @@
+{
+  "abi": "arm64",
+  "client": "e8e9221e04e8c2f87d0bcb246f86a1555cabf32ad77217508333cdd5e51bc709",
+  "stdout": "hardware-adapter\t00000000000065ac\t10de\t12e\t53\r\nruntime\thardware\tb000\t414f5753\t31304630\t0\t00000000000065ac\r\nhardware-module\tC:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll\r\nhardware-module\tC:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll\r\nhardware-module\tC:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL\r\ntriangle-readback\t280\t309\r\ncomplete\t1\r\n",
+  "stderr": "WARNING: NVK is not a conformant Vulkan implementation, testing use only.\r\n",
+  "exit": 0,
+  "modules": {
+    "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+    "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+    "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad"
+  },
+  "before": {
+    "boot": 161645,
+    "dwm": 2268,
+    "explorer": 5548,
+    "at": "2026-12-27T08:22:10.2664829Z"
+  },
+  "after": {
+    "boot": 161645,
+    "dwm": 2268,
+    "explorer": 5548,
+    "at": "2026-12-27T08:22:14.6367349Z"
+  }
+}
