@@ -607,6 +607,7 @@ StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
       case NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI: what = "INVALIDATE_SHADER_CACHES_NO_WFI"; break;
       case NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE: what = "INVALIDATE_TEXTURE_DATA_CACHE"; break;
       case NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: what = "INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI"; break;
+      case NVB1C0_INVALIDATE_SKED_CACHES: what = "INVALIDATE_SKED_CACHES"; break;
       }
       if (what) {
          finish_draw();
@@ -655,6 +656,14 @@ StreamModel::copy(uint32_t launch)
       (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS) + 1 : 1);
    c.dst_line_bytes = reg(NVB0B5_LINE_LENGTH_IN) * size *
       (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS) + 1 : 1);
+   if (!c.src_line_bytes || !c.lines) { /* only waits for those before */
+      char text[96];
+      snprintf(text, sizeof(text), "copy engine LAUNCH_DMA %x", launch);
+      events.emplace_back(text);
+      if (on_barrier)
+         on_barrier(NVB0B5_LAUNCH_DMA, launch);
+      return;
+   }
    counters.copies++;
    if (on_copy)
       on_copy(c);
@@ -816,11 +825,12 @@ StreamModel::fail_at(const char *what, const nvk_stream_push &push, uint32_t ind
 }
 
 bool
-StreamModel::exec(const nvk_stream_push *pushes, uint32_t count)
+StreamModel::exec(const nvk_stream_push *pushes, uint32_t count, bool continues)
 {
    counters.submissions++;
    counters.pushes += count;
-   writer_ = QUEUE; /* the queue may bring its own state up to date first */
+   if (!continues)
+      writer_ = QUEUE; /* the queue may bring its own state up to date first */
 
    std::vector<tg_win_exec_slice> slices(count);
    for (uint32_t i = 0; i < count; i++) {

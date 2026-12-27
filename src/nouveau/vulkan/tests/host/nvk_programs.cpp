@@ -372,6 +372,9 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng,
    }
    if (!used[STAGE_CONTROL])
       p.dynamic[STATE_PATCH_CONTROL_POINTS_EXT] = p.dynamic[STATE_TESSELLATION_DOMAIN_ORIGIN_EXT] = false;
+   /* Commands may only ask for sample locations which somebody has given. */
+   if (p.state.plain && p.dynamic[STATE_SAMPLE_LOCATIONS_ENABLE_EXT])
+      p.dynamic[STATE_SAMPLE_LOCATIONS_EXT] = true;
 
    /* So that create() can tell which stages there are */
    for (unsigned stage = 0; stage < STAGES; stage++) {

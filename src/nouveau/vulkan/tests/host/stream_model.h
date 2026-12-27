@@ -82,7 +82,9 @@ public:
    ~StreamModel();
 
    /* Feeds one EXEC. Returns false with `error` set on the first problem. */
-   bool exec(const nvk_stream_push *pushes, uint32_t count);
+   /* Windows sends the command buffers of a submission in several parts;
+    * 'continues' tells that this is not the first one. */
+   bool exec(const nvk_stream_push *pushes, uint32_t count, bool continues = false);
 
    /* Method state; `method` is a byte address as in the class headers. */
    uint32_t reg3d(uint32_t method) const { return state_[0][method / 4]; }
