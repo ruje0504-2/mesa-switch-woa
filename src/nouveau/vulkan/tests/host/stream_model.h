@@ -54,13 +54,14 @@ struct StreamCounters {
    uint64_t validated_bytes = 0;
 };
 
-/* Makes the model lose one write, to test the checks built on top of it. */
+/* Makes the model lose one write which changes something, to test the checks
+ * built on top of it. */
 struct StreamFault {
    enum Kind {
       NONE,
       BIND,       /* constant-buffer binding */
       CONSTANT,   /* inline constant */
-      STATE,      /* 3D-class method which changes a value */
+      STATE,      /* 3D-class method */
       KINDS,
    } kind = NONE;
    uint64_t index = 0;
@@ -86,7 +87,8 @@ public:
       return (uint64_t)reg3d(method_hi) << 32 | reg3d(method_hi + 4);
    }
 
-   /* Called after the last instance of each draw, with state still current. */
+   /* Called after the last instance of each draw, with state still current.
+    * An occlusion query counts one sample for each of its vertices. */
    std::function<void(const StreamDraw &)> on_draw;
    std::function<void(const uint32_t *qmd)> on_dispatch;
    std::function<void(uint32_t value)> on_clear;
@@ -103,8 +105,14 @@ public:
    StreamCounters counters;
    std::string error;
 
+   /* Written one by one through a single method, by subregion. */
+   std::vector<uint32_t> zcull_subregions = std::vector<uint32_t>(256);
+   /* Describes them if they changed since the last call, otherwise empty. */
+   std::string zcull_changes();
+
    StreamFault fault;
    uint64_t fault_points[StreamFault::KINDS] = {}; /* writes of each kind so far */
+   std::string fault_text;                         /* what was lost */
 
 private:
    struct Mme;
@@ -113,9 +121,10 @@ private:
    void method3d(uint32_t method, uint32_t value);
    void call_macro(uint32_t slot, const uint32_t *params, uint32_t count);
    void copy(uint32_t launch);
+   void report(uint32_t operation);
    bool packets(const uint32_t *words, size_t count, const nvk_stream_push *next, uint32_t left,
                 uint32_t *consumed);
-   bool lost(StreamFault::Kind kind);
+   bool lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, uint64_t value);
    void finish_draw();
    void fail(const std::string &message);
    void fail_at(const char *what, const nvk_stream_push &push, uint32_t index, uint32_t count, size_t at);
@@ -124,6 +133,8 @@ private:
    StreamCbuf cbufs_[5][18];
    StreamCbuf selector_;
    uint32_t load_offset_ = 0;
+   uint64_t samples_ = 0; /* see report() */
+   std::vector<uint32_t> zcull_shown_ = std::vector<uint32_t>(256);
    std::vector<uint32_t> qmd_;
    StreamDraw pending_;
    bool in_draw_ = false;

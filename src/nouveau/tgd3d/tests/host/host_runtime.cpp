@@ -150,10 +150,6 @@ void dxgi_fill_table(DXGI1_1_DDI_BASE_FUNCTIONS *, bool) {}
 void dxgi_fill_presentation12(DXGI1_2_DDI_BASE_FUNCTIONS *table, bool) { dxgi_fill_residency12(table); }
 void dxgi_fill_presentation14(DXGI1_4_DDI_BASE_FUNCTIONS *) {}
 bool direct_flip_compatible(Device *, const Resource *, const Resource *) { return false; }
-void video_fill_table(D3D11_1DDI_VIDEODEVICEFUNCS *) {}
-HRESULT video_clear_output_view(Device *, void *, const FLOAT[4], const D3D10_DDI_RECT *, UINT) { return E_NOTIMPL; }
-bool video_device_supported(const Device *) { return false; }
-bool video_device_destroy(Device *) { return true; }
 
 }
 

@@ -121,7 +121,7 @@ struct Bytes {
    uint32_t offset = 0, bytes = 0;
    uint32_t total = 0;    /* size of the binding; bytes covers what is defined */
 };
-struct ExpectTexture { unsigned slot; bool present, array; TextureDesc desc; uint32_t serial; };
+struct ExpectTexture { unsigned slot; bool present, array; TextureDesc desc; uint32_t serial; uint64_t address; };
 struct ExpectTexels { unsigned slot; Bytes range; UINT elements; };
 struct ExpectStage {
    bool present = false;
@@ -136,6 +136,7 @@ struct ExpectTarget {
    bool present = false, cleared = false, integer = false;
    UINT width = 0, height = 0;
    uint32_t format = 0; /* as the hardware calls it */
+   uint64_t address = 0;
    uint32_t clear[4] = {};
 };
 struct ExpectDraw {
@@ -183,10 +184,11 @@ public:
 
    struct {
       uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, uploads,
-         late, events, readbacks, offers, dropped, transfers;
+         late, events, queries, readbacks, offers, dropped, transfers;
    } seen = {};
    StreamCounters total;
    uint64_t fault_points[StreamFault::KINDS] = {};
+   std::string lost;
 
 private:
    /* ---------------------------------------------------------------- */
@@ -269,7 +271,7 @@ private:
    void dispatch_seen(const uint32_t *qmd);
    void barrier_seen(uint32_t method, uint32_t value);
    void check_stage(const ExpectStage &e, unsigned s);
-   void check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format);
+   void check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format, uint64_t address);
    bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
    void read_linear(uint64_t address, uint64_t bytes, const char *what);
    const uint32_t *header(uint32_t index, const char *what);
@@ -320,6 +322,8 @@ private:
    void recreate();
    void use(const BufferRef *b, const char *what) { if (b) used_.push_back({resource_runtime(R(b->object.handle)), what}); }
    void use(const TextureRef *t, const char *what) { if (t) used_.push_back({resource_runtime(R(t->object.handle)), what}); }
+   /* Of the storage which commands recorded now have to use. */
+   static uint64_t address(const TextureRef *t) { return nvk_probe_image_address(R(t->object.handle)->storage.image); }
    void healthy(const char *what)
    {
       if (device_->errors)
@@ -375,7 +379,11 @@ private:
    std::vector<DepthObject> depths_;
    std::vector<RasterObject> rasters_;
    Buffer staging_;
-   struct Event { Object<D3D10DDI_HQUERY> object; uint64_t draws = 0; bool pending = false, active = false; };
+   struct Event {
+      Object<D3D10DDI_HQUERY> object;
+      uint64_t draws = 0, samples = 0;
+      bool pending = false, active = false; /* ended, begun */
+   };
    Event event_, occlusion_;
 };
 
@@ -642,6 +650,7 @@ Check::check_stage(const ExpectStage &e, unsigned s)
    char what[64];
    if (reg(NVB197_SET_PIPELINE_PROGRAM(stage_slot[s])) != e.shader.program)
       error("%s is not bound", e.name.c_str());
+   bindings_->check_data(e.shader);
 
    for (const auto &c : e.constants) {
       const StreamUbo u = bindings_->ubo(e.shader, dev->setLayouts[SET_CB], SET_CB,
@@ -700,6 +709,8 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       }
       const uint64_t address = (uint64_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, ADDRESS_BITS47TO32) << 32 |
                                (uint64_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, ADDRESS_BITS31TO9) << 9;
+      if (address != t.address)
+         error("%s: at %" PRIx64 ", the image is at %" PRIx64, what, address, t.address);
       const auto written = surface_written_.find(address);
       if (written != surface_written_.end() && (written->second > idle_ || written->second > texels_invalidated_))
          error("%s: sampled without waiting for the last write", what);
@@ -749,13 +760,17 @@ Check::check_stage(const ExpectStage &e, unsigned s)
 }
 
 void
-Check::check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format)
+Check::check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format, uint64_t address)
 {
    const char *what = i < 8 ? "render target" : "depth buffer";
    if (!e.present)
       return;
    if (width != e.width || height != e.height || format != e.format) {
       error("%s %u: %ux%u format %x, Direct3D bound %ux%u format %x", what, i, width, height, format, e.width, e.height, e.format);
+      return;
+   }
+   if (address != e.address) {
+      error("%s %u: at %" PRIx64 ", the image is at %" PRIx64, what, i, address, e.address);
       return;
    }
    const auto clear = hardware_clear_.find(target_key(width, height, format));
@@ -790,6 +805,12 @@ Check::draw_seen(const StreamDraw &d)
        reg(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX) != e.start_instance)
       error("base vertex %d instance %u, Direct3D asked for %d and %u", (int)reg(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX),
             reg(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX), e.base, e.start_instance);
+   /* The shaders subtract these from the hardware's vertex and instance ID. */
+   const unsigned vertex_group = e.stage[STAGE_VS].shader.group;
+   if (bindings_->base_vertex(vertex_group) != (e.call.indexed ? uint32_t(e.base) : e.call.first) ||
+       bindings_->base_instance(vertex_group) != e.start_instance)
+      error("the vertex shader sees base vertex %d instance %u", (int)bindings_->base_vertex(vertex_group),
+            bindings_->base_instance(vertex_group));
    for (unsigned s = 0; s < STAGES; s++) {
       if (e.stage[s].present)
          check_stage(e.stage[s], s);
@@ -833,11 +854,26 @@ Check::draw_seen(const StreamDraw &d)
    const uint64_t now = ++clock_;
    for (unsigned i = 0; i < 2; i++) {
       check_target(e.color[i], i, reg(NVB197_SET_COLOR_TARGET_WIDTH(i)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(i)),
-                   NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(i)), NVB197, SET_COLOR_TARGET_FORMAT, V));
+                   NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(i)), NVB197, SET_COLOR_TARGET_FORMAT, V),
+                   model_->address3d(NVB197_SET_COLOR_TARGET_A(i)));
       if (e.color[i].present)
          surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(i))] = now;
    }
-   check_target(e.zeta, 8, reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B), DEPTH_BUFFER);
+   for (unsigned i = 0; i < 8; i++) {
+      if ((i >= 2 || !e.color[i].present) && i < NVVAL_GET(reg(NVB197_SET_CT_SELECT), NVB197, SET_CT_SELECT, TARGET_COUNT) &&
+          NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(i)), NVB197, SET_COLOR_TARGET_FORMAT, V))
+         error("render target %u is not bound, but the draw writes to it", i);
+   }
+   if (!e.zeta.present && NVVAL_GET(reg(NVB197_SET_ZT_SELECT), NVB197, SET_ZT_SELECT, TARGET_COUNT))
+      error("no depth buffer is bound, but the draw uses one");
+   for (const ExpectTarget *t : {&e.color[0], &e.color[1], &e.zeta}) {
+      if (t->present && (reg(NVB197_SET_SURFACE_CLIP_HORIZONTAL) != t->width << 16 ||
+                         reg(NVB197_SET_SURFACE_CLIP_VERTICAL) != t->height << 16))
+         error("rendering is clipped to %x %x in targets of %ux%u", reg(NVB197_SET_SURFACE_CLIP_HORIZONTAL),
+               reg(NVB197_SET_SURFACE_CLIP_VERTICAL), t->width, t->height);
+   }
+   check_target(e.zeta, 8, reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B), DEPTH_BUFFER,
+                model_->address3d(NVB197_SET_ZT_A));
    if (e.zeta.present)
       surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
    if (!bindings_->error.empty())
@@ -903,6 +939,9 @@ Check::state_seen(bool draw)
          changed.push_back({m.method, v});
       }
    }
+   const std::string zcull = model_->zcull_changes();
+   if (!zcull.empty())
+      log("  ZCULL subregions %s\n", zcull.c_str());
    if (draw)
       changes_[flushing_].push_back(std::move(changed));
 }
@@ -1489,10 +1528,34 @@ Check::event()
 {
    auto &ddi = d3d_->ddi;
    /* How far the GPU is must not change what the rest of the run does. */
-   const bool flush = chance(50), occlusion = chance(30);
-   if (occlusion) {
-      (occlusion_.active ? ddi.pfnQueryEnd : ddi.pfnQueryBegin)(d3d_->h, occlusion_.object.handle);
-      occlusion_.active = !occlusion_.active;
+   const bool flush = chance(50), occlusion = chance(60);
+   const auto poll = [&](const Event &q, void *data, UINT bytes, const char *what) {
+      ddi.pfnQueryGetData(d3d_->h, q.object.handle, data, bytes, flush ? 0 : D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+      const bool done = !device_->errors;
+      if (!done && device_->error != DXGI_DDI_ERR_WASSTILLDRAWING)
+         error("%s reported 0x%08x", what, (unsigned)device_->error);
+      device_->errors = 0;
+      if (done && executed_ < q.draws)
+         error("%s was ready after %" PRIu64 " of %" PRIu64 " draws", what, executed_, q.draws);
+      return done && !failed();
+   };
+   if (occlusion && !occlusion_.active) {
+      /* Its last result, if the GPU is done, and the next one. */
+      UINT64 samples = 0;
+      if (occlusion_.pending && poll(occlusion_, &samples, sizeof(samples), "an occlusion query")) {
+         if (samples != occlusion_.samples)
+            error("an occlusion query counted %" PRIu64 " samples of %" PRIu64, samples, occlusion_.samples);
+         seen.queries++;
+      }
+      ddi.pfnQueryBegin(d3d_->h, occlusion_.object.handle);
+      occlusion_.active = true;
+      occlusion_.pending = false;
+      occlusion_.samples = 0;
+   } else if (occlusion) {
+      ddi.pfnQueryEnd(d3d_->h, occlusion_.object.handle);
+      occlusion_.active = false;
+      occlusion_.pending = true;
+      occlusion_.draws = draws_expected_;
    }
    if (!event_.pending) {
       ddi.pfnQueryEnd(d3d_->h, event_.object.handle);
@@ -1500,15 +1563,10 @@ Check::event()
       event_.draws = draws_expected_;
    } else {
       BOOL done = FALSE;
-      ddi.pfnQueryGetData(d3d_->h, event_.object.handle, &done, sizeof(done), flush ? 0 : D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
-      if (device_->errors) {
-         if (device_->error != DXGI_DDI_ERR_WASSTILLDRAWING)
-            error("event reported 0x%08x", (unsigned)device_->error);
-         device_->errors = 0;
+      if (!poll(event_, &done, sizeof(done), "an event"))
          return;
-      }
-      if (!done || executed_ < event_.draws)
-         error("an event signalled after %" PRIu64 " of %" PRIu64 " draws", executed_, event_.draws);
+      if (!done)
+         error("an event is ready, but not signalled");
       event_.pending = false;
       seen.events++;
    }
@@ -1776,7 +1834,8 @@ Check::expect(ExpectDraw &e, bool indexed)
       }
       const auto texture = [&](unsigned slot) {
          const TextureRef *t = now.srv[slot].texture;
-         out.textures.push_back({slot, t != nullptr, d.array_textures, t ? t->desc : TextureDesc{}, t ? t->serial : 0});
+         out.textures.push_back({slot, t != nullptr, d.array_textures, t ? t->desc : TextureDesc{}, t ? t->serial : 0,
+                                 t ? address(t) : 0});
          use(t, "a texture");
       };
       for (uint32_t mask = d.textures; mask; mask &= mask - 1)
@@ -1824,6 +1883,7 @@ Check::expect(ExpectDraw &e, bool indexed)
       r.width = t->desc.width;
       r.height = t->desc.height;
       r.format = target_format(t->desc.format);
+      r.address = address(t);
       r.integer = t->desc.format == DXGI_FORMAT_R32_UINT || t->desc.format == DXGI_FORMAT_R32_SINT;
       memcpy(r.clear, t->clear, sizeof(r.clear));
       use(t, "a target");
@@ -1876,6 +1936,8 @@ Check::draw()
       return;
    }
    expect(e, indexed);
+   if (occlusion_.active)
+      occlusion_.samples += uint64_t(e.call.count) * e.call.instances;
    expected_.push_back(std::move(e));
    draws_expected_++;
 }
@@ -2061,6 +2123,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
          total.validated_bytes += c.validated_bytes;
          for (unsigned k = 0; k < StreamFault::KINDS; k++)
             fault_points[k] = model_->fault_points[k];
+         lost += model_->fault_text;
       }
    }
    if (failed())
@@ -2115,10 +2178,13 @@ main(int argc, char **argv)
           " in hardware slots), textures %" PRIu64 " (%" PRIu64 " contents), samplers %" PRIu64 ", texel buffers %" PRIu64
           ", vertex streams %" PRIu64 ", index buffers %" PRIu64 "\n", s.draws, s.dropped, s.constants, s.promoted, s.textures,
           s.surfaces, s.samplers, s.texels, s.streams, s.indices);
-   printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64 ", events %" PRIu64 ", read back %" PRIu64
-          ", offers %" PRIu64 "\n", s.transfers, s.uploads, s.clears, s.late, s.events, s.readbacks, s.offers);
+   printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
+          ", events %" PRIu64 ", occlusion queries %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", s.transfers,
+          s.uploads, s.clears, s.late, s.events, s.queries, s.readbacks, s.offers);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n", check.fault_points[StreamFault::BIND],
           check.fault_points[StreamFault::CONSTANT], check.fault_points[StreamFault::STATE]);
+   if (!check.lost.empty())
+      printf("lost: %s\n", check.lost.c_str());
    if (check.failed()) {
       printf("FAIL: %s\n", check.message().c_str());
       return 1;

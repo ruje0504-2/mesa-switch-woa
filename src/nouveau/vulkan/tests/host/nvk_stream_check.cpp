@@ -120,6 +120,7 @@ public:
    std::string message() const { return error_.empty() ? model_.error : error_; }
    const StreamCounters &counters() const { return model_.counters; }
    const uint64_t *fault_points() const { return model_.fault_points; }
+   const std::string &lost() const { return model_.fault_text; }
    uint64_t checked_ubos = 0, promoted_ubos = 0, checked_draws = 0, checked_root_reads = 0;
    uint64_t set_updates = 0, secondaries = 0;
 
@@ -426,6 +427,9 @@ Check::log_state(const Expected *e)
          log("%s%04x %s = %s\n", compiler ? "~" : "  ", m, stream_method_name(m), text.c_str());
       }
    }
+   const std::string zcull = model_.zcull_changes();
+   if (!zcull.empty())
+      log("  ZCULL subregions %s\n", zcull.c_str());
 }
 
 void
@@ -449,6 +453,10 @@ Check::draw_seen(const StreamDraw &d)
        model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX) != want.first_instance)
       error("base vertex/instance %x/%x, API %x/%x", model_.reg3d(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX),
             model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX), want.vertex_offset, want.first_instance);
+   if (model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL) != 1280u << 16 ||
+       model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL) != 720u << 16)
+      error("surface clip %x %x does not fit the render area", model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL),
+            model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL));
 
    const Expected &e = want.state;
    char vs_name[64], fs_name[64];
@@ -456,6 +464,11 @@ Check::draw_seen(const StreamDraw &d)
    if (model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(1)) != vs.program ||
        model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(5)) != fs.program)
       error("%s and %s are not bound", vs_name, fs_name);
+   bindings_.check_data(vs);
+   bindings_.check_data(fs);
+   if (bindings_.base_vertex(vs.group) != (want.indexed ? (uint32_t)want.vertex_offset : want.first) ||
+       bindings_.base_instance(vs.group) != want.first_instance)
+      error("shaders see base vertex/instance %x/%x", bindings_.base_vertex(vs.group), bindings_.base_instance(vs.group));
    check_ubo(vs, vs_name, 0, e.ubo[0]);
    check_ubo(vs, vs_name, 1, e.ubo[1]);
    if (e.many) {
@@ -1181,6 +1194,8 @@ main(int argc, char **argv)
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);
+   if (!check.lost().empty())
+      printf("lost: %s\n", check.lost().c_str());
    if (check.failed()) {
       printf("FAIL: %s\n", check.message().c_str());
       return 1;

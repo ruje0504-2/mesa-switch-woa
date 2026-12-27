@@ -82,3 +82,16 @@ StreamBindings::ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout
    }
    return u;
 }
+
+void
+StreamBindings::check_data(const nvk_probe_shader &shader)
+{
+   uint64_t address;
+   const int slot = nvk_probe_data_slot(&shader, &address);
+   if (slot < 0)
+      return;
+   const StreamCbuf &c = model_.cbuf(shader.group, slot);
+   if (!c.valid || c.address != address)
+      fail("group %u slot %d: shader constants at %llx, bound is %llx", shader.group, slot, (unsigned long long)address,
+           c.valid ? (unsigned long long)c.address : 0ull);
+}

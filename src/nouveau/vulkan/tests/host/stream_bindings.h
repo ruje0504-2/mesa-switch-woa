@@ -28,6 +28,11 @@ public:
    uint64_t set_address(const nvk_probe_shader &shader, uint32_t set);
    uint32_t set_word(const nvk_probe_shader &shader, uint32_t set, uint32_t offset);
    StreamUbo ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout, uint32_t set, uint32_t binding);
+   /* Are the shader's own constants bound where it reads them? */
+   void check_data(const nvk_probe_shader &shader);
+   /* What gl_BaseVertex and gl_BaseInstance read. */
+   uint32_t base_vertex(unsigned group) { return root_word(group, nvk_probe_root_base_vertex()); }
+   uint32_t base_instance(unsigned group) { return root_word(group, nvk_probe_root_base_instance()); }
 
    std::string error; /* the first thing which could not be read */
 

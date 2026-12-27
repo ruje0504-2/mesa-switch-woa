@@ -113,6 +113,13 @@ nvk_probe_set_slot(const struct nvk_probe_shader *probe, uint32_t set)
    return find(probe->shader, NVK_CBUF_TYPE_DESC_SET, set, 0, 0);
 }
 
+int
+nvk_probe_data_slot(const struct nvk_probe_shader *probe, uint64_t *address)
+{
+   *address = ((const struct nvk_shader *)probe->shader)->data_addr;
+   return find(probe->shader, NVK_CBUF_TYPE_SHADER_DATA, 0, 0, 0);
+}
+
 uint64_t
 nvk_probe_buffer_address(VkBuffer handle)
 {
@@ -144,6 +151,18 @@ nvk_probe_root_dynamic_buffer(uint32_t component, uint32_t index)
 {
    return nvk_root_descriptor_offset(dynamic_buffers) +
           (component * NVK_MAX_DYNAMIC_BUFFERS + index) * sizeof(uint32_t);
+}
+
+uint32_t
+nvk_probe_root_base_vertex(void)
+{
+   return nvk_root_descriptor_offset(draw.vs.base_vertex);
+}
+
+uint32_t
+nvk_probe_root_base_instance(void)
+{
+   return nvk_root_descriptor_offset(draw.vs.base_instance);
 }
 
 uint32_t
