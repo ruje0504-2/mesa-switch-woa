@@ -201,16 +201,37 @@ struct tgd3d_trace_shader_source {
 };
 
 #ifdef __cplusplus
+#include <atomic>
 namespace tgd3d {
-void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1);
-bool trace_enabled(tgd3d_trace_event event); /* For events whose arguments take work to collect. */
+/* Zero while no session listens to the provider, nonzero before it is registered,
+ * which the first event does. ETW reports every change. Nearly all events end
+ * with this test, several of them in every draw; the exact one follows it. */
+extern std::atomic<uint32_t> trace_listening;
+void trace_event(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1);
+bool trace_event_enabled(tgd3d_trace_event event);
+void trace_timing_event(tgd3d_timing_kind kind, HRESULT result, uint64_t sequence, uint64_t completed,
+                        const uint64_t qpc[4], const uint64_t value[6]);
+
+inline void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1)
+{
+   if (__builtin_expect(trace_listening.load(std::memory_order_relaxed) != 0, 0))
+      trace_event(event, result, arg0, arg1);
+}
+inline bool trace_enabled(tgd3d_trace_event event) /* For events whose arguments take work to collect. */
+{
+   return __builtin_expect(trace_listening.load(std::memory_order_relaxed) != 0, 0) && trace_event_enabled(event);
+}
+inline bool trace_timing_enabled() { return trace_enabled(TGD3D_TRACE_TIMING); }
+inline void trace_timing(tgd3d_timing_kind kind, HRESULT result, uint64_t sequence, uint64_t completed,
+                         const uint64_t qpc[4], const uint64_t value[6])
+{
+   if (__builtin_expect(trace_listening.load(std::memory_order_relaxed) != 0, 0))
+      trace_timing_event(kind, result, sequence, completed, qpc, value);
+}
 void trace_message(const char *message);
 void trace_shader_source(HRESULT result, uint32_t format, uint32_t stage, uint64_t shader,
                          uint64_t variant_key, const void *bytes, size_t size);
 void trace_error(HRESULT result, const char *file, unsigned line);
-bool trace_timing_enabled();
-void trace_timing(tgd3d_timing_kind kind, HRESULT result, uint64_t sequence, uint64_t completed,
-                  const uint64_t qpc[4], const uint64_t value[6]);
 uint64_t qpc_now();
 uint64_t qpc_nanoseconds(uint64_t ticks);
 }

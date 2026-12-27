@@ -42,7 +42,7 @@
 
 using BOOL = int; using INT = int; using INT32 = int32_t; using LONG = int32_t; using LONGLONG = int64_t;
 using INT64 = int64_t;
-using BYTE = uint8_t; using UINT8 = uint8_t; using UINT16 = uint16_t; using USHORT = uint16_t; using WORD = uint16_t;
+using BYTE = uint8_t; using UCHAR = uint8_t; using UINT8 = uint8_t; using UINT16 = uint16_t; using USHORT = uint16_t; using WORD = uint16_t;
 using UINT = unsigned int; using UINT32 = uint32_t; using ULONG = uint32_t; using DWORD = uint32_t;
 using UINT64 = uint64_t; using ULONGLONG = uint64_t; using ULONG64 = uint64_t;
 using UINT_PTR = uintptr_t; using ULONG_PTR = uintptr_t; using INT_PTR = intptr_t; using LONG_PTR = intptr_t;
