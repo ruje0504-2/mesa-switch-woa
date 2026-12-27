@@ -4128,12 +4128,14 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE)) {
-      const struct vk_sample_locations_state *sl;
+      const struct vk_sample_locations_state *sl = dyn->ms.sample_locations;
       if (render->tir_samples) {
          sl = vk_standard_sample_locations_state(render->tir_samples);
-      } else if (dyn->ms.sample_locations_enable) {
-         sl = dyn->ms.sample_locations;
-      } else {
+      } else if (!dyn->ms.sample_locations_enable || !sl || !sl->per_pixel ||
+                 !sl->grid_size.width || !sl->grid_size.height) {
+         /* With a dynamic sample count the runtime cannot pre-fill a
+          * missing pattern. Use the current count before indexing the grid.
+          */
          const uint32_t samples = MAX2(1, dyn->ms.rasterization_samples);
          sl = vk_standard_sample_locations_state(samples);
       }

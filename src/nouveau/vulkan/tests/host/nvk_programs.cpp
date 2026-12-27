@@ -502,7 +502,12 @@ Programs::create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule mo
    VkPipelineSampleLocationsStateCreateInfoEXT locations = {};
    VkPipelineMultisampleStateCreateInfo multisample = {};
    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-   if (pass.samples > 1 && optional) {
+   /* Even a plain pipeline can enable custom locations at draw time.
+    * If the pattern is static, the pipeline must supply it up front.
+    */
+   const bool needs_pattern = p.dynamic[STATE_SAMPLE_LOCATIONS_ENABLE_EXT] &&
+                              !p.dynamic[STATE_SAMPLE_LOCATIONS_EXT];
+   if (pass.samples > 1 && (optional || needs_pattern)) {
       chain(locations, VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT, multisample.pNext);
       locations.sampleLocationsEnable = s.custom_locations;
       locations.sampleLocationsInfo.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
