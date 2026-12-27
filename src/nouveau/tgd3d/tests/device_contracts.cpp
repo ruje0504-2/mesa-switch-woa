@@ -891,25 +891,42 @@ static void legacy9_initialization_contract()
       state.Value = 1;
       CHECK(table.pfnSetRenderState(device, &state) == D3DERR_NOTAVAILABLE);
    }
-   Device *graphics = static_cast<legacy9::LegacyDevice *>(device)->slot.state;
-   for (UINT id : {UINT(D3DRS_CULLMODE), UINT(D3DRS_SCISSORTESTENABLE),
-                  UINT(D3DRS_ZWRITEENABLE), UINT(D3DRS_ZFUNC)}) {
-      graphics->dirty = 0;
-      if(id==D3DRS_ZWRITEENABLE) {
-         state={D3DDDIRS_ZWRITEENABLE,0};CHECK(table.pfnSetRenderState(device,&state)==S_OK);graphics->dirty=0;
-      }
-      state = {static_cast<D3DDDIRENDERSTATETYPE>(id), 1};
+   auto *legacy = static_cast<legacy9::LegacyDevice *>(device);
+   Device *graphics = legacy->slot.state;
+   // The D3D9 layer computes the effective rectangle on the next draw.
+   // Native scissoring stays enabled even when API scissoring is off.
+   struct Transition { UINT id, before, after, dirty; };
+   const Transition changes[] = {
+      {D3DRS_CULLMODE, D3DCULL_CCW, D3DCULL_NONE, DIRTY_RASTERIZER},
+      {D3DRS_SCISSORTESTENABLE, FALSE, TRUE, 0},
+      {D3DRS_ZWRITEENABLE, FALSE, TRUE, DIRTY_DEPTH_STENCIL},
+      {D3DRS_ZFUNC, D3DCMP_LESSEQUAL, D3DCMP_NEVER, DIRTY_DEPTH_STENCIL},
+   };
+   for (const auto &change : changes) {
+      state = {static_cast<D3DDDIRENDERSTATETYPE>(change.id), change.before};
       CHECK(table.pfnSetRenderState(device, &state) == S_OK);
-      const UINT expected = id == D3DRS_CULLMODE || id == D3DRS_SCISSORTESTENABLE ?
-                            DIRTY_RASTERIZER | DIRTY_SCISSORS : DIRTY_DEPTH_STENCIL;
-      CHECK(graphics->dirty == expected);
-      graphics->dirty = DIRTY_ALL;
-      CHECK(table.pfnSetRenderState(device, &state) == S_OK && graphics->dirty == DIRTY_ALL);
+      for (UINT value : {change.after, change.before}) {
+         graphics->dirty = 0;
+         legacy->stale = 0;
+         state.Value = value;
+         CHECK(table.pfnSetRenderState(device, &state) == S_OK);
+         CHECK(graphics->dirty == change.dirty && legacy->stale == legacy9::STALE_OUTPUT);
+         graphics->dirty = 0;
+         legacy->stale = 0;
+         CHECK(table.pfnSetRenderState(device, &state) == S_OK);
+         CHECK(!graphics->dirty && !legacy->stale);
+         graphics->dirty = DIRTY_ALL;
+         legacy->stale = legacy9::STALE_ALL;
+         CHECK(table.pfnSetRenderState(device, &state) == S_OK);
+         CHECK(graphics->dirty == DIRTY_ALL && legacy->stale == legacy9::STALE_ALL);
+      }
    }
    for (UINT id : {UINT(D3DRS_CULLMODE), UINT(D3DRS_ZFUNC)}) {
       graphics->dirty = 0;
+      legacy->stale = 0;
       state = {static_cast<D3DDDIRENDERSTATETYPE>(id), UINT_MAX};
-      CHECK(table.pfnSetRenderState(device, &state) == E_INVALIDARG && !graphics->dirty);
+      CHECK(table.pfnSetRenderState(device, &state) == E_INVALIDARG);
+      CHECK(!graphics->dirty && !legacy->stale);
    }
    D3DDDIARG_TEXTURESTAGESTATE stage{0, D3DDDITSS_MAXANISOTROPY, 1};
    CHECK(table.pfnSetTextureStageState(device, &stage) == S_OK);
