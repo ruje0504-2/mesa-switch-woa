@@ -25,6 +25,7 @@ const struct {
    {"group", CS_PUSH_LAST | CS_GROUP | CS_MOVING, 1024, 32},
    {"index", CS_PUSH_ANY | CS_PARAMS | CS_DATA, 0, 16},
    {"pushed", CS_PUSHED, 0, 64},
+   {"first", CS_PUSHED | CS_PUSHED_FIRST | CS_PUSH_LAST | CS_COUNT, 0, 4},
    {"several", CS_SEVERAL | CS_PARAMS | CS_PUSH_FIRST | CS_PUSH_LAST | CS_DATA, 0, 1},
    {"plain", CS_PARAMS | CS_DATA, 0, 64},
    {"crowd", CS_CROWD | CS_PUSHED | CS_DATA, 0, 12},
@@ -83,12 +84,17 @@ Dispatches::Dispatches(scene *s, const char *spirv_dir, std::mt19937 &rng) : s_(
    layout.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
    layout.pSetLayouts = without_pushed;
    NVK_HOST_VK(vk_.CreatePipelineLayout(vk_.device, &layout, nullptr, &partial_layout_));
+   layout.flags = 0;
+   layout.setLayoutCount = 1;
+   layout.pSetLayouts = &layouts_[1];
+   NVK_HOST_VK(vk_.CreatePipelineLayout(vk_.device, &layout, nullptr, &pushed_layout_));
 
    VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_->commands);
    nvk_host_begin(&vk_, cmd);
    for (const auto &v : variants) {
       ComputeShader shader = {v.name, v.reads, v.shared, v.invocations,
-                              v.reads & CS_SEVERAL ? partial_layout_ : layout_, VK_NULL_HANDLE, {}};
+                              v.reads & CS_SEVERAL ? partial_layout_ :
+                              v.reads & CS_PUSHED_FIRST ? pushed_layout_ : layout_, VK_NULL_HANDLE, {}};
       std::ifstream in(std::string(spirv_dir) + "/dispatch_" + shader.name + ".comp.spv", std::ios::binary);
       const std::vector<char> code((std::istreambuf_iterator<char>(in)), {});
       NVK_HOST_CHECK(!code.empty());
@@ -196,6 +202,7 @@ Dispatches::~Dispatches()
    vk_.DestroyDescriptorPool(vk_.device, pool_, nullptr);
    for (const ComputeShader &shader : shaders_)
       vk_.DestroyPipeline(vk_.device, shader.pipeline, nullptr);
+   vk_.DestroyPipelineLayout(vk_.device, pushed_layout_, nullptr);
    vk_.DestroyPipelineLayout(vk_.device, partial_layout_, nullptr);
    vk_.DestroyPipelineLayout(vk_.device, layout_, nullptr);
    for (VkDescriptorSetLayout layout : layouts_)
@@ -313,8 +320,9 @@ Dispatches::use_layout(VkPipelineLayout layout)
 void
 Dispatches::push(unsigned first, unsigned count)
 {
+   const bool zeros = !pick(4); /* as in the driver's own copy when a command buffer starts */
    for (unsigned i = first; i < first + count; i++) {
-      now_.push[i] = pick(4) ? 0x1000 * i + pick(3) : 0;
+      now_.push[i] = !zeros && pick(4) ? 0x1000 * i + pick(3) : 0;
       now_.pushed |= 1u << i;
    }
    vk_.CmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_COMPUTE_BIT, first * 4, count * 4, &now_.push[first]);
@@ -382,7 +390,8 @@ Dispatches::push_descriptors(unsigned which)
       }
       n++;
    }
-   vk_.CmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 1, n, writes);
+   vk_.CmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, now_.layout,
+                               now_.layout == pushed_layout_ ? 0 : 1, n, writes);
    now_.descriptors |= which;
 }
 
@@ -396,10 +405,16 @@ Dispatches::change()
       push(first, 1 + pick(std::min(32 - first, 8u)));
       break;
    }
-   case 5: case 6: bind_set(); break;
-   case 7: bind_several(); break;
+   case 5: case 6:
+      if (now_.layout != pushed_layout_)
+         bind_set();
+      break;
+   case 7:
+      if (now_.layout != pushed_layout_)
+         bind_several();
+      break;
    case 8:
-      if (now_.layout == layout_)
+      if (now_.layout != partial_layout_)
          push_descriptors(1 + pick(7));
       break;
    case 9: /* the same again */
@@ -546,9 +561,11 @@ Dispatches::check(const ExpectedDispatch &want, const uint32_t *qmd, StreamBindi
    if ((push_words(shader.reads) & ~pushes_read) || (shader.reads & (CS_GROUP | CS_COUNT) & ~others_read))
       return text("%s was compiled without some of what it reads", shader.name);
 
+   const unsigned pushed = shader.reads & CS_PUSHED_FIRST ? 0 : 1;
    const auto buffer = [&](unsigned set, unsigned binding, const BufferPart &part, unsigned element = 0,
                            unsigned dynamic_before = 0) {
-      const StreamUbo u = bindings.ubo(probe, layouts_[set], set, binding, element, dynamic_before);
+      const VkDescriptorSetLayout layout = layouts_[shader.reads & CS_PUSHED_FIRST ? 1 : set];
+      const StreamUbo u = bindings.ubo(probe, layout, set, binding, element, dynamic_before);
       if (wrong.empty() && !u.read)
          wrong = text("set %u binding %u is not read", set, binding);
       /* A null descriptor may have an offset. */
@@ -568,9 +585,9 @@ Dispatches::check(const ExpectedDispatch &want, const uint32_t *qmd, StreamBindi
    for (unsigned i = 0; i < CROWD && (shader.reads & CS_CROWD); i++)
       buffer(0, 4, state.crowd[i], i);
    if (shader.reads & CS_PUSHED) {
-      buffer(1, 1, state.pushed_params);
-      buffer(1, 2, state.pushed_data);
-      const uint32_t image = bindings.set_word(probe, 1, nvk_probe_binding_offset(layouts_[1], 0, 0));
+      buffer(pushed, 1, state.pushed_params);
+      buffer(pushed, 2, state.pushed_data);
+      const uint32_t image = bindings.set_word(probe, pushed, nvk_probe_binding_offset(layouts_[1], 0, 0));
       if (wrong.empty() && image != state.image)
          wrong = text("the image is %x instead of %x", image, state.image);
    }

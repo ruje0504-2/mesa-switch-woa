@@ -138,6 +138,8 @@ nvk_host_open_instance(struct nvk_host *host, const char *library)
       VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
       VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
       VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME,
+      VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME,
+      VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
    };
    NVK_HOST_CHECK(sizeof(wanted) <= sizeof(host->extensions));
    for (uint32_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
@@ -205,9 +207,17 @@ nvk_host_create_device(struct nvk_host *host, const void *pNext)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
       .pNext = &pipeline_library,
    };
+   VkPhysicalDeviceIndexTypeUint8FeaturesKHR index_bytes = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR,
+      .pNext = &unused_attachments,
+   };
+   VkPhysicalDeviceMaintenance6FeaturesKHR maintenance6 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES_KHR,
+      .pNext = &index_bytes,
+   };
    VkPhysicalDeviceShaderObjectFeaturesEXT shader_object = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-      .pNext = &unused_attachments,
+      .pNext = &maintenance6,
    };
    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,

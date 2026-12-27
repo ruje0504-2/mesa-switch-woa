@@ -77,6 +77,10 @@ int nvk_probe_set_slot(const struct nvk_probe_shader *shader, uint32_t set);
 /* Hardware slot of the shader's own constant data and where that lies, or -1. */
 int nvk_probe_data_slot(const struct nvk_probe_shader *shader, uint64_t *address);
 
+/* Two scratch registers for the high and the low half of the address which the
+ * macros put in place of empty vertex and index buffers. */
+uint32_t nvk_probe_empty_buffer_register(void);
+
 /* Does this macro remember in scratch registers what the hardware holds? Then
  * its registers and constants stay known from one command buffer to the next. */
 bool nvk_probe_macro_keeps_state(uint32_t macro);

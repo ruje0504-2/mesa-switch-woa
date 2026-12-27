@@ -25,10 +25,11 @@ extern const VkShaderStageFlagBits stage_bits[STAGES];
 /* What sources do, apart from reading uniform buffers in set 0 */
 enum {
    READS_TEXTURES = 1, /* set 1 */
-   READS_PUSH = 2,
+   READS_PUSH = 2,     /* the first four words */
    READS_ARRAY = 4,    /* set 2, as the next one */
    READS_IMAGE = 8,
    SETS_LAYER = 16,
+   READS_LATE_PUSH = 32, /* words 8 to 11 */
 };
 
 struct StageShader {
@@ -222,6 +223,7 @@ public:
    void bound(const Pipeline *pipeline, const StageShaders &stages);
    /* Sets something again, often to what it was */
    void change();
+   /* These bytes of the geometry buffer, or sometimes none */
    void vertex_buffer(uint64_t offset, uint64_t size);
    /* The render pass needs this number of samples.  Says whether the command
     * buffer still has to set it, and can wait with that until the draw. */
@@ -229,14 +231,19 @@ public:
    void set_samples();
    /* What the command buffer has set last, 0 if there is nothing */
    uint32_t samples() const { return known_[STATE_RASTERIZATION_SAMPLES_EXT] ? samples_ : 0; }
+   /* Shader objects leave some state alone, which pipelines would set. */
+   bool avoid_pipelines() const { return unused_.any(); }
 
-   uint64_t vb_offset = 0, vb_size = 0;
+   uint64_t vb = 0, vb_size = 0; /* both 0 for a null buffer */
    uint32_t vb_stride = 0; /* wherever it comes from */
    unsigned object_stages = 0; /* bound as shader objects since begin() */
 
 private:
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
-   bool dynamic(unsigned state) const { return !pipeline_ || pipeline_->dynamic[state]; }
+   bool dynamic(unsigned state) const
+   {
+      return pipeline_ ? pipeline_->dynamic[state] : !unused_[state];
+   }
    void set(unsigned state, const GraphicsState &from);
    void match_counts();
 
@@ -245,7 +252,13 @@ private:
    std::mt19937 &rng_;
    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
    GraphicsState palette_[3];
+   uint64_t vb_offset_ = 0, vb_bytes_ = 0; /* asked for last */
+   bool null_stride_ = false; /* A null buffer has replaced it. */
    StateSet known_;
+   /* What an application with shader objects does not set, because it has not
+    * enabled the feature.  That has a default then, or keeps what pipelines
+    * have set. */
+   StateSet unused_;
    const Pipeline *pipeline_ = nullptr;
    StageShaders stages_ = {};
    VkPrimitiveTopology topology_ = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; /* set by a command, as the others here */

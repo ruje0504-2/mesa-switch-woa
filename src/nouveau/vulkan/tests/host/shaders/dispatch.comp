@@ -10,9 +10,12 @@ layout(set = 0, binding = 1, std430) buffer Data { uint v[]; } data;
 layout(set = 0, binding = 2, std140) uniform Moving { uvec4 c[16]; } moving;
 layout(set = 0, binding = 3, std430) buffer MovingData { uint v[]; } moving_data;
 layout(set = 0, binding = 4, std140) uniform Crowd { uvec4 c[16]; } crowd[7];
-layout(set = 1, binding = 0, r32ui) uniform uimage2D image;
-layout(set = 1, binding = 1, std140) uniform Pushed { uvec4 c[16]; } pushed;
-layout(set = 1, binding = 2, std430) buffer PushedData { uint v[]; } pushed_data;
+#ifndef PUSHED_SET
+#define PUSHED_SET 1
+#endif
+layout(set = PUSHED_SET, binding = 0, r32ui) uniform uimage2D image;
+layout(set = PUSHED_SET, binding = 1, std140) uniform Pushed { uvec4 c[16]; } pushed;
+layout(set = PUSHED_SET, binding = 2, std430) buffer PushedData { uint v[]; } pushed_data;
 layout(set = 2, binding = 0, std140) uniform Several { uvec4 c[16]; } several[2];
 
 #ifdef SHARED

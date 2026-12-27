@@ -29,7 +29,7 @@ public:
    std::string check();
 
    const std::deque<PassImage> &images() const { return images_; }
-   enum { BUFFERS = 2 };
+   enum { BUFFERS = 2, ODD = BUFFERS }; /* and one which does not end with a word */
    const nvk_host_buffer &buffer(unsigned i) const { return buffers_[i]; }
    VkQueryPool queries() const { return queries_; }
    /* Graphics pipelines of the driver may have run. */
@@ -55,8 +55,8 @@ private:
    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
    std::deque<PassImage> images_;          /* which no pass uses */
    std::vector<const PassImage *> all_;    /* those of the passes as well */
-   nvk_host_buffer buffers_[BUFFERS];
-   std::vector<uint8_t> contents_[BUFFERS]; /* what the buffers should hold */
+   nvk_host_buffer buffers_[BUFFERS + 1];
+   std::vector<uint8_t> contents_[BUFFERS + 1]; /* what the buffers should hold */
    std::vector<std::function<void()>> effects_; /* on contents_, in their order */
    std::map<std::string, uint32_t> chunks_; /* bytes one invocation of each copy shader moves */
    VkQueryPool queries_;

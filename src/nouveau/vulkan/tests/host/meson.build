@@ -74,6 +74,8 @@ foreach s : [
   ['dispatch_index.comp', 'dispatch.comp',
    ['-DLOCAL_X=16', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DPUSH_ANY', '-DPARAMS', '-DDATA', '-DSCRATCH=64']],
   ['dispatch_pushed.comp', 'dispatch.comp', ['-DLOCAL_X=8', '-DLOCAL_Y=8', '-DLOCAL_Z=1', '-DPUSHED']],
+  ['dispatch_first.comp', 'dispatch.comp',
+   ['-DLOCAL_X=2', '-DLOCAL_Y=2', '-DLOCAL_Z=1', '-DPUSHED', '-DPUSHED_SET=0', '-DPUSH_LAST', '-DCOUNT']],
   ['dispatch_several.comp', 'dispatch.comp',
    ['-DLOCAL_X=1', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DSEVERAL', '-DPARAMS', '-DPUSH_FIRST', '-DPUSH_LAST', '-DDATA']],
   ['dispatch_plain.comp', 'dispatch.comp',
