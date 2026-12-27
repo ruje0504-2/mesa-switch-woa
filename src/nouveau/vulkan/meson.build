@@ -469,6 +469,7 @@ if with_tests and not with_platform_android
     executable(
       'test_nvk_mme',
       files('test_nvk_mme.c'),
+      objects : with_platform_windows ? files(nvk_kmt_object) : [],
       dependencies : [nvk_deps],
       link_with : [libnvk],
     ),
