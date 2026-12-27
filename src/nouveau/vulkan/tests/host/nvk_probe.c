@@ -167,6 +167,12 @@ nvk_probe_root_base_instance(void)
 }
 
 uint32_t
+nvk_probe_root_view_index(void)
+{
+   return nvk_root_descriptor_offset(draw.view_index);
+}
+
+uint32_t
 nvk_probe_root_push(void)
 {
    return nvk_root_descriptor_offset(push);

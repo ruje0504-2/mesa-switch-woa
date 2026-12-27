@@ -48,6 +48,7 @@ struct scene {
    VkDescriptorSetLayout compute_set;
    VkPipelineLayout compute_layout;
    VkPipeline compute;
+   VkPipeline multiview; /* like layouts[SCENE_UBO_SET].pipelines[0], for views 0 and 2 */
    VkShaderModule modules[2][2], direct_module, compute_module;
 
    struct nvk_host_buffer constants; /* SCENE_STEP-spaced uniform data */
@@ -76,8 +77,6 @@ void scene_destroy(struct scene *scene);
  * dynamic.  Matches what a D3D frontend emits for a new command buffer. */
 void scene_default_state(struct scene *scene, VkCommandBuffer cmd);
 void scene_begin_rendering(struct scene *scene, VkCommandBuffer cmd, unsigned target);
-void scene_begin_rendering_secondary(struct scene *scene, VkCommandBuffer cmd, unsigned target);
-void scene_begin_secondary(struct scene *scene, VkCommandBuffer cmd);
 void scene_bind(struct scene *scene, VkCommandBuffer cmd, enum scene_ubo_mode mode);
 
 VkDescriptorPool scene_ubo_set_pool(struct scene *scene, unsigned set);

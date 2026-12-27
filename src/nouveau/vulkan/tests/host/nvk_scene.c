@@ -36,7 +36,7 @@ module(struct nvk_host *host, const void *code, size_t size)
 
 static VkPipeline
 graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned variant,
-                  VkShaderModule fragment)
+                  VkShaderModule fragment, uint32_t view_mask)
 {
    struct nvk_host *host = s->host;
    const VkPipelineShaderStageCreateInfo stages[2] = {
@@ -75,6 +75,7 @@ graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned v
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &(VkPipelineRenderingCreateInfo) {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .viewMask = view_mask,
          .colorAttachmentCount = 1,
          .pColorAttachmentFormats = &s->color[0].format,
          .depthAttachmentFormat = s->depth.format,
@@ -207,7 +208,7 @@ create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2],
          }, NULL, &layout->shaders[v][i]));
       }
       layout->pipelines[v] =
-         graphics_pipeline(s, layout, v, mode == SCENE_UBO_DIRECT ? s->direct_module : s->modules[v][1]);
+         graphics_pipeline(s, layout, v, mode == SCENE_UBO_DIRECT ? s->direct_module : s->modules[v][1], 0);
    }
 }
 
@@ -324,6 +325,7 @@ scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
    s->modes = SCENE_UBO_VULKAN_MODES;
    for (unsigned mode = 0; mode < SCENE_UBO_VULKAN_MODES; mode++)
       create_layout(s, mode, code, size);
+   s->multiview = graphics_pipeline(s, &s->layouts[SCENE_UBO_SET], 0, s->modules[0][1], 5);
 #ifdef NVK_TGD3D_BINDING_VERSION
    if (host->binding.owner) {
       size_t direct_size;
@@ -506,6 +508,7 @@ scene_destroy(struct scene *s)
    host->DestroyDescriptorPool(host->device, s->reset_pool, NULL);
    host->DestroyDescriptorUpdateTemplate(host->device, s->ubo_template, NULL);
    host->DestroyPipeline(host->device, s->compute, NULL);
+   host->DestroyPipeline(host->device, s->multiview, NULL);
    host->DestroyShaderModule(host->device, s->compute_module, NULL);
    host->DestroyPipelineLayout(host->device, s->compute_layout, NULL);
    host->DestroyDescriptorSetLayout(host->device, s->compute_set, NULL);
@@ -540,12 +543,11 @@ scene_destroy(struct scene *s)
    nvk_host_buffer_finish(host, &s->storage);
 }
 
-static void
-begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target, VkRenderingFlags flags)
+void
+scene_begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target)
 {
    s->host->CmdBeginRendering(cmd, &(VkRenderingInfo) {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .flags = flags,
       .renderArea = {{0, 0}, {1280, 720}},
       .layerCount = 1,
       .colorAttachmentCount = 1,
@@ -564,38 +566,6 @@ begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target, VkRenderi
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       },
    });
-}
-
-void
-scene_begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target)
-{
-   begin_rendering(s, cmd, target, 0);
-}
-
-void
-scene_begin_rendering_secondary(struct scene *s, VkCommandBuffer cmd, unsigned target)
-{
-   begin_rendering(s, cmd, target, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
-}
-
-void
-scene_begin_secondary(struct scene *s, VkCommandBuffer cmd)
-{
-   NVK_HOST_VK(s->host->BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo) {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
-      .pInheritanceInfo = &(VkCommandBufferInheritanceInfo) {
-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
-         .pNext = &(VkCommandBufferInheritanceRenderingInfo) {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
-            .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &s->color[0].format,
-            .depthAttachmentFormat = s->depth.format,
-            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-         },
-      },
-   }));
 }
 
 void

@@ -8,7 +8,7 @@
  * through a front-end model, and at each draw
  *
  *  - checks uniform buffers, textures, push constants, vertex and index
- *    buffers against what the API calls asked for, and
+ *    buffers and attachments against what the API calls asked for, and
  *  - appends the change in effective hardware state to <log>.
  *
  * Two driver builds are equivalent for these workloads when both runs pass
@@ -22,6 +22,7 @@
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
  */
+#include "nvk_passes.h"
 #include "stream_bindings.h"
 
 #include <cinttypes>
@@ -57,6 +58,7 @@ struct Expected {
    uint32_t handles[SCENE_HANDLES] = {}; /* by binding of the texture set */
    int variant[2] = {0, 0};
    bool pipeline = false;
+   bool multiview = false; /* a pipeline of its own */
    uint64_t vb = 0, vb_size = 0, ib = 0, ib_size = 0;
    uint32_t vb_stride = 0;
    float push[16] = {};
@@ -66,6 +68,9 @@ struct Expected {
 /* One command buffer's draws in order; submission replays them. */
 struct ExpectedDraw {
    Expected state;
+   const RenderPass *pass;
+   uint32_t samples;
+   bool secondary;
    bool indexed;
    uint32_t first, count, instances;
    int32_t vertex_offset;
@@ -85,9 +90,13 @@ public:
       name(s_.constants, "constants");
       name(s_.geometry, "geometry");
       name(s_.storage, "storage");
+      passes_ = std::make_unique<Passes>(&s_, rng_);
+      for (const PassImage &image : passes_->images())
+         ranges_.push_back({image.address, image.address + image.size - 1, "image " + image.name});
       model_.on_draw = [this](const StreamDraw &d) { draw_seen(d); };
       model_.on_clear = [this](uint32_t v) { log("clear %x\n", v); log_state(nullptr); };
       model_.on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
+      model_.on_copy = [this](const StreamCopy &c) { copy_seen(c); };
       for (unsigned i = 0; i < SCENE_SETS; i++) {
          for (unsigned b = 0; b < SCENE_UBOS; b++)
             sets_[i][b] = {constant((i + b) * SCENE_STEP), SCENE_STEP};
@@ -102,6 +111,7 @@ public:
    ~Check()
    {
       nvk_stream_set_exec(nullptr, nullptr);
+      passes_.reset();
       scene_destroy(&s_);
       nvk_host_close(&vk_);
       fclose(log_);
@@ -123,6 +133,7 @@ public:
    const std::string &lost() const { return model_.fault_text; }
    uint64_t checked_ubos = 0, promoted_ubos = 0, checked_draws = 0, checked_root_reads = 0;
    uint64_t set_updates = 0, secondaries = 0;
+   uint64_t passes = 0, internal_draws = 0;
 
 private:
    static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
@@ -176,6 +187,7 @@ private:
    void log_state(const Expected *e, const StreamDraw *d = nullptr);
    void draw_seen(const StreamDraw &d);
    void dispatch_seen(const uint32_t *qmd);
+   void copy_seen(const StreamCopy &c);
    void check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned binding, const UboState &want);
    void check_textures(const nvk_probe_shader &shader);
    uint32_t handle_word(const nvk_probe_shader &shader, unsigned binding);
@@ -183,6 +195,10 @@ private:
    /* Workload */
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
    void begin();
+   void begin_pass(const RenderPass &pass, VkRenderingFlags flags = 0);
+   void end_pass(bool suspend = false);
+   void set_samples();
+   void default_state();
    void start_state();
    void bind_all();
    void bind_ubos();
@@ -192,11 +208,15 @@ private:
    void step();
    void draw();
    void execute_secondary();
+   void execute_whole_passes();
+   VkCommandBuffer secondary();
+   void suspend_and_resume();
+   void draw_views();
+   void draw_nothing();
    VkDescriptorBufferInfo random_buffer(UboState &want);
    unsigned push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip);
    void write_set(unsigned set, bool all);
    void change_sets();
-   VkCommandBuffer secondary();
 
    nvk_host vk_;
    scene s_;
@@ -207,8 +227,10 @@ private:
    std::vector<Range> ranges_;
    nvk_probe_shader shaders_[SCENE_UBO_MODES][2][2] = {};
    nvk_probe_shader pipelines_[SCENE_UBO_MODES][2][2] = {};
+   nvk_probe_shader multiview_[2] = {};
    nvk_probe_shader many_[2][2] = {};
    nvk_probe_shader compute_ = {};
+   std::set<uint32_t> programs_; /* our vertex shaders */
    std::map<uint32_t, std::string> last_state_;
    uint32_t texture_handles_[SCENE_TEXTURES][2] = {};
 
@@ -223,13 +245,20 @@ private:
    bool bound_[SCENE_SETS] = {};     /* by the command buffer in progress */
    UboState many_set_[SCENE_MANY_UBOS];
    bool many_set_bound_ = false;
-   bool in_secondary_ = false;
+   bool in_secondary_ = false;       /* the primary one waits for this */
+   bool pass_fixed_ = false;         /* the render pass must not end */
    std::vector<VkCommandBuffer> secondaries_;
    std::vector<ExpectedDraw> expected_;
    size_t next_expected_ = 0;
+   unsigned views_seen_ = 0;         /* of the expected draw */
    std::vector<Expected> expected_dispatches_;
    size_t next_dispatch_ = 0;
-   unsigned target_ = 0;
+   std::unique_ptr<Passes> passes_;
+   std::deque<RenderPass> used_passes_; /* of the command buffer */
+   const RenderPass *pass_ = nullptr;
+   uint32_t samples_ = 1; /* what the render pass needs */
+   uint32_t set_samples_ = 0; /* what the command buffer has set last */
+   unsigned resolves_ = 0;           /* asked for by the command buffer */
 };
 
 /* The driver has to know all reads of the root table, or it would not keep
@@ -272,10 +301,19 @@ Check::learn_shaders()
          pipelines_[m][v][1] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_FRAGMENT_BIT);
       }
    }
+   vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.multiview);
+   multiview_[0] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_VERTEX_BIT);
+   multiview_[1] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_FRAGMENT_BIT);
    vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
    compute_ = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_COMPUTE_BIT);
    NVK_HOST_VK(vk_.EndCommandBuffer(cmd));
    vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd);
+
+   programs_ = {many_[0][0].program, many_[1][0].program, multiview_[0].program};
+   for (unsigned m = 0; m < s_.modes; m++) {
+      for (unsigned v = 0; v < 2; v++)
+         programs_.insert({shaders_[m][v][0].program, pipelines_[m][v][0].program});
+   }
 }
 
 const nvk_probe_shader &
@@ -285,6 +323,10 @@ Check::shader(const Expected &e, unsigned stage, char *name, size_t size) const
       const bool push = e.mode != SCENE_UBO_SET;
       snprintf(name, size, "many %u.%u", push, stage);
       return many_[push][stage];
+   }
+   if (e.multiview) {
+      snprintf(name, size, "multiview %u", stage);
+      return multiview_[stage];
    }
    snprintf(name, size, "mode %u %s %u.%u", e.mode, e.pipeline ? "pipeline" : "shader", e.variant[stage], stage);
    return (e.pipeline ? pipelines_ : shaders_)[e.mode][e.variant[stage]][stage];
@@ -427,12 +469,19 @@ Check::draw_seen(const StreamDraw &d)
 {
    if (failed())
       return;
+   for (const std::string &e : model_.events)
+      log("event %s\n", e.c_str());
+   if (!programs_.count(model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(1)))) {
+      /* The driver resolves attachments with draws of its own. */
+      log("internal draw first %u count %u instances %u topology %x\n", d.first, d.count, d.instances, d.topology);
+      log_state(nullptr, &d);
+      internal_draws++;
+      return;
+   }
    if (next_expected_ >= expected_.size()) {
       error("unexpected draw");
       return;
    }
-   for (const std::string &e : model_.events)
-      log("event %s\n", e.c_str());
    const ExpectedDraw &want = expected_[next_expected_];
    log("draw indexed %d first %u count %u instances %u topology %x\n", d.indexed, d.first, d.count,
        d.instances, d.topology);
@@ -443,10 +492,10 @@ Check::draw_seen(const StreamDraw &d)
        model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX) != want.first_instance)
       error("base vertex/instance %x/%x, API %x/%x", model_.reg3d(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX),
             model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX), want.vertex_offset, want.first_instance);
-   if (model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL) != 1280u << 16 ||
-       model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL) != 720u << 16)
-      error("surface clip %x %x does not fit the render area", model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL),
-            model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL));
+   const std::string wrong = passes_->check(model_, *want.pass, want.samples);
+   if (!wrong.empty())
+      error("%s (render pass %s%s)", wrong.c_str(), want.pass->text().c_str(),
+            want.secondary ? ", in a secondary command buffer" : "");
 
    const Expected &e = want.state;
    char vs_name[64], fs_name[64];
@@ -459,6 +508,14 @@ Check::draw_seen(const StreamDraw &d)
    if (bindings_.base_vertex(vs.group) != (want.indexed ? (uint32_t)want.vertex_offset : want.first) ||
        bindings_.base_instance(vs.group) != want.first_instance)
       error("shaders see base vertex/instance %x/%x", bindings_.base_vertex(vs.group), bindings_.base_instance(vs.group));
+   uint32_t views = want.pass->view_mask;
+   for (unsigned i = 0; i < views_seen_; i++)
+      views &= views - 1;
+   const uint32_t view = views ? __builtin_ctz(views) : 0;
+   if (model_.reg3d(NVB197_SET_RT_LAYER) != view ||
+       bindings_.root_word(vs.group, nvk_probe_root_view_index()) != view)
+      error("renders to layer %x and sees view %x instead of %x", model_.reg3d(NVB197_SET_RT_LAYER),
+            bindings_.root_word(vs.group, nvk_probe_root_view_index()), view);
    check_ubo(vs, vs_name, 0, e.ubo[0]);
    check_ubo(vs, vs_name, 1, e.ubo[1]);
    if (e.many) {
@@ -497,8 +554,25 @@ Check::draw_seen(const StreamDraw &d)
    if (!bindings_.error.empty())
       error("%s", bindings_.error.c_str());
    log_state(&e, &d);
-   next_expected_++;
    checked_draws++;
+   views_seen_++;
+   if (views & (views - 1))
+      return; /* the same for another view */
+   views_seen_ = 0;
+   next_expected_++;
+}
+
+/* Linear images which the hardware cannot render to */
+void
+Check::copy_seen(const StreamCopy &c)
+{
+   if (failed())
+      return;
+   const std::string src = address(c.src), dst = address(c.dst);
+   if (src.rfind("image", 0) && dst.rfind("image", 0))
+      return;
+   log("copy %s%s -> %s%s, %u lines of %u bytes\n", src.c_str(), c.src_linear ? " linear" : "", dst.c_str(),
+       c.dst_linear ? " linear" : "", c.lines, c.src_line_bytes);
 }
 
 void
@@ -766,9 +840,64 @@ Check::leave_pipeline()
 {
    if (!now_.pipeline)
       return;
-   scene_default_state(&s_, cmd_);
+   default_state();
    now_.vb_stride = 32; /* also set by CmdSetVertexInputEXT */
    now_.pipeline = false;
+}
+
+void
+Check::set_samples()
+{
+   const VkSampleMask mask = ~0u;
+   vk_.CmdSetRasterizationSamplesEXT(cmd_, VkSampleCountFlagBits(samples_));
+   vk_.CmdSetSampleMaskEXT(cmd_, VkSampleCountFlagBits(samples_), &mask);
+   set_samples_ = samples_;
+}
+
+/* The scene has one color attachment, a pass can have eight. */
+void
+Check::default_state()
+{
+   scene_default_state(&s_, cmd_);
+   VkBool32 enables[7];
+   VkColorBlendEquationEXT equations[7];
+   VkColorComponentFlags masks[7];
+   for (unsigned i = 0; i < 7; i++) {
+      enables[i] = i & 1;
+      equations[i] = {
+         VK_BLEND_FACTOR_ONE, VkBlendFactor(i), VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+      };
+      masks[i] = 15 - i;
+   }
+   vk_.CmdSetColorBlendEnableEXT(cmd_, 1, 7, enables);
+   vk_.CmdSetColorBlendEquationEXT(cmd_, 1, 7, equations);
+   vk_.CmdSetColorWriteMaskEXT(cmd_, 1, 7, masks);
+   set_samples();
+}
+
+/* Shader objects and dynamic state stay as they are, except for the number of
+ * samples, which may have to wait for the first draw.  Pipelines only go with
+ * plain passes. */
+void
+Check::begin_pass(const RenderPass &pass, VkRenderingFlags flags)
+{
+   used_passes_.push_back(pass);
+   pass_ = &used_passes_.back();
+   passes++;
+   /* Without attachments the count comes from the command buffer. */
+   samples_ = pass.samples ? pass.samples : set_samples_ && pick(2) ? set_samples_ : 1u << pick(4);
+   const unsigned when = pick(4);
+   if (now_.pipeline && !passes_->is_plain(pass)) {
+      const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+      leave_pipeline();
+      vk_.CmdBindShadersEXT(cmd_, 2, stages, s_.layouts[now_.mode].shaders[0]);
+      now_.variant[0] = now_.variant[1] = 0;
+   }
+   if (when == 0 && !now_.pipeline)
+      set_samples();
+   passes_->begin(cmd_, pass, flags);
+   if (when == 1 && !now_.pipeline)
+      set_samples();
 }
 
 /* A few draws with a shader which has to read some of its uniform buffers
@@ -849,6 +978,14 @@ Check::bind_all()
    vk_.CmdPushConstants(cmd_, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, now_.push);
 }
 
+void
+Check::end_pass(bool suspend)
+{
+   vk_.CmdEndRendering(cmd_);
+   if (!suspend)
+      resolves_ += pass_->resolves();
+}
+
 /* Everything a command buffer has to set because it starts with nothing. */
 void
 Check::start_state()
@@ -856,7 +993,7 @@ Check::start_state()
    now_ = {};
    fresh_ = true;
    handles_known_ = false;
-   scene_default_state(&s_, cmd_);
+   default_state();
    bind_all();
    const VkDeviceSize offset = 0, size = 65536, stride = 32;
    vk_.CmdBindVertexBuffers2(cmd_, 0, 1, &s_.geometry.handle, &offset, &size, &stride);
@@ -875,17 +1012,15 @@ Check::begin()
    memset(bound_, 0, sizeof(bound_));
    many_set_bound_ = false;
    nvk_host_begin(&vk_, cmd_);
-   target_ = pick(2);
-   scene_begin_rendering(&s_, cmd_, target_);
+   now_ = {};
+   begin_pass(passes_->next());
    start_state();
 }
 
-/* Replaces the render pass with one which is recorded in a secondary command
- * buffer.  Neither of the two inherits any state from the other. */
-void
-Check::execute_secondary()
+VkCommandBuffer
+Check::secondary()
 {
-   VkCommandBuffer primary = cmd_, inner;
+   VkCommandBuffer inner;
    VkCommandBufferAllocateInfo info = {};
    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
    info.commandPool = s_.commands;
@@ -894,10 +1029,24 @@ Check::execute_secondary()
    NVK_HOST_VK(vk_.AllocateCommandBuffers(vk_.device, &info, &inner));
    secondaries_.push_back(inner);
    secondaries++;
+   return inner;
+}
+
+/* Replaces the render pass with one which is recorded in a secondary command
+ * buffer.  Neither of the two inherits any state from the other. */
+void
+Check::execute_secondary()
+{
+   VkCommandBuffer primary = cmd_, inner = secondary();
+   end_pass();
+   used_passes_.push_back(passes_->next());
+   pass_ = &used_passes_.back();
+   passes++;
+   samples_ = pass_->samples ? pass_->samples : 1u << pick(4);
 
    cmd_ = inner;
-   in_secondary_ = true;
-   scene_begin_secondary(&s_, cmd_);
+   in_secondary_ = pass_fixed_ = true;
+   passes_->begin_secondary(cmd_, *pass_, samples_);
    start_state();
    for (unsigned i = 1 + pick(8); i; i--) {
       for (unsigned n = pick(3); n; n--)
@@ -905,22 +1054,115 @@ Check::execute_secondary()
       draw();
    }
    NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
+   in_secondary_ = pass_fixed_ = false;
+   cmd_ = primary;
+
+   passes_->begin(cmd_, *pass_, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+   vk_.CmdExecuteCommands(cmd_, 1, &inner);
+   end_pass();
+   now_ = {};
+   begin_pass(passes_->next());
+   start_state();
+}
+
+/* The same with a secondary command buffer which has render passes itself */
+void
+Check::execute_whole_passes()
+{
+   VkCommandBuffer primary = cmd_, inner = secondary();
+   end_pass();
+
+   cmd_ = inner;
+   in_secondary_ = true;
+   VkCommandBufferInheritanceInfo inheritance = {};
+   inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+   VkCommandBufferBeginInfo info = {};
+   info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+   info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+   info.pInheritanceInfo = &inheritance;
+   NVK_HOST_VK(vk_.BeginCommandBuffer(cmd_, &info));
+   now_ = {};
+   begin_pass(passes_->next());
+   start_state();
+   for (unsigned i = 1 + pick(16); i; i--) {
+      for (unsigned n = pick(4); n; n--)
+         step();
+      draw();
+   }
+   end_pass();
+   NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
    in_secondary_ = false;
    cmd_ = primary;
 
-   vk_.CmdEndRendering(cmd_);
-   scene_begin_rendering_secondary(&s_, cmd_, target_);
    vk_.CmdExecuteCommands(cmd_, 1, &inner);
-   vk_.CmdEndRendering(cmd_);
-   target_ = pick(2);
-   scene_begin_rendering(&s_, cmd_, target_);
+   now_ = {};
+   begin_pass(passes_->next());
    start_state();
+}
+
+/* One render pass in two parts */
+void
+Check::suspend_and_resume()
+{
+   end_pass();
+   begin_pass(passes_->next(), VK_RENDERING_SUSPENDING_BIT);
+   pass_fixed_ = true;
+   for (unsigned i = pick(4); i; i--) {
+      step();
+      draw();
+   }
+   pass_fixed_ = false;
+   end_pass(true);
+   passes_->begin(cmd_, *pass_, VK_RENDERING_RESUMING_BIT);
+}
+
+/* A render pass whose draws go to two layers */
+void
+Check::draw_views()
+{
+   end_pass();
+   begin_pass(passes_->multiview());
+   now_.mode = SCENE_UBO_SET;
+   now_.pipeline = now_.multiview = true;
+   now_.variant[0] = now_.variant[1] = 0;
+   vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.multiview);
+   for (unsigned i = pick(4); i; i--) {
+      bind_ubos();
+      bind_textures();
+      draw();
+   }
+   now_.multiview = false;
+   end_pass();
+   begin_pass(passes_->next());
+   if (now_.pipeline) /* its other pipeline, which has only one view */
+      vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[SCENE_UBO_SET].pipelines[0]);
+   bind_ubos();
+   bind_textures();
+   draw();
+   bind_all();
+}
+
+/* What render passes without a draw have changed shows in a later one, best of
+ * all in one which has no attachments of its own. */
+void
+Check::draw_nothing()
+{
+   for (unsigned i = 1 + pick(3); i; i--) {
+      end_pass();
+      begin_pass(passes_->next());
+   }
+   if (pick(2)) {
+      end_pass();
+      begin_pass(passes_->no_attachments());
+   }
 }
 
 void
 Check::draw()
 {
-   ExpectedDraw d = {now_, pick(3) != 0, pick(4), 3 + 3 * pick(8), pick(4) ? 1u : 2u, 0, pick(4) ? 0u : 5u};
+   if (set_samples_ != samples_ && !now_.pipeline)
+      set_samples();
+   ExpectedDraw d = {now_, pass_, samples_, in_secondary_, pick(3) != 0, pick(4), 3 + 3 * pick(8), pick(4) ? 1u : 2u, 0, pick(4) ? 0u : 5u};
    if (d.indexed) {
       d.vertex_offset = pick(4) ? 0 : 7;
       vk_.CmdDrawIndexed(cmd_, d.count, d.instances, d.first, d.vertex_offset, d.first_instance);
@@ -935,9 +1177,9 @@ Check::step()
 {
    const VkPipelineLayout layout = s_.layouts[now_.mode].pipeline;
    const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-   unsigned op = pick(30);
-   if (in_secondary_ && (op == 23 || op == 24 || op == 28))
-      op = 0; /* it is inside a render pass */
+   unsigned op = pick(34);
+   if ((pass_fixed_ && (op == 23 || op == 24 || op >= 28)) || (in_secondary_ && op == 28))
+      op = 0;
    switch (op) {
    case 0: case 1: case 2: case 3: bind_ubos(); break;
    case 4: case 5: bind_textures(); break;
@@ -970,6 +1212,8 @@ Check::step()
       break;
    case 10: bind_all(); break;
    case 11:
+      if (!passes_->is_plain(*pass_))
+         break;
       now_.variant[0] = now_.variant[1] = pick(2);
       vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[now_.mode].pipelines[now_.variant[0]]);
       now_.pipeline = true;
@@ -1009,18 +1253,19 @@ Check::step()
    case 19:
       if (!now_.pipeline) {
          const VkBool32 enable = pick(2);
-         vk_.CmdSetColorBlendEnableEXT(cmd_, 0, 1, &enable);
+         const unsigned slot = pick(2) ? 0 : pick(8);
+         vk_.CmdSetColorBlendEnableEXT(cmd_, slot, 1, &enable);
          const VkColorBlendEquationEXT eq = {
             VkBlendFactor(pick(8)), VkBlendFactor(pick(8)), VkBlendOp(pick(3)),
             VkBlendFactor(pick(2)), VkBlendFactor(pick(2)), VK_BLEND_OP_ADD,
          };
-         vk_.CmdSetColorBlendEquationEXT(cmd_, 0, 1, &eq);
+         vk_.CmdSetColorBlendEquationEXT(cmd_, slot, 1, &eq);
       }
       break;
    case 20:
       if (!now_.pipeline) {
          const VkColorComponentFlags mask = pick(16);
-         vk_.CmdSetColorWriteMaskEXT(cmd_, 0, 1, &mask);
+         vk_.CmdSetColorWriteMaskEXT(cmd_, pick(2) ? 0 : pick(8), 1, &mask);
          vk_.CmdSetStencilTestEnable(cmd_, pick(2));
       }
       vk_.CmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, pick(3));
@@ -1038,7 +1283,7 @@ Check::step()
                                                      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
       break;
    case 23:
-      vk_.CmdEndRendering(cmd_);
+      end_pass();
       if (pick(2)) {
          vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
          const unsigned set = pick(2);
@@ -1049,8 +1294,7 @@ Check::step()
          e.compute_ubo = {constant(set * SCENE_STEP), SCENE_STEP};
          expected_dispatches_.push_back(e);
       }
-      target_ = pick(2);
-      scene_begin_rendering(&s_, cmd_, target_);
+      begin_pass(passes_->next());
       break;
    case 24: {
       VkMemoryBarrier2 barrier = {};
@@ -1063,17 +1307,36 @@ Check::step()
       dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
       dep.memoryBarrierCount = 1;
       dep.pMemoryBarriers = &barrier;
-      vk_.CmdEndRendering(cmd_);
+      end_pass();
       vk_.CmdPipelineBarrier2(cmd_, &dep);
-      scene_begin_rendering(&s_, cmd_, target_);
+      begin_pass(pick(2) ? passes_->next() : RenderPass(*pass_));
       break;
    }
    case 25: {
-      VkClearAttachment clear = {};
-      clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      clear.clearValue.color.float32[0] = pick(3) / 2.0f;
-      const VkClearRect rect = {{{0, 0}, {64u + 64u * pick(2), 64}}, 0, 1};
-      vk_.CmdClearAttachments(cmd_, 1, &clear, 1, &rect);
+      VkClearAttachment clears[2] = {};
+      unsigned n = 0;
+      const unsigned slot = pick(2) ? 0 : pick(8);
+      if (slot < pass_->colors && pass_->color[slot].view) {
+         clears[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+         clears[n].colorAttachment = slot;
+         clears[n++].clearValue.color.float32[0] = pick(3) / 2.0f;
+      }
+      if ((pass_->depth.view || pass_->stencil.view) && (!n || !pick(4))) {
+         clears[n].aspectMask = (pass_->depth.view ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                                (pass_->stencil.view ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+         clears[n].clearValue.depthStencil.depth = pick(3) / 2.0f;
+         clears[n++].clearValue.depthStencil.stencil = pick(3);
+      }
+      if (!n)
+         break;
+      VkClearRect rect = {pass_->area, 0, 1};
+      rect.rect.extent.width = std::min(rect.rect.extent.width, 64u + 64u * pick(2));
+      rect.rect.extent.height = std::min(rect.rect.extent.height, 64u);
+      if (!pass_->view_mask) {
+         rect.baseArrayLayer = pick(pass_->layers);
+         rect.layerCount = 1 + pick(pass_->layers - rect.baseArrayLayer);
+      }
+      vk_.CmdClearAttachments(cmd_, n, clears, 1, &rect);
       break;
    }
    case 26: { /* vertex formats and offsets */
@@ -1098,7 +1361,19 @@ Check::step()
       break;
    case 28:
       if (!pick(4))
-         execute_secondary();
+         pick(3) ? execute_secondary() : execute_whole_passes();
+      break;
+   case 29:
+      if (!pick(3))
+         suspend_and_resume();
+      break;
+   case 30:
+      if (!pick(3))
+         draw_views();
+      break;
+   case 31:
+      if (!pick(3))
+         draw_nothing();
       break;
    default: /* redundant state */
       if (!now_.pipeline) {
@@ -1117,13 +1392,18 @@ void
 Check::run(unsigned seed, unsigned ops, bool use_private)
 {
    rng_.seed(seed);
+   passes_->restart();
    private_ = use_private;
    log("== seed %u\n", seed);
    cmd_ = nvk_host_command_buffer(&vk_, s_.commands);
    for (unsigned done = 0; done < ops && !failed();) {
       expected_.clear();
       expected_dispatches_.clear();
+      used_passes_.clear();
       next_expected_ = next_dispatch_ = 0;
+      views_seen_ = 0;
+      resolves_ = 0;
+      const uint64_t internal = internal_draws;
       begin();
       const unsigned length = 1 + pick(400);
       for (unsigned i = 0; i < length && done < ops; i++, done++) {
@@ -1131,7 +1411,7 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
             step();
          draw();
       }
-      vk_.CmdEndRendering(cmd_);
+      end_pass();
       NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
       nvk_host_submit(&vk_, cmd_);
       NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
@@ -1142,6 +1422,9 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
          error("%zu of %zu draws reached the hardware", next_expected_, expected_.size());
       if (!failed() && next_dispatch_ != expected_dispatches_.size())
          error("%zu of %zu dispatches reached the hardware", next_dispatch_, expected_dispatches_.size());
+      const uint64_t resolves = internal_draws - internal;
+      if (!failed() && (resolves_ ? resolves < resolves_ : resolves != 0))
+         error("%" PRIu64 " internal draws for %u resolves", resolves, resolves_);
    }
    vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd_);
 }
@@ -1179,8 +1462,10 @@ main(int argc, char **argv)
       report("with the private interface");
    }
    printf("uniform buffers checked %" PRIu64 ", read through hardware slots %" PRIu64 ", root table reads in listings %"
-          PRIu64 ", set updates %" PRIu64 ", secondary command buffers %" PRIu64 "\n",
-          check.checked_ubos, check.promoted_ubos, check.checked_root_reads, check.set_updates, check.secondaries);
+          PRIu64 ", set updates %" PRIu64 "\n",
+          check.checked_ubos, check.promoted_ubos, check.checked_root_reads, check.set_updates);
+   printf("render passes %" PRIu64 ", internal draws %" PRIu64 ", secondary command buffers %" PRIu64 "\n",
+          check.passes, check.internal_draws, check.secondaries);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);

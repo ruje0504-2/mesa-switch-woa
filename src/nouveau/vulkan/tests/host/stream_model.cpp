@@ -104,6 +104,8 @@ StreamModel::StreamModel()
    for (auto &s : state_)
       s.assign(METHODS, 0);
    owner_.assign(METHODS, QUEUE);
+   shadow_.assign(METHODS, 0);
+   shadow_owner_.assign(METHODS, QUEUE);
 }
 
 StreamModel::~StreamModel() = default;
@@ -269,17 +271,10 @@ StreamModel::begin_commands()
 {
    counters.command_buffers++;
    writer_ = COMMANDS;
-   for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
-      if (owner_[m / 4] != COMMANDS)
-         continue;
-      uint32_t &v = state_[0][m / 4];
-      /* Whoever switches these on has to switch them off again. */
-      if (m == NVB197_SET_RENDER_ENABLE_OVERRIDE || m == NVB197_SET_ZPASS_PIXEL_COUNT) {
-         if (v)
-            fail(std::string("the command buffer before left ") + stream_method_name(m) + " on");
-         continue;
-      }
-      owner_[m / 4] = LEFTOVER;
+   const auto forget = [](uint32_t m, Owner &owner, uint32_t &v) {
+      if (owner != COMMANDS)
+         return;
+      owner = LEFTOVER;
       /* A macro reads the format of a stream back and changes only its part;
        * the enable bit belongs to the one which keeps it in a scratch. */
       if (m >= NVB197_SET_VERTEX_STREAM_A_FORMAT(0) && m < NVB197_SET_VERTEX_STREAM_A_FORMAT(32) &&
@@ -287,6 +282,27 @@ StreamModel::begin_commands()
          v = (v & ~0xfffu) | 0xbad;
       else
          v = leftover_value(m);
+   };
+   for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
+      const uint32_t v = reg3d(m);
+      switch (m) {
+      /* Whoever switches these on has to switch them off again. */
+      case NVB197_SET_RENDER_ENABLE_OVERRIDE:
+      case NVB197_SET_ZPASS_PIXEL_COUNT:
+         if (v || shadow_[m / 4])
+            fail(std::string("the command buffer before left ") + stream_method_name(m) + " on");
+         break;
+      /* A filter for redundant writes makes no difference. */
+      case NVB197_SET_MME_SHADOW_RAM_CONTROL:
+         if (v != NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_TRACK &&
+             v != NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_TRACK_WITH_FILTER)
+            fail("the command buffer before left the shadow RAM without tracking");
+         break;
+      default:
+         forget(m, owner_[m / 4], state_[0][m / 4]);
+         forget(m, shadow_owner_[m / 4], shadow_[m / 4]);
+         break;
+      }
    }
    for (unsigned g = 0; g < 5; g++) {
       for (unsigned s = 0; s < 18; s++) {
@@ -339,16 +355,47 @@ StreamModel::lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, ui
 void
 StreamModel::method3d(uint32_t m, uint32_t v)
 {
+   /* The instances of a draw follow each other with nothing in between, but
+    * a macro can go on with the next view. */
+   if (in_draw_) {
+      switch (m) {
+      case NVB197_BEGIN:
+         if (NVVAL_GET(v, NVB197, BEGIN, INSTANCE_ID) == NVB197_BEGIN_INSTANCE_ID_FIRST)
+            finish_draw();
+         break;
+      case NVB197_END: case NVB197_PIPE_NOP:
+      case NVB197_SET_VERTEX_ARRAY_START: case NVB197_DRAW_VERTEX_ARRAY:
+      case NVB197_SET_INDEX_BUFFER_F: case NVB197_DRAW_INDEX_BUFFER:
+         break;
+      default:
+         finish_draw();
+         break;
+      }
+   }
+
    const bool state = m >= 0x100 && m < NVB197_SET_MME_SHADOW_SCRATCH(0) &&
                       !(m >= NVB197_LOAD_CONSTANT_BUFFER_OFFSET && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) &&
                       !(m >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && m <= NVB197_BIND_GROUP_CONSTANT_BUFFER(4));
+   /* The shadow RAM knows what a method held before the driver switched to
+    * passthrough, and puts that back in place of the value of a replay. */
+   const bool shadowed = state && m != NVB197_SET_MME_SHADOW_RAM_CONTROL;
+   const uint32_t mode = NVVAL_GET(reg3d(NVB197_SET_MME_SHADOW_RAM_CONTROL), NVB197, SET_MME_SHADOW_RAM_CONTROL, MODE);
+   Owner writer = writer_;
+   if (shadowed && mode == NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_REPLAY) {
+      v = shadow_[m / 4];
+      writer = shadow_owner_[m / 4];
+   }
    if (state && state_[0][m / 4] != v && lost(StreamFault::STATE, m, state_[0][m / 4], v))
       return;
    /* As long as command buffers only repeat what the queue has set up, others
     * can rely on it. */
-   if (writer_ != COMMANDS || owner_[m / 4] != QUEUE || state_[0][m / 4] != v)
-      owner_[m / 4] = writer_;
+   if (writer != COMMANDS || owner_[m / 4] != QUEUE || state_[0][m / 4] != v)
+      owner_[m / 4] = writer;
    state_[0][m / 4] = v;
+   if (shadowed && mode != NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_PASSTHROUGH) {
+      shadow_[m / 4] = v;
+      shadow_owner_[m / 4] = owner_[m / 4];
+   }
 
    const auto event = [&](const char *what) {
       char text[96];
@@ -528,12 +575,20 @@ StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
       copy(v);
    }
    if (subc == 1) {
-      if (m == NVB1C0_INVALIDATE_SHADER_CACHES || m == NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI ||
-          m == NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE || m == NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI ||
-          m == NVB1C0_WAIT_FOR_IDLE) {
+      /* The names do not tell which class it was: both have the same caches
+       * and data, and going from one to the other waits for the one before. */
+      const char *what = nullptr;
+      switch (m) {
+      case NVB1C0_WAIT_FOR_IDLE: what = "WAIT_FOR_IDLE"; break;
+      case NVB1C0_INVALIDATE_SHADER_CACHES: what = "INVALIDATE_SHADER_CACHES"; break;
+      case NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI: what = "INVALIDATE_SHADER_CACHES_NO_WFI"; break;
+      case NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE: what = "INVALIDATE_TEXTURE_DATA_CACHE"; break;
+      case NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: what = "INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI"; break;
+      }
+      if (what) {
          finish_draw();
-         char text[64];
-         snprintf(text, sizeof(text), "COMPUTE %04x %x", m, v);
+         char text[96];
+         snprintf(text, sizeof(text), "%s %x", what, v);
          events.emplace_back(text);
          if (on_barrier)
             on_barrier(m, v);
@@ -729,7 +784,12 @@ StreamModel::fail_at(const char *what, const nvk_stream_push &push, uint32_t ind
    snprintf(text, sizeof(text), "%s: push %u of %u, word %zu/%zu, header %08x (subchannel %u, %s)", what, index,
             count, at, total, header, (unsigned)NVVAL_GET(header, NVB06F, DMA_INCR, SUBCHANNEL),
             stream_method_name(NVVAL_GET(header, NVB06F, DMA_INCR, ADDRESS) * 4));
-   fail(text);
+   std::string message = text;
+   for (size_t i = at + 1; i < total && i < at + 5; i++) {
+      snprintf(text, sizeof(text), "%s%08x", i == at + 1 ? ", followed by " : " ", push.words[i]);
+      message += text;
+   }
+   fail(message);
 }
 
 bool

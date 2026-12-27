@@ -171,6 +171,7 @@ struct nvk_host {
    uint32_t host_type; /* host-visible, coherent */
    uint32_t image_type;
    VkPhysicalDeviceProperties properties;
+   bool has_format_modifiers; /* VK_EXT_image_drm_format_modifier */
 
 #ifdef NVK_TGD3D_BINDING_VERSION
    /* owner is NULL if the driver did not accept the query */

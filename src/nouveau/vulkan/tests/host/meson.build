@@ -54,7 +54,7 @@ nvk_stream_model = static_library(
 )
 nvk_stream_check = executable(
   'nvk-stream-check',
-  ['nvk_stream_check.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
+  ['nvk_stream_check.cpp', 'nvk_passes.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
   include_directories : [inc_include, inc_src],
   link_with : [nvk_stream_model, nvk_stream_shim],
   dependencies : [dep_dl, idep_nvidia_headers, idep_nouveau_mme, idep_mesautil],

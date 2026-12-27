@@ -147,6 +147,8 @@ private:
    enum Owner : uint8_t { QUEUE, COMMANDS, KEEPING_MACRO, LEFTOVER };
    std::vector<Owner> owner_;
    Owner writer_ = QUEUE;
+   std::vector<uint32_t> shadow_; /* values for a replay, and whose they are */
+   std::vector<Owner> shadow_owner_;
    std::set<uint64_t> constants_; /* addresses of the inline constants command buffers wrote */
    StreamCbuf cbufs_[5][18];
    bool cbuf_owned_[5][18] = {};  /* set by command buffers */

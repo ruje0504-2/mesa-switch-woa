@@ -65,6 +65,7 @@ uint32_t nvk_probe_root_push(void);
 /* Written by the driver's draw macros. */
 uint32_t nvk_probe_root_base_vertex(void);
 uint32_t nvk_probe_root_base_instance(void);
+uint32_t nvk_probe_root_view_index(void);
 uint32_t nvk_probe_root_size(void);
 
 #ifdef __cplusplus

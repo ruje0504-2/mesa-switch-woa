@@ -84,6 +84,7 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
       VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
       VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
+      VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
    };
    const char *enabled[sizeof(wanted) / sizeof(wanted[0])];
    uint32_t enabled_count = 0;
@@ -93,6 +94,8 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       else
          fprintf(stderr, "nvk_host: %s is not exposed\n", wanted[i]);
    }
+   host->has_format_modifiers =
+      has_extension(exts, ext_count, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
    free(exts);
 
    /* Enable everything the driver reports for the structures below, exactly
@@ -125,9 +128,13 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &features13,
    };
+   VkPhysicalDeviceVulkan11Features features11 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+      .pNext = &features12,
+   };
    VkPhysicalDeviceFeatures2 features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = &features12,
+      .pNext = &features11,
    };
    host->GetPhysicalDeviceFeatures2(host->physical, &features);
 
