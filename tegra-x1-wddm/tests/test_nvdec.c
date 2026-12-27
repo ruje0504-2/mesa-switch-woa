@@ -691,6 +691,19 @@ static int test_workspace_capacity(const char *fw_path)
     tg_nvdec_sha256(fw, size, sha);
     CHECK(tg_nvdec_load_firmware(&nvdec, fw, size, sha) == TG_NVDEC_OK);
     CHECK(tg_nvdec_boot(&nvdec) == TG_NVDEC_OK);
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 0, 720) == TG_NVDEC_ERR_DIMENSIONS);
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 1920, 1080) == TG_NVDEC_ERR_DIMENSIONS);
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 4112, 720) == TG_NVDEC_ERR_DIMENSIONS);
+    nvdec.in_flight = true;
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 1280, 720) == TG_NVDEC_ERR_STATE);
+    nvdec.in_flight = false;
+    m->fail_alloc = true;
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 1280, 720) == TG_NVDEC_ERR_NO_MEMORY);
+    CHECK(!nvdec.scratch.cpu && !nvdec.scratch_coded_width && !nvdec.stats.submits);
+    m->fail_alloc = false;
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 1280, 720) == TG_NVDEC_OK);
+    const uint64_t before_arena = nvdec.scratch.bus;
+    CHECK(before_arena && !nvdec.arena.cpu && !nvdec.scratch_coded_width);
     make_job(&job, bits, offsets, surfaces);
     job.pic.width = job.pic.coded_width = 1280;
     job.pic.height = job.pic.coded_height = 720;
@@ -713,6 +726,8 @@ static int test_workspace_capacity(const char *fw_path)
     CHECK(m->scratch_bus[1] - m->scratch_bus[0] == 4003840u);
     CHECK(m->scratch_bus[2] - m->scratch_bus[1] == 61440u);
     CHECK(nvdec.scratch.size == 4073728u);
+    CHECK(nvdec.scratch.bus == before_arena && nvdec.scratch_coded_width == 1280);
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 1920, 1088) == TG_NVDEC_ERR_STATE);
     CHECK((uint64_t)m->scratch_bus[2] + 8448u ==
           nvdec.scratch.bus + nvdec.scratch.size);
     {
@@ -741,6 +756,11 @@ static int test_workspace_capacity(const char *fw_path)
     job.pic.coded_height = 368;
     CHECK(tg_nvdec_submit_h264(&nvdec, &job, &status) == TG_NVDEC_OK);
     CHECK(nvdec.scratch.size == 1079552u);
+    CHECK(tg_nvdec_close(&nvdec) == TG_NVDEC_OK);
+    CHECK(tg_nvdec_load_firmware(&nvdec, fw, size, sha) == TG_NVDEC_OK);
+    CHECK(tg_nvdec_boot(&nvdec) == TG_NVDEC_OK);
+    CHECK(tg_nvdec_reserve_h264_workspace(&nvdec, 1920, 1088) == TG_NVDEC_OK);
+    CHECK(nvdec.scratch.size == 8982784u && !nvdec.arena.cpu);
     CHECK(tg_nvdec_close(&nvdec) == TG_NVDEC_OK);
     free(fw);
     model_free(m);

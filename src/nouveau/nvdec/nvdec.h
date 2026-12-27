@@ -30,12 +30,14 @@ extern "C" {
 #define TG_NVDEC_MAX_PPS       256u
 #define TG_NVDEC_SHA256_SIZE   32u
 
-/* D3D11VA may describe a 1080-line picture by its visible height or the
- * full 68 macroblock rows used by the decoder and the FFmpeg texture pool. */
+/* Match the validated H.264 engine geometry. Display aspect ratio, SPS
+ * crop, macroblock extent, pitch and block-linear storage are distinct.
+ * Never use the display-mode list to decide whether a video can decode. */
+#define TG_NVDEC_CODED_EXTENT 4096u
 static inline bool tg_nvdec_output_size_supported(uint32_t width, uint32_t height)
 {
-    return (width == 1280u && height == 720u) ||
-           (width == 1920u && (height == 1080u || height == 1088u));
+    return width && height && !((width | height) & 1u) &&
+           width <= TG_NVDEC_CODED_EXTENT && height <= TG_NVDEC_CODED_EXTENT;
 }
 
 static inline bool tg_nvdec_stage1_supported(uint32_t width, uint32_t height,
@@ -44,11 +46,11 @@ static inline bool tg_nvdec_stage1_supported(uint32_t width, uint32_t height,
                                              uint32_t chroma_format_idc,
                                              uint32_t bit_depth_luma)
 {
-    bool fits_720p = width >= 16u && height >= 16u && width <= 1280u && height <= 720u &&
-                     coded_width <= 1280u && coded_height <= 720u;
-    bool hd = width == 1920u && tg_nvdec_output_size_supported(width, height) &&
-              coded_width == 1920u && coded_height == 1088u;
-    return (fits_720p || hd) && chroma_format_idc == 1u && bit_depth_luma == 8u;
+    return tg_nvdec_output_size_supported(width, height) &&
+           coded_width >= width && coded_height >= height &&
+           !((coded_width | coded_height) & 15u) &&
+           coded_width <= TG_NVDEC_CODED_EXTENT && coded_height <= TG_NVDEC_CODED_EXTENT &&
+           chroma_format_idc == 1u && bit_depth_luma == 8u;
 }
 
 /* NVDEC register aperture on Tegra210. */
@@ -276,6 +278,11 @@ enum tg_nvdec_result tg_nvdec_load_firmware(struct tg_nvdec *nvdec,
                                             const void *data, size_t size,
                                             const uint8_t expected_sha256[TG_NVDEC_SHA256_SIZE]);
 enum tg_nvdec_result tg_nvdec_boot(struct tg_nvdec *nvdec);
+/* Optional reservation before the platform allocates its DPB. The first
+ * validated picture still binds the actual coded size until close/reset. */
+enum tg_nvdec_result tg_nvdec_reserve_h264_workspace(struct tg_nvdec *nvdec,
+                                                      uint32_t coded_width,
+                                                      uint32_t coded_height);
 enum tg_nvdec_result tg_nvdec_submit_h264(struct tg_nvdec *nvdec,
                                           const struct tg_nvdec_h264_job *job,
                                           struct tg_nvdec_status *status);

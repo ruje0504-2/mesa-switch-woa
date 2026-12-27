@@ -93,6 +93,10 @@ static NTSTATUS release_surfaces(struct tg_nvdec_win *w)
     UINT32 i;
     for (i = 0; i < TG_NVDEC_MAX_SURFACES; i++)
         win_dma_free(w, &w->surfaces[i]);
+    /* Only a never-submitted reservation is safe to roll back here.
+     * Once bound, the engine owns all reference history until close. */
+    if (w->engine.scratch.cpu && !w->engine.scratch_coded_width)
+        win_dma_free(w, &w->engine.scratch);
     w->surfaces_ready = FALSE;
     return TgNvdecMemoryRetryRetired(&w->memory);
 }
@@ -269,7 +273,7 @@ NTSTATUS TgNvdecConfigure(struct tg_nvdec_win *w, UINT32 width, UINT32 height,
     ah = (height + 15u) & ~15u;
     if (p < width || ah < height)
         return STATUS_INVALID_PARAMETER;
-    if (!tg_nvdec_stage1_supported(width, height, width, ah, 1, 8))
+    if (!tg_nvdec_output_size_supported(width, height))
         return STATUS_NOT_SUPPORTED;
     if (!tg_nvdec_nv12_storage_layout(p, ah, &layout) ||
         layout.linear_bytes > MAXULONG)
@@ -277,6 +281,15 @@ NTSTATUS TgNvdecConfigure(struct tg_nvdec_win *w, UINT32 width, UINT32 height,
 
     NTSTATUS released = release_surfaces(w);
     if (!NT_SUCCESS(released)) return released;
+    /* Ask WDDM for the largest low-32 contiguous span before carving out
+     * 17 smaller tiled surfaces. At 1920x1088 that span is 8,982,784 bytes.
+     * Preserve the per-session workspace if pictures have already used it. */
+    if (!w->engine.scratch.cpu) {
+        enum tg_nvdec_result result = tg_nvdec_reserve_h264_workspace(
+            &w->engine, (width + 15u) & ~15u, ah);
+        if (result != TG_NVDEC_OK)
+            return map_result(result);
+    }
     for (i = 0; i < TG_NVDEC_MAX_SURFACES; i++) {
         if (!win_dma_alloc(w, layout.tiled_bytes, &w->surfaces[i])) {
             (VOID)release_surfaces(w);
@@ -318,7 +331,8 @@ NTSTATUS TgNvdecDecode(struct tg_nvdec_win *w,
     if (!tg_nvdec_stage1_supported(pic->width, pic->height, pic->coded_width,
                                    pic->coded_height, pic->chroma_format_idc, pic->bit_depth_luma) ||
         pic->width > w->width || pic->height > w->height ||
-        pic->coded_width > w->pitch || pic->coded_height > w->aligned_height)
+        pic->coded_width > ((w->width + 15u) & ~15u) ||
+        pic->coded_height > w->aligned_height || pic->bit_depth_chroma != 8u)
         return STATUS_NOT_SUPPORTED;
     slot = pic->curr_slot;
     if (slot >= TG_NVDEC_MAX_SURFACES)

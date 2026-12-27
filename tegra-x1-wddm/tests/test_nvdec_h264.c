@@ -391,7 +391,8 @@ static void test_parser(const char *path)
     CHECK(frames[1].reference && frames[2].reference && frames[3].reference && !frames[4].reference);
     CHECK(frames[0].pic.pitch_luma == 1280);
     CHECK(tg_nvdec_stage1_supported(1280, 720, 1280, 720, 1, 8));
-    CHECK(!tg_nvdec_stage1_supported(3840, 2160, 3840, 2160, 1, 8));
+    CHECK(tg_nvdec_stage1_supported(3840, 2160, 3840, 2160, 1, 8));
+    CHECK(!tg_nvdec_stage1_supported(4098, 2160, 4112, 2160, 1, 8));
     CHECK(!tg_nvdec_stage1_supported(1280, 720, 1280, 720, 2, 8));
     for (i = 0; i < count; i++) {
         bool flat4 = true, flat8 = true;
@@ -509,7 +510,8 @@ static void test_parser_1080(const char *path)
     CHECK(frames[3].pic.dpb_count == 3 && frames[5].pic.dpb_count == 4);
     CHECK(frames[0].pic.pitch_luma == 1920);
     CHECK(tg_nvdec_stage1_supported(1920, 1080, 1920, 1088, 1, 8));
-    CHECK(!tg_nvdec_stage1_supported(3840, 2160, 3840, 2160, 1, 8));
+    CHECK(tg_nvdec_stage1_supported(3840, 2160, 3840, 2160, 1, 8));
+    CHECK(!tg_nvdec_stage1_supported(4098, 2160, 4112, 2160, 1, 8));
     free(slice);
     free(frames);
     free(data);

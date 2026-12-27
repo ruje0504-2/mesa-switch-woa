@@ -5,7 +5,10 @@
 
 #define TG_NVDEC_ESCAPE_MAGIC 0x4344564eu
 #define TG_NVDEC_ESCAPE_VERSION 0x00010001u
-#define TG_NVDEC_ESCAPE_MAX_PAYLOAD (4u * 1024u * 1024u)
+/* Preserve the compressed input budget. Output may include one full
+ * pitch-aligned NV12 surface plus the bounded completion header. */
+#define TG_NVDEC_ESCAPE_MAX_INPUT (4u * 1024u * 1024u)
+#define TG_NVDEC_ESCAPE_MAX_OUTPUT (4096u * 4096u * 3u / 2u + 4096u)
 enum tg_nvdec_escape_command {
     TG_NVDEC_ESCAPE_LOAD = 1,
     TG_NVDEC_ESCAPE_CONFIGURE,

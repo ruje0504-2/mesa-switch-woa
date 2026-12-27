@@ -63,12 +63,12 @@ static uint64_t arena_bus(struct tg_nvdec *nvdec, const void *cpu)
  * 684c1b339bddbed6f11af93161da1c1bba77edb1 (MIT). This decoder uses the
  * surface index directly for CurrColIdx/col_idx, including sparse slots,
  * so reserve all 17 indices rather than the current reference count.
- * validate_pic has bounded both nonzero coded dimensions to 4096. */
-static void scratch_sizes(const struct tg_nvdec_h264_pic *pic,
+ * Both callers bound nonzero, macroblock-aligned dimensions to 4096. */
+static void scratch_sizes(uint32_t coded_width, uint32_t coded_height,
                           uint32_t *coloc, uint32_t *history, uint32_t *mbhist)
 {
-    uint32_t width_mbs = pic->coded_width / 16u;
-    uint32_t height_mbs = pic->coded_height / 16u;
+    uint32_t width_mbs = coded_width / 16u;
+    uint32_t height_mbs = coded_height / 16u;
     size_t stride = align_up(align_up(height_mbs, 2u) * width_mbs * 64u - 63u,
                              256u);
     *coloc = (uint32_t)stride * TG_NVDEC_MAX_SURFACES;
@@ -93,6 +93,25 @@ static bool scratch_reserve(struct tg_nvdec *nvdec, size_t bytes)
         nvdec->hal->dma_sync(nvdec->hal->ctx, &dma, true);
     nvdec->scratch = dma;
     return true;
+}
+
+enum tg_nvdec_result tg_nvdec_reserve_h264_workspace(struct tg_nvdec *nvdec,
+                                                      uint32_t coded_width,
+                                                      uint32_t coded_height)
+{
+    uint32_t coloc, history, mbhist;
+    if (!nvdec || !nvdec->hal || !nvdec->hal->dma_alloc || !nvdec->hal->dma_free)
+        return TG_NVDEC_ERR_ARGUMENT;
+    if (!nvdec->booted || nvdec->in_flight || nvdec->scratch_coded_width)
+        return TG_NVDEC_ERR_STATE;
+    if (!coded_width || !coded_height || coded_width > 4096u || coded_height > 4096u ||
+        (coded_width & 15u) || (coded_height & 15u))
+        return TG_NVDEC_ERR_DIMENSIONS;
+    scratch_sizes(coded_width, coded_height, &coloc, &history, &mbhist);
+    if (!scratch_reserve(nvdec, (size_t)coloc + history + mbhist))
+        return tg_nvdec_set_error(nvdec, TG_NVDEC_ERR_NO_MEMORY,
+                                  "cannot reserve the NVDEC session workspace");
+    return TG_NVDEC_OK;
 }
 
 static enum tg_nvdec_result validate_pic(const struct tg_nvdec_h264_job *job)
@@ -199,7 +218,7 @@ enum tg_nvdec_result tg_nvdec_submit_h264(struct tg_nvdec *nvdec,
         return tg_nvdec_set_error(nvdec, r, "H.264 picture parameters are invalid");
     if ((r = validate_slices(job)) != TG_NVDEC_OK)
         return tg_nvdec_set_error(nvdec, r, "slice data or offsets are invalid");
-    if (nvdec->scratch.cpu &&
+    if (nvdec->scratch_coded_width &&
         (nvdec->scratch_coded_width != job->pic.coded_width ||
          nvdec->scratch_coded_height != job->pic.coded_height))
         return tg_nvdec_set_error(nvdec, TG_NVDEC_ERR_STATE,
@@ -214,7 +233,8 @@ enum tg_nvdec_result tg_nvdec_submit_h264(struct tg_nvdec *nvdec,
     if (!arena_reserve(nvdec, need))
         return tg_nvdec_set_error(nvdec, TG_NVDEC_ERR_NO_MEMORY,
                                   "cannot allocate the NVDEC command arena");
-    scratch_sizes(&job->pic, &coloc_bytes, &history_bytes, &mbhist_bytes);
+    scratch_sizes(job->pic.coded_width, job->pic.coded_height,
+                  &coloc_bytes, &history_bytes, &mbhist_bytes);
     if (!scratch_reserve(nvdec, (size_t)coloc_bytes + history_bytes + mbhist_bytes))
         return tg_nvdec_set_error(nvdec, TG_NVDEC_ERR_NO_MEMORY,
                                   "cannot allocate the NVDEC session workspace");
