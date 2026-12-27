@@ -828,8 +828,12 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
    if (access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
+   /* Copies of buffers are done by shaders and so is vkCmdFillBuffer(), which
+    * is one of the clear commands.
+    */
    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
-       (stages & VK_PIPELINE_STAGE_2_COPY_BIT))
+       (stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                  VK_PIPELINE_STAGE_2_CLEAR_BIT)))
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
    if (access & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
