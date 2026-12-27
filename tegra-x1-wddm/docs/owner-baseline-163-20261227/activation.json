@@ -1,0 +1,2343 @@
+{
+  "utc": "2026-12-26T23:29:18.0226849Z",
+  "power": "Offline",
+  "snapshot": {
+    "units": [
+      {
+        "name": "tegra210i2c",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0201\\1",
+            "service": "tegra210i2c",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.0.12",
+            "oem_inf": "oem32.inf"
+          },
+          {
+            "id": "ACPI\\SWOA0201\\3",
+            "service": "tegra210i2c",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.0.12",
+            "oem_inf": "oem32.inf"
+          },
+          {
+            "id": "ACPI\\SWOA0201\\5",
+            "service": "tegra210i2c",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.0.12",
+            "oem_inf": "oem32.inf"
+          }
+        ]
+      },
+      {
+        "name": "switchfan",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0402\\0",
+            "service": "switchfan",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.0.38",
+            "oem_inf": "oem29.inf"
+          }
+        ]
+      },
+      {
+        "name": "switchsio",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0902\\0",
+            "service": "switchsio",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "0.2.8.1",
+            "oem_inf": "oem55.inf"
+          }
+        ]
+      },
+      {
+        "name": "switchtouch",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0502\\0",
+            "service": "switchtouch",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.2.0",
+            "oem_inf": "oem21.inf"
+          }
+        ]
+      },
+      {
+        "name": "switchbattery",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0314\\0",
+            "service": "switchbattery",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.0.16",
+            "oem_inf": "oem23.inf"
+          }
+        ]
+      },
+      {
+        "name": "switchaudio",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0C01\\0",
+            "service": "switchaudio",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "1.0.0.12",
+            "oem_inf": "oem25.inf"
+          }
+        ]
+      },
+      {
+        "name": "switchwifi",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0D01\\0",
+            "service": "switchwifi",
+            "started": true,
+            "code": 0,
+            "flags": 25165834,
+            "version": "0.5.9.0",
+            "oem_inf": "oem27.inf"
+          }
+        ]
+      },
+      {
+        "name": "tegragpurender",
+        "devices": [
+          {
+            "id": "ACPI\\SWOA0F01\\0",
+            "service": "tegragpurender",
+            "started": true,
+            "code": 0,
+            "flags": 25174026,
+            "version": "0.1.0.163",
+            "oem_inf": "oem1.inf"
+          }
+        ],
+        "module": {
+          "path": "C:\\Windows\\System32\\drivers\\tegragpurender.sys",
+          "sha256": "f21e7775c4f07f0b71c999be4caf5dc08d1f491935e0e4797e01d20e03f721a1",
+          "signature": "Valid",
+          "state": "Running"
+        }
+      },
+      {
+        "name": "nvtsdhc",
+        "devices": [
+          {
+            "id": "ACPI\\NVDA0101\\0",
+            "service": "nvtsdhc",
+            "started": true,
+            "code": 0,
+            "flags": 25182218,
+            "version": "0.5.1.12",
+            "oem_inf": "oem30.inf"
+          }
+        ]
+      }
+    ],
+    "gpu_permanent": false,
+    "boot": {
+      "id": 160457
+    },
+    "gpu_once": true,
+    "desktop": [
+      {
+        "name": "dwm",
+        "id": 1304,
+        "session": 1,
+        "responding": true,
+        "started": "2026-12-27T07:23:50.8624480+08:00"
+      },
+      {
+        "name": "explorer",
+        "id": 5796,
+        "session": 1,
+        "responding": true,
+        "started": "2026-12-27T07:24:23.0738841+08:00"
+      }
+    ]
+  },
+  "token_bytes": 4096,
+  "token_word": 0,
+  "modules": [
+    {
+      "process": "dwm",
+      "pid": 1304,
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\TegraGpuD3DVk.dll",
+      "sha256": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7"
+    },
+    {
+      "process": "dwm",
+      "pid": 1304,
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\libvulkan_nouveau.dll",
+      "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+    },
+    {
+      "process": "dwm",
+      "pid": 1304,
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\tg_nvk_arm64.DLL",
+      "sha256": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847"
+    },
+    {
+      "process": "explorer",
+      "pid": 5796,
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\TegraGpuD3DVk.dll",
+      "sha256": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7"
+    },
+    {
+      "process": "explorer",
+      "pid": 5796,
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\libvulkan_nouveau.dll",
+      "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+    },
+    {
+      "process": "explorer",
+      "pid": 5796,
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\tg_nvk_arm64.DLL",
+      "sha256": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847"
+    }
+  ],
+  "bookmark": {
+    "schema": 1,
+    "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163",
+    "components": {
+      "tegragpurender.sys": "f21e7775c4f07f0b71c999be4caf5dc08d1f491935e0e4797e01d20e03f721a1",
+      "TegraGpuD3DVk.dll": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7",
+      "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+      "tg_d3d_arm64.dll": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7",
+      "tg_d3d_x64.dll": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7",
+      "tg_nvk_arm64.dll": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847",
+      "tg_nvk_x64.dll": "eaf5ce44ea5e312f0d42fa595ba7a5802f1dacffd8e64fba3a98d5e276f09934",
+      "private-x86/TegraGpuD3DVk.dll": "b37c02c84c6441f065609de160089eab4ab3596324f596ccff3d12dec396b20b",
+      "private-x86/libvulkan_nouveau.dll": "5bf82fea4defc247787f8c25692bf218892fa41ca181a6f2e9c3d8026b981190",
+      "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+    },
+    "first_record": 160439,
+    "prior_boot": 160366
+  },
+  "previous_device_baseline": {
+    "schema": 1,
+    "source_commit": "b2272ede882f46a7b159e89312625585b78f8788",
+    "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162",
+    "components": {
+      "tegragpurender.sys": "a443e71c2c50e00f44d4d95973ef74ccc5ac46697287f3a5716a0b82b3370ad0",
+      "TegraGpuD3DVk.dll": "20d97bc83ab1718f5cca7f78844be3fee7bbe00fbede4bd4234c06c6a03e2141",
+      "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+      "tg_d3d_arm64.dll": "20d97bc83ab1718f5cca7f78844be3fee7bbe00fbede4bd4234c06c6a03e2141",
+      "tg_d3d_x64.dll": "20d97bc83ab1718f5cca7f78844be3fee7bbe00fbede4bd4234c06c6a03e2141",
+      "tg_nvk_arm64.dll": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847",
+      "tg_nvk_x64.dll": "eaf5ce44ea5e312f0d42fa595ba7a5802f1dacffd8e64fba3a98d5e276f09934",
+      "private-x86/TegraGpuD3DVk.dll": "8c76944f797316947b9e8d3eda452b613572c92b480b3408b057b8b580823d96",
+      "private-x86/libvulkan_nouveau.dll": "5bf82fea4defc247787f8c25692bf218892fa41ca181a6f2e9c3d8026b981190",
+      "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+    },
+    "qualification": "cacf2a394ae46ba19e4c2581cd6e235651111c63d4668b367127884a6f6f514d",
+    "qualification_sha256": "cacf2a394ae46ba19e4c2581cd6e235651111c63d4668b367127884a6f6f514d",
+    "boot_record": 160029,
+    "qualification_boot_record": 160029
+  },
+  "system_last": 160530,
+  "system_oldest": 112066,
+  "events": [
+    {
+      "rid": 160440,
+      "provider": "User32",
+      "id": 1074,
+      "at": "2026-12-27T07:22:42.2383467+08:00"
+    },
+    {
+      "rid": 160457,
+      "provider": "Microsoft-Windows-Kernel-General",
+      "id": 12,
+      "at": "2026-12-27T07:22:57.0383115+08:00"
+    }
+  ],
+  "faults": [],
+  "acl": {
+    "files": 26,
+    "directories": 4,
+    "objects": [
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163",
+        "directory": true,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": {}
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app",
+        "directory": true,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": {}
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package",
+        "directory": true,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": {}
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\private-x86",
+        "directory": true,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 3,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": {}
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\icd-registration.json",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "c177a73b9296cda7650b352bdf446010e821992d335728a2709758ab2d6c050f"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-components.json",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "bd4c94fe698cbdbc75432c4eede9fc50b3a8ef620c5585d49669f4002f853c06"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\libvulkan_nouveau.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\nvdec.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "7b5ac5ad66dad47e77f2a056991e422dd2630fa17e0a57a5874af492efa0f909"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\nvdec.bin.LICENSE",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "bc5225a57f49c5249dcf238e4ae6437811677a2a8a7f579c3d839e058653ee44"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\nvk_windows_icd.json",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "c2431faa520d2ea38e55d1cb86d86943a42f2e51c9a586c2eefa5479d98c4c48"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\TegraGpuD3DVk.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\tg_d3d_arm64.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\tg_d3d_x64.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "ca457ed9039a916a34a81825961ef8873f1e66ce2210cb03eab24463828ff6d7"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\tg_nvk_arm64.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\app\\tg_nvk_x64.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "eaf5ce44ea5e312f0d42fa595ba7a5802f1dacffd8e64fba3a98d5e276f09934"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\fecs.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "6b5a3ce1f2fd1381b8aed500e0d034561a8b3054e7702e8447e12fcde7978253"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\fecs_sig.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "0cca8b6fb18bdc660ad65970f54ec9dd5c51ae9d9ab68244b1c4dc017f6248fc"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\gpccs.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "97bda367d2b2cffa98b8084dae7803233474e439d1bdf6edc4029b405695f7ba"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\gpmu_ucode_desc.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "e76b29528f63ab09ce85e91767c8a3fa5dc6a4704c7ca0efb1faf095f1faf76b"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\gpmu_ucode_image.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "1e14af6fb9760cfb37c95199bbbb2c01f51ba1ad6b56104a27beac137368e699"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\NETB_img.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "5b285e5de99b935c2619e54b1656b8a2f271ba845e80952faadfd09960d6eea3"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\nv_acr_ucode_prod.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\pmu_bl.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "364cf184d6f3ae0130ae449748e688d76bba3e33de2704ca536a5144751f12e1"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\pmu_sig.bin",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "de3aab7bf47484ce8b8cf4f66de551e43f06d8f3db177bf9e5aaf1b653a5c132"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\tegragpuno3d.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "53d3825e078e5a18101d9ad41f62d8175ea7b68cfd15678f8ddeb70605288808"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\tegragpurender.cat",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "df2365e93a12fdb1812d0559c369052273c105ca7d7d771e3ca3d7f014a40672"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\tegragpurender.inf",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "8598b69ea29f6c528019119dcb13292307084ca73488ecf39c64269c86098ebf"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\package\\tegragpurender.sys",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "f21e7775c4f07f0b71c999be4caf5dc08d1f491935e0e4797e01d20e03f721a1"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\private-x86\\libvulkan_nouveau.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "5bf82fea4defc247787f8c25692bf218892fa41ca181a6f2e9c3d8026b981190"
+      },
+      {
+        "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\private-x86\\TegraGpuD3DVk.dll",
+        "directory": false,
+        "owner": "S-1-5-32-544",
+        "protected": true,
+        "rules": [
+          {
+            "sid": "S-1-5-18",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-544",
+            "mask": 2032127,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-5-32-545",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          },
+          {
+            "sid": "S-1-15-2-1",
+            "mask": 1179817,
+            "type": "Allow",
+            "inherit": 0,
+            "propagate": 0,
+            "inherited": false
+          }
+        ],
+        "passed": true,
+        "sha256": "b37c02c84c6441f065609de160089eab4ab3596324f596ccff3d12dec396b20b"
+      }
+    ],
+    "passed": true
+  },
+  "support_acl": [
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy",
+      "directory": true,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": {}
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy",
+      "directory": true,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 3,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": {}
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\files.sha256",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "f8de6f13c528304f039438a15e9e91ff6dd0b82919eb207a703503df6cefe07f"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\Baseline-Device.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "fe921923d40e3cf8eefd0829ec41c2d7fb0ef6e1c66c6ceb422888e604410f6d"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\Baseline-Promotion.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "ed13d2cdb45f8c94ab8a32f972b188cea14e1c0d17d3d880184ed8cc837efcb2"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\graphics-baseline.json",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "1ae0a62f92de2d1013c4e89eb951d3db2f2fb73699368b2a70be11ca7e8804b9"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\graphics-policy-manifest.json",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "779424005d33ee4c84c16d296de63de02b1767c2fb2392f0074fd5d099e926ab"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\Install-GraphicsBootPolicy.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "5ecebad470d243814b2ce90354f2e09dcd947715babda834152a59c074c5d505"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\Invoke-GraphicsBootPolicy.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "b366e79db9c0f55aed09a9c7d19bf71df63b5c361e2cf7f8b48f517c3f62f0a2"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\Native-Boot.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "fa9684ffaef215eb98b8529e3eb42729d5b363c44f4b12e4bafca3f952229101"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\rollback-policy\\open-faults.json",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "5437cf38374b01e513bee7bd5ea46c19de679bce76fc3c9f1420c8bae03191c9"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\Baseline-Device.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "fe921923d40e3cf8eefd0829ec41c2d7fb0ef6e1c66c6ceb422888e604410f6d"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\Baseline-Promotion.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "ed13d2cdb45f8c94ab8a32f972b188cea14e1c0d17d3d880184ed8cc837efcb2"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\graphics-baseline.json",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "1ae0a62f92de2d1013c4e89eb951d3db2f2fb73699368b2a70be11ca7e8804b9"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\graphics-policy-manifest.json",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "3f1902358572c739be7a7eb0558d95127f369551ad378a335eeb91ecb78fffb6"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\Install-GraphicsBootPolicy.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "5ecebad470d243814b2ce90354f2e09dcd947715babda834152a59c074c5d505"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\Invoke-GraphicsBootPolicy.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "b366e79db9c0f55aed09a9c7d19bf71df63b5c361e2cf7f8b48f517c3f62f0a2"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\Native-Boot.ps1",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "5f92b9c4f7ea2439e55a9398a376ec04cf12802df94bddbd74ecce7e1d19cd9e"
+    },
+    {
+      "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-8c9ed60e-163\\trial-policy\\open-faults.json",
+      "directory": false,
+      "owner": "S-1-5-32-544",
+      "protected": false,
+      "rules": [
+        {
+          "sid": "S-1-5-18",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-544",
+          "mask": 2032127,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-5-32-545",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        },
+        {
+          "sid": "S-1-15-2-1",
+          "mask": 1179817,
+          "type": "Allow",
+          "inherit": 0,
+          "propagate": 0,
+          "inherited": true
+        }
+      ],
+      "passed": true,
+      "sha256": "5437cf38374b01e513bee7bd5ea46c19de679bce76fc3c9f1420c8bae03191c9"
+    }
+  ],
+  "active_policy": "3f1902358572c739be7a7eb0558d95127f369551ad378a335eeb91ecb78fffb6"
+}

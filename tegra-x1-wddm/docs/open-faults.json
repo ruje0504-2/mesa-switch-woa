@@ -4229,6 +4229,28 @@
           "sha256": "0796de48f251543426074b1e8213f6f22b3b8f7f327da377cfbefb50934a4dda"
         }
       ]
+    },
+    {
+      "id": "GM20B-162-WIDGETS-DPC-159857",
+      "status": "open",
+      "kind": "watchdog-bugcheck",
+      "affected_scopes": [
+        "presentation",
+        "wddm",
+        "widgets",
+        "desktop-stability"
+      ],
+      "trigger": "Owner selected the leftmost taskbar Widgets/weather entry on Lite boot 159857 with KMD 0.1.0.162. Photo shows DPC_WATCHDOG_VIOLATION 0x133 with arguments 0/0x501/0x500.",
+      "cause": "Unattributed single DPC or ISR timeout. No usable dump. The earlier Widgets/WebView case 134176 has the same visible first three parameters without proof of a shared cause.",
+      "daily_workaround": "Avoid invoking Widgets/weather. Keep the exact .161 fallback. The owner-selected .162 desktop retains this unresolved incident.",
+      "close_when": "Identify the blocking path and verify a reviewed fix with crash evidence, repeated original Widgets/WebView workload runs and recovery on the actual device.",
+      "boot": 159857,
+      "evidence": [
+        {
+          "file": "tegra-x1-wddm/docs/owner-baseline-162-20261227/incident-159857.json",
+          "sha256": "efdaea4f8a06810621ed1fa8b2d64496301d1e95e029855d4b5e75427c443249"
+        }
+      ]
     }
   ],
   "independent_qualifications": [

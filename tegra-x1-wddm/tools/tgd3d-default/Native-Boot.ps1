@@ -21,7 +21,9 @@ if(!$svc){throw 'Tegra GPU service unavailable'}
 $permit=Join-Path $env:windir 'System32\drivers\TgGpuBootTest158.bin'
 $permit159=Join-Path $env:windir 'System32\drivers\TgGpuBootTest159.bin'
 $permit161=Join-Path $env:windir 'System32\drivers\TgGpuBootTest161.bin'
-$allPermits=@($permit,$permit159,$permit161)
+$permit162=Join-Path $env:windir 'System32\drivers\TgGpuBootTest162.bin'
+$permit163=Join-Path $env:windir 'System32\drivers\TgGpuBootTest163.bin'
+$allPermits=@($permit,$permit159,$permit161,$permit162,$permit163)
 function Close-NativeGrants {
     $svc.DeleteSubKey('AllowNativeBoot',$false)
     $svc.DeleteSubKey('AllowDesktopStart',$false)
@@ -63,7 +65,64 @@ try {
         $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($class)
         try{$slots=@($key.GetValue('UserModeDriverName'));$icd=$key.GetValue('VulkanDriverName');$wowPresent=$key.GetValueNames() -contains 'UserModeDriverNameWow';$wowSlots=@();$wowKind='';if($wowPresent){$wowSlots=@($key.GetValue('UserModeDriverNameWow'));$wowKind=[string]$key.GetValueKind('UserModeDriverNameWow')}}finally{$key.Close()}
         $installedVersion=(Get-ItemProperty ('HKLM:\'+$class)).DriverVersion
-        if($m.kmd_version -eq '0.1.0.161'){
+        if($m.kmd_version -eq '0.1.0.163'){
+            # Accept only this signed, installed desktop with its exact owner evidence.
+            if(!$policy -or $installedVersion -ne '0.1.0.163' -or
+               $Directory -cne 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-8c9ed60e-163' -or
+               $m.source_commit -cne '8c9ed60e820336858d57ee27971c866b2f132fc4' -or
+               (Get-FileHash "$Directory\trial-components.json").Hash -ne 'bd4c94fe698cbdbc75432c4eede9fc50b3a8ef620c5585d49669f4002f853c06' -or
+               (Get-FileHash "$Directory\icd-registration.json").Hash -ne 'c177a73b9296cda7650b352bdf446010e821992d335728a2709758ab2d6c050f' -or
+               (Get-FileHash "$env:windir\System32\drivers\tegragpurender.sys").Hash -ne 'f21e7775c4f07f0b71c999be4caf5dc08d1f491935e0e4797e01d20e03f721a1'){
+                throw 'Version or selected .163 package differs'
+            }
+            foreach($entry in @('kmd','app','private_x86')){
+                $part=@{kmd='package';app='app';private_x86='private-x86'}[$entry]
+                foreach($f in $m.$entry.PSObject.Properties){
+                    if((Get-FileHash -LiteralPath "$Directory\$part\$($f.Name)").Hash -ne $f.Value.Sha256){throw "Trial component differs: $($f.Name)"}
+                    if($entry -eq 'kmd' -and $f.Name -like '*.bin' -and
+                        (Get-FileHash -LiteralPath "$env:windir\System32\drivers\TegraGpu\$($f.Name)").Hash -ne $f.Value.Sha256){throw 'Trial firmware mismatch'}
+                }
+            }
+            if($Mode -eq 'Accept'){
+                $selected=Read-SwitchPolicyJson (Get-SwitchPolicyFile $policy 'graphics-baseline.json')
+                if($selected.directory -cne $Directory -or $selected.source_commit -cne $m.source_commit -or
+                   $selected.qualification_sha256 -cne '5fe5ce9e911669626c6db4bb4e70a4c2dcfcf9368f30ce29a6f716670010206e' -or
+                   [string]::IsNullOrWhiteSpace($Qualification) -or
+                   (Get-FileHash -LiteralPath $Qualification).Hash -ne $selected.qualification_sha256){
+                    throw 'Selected .163 owner qualification required'
+                }
+            }
+            $permit=$permit163
+        }elseif($m.kmd_version -eq '0.1.0.162'){
+            # Retain the signed b2272ed package and its original trial metadata.
+            # A new grant requires the exact registered desktop qualification.
+            if(!$policy -or $installedVersion -ne '0.1.0.162' -or
+               $Directory -cne 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-b2272ed-162' -or
+               $m.source_commit -cne 'b2272ede882f46a7b159e89312625585b78f8788' -or
+               (Get-FileHash "$Directory\trial-components.json").Hash -ne 'fb740048ea6ff42b6129f86bd40c15ff8802e8d54b475bdd4196eb913943beaf' -or
+               (Get-FileHash "$Directory\icd-registration.json").Hash -ne '13c678446c67f04e7a9949f2eeb41b57edee2210b30dd8bd2090dc0d0ccb1a24' -or
+               (Get-FileHash "$env:windir\System32\drivers\tegragpurender.sys").Hash -ne 'a443e71c2c50e00f44d4d95973ef74ccc5ac46697287f3a5716a0b82b3370ad0'){
+                throw 'Version or selected .162 package differs'
+            }
+            foreach($entry in @('kmd','app','private_x86')){
+                $part=@{kmd='package';app='app';private_x86='private-x86'}[$entry]
+                foreach($f in $m.$entry.PSObject.Properties){
+                    if((Get-FileHash -LiteralPath "$Directory\$part\$($f.Name)").Hash -ne $f.Value.Sha256){throw "Trial component differs: $($f.Name)"}
+                    if($entry -eq 'kmd' -and $f.Name -like '*.bin' -and
+                        (Get-FileHash -LiteralPath "$env:windir\System32\drivers\TegraGpu\$($f.Name)").Hash -ne $f.Value.Sha256){throw 'Trial firmware mismatch'}
+                }
+            }
+            if($Mode -eq 'Accept'){
+                $selected=Read-SwitchPolicyJson (Get-SwitchPolicyFile $policy 'graphics-baseline.json')
+                if($selected.directory -cne $Directory -or $selected.source_commit -cne $m.source_commit -or
+                   $selected.qualification_sha256 -cne 'cacf2a394ae46ba19e4c2581cd6e235651111c63d4668b367127884a6f6f514d' -or
+                   [string]::IsNullOrWhiteSpace($Qualification) -or
+                   (Get-FileHash -LiteralPath $Qualification).Hash -ne $selected.qualification_sha256){
+                    throw 'Selected .162 owner qualification required'
+                }
+            }
+            $permit=$permit162
+        }elseif($m.kmd_version -eq '0.1.0.161'){
             $expected='db7d5743d28805f606ff2b8dba777b121c315a4b811bffa0f51604be424061f4'
             $known161=($Directory -ceq 'C:\ProgramData\SwitchWOA\GpuUpdate\q35-kmd-0161-5b390fa9' -and $m.source_commit -ceq '5b390fa9186290048dd82d20af7c192252b5500d')
             $owner161=($Directory -ceq 'C:\ProgramData\SwitchWOA\GpuUpdate\q35-kmd161-tgd3d435-owner' -and $m.source_commit -ceq '4f6d7dfa2a0bd4e395f7c3aede844e596adfa71f' -and
