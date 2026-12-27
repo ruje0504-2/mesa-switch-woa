@@ -111,7 +111,8 @@ bool trace_event_enabled(tgd3d_trace_event) { return tracing.enabled; }
 Device::Device() : DeviceSlot{this} {}
 void Device::setError(HRESULT, const char *, int) {}
 uint64_t Device::completed() { return 0; }
-AmortizedToken amortized_prepare(Device *) { return {}; }
+void ddi_lock_poll(unsigned) { std::abort(); } /* one thread only */
+AmortizedToken amortized_begin(Device *) { return {}; }
 void amortized_finish(Device *, AmortizedToken) {}
 void end_rendering(Device *) {}
 VkFormat vertex_vk_format(DXGI_FORMAT) { return VK_FORMAT_R32G32B32A32_SFLOAT; }

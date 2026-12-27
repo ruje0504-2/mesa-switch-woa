@@ -848,6 +848,8 @@ static void amortized_processing_contract()
       ++amortizedCalls;
       sameThreadMatched = GetCurrentThreadId() == entryThreadId;
       if (checkUnlockedFromOtherThread && activeAmortizedDev) {
+         /* A thread can also be inside without the section. */
+         CHECK(!activeAmortizedDev->ddiMutex.depth && !activeAmortizedDev->ddiMutex.entered);
          std::thread probe([&] {
             if (TryEnterCriticalSection(&activeAmortizedDev->ddiMutex.section)) {
                otherThreadSawUnlocked = true;

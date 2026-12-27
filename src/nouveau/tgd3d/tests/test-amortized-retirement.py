@@ -166,6 +166,7 @@ static void InitializeCriticalSection(CRITICAL_SECTION *) {}
 static void DeleteCriticalSection(CRITICAL_SECTION *) {}
 static void EnterCriticalSection(CRITICAL_SECTION *p) { p->lock(); }
 static void LeaveCriticalSection(CRITICAL_SECTION *p) { p->unlock(); }
+static void *NtCurrentTeb() { static thread_local char teb; return &teb; }
 static void WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv->notify_all(); }
 static void SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD) { cv->wait(*cs); }
 static void AcquireSRWLockExclusive(SRWLOCK *m) { m->lock(); }
@@ -583,6 +584,7 @@ struct FramePacerStub {
 struct ShaderBinding { uint32_t binding; VkDescriptorType type; };
 enum { DIRTY_GRAPHICS_UAVS = 1, DIRTY_TEXTURES = 2, DIRTY_TEXEL_BUFFERS = 4, DIRTY_BLEND = 8, DIRTY_DEPTH_STENCIL = 16 };
 ''' + h_deferred_slice + "\n" + h_mutex_slice + r'''
+void ddi_lock_poll(unsigned) { std::this_thread::yield(); }
 struct Device : DeviceSlot {
    Device();
    Device(const Device &) = delete;
