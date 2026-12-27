@@ -8,7 +8,7 @@ function installMse(preferAVC) {
   const mse=globalThis.MediaSource;
   if(!mse)return;
   const add=mse.prototype.addSourceBuffer, append=SourceBuffer.prototype.appendBuffer;
-  const create=URL.createObjectURL,urls=new WeakMap(),buffers=new WeakMap();
+  const create=URL.createObjectURL,urls=new WeakMap(),buffers=new WeakMap(),owners=new WeakMap();
   // Request an AVC rendition without setting a width, a height or a
   // quality ID. This preference can be disabled for non-AVC-only sites.
   if(preferAVC) {
@@ -23,6 +23,7 @@ function installMse(preferAVC) {
     return url;
   };
   function setup(sb,ms,type) {
+    owners.set(sb,ms);
     if(/^\s*video\/mp4/i.test(type) && /\bavc[13]\b/i.test(type) && !/mp4a|opus/i.test(type))
       buffers.set(sb,ms);
     else buffers.delete(sb);
@@ -32,8 +33,18 @@ function installMse(preferAVC) {
   };
   const change=SourceBuffer.prototype.changeType;
   if(change)SourceBuffer.prototype.changeType=function(type){
-    const ms=buffers.get(this);const out=change.call(this,type);
-    if(ms)setup(this,ms,type);
+    const ms=owners.get(this);const out=change.call(this,type);
+    if(ms) {
+      const active=buffers.has(this);
+      setup(this,ms,type);
+      if(active&&!buffers.has(this))window.postMessage({type:'sw-avc-stop',url:urls.get(ms)},'*');
+    }
+    return out;
+  };
+  const abort=SourceBuffer.prototype.abort;
+  if(abort)SourceBuffer.prototype.abort=function(){
+    const out=abort.call(this),ms=buffers.get(this);
+    if(ms)window.postMessage({type:'sw-avc-abort',url:urls.get(ms)},'*');
     return out;
   };
   SourceBuffer.prototype.appendBuffer=function(input) {
@@ -80,6 +91,9 @@ class Segments {
         if(avc<0 || avc+32>box.length || find(box,'avcC')<0 || find(box,'soun')>=0)throw Error('需要独立 AVC 轨');
         const d=new DataView(box.buffer),w=d.getUint16(avc+28),h=d.getUint16(avc+30);
         if(!w || !h)throw Error('视频尺寸无效');
+        const mdhd=find(box,'mdhd');
+        this.scale=mdhd<0?0:d.getUint32(mdhd+(box[mdhd+4]===1?24:16));
+        this.size=w+"x"+h;
         this.init=join(this.file,box);
       }
       if(name==='moof') {
@@ -88,7 +102,16 @@ class Segments {
       }
       if(name==='mdat' && this.video) {
         if(this.init.length+this.video.length+len>16777216)throw Error('分段过大');
-        emit({op:'fragment',input:join(this.init,this.video,box).buffer,offset:this.offset});this.video=null;
+        const input=join(this.init,this.video,box).buffer;
+        // Use decode time only to find a random access point. Display order
+        // and composition timestamps still come from the native decoder.
+        const t=find(this.video,'tfdt'), d=new DataView(this.video.buffer);
+        let start=null;
+        if(t>=0 && this.scale && this.video[t+4]<=1) {
+          const base=this.video[t+4]===1?Number(d.getBigUint64(t+8)):d.getUint32(t+8);
+          if(Number.isSafeInteger(base))start=this.offset+base/this.scale;
+        }
+        emit({op:'fragment',input,offset:this.offset,start,size:this.size});this.video=null;
       }
     }
     this.rest=buf.slice(p);
@@ -103,31 +126,98 @@ if((allowed || fixture) && process.isMainFrame) {
       browserDecoded:video?.webkitDecodedFrameCount,audioTracks:video?.audioTracks?.length,
       selectedCount:video?.videoTracks?.length,ready:video?.readyState,mediaError:video?.error?.code}});
   };
+  const failedSizes=new Set();
+  let history=[],resetId=0,waiting=0,position=false,listeners,submitted;
   let parser=new Segments(),url='',chunks=[],queue=[],cached=0,video,track,canvas,ctx;
   let originalOpacity='',busy=false,stopped=false,credits=0,opened=false,lastRequest=0;
   let lastTime=0,ended=false,firstDisplay=0,lastPlace=0;
   const fixtureStamp=()=>performance.now();
+  function reveal() {
+    diag.showing=false;
+    if(canvas)canvas.remove();
+    if(track)track.selected=true;
+    if(video && canvas)video.style.opacity=originalOpacity;
+    track=null;canvas=null;ctx=null;
+  }
   function restore(reason) {
     if(stopped)return;
     diag.reason=reason;diag.showing=false;
     stopped=true;
-    if(canvas)canvas.remove();
-    if(track)track.selected=true;
-    if(video && canvas)video.style.opacity=originalOpacity;
+    listeners?.abort();
+    reveal();history=[];waiting=0;position=false;
     send({op:'end'});chunks=[];queue=[];parser=new Segments();cached=0;busy=false;
     report();
   }
+  function reposition() {
+    if(stopped || ended || !video)return;
+    reveal();
+    delete diag.last;
+    diag.seeks=(diag.seeks||0)+1;
+    queue=[];chunks=[];credits=0;busy=false;opened=false;
+    lastTime=video.currentTime;position=true;
+    waiting=++resetId;lastRequest=performance.now();
+    send({op:'reset',id:waiting});
+  }
+  function declineSize(message) {
+    // A hardware allocation failure can be specific to the representation.
+    // Keep the page playing and wait for a different size on this URL.
+    if(!submitted || failedSizes.size>=3)return restore(message);
+    failedSizes.add(submitted.size);diag.fallback=message;
+    submitted=null;
+    reposition();
+  }
   function take(m) {
-    if(cached+m.input.byteLength>48*1024*1024 || chunks.length>=20)throw Error('网页缓冲区已满');
-    chunks.push(m);cached+=m.input.byteLength;diag.segments++;
+    // Retain compressed fragments, including their own init segment. A seek
+    // inside a buffered range may not cause another appendBuffer call.
+    if(m.start!==null) {
+      const prior=history.find(x=>x.start!==null && Math.abs(x.start-m.start)<.001);
+      if(prior) {
+        const i=chunks.indexOf(prior);
+        history.splice(history.indexOf(prior),1);cached-=prior.input.byteLength;
+        if(i>=0)chunks.splice(i,1);
+        else if(video && m.start<=video.currentTime+.1 && m.start>video.currentTime-10 && !position)reposition();
+      }
+    }
+    while(cached+m.input.byteLength>48*1024*1024 || history.length>=40) {
+      const i=history.findIndex(x=>!chunks.includes(x));
+      if(i<0)throw Error('网页缓冲区已满');
+      cached-=history.splice(i,1)[0].input.byteLength;
+    }
+    history.push(m);cached+=m.input.byteLength;diag.segments++;
+    if(!position){
+      if(m.start===null)chunks.push(m);
+      else {
+        const i=chunks.findIndex(x=>x.start!==null && x.start>m.start);
+        if(i<0)chunks.push(m);else chunks.splice(i,0,m);
+      }
+    }
+  }
+  function resumeAt(now) {
+    const available=history.filter(x=>x.start!==null).sort((a,b)=>a.start-b.start);
+    let i=available.findLastIndex(x=>x.start<=now+.01);
+    if(i<0)i=0;
+    // If the page has evicted the target, let it fetch the new range first.
+    if(!available[i] || available[i].start>now+1.5 || available[i].start<now-12)return false;
+    // Prefer a nearby independent fragment when decoding all preroll would
+    // leave the decoder chasing a moving playback clock.
+    const next=available[i+1];
+    if(next && next.start-now<=1.25 && now-available[i].start>.55)i++;
+    if(failedSizes.has(available[i].size))return false;
+    chunks=available.slice(i);position=false;lastTime=now;
+    return true;
   }
   window.addEventListener('message',event=>{
     const m=event.data;
+    if(event.source===window && url && m?.url===url){
+      if(m.type==='sw-avc-stop')return restore('视频轨格式改变');
+      if(m.type==='sw-avc-abort'){parser.rest=new Uint8Array();parser.video=null;return;}
+    }
     if(event.source!==window || m?.type!=='sw-avc-append'||!(m.data instanceof ArrayBuffer) ||
        m.data.byteLength>16777216 || !Number.isFinite(m.offset) || typeof m.url!=='string' ||
        !m.url.startsWith('blob:') || m.url.length>2048)return;
     if(url!==m.url){
       if(url)restore('切换视频');
+      failedSizes.clear();submitted=null;
       url=m.url;stopped=false;delete diag.reason;video=null;track=null;canvas=null;
       ended=false;credits=0;opened=false;firstDisplay=0;lastTime=0;delete diag.last;
       schedule();
@@ -139,22 +229,29 @@ if((allowed || fixture) && process.isMainFrame) {
   // Limit queued NV12 memory, never the resolution offered by the site.
   let depth=2;
   function advance() {
-    if(stopped||!url)return;
+    if(stopped||!url||ended)return;
     if(!video) {
       video=Array.from(document.querySelectorAll('video')).find(v=>v.src===url || v.currentSrc===url);
       if(!video)return;
       const owner=video;
-      owner.addEventListener('encrypted',()=>{if(owner===video)restore('加密视频');});
+      listeners=new AbortController();
+      const opts={signal:listeners.signal};
+      owner.addEventListener('seeking',reposition,opts);
+      owner.addEventListener('seeked',()=>{lastTime=owner.currentTime;advance();},opts);
+      owner.addEventListener('encrypted',()=>restore('加密视频'),opts);
       owner.addEventListener('ended',()=>{if(owner===video){
         ended=true;
         while(queue.length && queue[0].timestamp/1e6<=video.duration+.05)draw(queue.shift());
         report(true);if(!fixture)restore('播放结束');
-      }});
+      }},opts);
     }
     if(!video.isConnected || video.mediaKeys || (video.currentSrc && video.currentSrc!==url))return restore('视频已更换');
+    if(waiting || video.seeking || (position && !resumeAt(video.currentTime)))return;
     if(!video.audioTracks?.length || !video.videoTracks?.length)return;
     if(!busy && chunks.length && queue.length<depth) {
-      const msg=chunks.shift();cached-=msg.input.byteLength;
+      const msg=chunks.shift();
+      if(failedSizes.has(msg.size)){reposition();return;}
+      submitted=msg;
       busy=true;opened=false;lastRequest=performance.now();send(msg);
     }
     while(busy && opened && credits<Math.min(4,depth) && credits+queue.length<depth){
@@ -202,10 +299,11 @@ if((allowed || fixture) && process.isMainFrame) {
     if(stopped||ended)return;
     advance();
     if(!video)return;
-    if(busy && (!opened||credits) && performance.now()-lastRequest>5500)return restore('硬解超时');
-    if(track && (track.selected || !canvas.isConnected || video.seeking || video.playbackRate>1.5))return restore('恢复原播放');
+    if((waiting || (busy && (!opened||credits))) && performance.now()-lastRequest>5500)return restore('硬解超时');
+    if(waiting || position || video.seeking)return;
+    if(track && (track.selected || !canvas.isConnected || video.playbackRate>1.5))return restore('恢复原播放');
     const now=video.currentTime;
-    if(track && (now<lastTime-0.2 || now>lastTime+1.25))return restore('进度跳转');
+    if(track && (now<lastTime-0.2 || now>lastTime+1.25))return reposition();
     lastTime=now;
     if(track && fixtureStamp()-firstDisplay>1000) {
       if(video.webkitDecodedFrameCount>diag.swBefore+6)return restore('浏览器仍在解码');
@@ -237,7 +335,12 @@ if((allowed || fixture) && process.isMainFrame) {
   }
   ipc.on('nv-reply',(_,m)=>{
     if(stopped)return;
-    if(m.type==='error')return restore(m.message);
+    if(m.type==='error')return declineSize(m.message);
+    if(m.type==='reset'){
+      if(waiting===m.id){waiting=0;advance();}
+      return;
+    }
+    if(waiting)return;
     if(m.type==='ready'){
       if(!Number.isSafeInteger(m.bytes)||m.bytes<1)return restore('无效的解码表面');
       if(m.reused)diag.reused=(diag.reused||0)+1;

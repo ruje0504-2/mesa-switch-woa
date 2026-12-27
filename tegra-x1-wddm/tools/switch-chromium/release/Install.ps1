@@ -8,11 +8,11 @@ $root=Join-Path $env:LOCALAPPDATA 'Programs\Switch Chromium'
 $runtime=Join-Path $root 'runtime-45.4.1'
 $exe=Join-Path $runtime 'electron.exe'
 $payload=Join-Path $PSScriptRoot 'browser.zip'
-$version='web-browser-164-e'
+$version='web-browser-164-f'
 $dest=Join-Path $root $version
 $runtimeSha='5AD2F09093CBA71AD7DC8DDB2EF7261978C9130AA07E492556EFE802F6CA74E9'
 $exeSha='4BDFF06279B3DC680157344FCAE9200AC9956D67B30BD3122F465D25FD57C697'
-$payloadSha='84E88BA5E4A65159C24BCB7E80736BDC45A2DAD957DFE6FA9D397C52987B9691'
+$payloadSha='73B905ABAF380485B2B55A51102CE215953376F52EDF3302670326302ACF5905'
 function Test-SwitchDigest([string]$Path,[string]$Expected) {
     if((Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash -ne $Expected) {
         throw "SHA256 mismatch for $Path"

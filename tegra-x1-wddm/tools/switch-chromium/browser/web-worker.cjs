@@ -10,6 +10,16 @@ function finish(skipped,discarded=false) {
 parent.on('message',({data:m})=>{
   try {
     if(m.op==='end'){media.close();process.exit(0);}
+    if(m.op==='reset') {
+      clearTimeout(idle);
+      if(active) {
+        try{media.discard();}catch{media.close();}
+      }
+      active=false;number=0;
+      idle=setTimeout(()=>{if(!active)media.close();},1800);
+      parent.postMessage({type:'reset',id:m.id});
+      return;
+    }
     if(m.op==='fragment') {
       if(active || !(m.input instanceof ArrayBuffer) || m.input.byteLength>16777216)
         throw Error('无效的视频分段');

@@ -8,3 +8,4 @@ ffmpeg -v error -f lavfi -i "testsrc2=size=$geometry:rate=24:duration=2" -f lavf
 ffmpeg -v error -i "$out/test-av.mp4" -an -vcodec copy -movflags '+empty_moov+frag_keyframe+default_base_moof+dash' -y "$out/fmp4.mp4"
 ffmpeg -v error -i "$out/test-av.mp4" -vn -acodec copy -movflags '+empty_moov+frag_keyframe+default_base_moof+dash' -y "$out/audio.mp4"
 node tests/segments.cjs "$out/fmp4.mp4"
+node tests/seek.cjs "$out/fmp4.mp4"
