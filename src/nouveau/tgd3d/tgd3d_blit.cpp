@@ -358,7 +358,7 @@ HRESULT blit_bgra_targets(Device *dev, Resource *dst, UINT dstSub, const RECT &t
    };
    if (!valid_region(src, srcSub, source) || !valid_region(dst, dstSub, target))
       return DXGI_ERROR_INVALID_CALL;
-   if (runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst)))
+   if (resource_is_offered(src) || resource_is_offered(dst))
       return DXGI_ERROR_INVALID_CALL;
    return draw_blit(dev, {src, srcSub, VK_FORMAT_B8G8R8A8_UNORM}, &source,
                     {dst, dstSub, VK_FORMAT_B8G8R8A8_UNORM}, target, 0);

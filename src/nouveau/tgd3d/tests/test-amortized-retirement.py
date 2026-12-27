@@ -26,10 +26,10 @@ def slice_between(text: str, start: str, end: str, include_end: bool = False) ->
     return text[i:j]
 
 
-h_chunk_slice = slice_between(tgd3d_h, "struct Chunk {", "enum class ResKind : uint8_t {")
+h_chunk_slice = slice_between(tgd3d_h, "struct Retirement {", "enum class ResKind : uint8_t {")
 h_mutex_slice = slice_between(tgd3d_h, "struct DeviceDdiMutex {", "struct FrameStats {")
 h_scope_slice = slice_between(tgd3d_h, "struct DeviceDdiScope {", "static inline Resource *R(")
-h_deferred_slice = slice_between(tgd3d_h, "struct DeferredSlice {", "/* Trim notifications can enter from a runtime worker")
+h_deferred_slice = slice_between(tgd3d_h, "enum class DeferredType : uint8_t {", "/* Trim notifications can enter from a runtime worker")
 h_reserve_scope = slice_between(tgd3d_h, "struct DeferredReserveScope {", "void defer(")
 
 dev_flush = slice_between(device_cpp, "static void APIENTRY Flush(", "static void APIENTRY RelocateDeviceFuncs(")
@@ -69,6 +69,7 @@ rt_park = slice_between(runtime_cpp, "void park_image(Device *dev, ImageStorage 
 source = r'''
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -76,12 +77,15 @@ source = r'''
 #include <cstdlib>
 #include <cwchar>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 static int g_fail_new_after = -1;
@@ -103,6 +107,7 @@ void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
    }
    return std::malloc(size ? size : 1);
 }
+void *operator new[](std::size_t size, const std::nothrow_t &tag) noexcept { return ::operator new(size, tag); }
 void operator delete(void *p) noexcept { std::free(p); }
 void operator delete[](void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
@@ -182,6 +187,8 @@ static inline DWORD GetEnvironmentVariableW(const wchar_t *name, wchar_t *out, D
 /* Minimal Vulkan/DDI ABI stand-ins for macOS host compilation. */
 using VkDeviceSize = uint64_t;
 constexpr VkDeviceSize TG_GPU_MEMORY_BUDGET_BYTES = UINT64_C(256) * 1024 * 1024;
+constexpr UINT D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS = 0x10, D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS = 0x20,
+               D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED = 0x40;
 using VkFlags = uint32_t;
 using VkBuffer = uintptr_t;
 using VkDeviceMemory = uintptr_t;
@@ -395,6 +402,7 @@ namespace tgd3d {
 
 struct Device;
 struct Resource;
+struct Chunk;
 struct RuntimeResource {
    uint32_t alloc = 0x10; bool offered = false; bool primary = false;
    /* Only runtime_private_create makes a device-owned allocation; every other
@@ -479,8 +487,6 @@ struct Resource {
    Slice slice;
    VkDeviceSize size = 0;
    uint64_t sliceLastUse = 0;
-   Chunk *idleSlices = nullptr;
-   uint32_t idleSliceCount = 0;
    ImageStorage storage;
    VkFormat vkFormat = VK_FORMAT_R8G8B8A8_UNORM;
    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -610,13 +616,11 @@ struct Device : DeviceSlot {
    uint32_t idleChunkCount = 0;
    VkDeviceSize idleDedicatedBytes = 0;
    int resourceSliceReusePolicy = -1;
-   VkDeviceSize idleResourceSliceBytes = 0, peakResourceSliceBytes = 0;
-   uint32_t idleResourceSliceCount = 0, peakResourceSliceCount = 0;
-   uint64_t resourceSliceAllocations = 0, resourceSliceReuses = 0;
-   std::list<DeferredSlice> deferredSlices;
-   std::list<DeferredSlice> freeDeferredSlices;
-   size_t liveSlices = 0;
-   size_t unqueuedDeferredChunks = 0;
+   SlabClass slabs[36];
+   VkDeviceSize slabBytes = 0, idleSlabBytes = 0, peakSlabBytes = 0;
+   uint64_t renames = 0, renameAllocations = 0;
+   RetirementBucket retirements[RETIREMENT_BUCKETS];
+   uint64_t retiredSeq = 0;
    std::list<Deferred> deferred;
    std::list<Deferred> freeDeferred;
    size_t deferredReserved = 0;
@@ -669,6 +673,7 @@ void unreserve_deferred(Device *dev, size_t count = 1);
 void defer(Device *dev, DeferredType type, uint64_t handle, uint64_t seq, VkImage image = VK_NULL_HANDLE);
 void retire(Device *dev, bool force = false);
 void slice_release(Device *dev, Slice slice, uint64_t lastUse);
+void slices_retire(Device *dev, uint64_t done);
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT slice_map(Device *dev, Slice slice);
 HRESULT flush(Device *dev, bool waitForSpace);
@@ -1103,7 +1108,7 @@ int main() {
       slice_release(&dev, a, 1); // Current recording still owns it.
       slice_release(&dev, b, 0);
       upload_trim(&dev);
-      CHECK(dev.chunks.size() == 1 && a.chunk->live && !dev.idleDedicatedBytes);
+      CHECK(dev.chunks.size() == 1 && a.chunk->retiring && !dev.idleDedicatedBytes);
       dev.submitted = g_completed = 1; retire(&dev);
       CHECK(dev.idleDedicatedBytes == (20u<<20));
       CHECK(slice_alloc(&dev, 13u<<20, 16, &b) == S_OK);
@@ -1131,13 +1136,20 @@ int main() {
       CHECK(white.chunk == fixed.chunk && dynamic.chunk == staging.chunk && white.chunk != dynamic.chunk);
       res.usage = D3D10_DDI_USAGE_DEFAULT;
       res.slice = fixed;
-      for (unsigned i = 0; i < 2; ++i) {
+      Chunk *slab = nullptr;
+      for (unsigned i = 0; i < 3; ++i) {
          Slice replacement;
-         CHECK(resource_slice_alloc(&res, &replacement) == S_OK && replacement.chunk == dynamic.chunk);
+         CHECK(resource_slice_alloc(&res, &replacement) == S_OK && replacement.chunk->kind == ChunkKind::Slab);
+         CHECK(!slab || replacement.chunk == slab);
+         slab = replacement.chunk;
          slice_release(&dev, res.slice, 0);
          res.slice = replacement;
       }
-      slice_release(&dev, res.slice, 0); slice_release(&dev, dynamic, 0); slice_release(&dev, staging, 0);
+      CHECK(dev.renames == 3 && dev.renameAllocations == 1 && slab->live == 1);
+      res.kind = ResKind::Staging; // Renamed staging memory stays in the linear pool.
+      Slice another; CHECK(resource_slice_alloc(&res, &another) == S_OK && another.chunk == dynamic.chunk);
+      slice_release(&dev, another, 0); slice_release(&dev, res.slice, 0);
+      slice_release(&dev, dynamic, 0); slice_release(&dev, staging, 0);
       upload_trim(&dev);
       CHECK(!dev.currentChunk && dev.chunks.size() == 1 && dev.currentStaticChunk == white.chunk && white.chunk->live == 1);
       slice_release(&dev, white, 0); upload_trim(&dev);
@@ -1274,48 +1286,52 @@ int main() {
       CHECK(g_views_destroyed == 1);
    }
 
-   /* 5. R3 + timeout/UINT64_MAX contracts: O(1) liveSlices, slice_release OOM, and real fences. */
+   /* 5. R3 + timeout/UINT64_MAX contracts: slice_release without memory, and real fences. */
    {
-      Device dev; setup_device(dev, adapter);
-      Slice s1{}, s2{}, s3{};
-      CHECK(SUCCEEDED(slice_alloc(&dev, 128, 16, &s1)));
-      CHECK(SUCCEEDED(slice_alloc(&dev, 128, 16, &s2)));
-      CHECK(SUCCEEDED(slice_alloc(&dev, 256 * 1024, 16, &s3)));
-      CHECK(dev.liveSlices == 3);
-      dev.submitted = 9;
-      g_completed = 8;
+      for (bool lost : {false, true}) {
+         Device dev; setup_device(dev, adapter);
+         Slice s1{}, s2{}, s3{};
+         CHECK(SUCCEEDED(slice_alloc(&dev, 128, 16, &s1)));
+         CHECK(SUCCEEDED(slice_alloc(&dev, 128, 16, &s2)));
+         CHECK(SUCCEEDED(slice_alloc(&dev, 256 * 1024, 16, &s3)));
+         CHECK(s1.chunk == s2.chunk && s1.chunk->live == 2 && s3.chunk->live == 1);
+         dev.submitted = 9;
+         g_completed = 8;
 
-      program_fail_new_after(0);
-      /* Force freeDeferredSlices exhausted first so slice_release hits bad_alloc on 2nd? No: freeDeferredSlices has >=4 nodes; drain first to test fallback! */
-      program_fail_new_after(-1);
-      slice_release(&dev, s1, 9);
-      slice_release(&dev, s2, 9);
-      dev.freeDeferredSlices.clear();
-      program_fail_new_after(0);
-      slice_release(&dev, s3, 9);
-      program_fail_new_after(-1);
-      CHECK(dev.lost == DXGI_ERROR_DEVICE_REMOVED && s3.chunk->unqueuedDeferred == 1 && s3.chunk->unqueuedSeq == 9);
-      CHECK(dev.liveSlices == 3 && dev.unqueuedDeferredChunks == 1);
-      g_completed = 9;
-      retire(&dev, false); /* does NOT retire while lost */
-      CHECK(dev.liveSlices == 3 && dev.unqueuedDeferredChunks == 1);
-      retire(&dev, true); /* idle teardown drains */
-      CHECK(dev.liveSlices == 0 && dev.unqueuedDeferredChunks == 0);
-      upload_destroy(&dev);
-      CHECK(dev.unqueuedDeferredChunks == 0);
+         /* Every slice brings the entry for its retirement. */
+         program_fail_new_after(0);
+         slice_release(&dev, s1, 9);
+         slice_release(&dev, s2, 9);
+         slice_release(&dev, s3, 9);
+         program_fail_new_after(-1);
+         CHECK(SUCCEEDED(dev.lost) && s1.chunk->retiring && s1.chunk->used && s3.chunk->retiring);
+         retire(&dev, false);
+         CHECK(s1.chunk->retiring && s3.chunk->retiring && !dev.idleDedicatedBytes);
+         if (lost) dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+         g_completed = 9;
+         retire(&dev, false);
+         if (lost) {
+            CHECK(s1.chunk->retiring && s3.chunk->retiring); /* does NOT retire while lost */
+            retire(&dev, true); /* idle teardown drains */
+            CHECK(dev.chunks.size() == 1 && !dev.idleDedicatedBytes);
+         } else {
+            CHECK(!s3.chunk->retiring && dev.idleDedicatedBytes && dev.idleDedicatedBytes == s3.chunk->charge);
+         }
+         CHECK(!s1.chunk->retiring && !s1.chunk->used);
+         upload_destroy(&dev);
+         CHECK(dev.chunks.empty());
+      }
 
-      /* Teardown can destroy a chunk that still holds an unqueued release. */
+      /* Teardown can destroy a chunk whose release still waits. */
       Device dev4; setup_device(dev4, adapter);
       Slice s4{};
       CHECK(SUCCEEDED(slice_alloc(&dev4, 256 * 1024, 16, &s4)));
       dev4.submitted = 3; g_completed = 2;
-      dev4.freeDeferredSlices.clear();
-      program_fail_new_after(0);
       slice_release(&dev4, s4, 3);
-      program_fail_new_after(-1);
-      CHECK(dev4.unqueuedDeferredChunks == 1 && s4.chunk->unqueuedDeferred == 1);
+      CHECK(s4.chunk->retiring);
       upload_destroy(&dev4);
-      CHECK(dev4.chunks.empty() && dev4.unqueuedDeferredChunks == 0);
+      CHECK(dev4.chunks.empty());
+      for (const auto &bucket : dev4.retirements) CHECK(!bucket.first);
 
       /* Preserve original UINT64_MAX removal & wait_cpu timeout rejection. */
       Device dev2; setup_device(dev2, adapter);
@@ -1331,14 +1347,14 @@ int main() {
       CHECK(dev3.lost == DXGI_ERROR_DEVICE_REMOVED);
    }
 
-   /* 6. retire() must not walk every chunk while none holds an unqueued
-    * release. DDI11.1 gives each buffer its own chunk; retire runs per flush. */
+   /* 6. retire() must not walk every chunk. DDI11.1 gives each buffer its own
+    * chunk at first; retire runs per flush. */
    {
       Device dev; setup_device(dev, adapter);
       constexpr unsigned chunkCount = 64, retires = 100;
       std::vector<Slice> slices(chunkCount);
       for (auto &slice : slices) CHECK(SUCCEEDED(slice_alloc(&dev, 256 * 1024, 16, &slice)));
-      CHECK(dev.chunks.size() >= chunkCount && dev.unqueuedDeferredChunks == 0);
+      CHECK(dev.chunks.size() >= chunkCount);
       dev.submitted = 4; g_completed = 4;
       dev.chunks.visits = 0;
       for (unsigned i = 0; i < retires; ++i) retire(&dev, false);
@@ -1347,7 +1363,8 @@ int main() {
                   (unsigned long long)idleVisits, dev.chunks.size(), retires);
       CHECK(idleVisits == 0);
       for (auto &slice : slices) slice_release(&dev, slice, 4);
-      CHECK(dev.liveSlices == 0 && SUCCEEDED(dev.lost));
+      for (const auto &slice : slices) CHECK(!slice.chunk->live && !slice.chunk->retiring);
+      CHECK(SUCCEEDED(dev.lost));
       upload_destroy(&dev);
    }
 
@@ -1572,7 +1589,7 @@ int main() {
       CHECK(!g_r7_mismatches);
    }
 
-   std::puts("PASS host controls: callback negotiation, Flush/Present/Present1, fail-submit exclusion, R1 balance/unwind, R2 View->Image->Memory order, R3 O(1) liveSlices/OOM, idle retire skips chunk walk, UINT64_MAX & timeout removal, R7 runtime-backed storages return what they reserved (ready, in flight, parked, failed creation, many objects, host OOM)");
+   std::puts("PASS host controls: callback negotiation, Flush/Present/Present1, fail-submit exclusion, R1 balance/unwind, R2 View->Image->Memory order, R3 slice release without memory, idle retire skips chunk walk, UINT64_MAX & timeout removal, R7 runtime-backed storages return what they reserved (ready, in flight, parked, failed creation, many objects, host OOM)");
    return 0;
 }
 '''

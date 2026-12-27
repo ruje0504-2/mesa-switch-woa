@@ -529,7 +529,6 @@ static HRESULT APIENTRY SetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *ar
       return D3DDDIERR_DEVICEREMOVED;
    if (!dev->kt.pfnSetPriorityCb)
       return DXGI_ERROR_UNSUPPORTED;
-   resource_slice_detach(res);
    if (FAILED(dev->lost)) return dev->lost;
    D3DDDICB_SETPRIORITY priority = {};
    priority.NumAllocations = 1;
@@ -708,7 +707,7 @@ static HRESULT blt(DXGI_DDI_ARG_BLT *args, const RECT *source)
                                            src->mipHeight(args->SrcSubresource % src->mips)) ||
                        source->left == source->right || source->top == source->bottom))
       hr = E_INVALIDARG;
-   else if (runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst)))
+   else if (resource_is_offered(src) || resource_is_offered(dst))
       hr = DXGI_ERROR_INVALID_CALL;
    else if (args->Flags.Resolve || args->Flags.Reserved)
       hr = DXGI_ERROR_UNSUPPORTED;
@@ -728,7 +727,7 @@ static HRESULT blt(DXGI_DDI_ARG_BLT *args, const RECT *source)
          const FormatInfo *format = format_info(src->format);
          if (src->imageType != VK_IMAGE_TYPE_2D || dst->imageType != VK_IMAGE_TYPE_2D ||
              !src->storage.image || !format || (format->flags & FMT_BC) ||
-             runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst)))
+             resource_is_offered(src) || resource_is_offered(dst))
             return DXGI_ERROR_UNSUPPORTED;
          const UINT mip = args->SrcSubresource % src->mips;
          const RECT region = source ? *source :

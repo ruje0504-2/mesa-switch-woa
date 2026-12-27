@@ -68,7 +68,7 @@ enum tgd3d_trace_event {
    TGD3D_TRACE_SHADER_PROGRAM = 38, /* arg0 op << 32 | stage, arg1 VkShaderEXT;
                                     * 1/2 SPIR-V/binary create, 3/4 reuse, 5 last ref, 6 retire */
    TGD3D_TRACE_SHADER_IMPORT = 39, /* preparation only: arg0 0 borrowed / 1 copied; arg1 binary bytes */
-   TGD3D_TRACE_RESOURCE_SLICE_CACHE = 40, /* teardown: arg0 1 allocations / 2 reuse / 3 peak idle bytes / 4 peak idle count; arg1 count */
+   TGD3D_TRACE_RESOURCE_SLICE_CACHE = 40, /* teardown: arg0 1 slabs allocated / 2 buffer renames / 3 peak slab bytes; arg1 value */
    TGD3D_TRACE_DESKTOP_MPO_CAPS = 41, /* arg0 KMT overlay caps, arg1 MaxPlanes << 32 | MaxRGBPlanes */
    TGD3D_TRACE_PRIMARY_LAYOUT = 42,  /* arg0 flags << 32 | mode rotation, arg1 requested width << 32 | height */
    TGD3D_TRACE_DESKTOP_MPO_DDI = 43, /* arg0 native adapter LUID, arg1 KMT MPO3DDI_SUPPORT */

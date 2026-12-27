@@ -1100,7 +1100,7 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
        !(args->misc & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS) ||
        (offset & 3) || offset > args->size || bytes > args->size - offset ||
        offset > args->slice.size || bytes > args->slice.size - offset ||
-       runtime_is_offered(resource_runtime(args))) {
+       resource_is_offered(args)) {
       TG_ERROR(dev, E_INVALIDARG);
       return;
    }

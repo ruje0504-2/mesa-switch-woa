@@ -167,6 +167,15 @@ static void reset_device(Device &dev, Adapter *adapter)
    init_device(dev, adapter);
 }
 
+/* Released slices and chunks which wait for the completion of their last use. */
+static size_t waiting_slices(const Device &dev)
+{
+   size_t count = 0;
+   for (const auto &bucket : dev.retirements)
+      for (const Retirement *entry = bucket.first; entry; entry = entry->next) ++count;
+   return count;
+}
+
 static void reset()
 {
    completedValue = 0;
@@ -1261,17 +1270,17 @@ static void retirement_oom_contract()
       program_fail_new_after(-1);
       CHECK(!escaped && SUCCEEDED(dev.lost));
       CHECK(!viewsDestroyed && !imagesDestroyed && !memoriesDestroyed && !samplersDestroyed && !poolsDestroyed);
-      CHECK(bufChunk->live == 1 && dev.deferred.size() == 5 && dev.deferredSlices.size() == 1);
+      CHECK(!bufChunk->live && bufChunk->used && dev.deferred.size() == 5 && waiting_slices(dev) == 1);
 
       retire(&dev);
-      CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 5 && dev.deferredSlices.size() == 1);
+      CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 5 && waiting_slices(dev) == 1 && bufChunk->used);
 
       completedValue = 3;
       events.clear();
       retire(&dev);
       CHECK(viewsDestroyed == 1 && imagesDestroyed == 1 && memoriesDestroyed == 1 &&
             samplersDestroyed == 1 && poolsDestroyed == 1);
-      CHECK(dev.deferred.empty() && dev.deferredSlices.empty() && !bufChunk->live);
+      CHECK(dev.deferred.empty() && !waiting_slices(dev) && !bufChunk->used);
       CHECK(events == std::vector<unsigned>({4, 5, 6}));
       upload_destroy(&dev);
       cmd_destroy(&dev);
@@ -1361,48 +1370,56 @@ static void retirement_oom_contract()
       CHECK(SUCCEEDED(dev.lost) && !dev.unqueuedDeferredHandles && viewsDestroyed == 2 && dev.deferred.empty());
    }
 
-   /* 4. Direct/unreserved slice_release() OOM retains Chunk::live & unqueuedSeq,
-    * does not escape DDI or retire prematurely, and cleans up on idle teardown. */
-   {
+   /* 4. A released slice needs no memory for its retirement. It does not
+    * retire before its last use completes, not at all on a lost device before
+    * the teardown has proven it idle, and other slices keep their chunk. */
+   for (bool lost : {false, true}) {
       reset();
       Adapter adapter;
       Device dev;
       init_device(dev, &adapter);
       D3D10DDI_DEVICEFUNCS t10{};
       resource_fill_table(&t10);
+      static unsigned buffersDestroyed;
+      buffersDestroyed = 0;
+      dev.vk.DestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks *) VKAPI_CALL { ++buffersDestroyed; };
       Chunk *chunk = new Chunk();
+      chunk->kind = ChunkKind::Dedicated;
       chunk->live = 2;
-      chunk->reuseOwner = reinterpret_cast<Resource *>(0x1234);
       dev.chunks.push_back(chunk);
-      dev.submitted = 4;
+      dev.submitted = 5;
       completedValue = 3;
 
-      alignas(Resource) unsigned char bufBytes[sizeof(Resource)]{};
-      Resource *buf = new (bufBytes) Resource();
-      buf->dev = &dev; buf->kind = ResKind::Buffer; buf->size = 64;
-      buf->slice = {chunk, 0, 64}; buf->sliceLastUse = 4;
-      dev.resources = buf;
-      chunk->reuseOwner = buf;
-
+      alignas(Resource) unsigned char bufBytes[2][sizeof(Resource)]{};
+      Resource *buf[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         buf[i] = new (bufBytes[i]) Resource();
+         buf[i]->dev = &dev; buf[i]->kind = ResKind::Buffer; buf[i]->size = 64;
+         buf[i]->slice = {chunk, i * 256, 64}; buf[i]->sliceLastUse = 5 - i;
+         buf[i]->next = dev.resources; dev.resources = buf[i];
+      }
       bool escaped = false;
       program_fail_new_after(0);
       try {
-         t10.pfnDestroyResource({&dev}, {buf});
+         t10.pfnDestroyResource({&dev}, {buf[0]});
+         CHECK(chunk->live == 1 && !waiting_slices(dev));
+         t10.pfnDestroyResource({&dev}, {buf[1]});
       } catch (const std::bad_alloc &) {
          escaped = true;
       }
       program_fail_new_after(-1);
-      CHECK(!escaped && !dev.resources && dev.deferredSlices.empty());
-      CHECK(chunk->live == 2 && chunk->unqueuedDeferred == 1 && chunk->unqueuedSeq == 4);
-      CHECK(!chunk->reuseOwner);
-      CHECK(dev.lost == D3DDDIERR_DEVICEREMOVED && lastError == D3DDDIERR_DEVICEREMOVED);
+      CHECK(!escaped && !dev.resources && SUCCEEDED(dev.lost) && lastError == S_OK);
+      CHECK(!chunk->live && waiting_slices(dev) == 1 && !buffersDestroyed);
 
-      completedValue = 4;
+      completedValue = 4; // The first released slice is in use until 5.
       retire(&dev, false);
-      CHECK(chunk->live == 2 && chunk->unqueuedDeferred == 1);
-
+      CHECK(waiting_slices(dev) == 1 && !buffersDestroyed);
+      if (lost) dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+      completedValue = 5;
+      retire(&dev, false);
+      CHECK(waiting_slices(dev) == (lost ? 1 : 0) && buffersDestroyed == (lost ? 0 : 1));
       retire(&dev, true);
-      CHECK(chunk->live == 1 && !chunk->unqueuedDeferred);
+      CHECK(!waiting_slices(dev) && buffersDestroyed == 1 && dev.chunks.empty());
       upload_destroy(&dev);
    }
 
@@ -3252,9 +3269,9 @@ static void indirect_draw_contract()
       CHECK(drawCalls == 1 && !setErrorCalls && !cpuWaits && !cpuSignals && args.sliceLastUse == 1);
       CHECK(dev.barrierSerial >= dev.bufferWriteSerial);
       slice_release(&dev, args.slice, args.sliceLastUse); args.slice = {};
-      retire(&dev); CHECK(chunk.live == 1 && dev.deferredSlices.size() == 1);
+      retire(&dev); CHECK(!chunk.live && waiting_slices(dev) == 1 && !dev.idleChunks);
       dev.submitted = completedValue = 1;
-      retire(&dev); CHECK(!chunk.live && dev.deferredSlices.empty() && !cpuWaits);
+      retire(&dev); CHECK(dev.idleChunks == &chunk && !waiting_slices(dev) && !cpuWaits);
    }
    for (unsigned invalid = 0; invalid < 8; ++invalid) {
       reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
@@ -3387,7 +3404,7 @@ static void empty_box_contract()
          table.pfnResourceUpdateSubresourceUP({&dev}, {&dst}, 0, &box, upload.data(), 260, 4420);
          CHECK(!regionCopies && !dev.cmd && !setErrorCalls && !cpuWaits && !submissions);
          CHECK(destination == std::vector<uint8_t>(9216, 0xa5));
-         CHECK(dev.submitted == 1 && !completedValue && dev.deferredSlices.empty());
+         CHECK(dev.submitted == 1 && !completedValue && !waiting_slices(dev));
          CHECK(!dev.stats.copyBytes && !dev.stats.uploadBytes);
       }
       /* NULL still means the full nonempty source, not an empty box. */

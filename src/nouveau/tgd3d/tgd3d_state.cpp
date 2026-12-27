@@ -443,6 +443,8 @@ void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
       const VkDeviceSize bytes = sizes ? VkDeviceSize(sizes[i]) * 16 : 65536;
       if (s.cb[start + i] != buffer || s.cbOffset[start + i] != offset ||
           s.cbBytes[start + i] != bytes) {
+         if (Resource *previous = s.cb[start + i]) previous->cbSlots[stage] &= ~(1u << (start + i));
+         if (buffer) buffer->cbSlots[stage] |= 1u << (start + i);
          s.cb[start + i] = buffer;
          s.cbOffset[start + i] = offset;
          s.cbBytes[start + i] = bytes;
@@ -570,7 +572,7 @@ static void APIENTRY SoSetTargets(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
       if (!res) continue;
       if (!dev->caps || !dev->caps->transformFeedback) { TG_ERROR(dev, E_NOTIMPL); return; }
       if (res->dev != dev || !(res->bind & D3D10_DDI_BIND_STREAM_OUTPUT) || !res->soCounter || !res->slice || !offsets ||
-          runtime_is_offered(resource_runtime(res)) || res->size > dev->caps->maxFeedbackBuffer ||
+          resource_is_offered(res) || res->size > dev->caps->maxFeedbackBuffer ||
           (offsets[i] != UINT_MAX && ((offsets[i] & 3) || offsets[i] > res->size))) {
          TG_ERROR(dev, E_INVALIDARG); return;
       }

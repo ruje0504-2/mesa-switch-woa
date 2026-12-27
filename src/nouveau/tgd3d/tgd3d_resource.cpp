@@ -8,6 +8,7 @@
 #include "vulkan/util/vk_internal_exts.h"
 
 #include <string.h>
+#include <utility>
 
 namespace tgd3d {
 
@@ -543,7 +544,6 @@ static void retire_resource_image(Device *dev, ImageStorage &storage)
 static void resource_fail(Device *dev, Resource *res, HRESULT hr,
                           DXGI_DDI_PRIMARY_DESC *primary = nullptr)
 {
-   resource_slice_detach(res);
    if (res->slice)
       slice_release(dev, res->slice, std::max(res->sliceLastUse, res->sliceLastWrite));
    slice_release(dev, res->soCounter, res->soCounterLastUse);
@@ -780,6 +780,11 @@ RuntimeResource *resource_runtime(const Resource *res)
       res->slice ? res->slice.chunk->runtime : nullptr;
 }
 
+bool resource_is_offered(const Resource *res)
+{
+   return res->offered || runtime_is_offered(resource_runtime(res));
+}
+
 void resource_unbind(Device *dev, Resource *res)
 {
    for (auto &target : dev->soTargets)
@@ -801,12 +806,12 @@ void resource_unbind(Device *dev, Resource *res)
    if (dev->dsv && dev->dsv->res == res) {
       end_rendering(dev); dev->dsv = nullptr; dev->dirty = DIRTY_ALL;
    }
-   for (auto &stage : dev->stage)
-      for (UINT i = 0; i < D3D_CB_SLOTS; i++)
-         if (stage.cb[i] == res) {
-            stage.cb[i] = nullptr;
-            stage.cbDirty |= 1u << i;
-         }
+   for (unsigned s = 0; s < STAGE_COUNT; ++s) {
+      auto &stage = dev->stage[s];
+      stage.cbDirty |= res->cbSlots[s];
+      for (uint32_t mask = std::exchange(res->cbSlots[s], 0); mask; mask &= mask - 1)
+         stage.cb[__builtin_ctz(mask)] = nullptr;
+   }
    for (auto &vb : dev->vb)
       if (vb.buffer == res) {
          vb.buffer = nullptr;
@@ -825,7 +830,6 @@ static void APIENTRY DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURC
    Resource *res = R(hResource);
    flush_pending_clears(dev, nullptr);
    resource_unbind(dev, res);
-   resource_slice_detach(res);
    for (auto &map : res->maps)
       if (map.upload)
          slice_release(dev, map.upload, 0);
@@ -1319,12 +1323,8 @@ static void buffer_renamed(Device *dev, Resource *res)
       dev->dirty |= DIRTY_VERTEX_BUFFERS;
    if (res->bind & D3D10_DDI_BIND_INDEX_BUFFER)
       dev->dirty |= DIRTY_INDEX_BUFFER;
-   if (res->bind & D3D10_DDI_BIND_CONSTANT_BUFFER) {
-      for (auto &stage : dev->stage)
-         for (unsigned i = 0; i < D3D_CB_SLOTS; i++)
-            if (stage.cb[i] == res)
-               stage.cbDirty |= 1u << i;
-   }
+   for (unsigned s = 0; s < STAGE_COUNT; ++s)
+      dev->stage[s].cbDirty |= res->cbSlots[s];
    if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE)
       dev->dirty |= DIRTY_TEXEL_BUFFERS;
    if (res->bind & D3D11_DDI_BIND_UNORDERED_ACCESS)
@@ -1373,7 +1373,7 @@ static void APIENTRY ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hR
    out->pData = nullptr;
    out->RowPitch = out->DepthPitch = 0;
    if (res->samples != VK_SAMPLE_COUNT_1_BIT) { TG_ERROR(dev, E_INVALIDARG); return; }
-   if (runtime_is_offered(resource_runtime(res))) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
+   if (resource_is_offered(res)) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
    const bool reads = type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE;
    const bool writes = type != D3D10_DDI_MAP_READ;
    HRESULT hr = S_OK;
@@ -1503,7 +1503,7 @@ static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10
    Device *dev = D(hDevice);
    Resource *res = R(hDst);
    HRESULT hr = S_OK;
-   if (runtime_is_offered(resource_runtime(res))) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
+   if (resource_is_offered(res)) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
    if (res->samples != VK_SAMPLE_COUNT_1_BIT) { TG_ERROR(dev, E_INVALIDARG); return; }
    if (res->kind == ResKind::Buffer) {
       const VkDeviceSize begin = box ? (VkDeviceSize)box->left : 0;
@@ -1626,7 +1626,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
         dst->width != src->width || dst->height != src->height || src->centeredSamples != dst->centeredSamples))) {
       TG_ERROR(dev, E_INVALIDARG); return false;
    }
-   if (runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst))) {
+   if (resource_is_offered(src) || resource_is_offered(dst)) {
       TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return false;
    }
    HRESULT hr = S_OK;
@@ -1877,7 +1877,7 @@ static void APIENTRY ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice, D3D10D
        src->mipHeight(srcSub % src->mips) != dst->mipHeight(dstSub % dst->mips)) {
       TG_ERROR(dev, E_INVALIDARG); return;
    }
-   if (runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst))) {
+   if (resource_is_offered(src) || resource_is_offered(dst)) {
       TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return;
    }
    VkFormat srcFormat, dstFormat;

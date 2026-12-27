@@ -143,6 +143,24 @@ key包含SPIR-V、stage/nextStage、创建flags、描述符布局版本/槽位�
 arg1为二进制字节数。写入事件不代表落盘，实机须另测新进程/重启命中和实际编译耗时。
 当前仅完成CPU控制与交叉构建，尚无Switch上的缓存收益和画面正确性验收。
 
+## 动态缓冲的后备存储
+
+资源的第一份存储不变：现代设备由runtime分配，共享、主表面和OpenResource的资源始终如此。
+GPU仍在使用的私有缓冲被`WRITE_DISCARD`、整体更新等操作改名时，新存储改由UMD自己的池提供，
+不再逐次创建VkBuffer和runtime allocation：
+
+- 小于256 KiB的取slab槽位，每倍程四档（256 B起）；同档首个slab为64 KiB，再增加时逐个加倍到
+  1 MiB。更大的取同一档位的空闲独立分配。两者各自最多保留32 MiB空闲内存；slab连续256次提交
+  未用即逐个归还，`Trim`归还全部空闲部分。
+- 槽位只在最后使用它的提交由队列Fence证明完成后重用。等待列表按提交序号分桶，表项随slab分配，
+  归还过程不申请内存，内存不足或设备丢失时也成立。
+- 池内存不足时先查找已完成的工作，再退回runtime分配，由其裁减其他资源后重试。
+- 池内缓冲没有自己的runtime allocation：Offer后内容保留但禁止使用，Reclaim报告未丢弃；
+  优先级和驻留查询按常驻内存回答，runtime也不能单独换出它。
+
+`TGD3D_RESOURCE_SLICE_REUSE=0`使每次改名都重新向runtime分配，仅供对照。ETW事件40在设备销毁时
+记录新建slab数、改名次数和slab内存峰值（arg0为1/2/3）。
+
 ## 垂直同步取样
 
 `tgd3d-display-timing.exe --luid <本轮16位原生LUID> 180`在该适配器唯一的活动输出上

@@ -259,10 +259,14 @@ static void buffer_copy(UINT from, UINT to)
    for (UINT i = 0; i < 72; ++i) expected[to + i] = original[from + i];
    D3D10_DDI_BOX box = {(LONG)from, 0, 0, (LONG)from + 72, 1, 1};
    t.pfnResourceCopyRegion({&dev}, {&r}, 0, to, 0, 0, {&r}, 0, &box, 0);
-   CHECK(copies.size() == 2 && r.slice.chunk->live == 2 && dev.deferredSlices.size() == 1);
-   retire(&dev); CHECK(r.slice.chunk->live == 2);
-   execute(dev); CHECK(r.slice.chunk->live == 1 && !std::memcmp(r.slice.cpu(), expected.data(), r.size));
-   slice_release(&dev, r.slice, r.sliceLastUse); upload_destroy(&dev);
+   // The scratch bytes behind the buffer stay out of use until the copies ran.
+   Chunk *chunk = r.slice.chunk;
+   const VkDeviceSize used = chunk->used;
+   CHECK(copies.size() == 2 && chunk->live == 1 && chunk->lastUse == dev.recordingSeq() && used >= r.size + 72);
+   retire(&dev); CHECK(chunk->lastUse && chunk->used == used);
+   execute(dev); CHECK(chunk->live == 1 && chunk->used == used && !std::memcmp(r.slice.cpu(), expected.data(), r.size));
+   slice_release(&dev, r.slice, r.sliceLastUse);
+   CHECK(chunk == dev.currentChunk && !chunk->used && !chunk->retiring); upload_destroy(&dev);
    CHECK(!buffers && !memories && !waits);
 }
 
@@ -303,7 +307,7 @@ static void buffer_scratch_failures()
       t.pfnResourceCopyRegion({&dev}, {&r}, 0, 12, 0, 0, {&r}, 0, &box, 0);
       CHECK(errors == 1 && error == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
       CHECK(copies.empty() && buffers == 1 && memories == 1 && !waits &&
-            r.slice.chunk->live == 1 && dev.deferredSlices.empty());
+            r.slice.chunk->live == 1 && !r.slice.chunk->retiring);
       CHECK(!std::memcmp(r.slice.cpu(), original.data(), r.size));
       slice_release(&dev, r.slice, 0); upload_destroy(&dev); CHECK(!buffers && !memories);
    }

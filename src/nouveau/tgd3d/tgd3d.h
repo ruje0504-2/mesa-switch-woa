@@ -117,22 +117,57 @@ uint32_t format_numeric_class(DXGI_FORMAT format); /* 0 float/norm, 1 uint, 2 si
 /* Host-visible suballocation                                           */
 
 struct Resource;
+struct Chunk;
+
+/* Storage nobody holds any more, but which commands may still use: one slot
+ * of a slab, or another chunk as a whole. */
+struct Retirement {
+   Retirement *next = nullptr;
+   Chunk *chunk = nullptr;
+};
+enum { RETIREMENT_BUCKETS = 64 };
+struct RetirementBucket {
+   uint64_t seq = 0; /* latest use of any entry */
+   Retirement *first = nullptr;
+};
+
+enum class ChunkKind : uint8_t {
+   Linear,    /* filled once, starts over when every slice is back */
+   Dedicated, /* one slice */
+   Slab,      /* slots of one size, each reused on its own */
+};
+
 struct Chunk {
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceMemory memory = VK_NULL_HANDLE;
    RuntimeResource *runtime = nullptr; // dedicated application backing, modern DDI only
    uint8_t *cpu = nullptr;
    VkDeviceSize size = 0;
-   VkDeviceSize used = 0;
-   uint32_t live = 0;       /* slices held by a resource or by unfinished GPU work */
-   uint32_t videoWrites = 0; /* decoder Begin/End holds CPU mapping and residency */
-   uint32_t unqueuedDeferred = 0; /* deferred-slice OOM fallback while still in flight */
-   uint64_t unqueuedSeq = 0;
-   bool dedicated = false;
-   Resource *reuseOwner = nullptr; /* never transfer application backing to another owner */
-   Chunk *reuseNext = nullptr;
-   VkDeviceSize reuseCharge = 0;
-   bool cached = false;
+   VkDeviceSize used = 0;      /* everything behind is free */
+   VkDeviceSize charge = 0;    /* what it counts against the limits of idle storage */
+   uint32_t index = 0;         /* in Device::chunks */
+   uint32_t live = 0;          /* slices held; in a slab also slots which wait for the GPU */
+   uint32_t videoWrites = 0;   /* decoder Begin/End holds CPU mapping and residency */
+   ChunkKind kind = ChunkKind::Linear;
+   uint8_t slabClass = 0;
+   uint32_t slotSize = 0;
+   std::unique_ptr<Retirement[]> slots;
+   Retirement *freeSlots = nullptr; /* below `used` */
+   uint64_t idleSince = 0;     /* submission after which a slab had no live slot */
+   /* The last use of the slices given back so far, unless this is a slab.
+    * `retirement` is queued while `retiring`, for that or an earlier use. */
+   uint64_t lastUse = 0;
+   Retirement retirement;
+   bool retiring = false;
+   Chunk *prev = nullptr, *next = nullptr; /* idle chunks, or slabs with free slots */
+};
+
+struct SlabList { Chunk *first = nullptr, *last = nullptr; };
+/* All slabs with slots of one size. */
+struct SlabClass {
+   SlabList partial;   /* some slots are live, others free */
+   SlabList idle;      /* no slot is live, latest first */
+   uint32_t count = 0; /* including full ones */
 };
 
 struct Slice {
@@ -214,8 +249,8 @@ struct Resource {
    VkDeviceSize size = 0;
    uint64_t sliceLastUse = 0;
    uint64_t sliceLastWrite = 0;   /* last GPU write into the slice (staging readback) */
-   Chunk *idleSlices = nullptr; /* completed private dynamic-buffer backing, same hRT owner */
-   uint32_t idleSliceCount = 0;
+   bool offered = false;          /* pooled storage; the runtime tracks its own allocations */
+   uint16_t cbSlots[STAGE_COUNT] = {}; /* constant-buffer slots which bind this buffer */
 
    /* Image storage. */
    ImageStorage storage;
@@ -510,8 +545,6 @@ struct PendingClear {
    VkImageAspectFlags aspects;
 };
 
-struct DeferredSlice { Slice slice; uint64_t seq; };
-
 enum class DeferredType : uint8_t {
    Image, Memory, ImageView, BufferView, Sampler, Shader, QueryPool, Runtime, PipelineLayout, SetLayout,
 };
@@ -650,16 +683,12 @@ struct Device : DeviceSlot {
    uint32_t idleChunkCount = 0; // Free pooled chunks, excluding the current reserve.
    Chunk *idleDedicated[29]{}; // Four size classes per doubling, 256 KiB through 32 MiB
    VkDeviceSize idleDedicatedBytes = 0;
+   SlabClass slabs[36]; // By slot size, four per doubling, 256 bytes through 256 KiB
+   VkDeviceSize slabBytes = 0, idleSlabBytes = 0, peakSlabBytes = 0;
    int resourceSliceReusePolicy = -1; /* process-scoped A/B control, read once */
-   VkDeviceSize idleResourceSliceBytes = 0, peakResourceSliceBytes = 0;
-   uint32_t idleResourceSliceCount = 0, peakResourceSliceCount = 0;
-   uint64_t resourceSliceAllocations = 0, resourceSliceReuses = 0;
-   std::list<DeferredSlice> deferredSlices;
-   std::list<DeferredSlice> freeDeferredSlices;
-   size_t liveSlices = 0;
-   /* Chunks whose unqueuedDeferred is nonzero. retire() scans dev->chunks only
-    * while this is nonzero; otherwise it would visit every chunk per call. */
-   size_t unqueuedDeferredChunks = 0;
+   uint64_t renames = 0, renameAllocations = 0; /* new storage for buffers; slabs created for it */
+   RetirementBucket retirements[RETIREMENT_BUCKETS]; /* by sequence */
+   uint64_t retiredSeq = 0; /* the buckets of all sequences up to here were visited */
    std::list<Deferred> deferred;
    std::list<Deferred> freeDeferred;
    size_t deferredReserved = 0;
@@ -881,10 +910,11 @@ void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
-void resource_slice_detach(Resource *res);
 HRESULT slice_map(Device *dev, Slice slice);
 void slice_unmap(Device *dev, Slice slice);
+void slice_hold(Slice slice); /* one more owner; each releases it */
 void slice_release(Device *dev, Slice slice, uint64_t lastUse);
+void slices_retire(Device *dev, uint64_t done);
 void upload_destroy(Device *dev);
 void upload_trim(Device *dev);
 
@@ -900,6 +930,7 @@ void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCIL
                                void *memory, UINT flags);
 void resource_unbind(Device *dev, Resource *res);
 RuntimeResource *resource_runtime(const Resource *res);
+bool resource_is_offered(const Resource *res);
 HRESULT image_create(Device *dev, Resource *res);
 void storage_destroy(Device *dev, ImageStorage &storage, bool immediate);
 
