@@ -21,8 +21,8 @@
 #define _Static_assert static_assert
 extern "C" {
 #include "nvk_scene.h"
-#include "tegra-x1-wddm/core/command_stream.h"
-#include "tegra-x1-wddm/core/submission.h"
+#include "command_stream.h"
+#include "submission.h"
 #include "nouveau/vulkan/nvkmd/windows/exec_transport.h"
 }
 

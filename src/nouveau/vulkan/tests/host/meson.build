@@ -114,7 +114,7 @@ if with_platform_windows
   nvk_submit_check = executable(
     'nvk-submit-check',
     ['nvk_submit_check.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
-    include_directories : [inc_include, inc_src, include_directories('../../../../..')],
+    include_directories : [inc_include, inc_src, include_directories(nvk_kmd_dir)],
     link_with : [nvk_stream_model, nvk_host_streams],
     dependencies : [idep_nvidia_headers, idep_mesautil],
     build_by_default : false,
