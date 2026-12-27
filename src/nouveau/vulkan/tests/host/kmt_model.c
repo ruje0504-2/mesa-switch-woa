@@ -5,6 +5,7 @@
  * GPU memory is ordinary memory, GPU addresses are looked up in a table and
  * each context is a queue of waits, signals and submissions which are worked
  * off in order, as the KMD does.  A submission is captured when it is made.
+ * It is done at once, or takes the GPU as long as the test says.
  * Whatever the real kernel would answer with an error, or could only make
  * sense of by accident, counts as a failure of the driver.
  */
@@ -67,6 +68,8 @@ struct op {
    uint64_t values[MAX_SYNCS];
    uint64_t address;
    struct tg_gpu_submit_indirect indirect;
+   LONGLONG queued, duration;
+   LONGLONG due; /* when it is done, 0 if the GPU has not started with it */
    uint32_t words[];
 };
 
@@ -76,6 +79,8 @@ struct context {
    struct op *first, **last;
    uint32_t pending;
    bool running;
+   bool blocked;     /* by a wait */
+   LONGLONG resumed; /* when the last one of these was over */
 };
 
 struct table {
@@ -95,6 +100,14 @@ static struct {
    uint32_t range_count, range_capacity;
    uint32_t devices;
    uint64_t charged;
+
+   /* A GPU which takes its time.  The thread notices when it is done, whether
+    * somebody waits or not. */
+   LONGLONG duration, gpu_free;
+   HANDLE gpu;
+   DWORD gpu_thread;
+   CONDITION_VARIABLE work;
+   bool removed;
 
    uint32_t backlog;
    struct nvk_kmt_counts counts;
@@ -119,6 +132,7 @@ initialize(INIT_ONCE *once, void *parameter, void **context)
    (void)once, (void)parameter, (void)context;
    InitializeCriticalSection(&model.lock);
    InitializeConditionVariable(&model.changed);
+   InitializeConditionVariable(&model.work);
    return TRUE;
 }
 
@@ -333,11 +347,51 @@ execute(const struct context *context, const struct op *op)
    model.exec(model.data, context->handle, pushes, count);
 }
 
+static LONGLONG
+ticks(void)
+{
+   LARGE_INTEGER now;
+   QueryPerformanceCounter(&now);
+   return now.QuadPart;
+}
+
+static DWORD WINAPI gpu_main(void *unused);
+static LONGLONG next_due(void);
+
+/* Whether the GPU is done with a submission which is the next one of its
+ * context.  It runs one after another, and it does not matter to it when
+ * somebody looks. */
+static bool
+finished(const struct context *context, struct op *op)
+{
+   if (!op->duration)
+      return true;
+   if (!op->due) {
+      LONGLONG start = op->queued;
+      if (start < context->resumed)
+         start = context->resumed;
+      if (start < model.gpu_free)
+         start = model.gpu_free;
+      op->due = model.gpu_free = start + op->duration;
+
+      /* A CPU wait, a drain or a change of backlog can start work too.
+       * Wake the worker at the point the deadline becomes known.
+       */
+      if (!model.gpu)
+         model.gpu = checked(CreateThread(NULL, 0, gpu_main, NULL, 0, &model.gpu_thread));
+      else
+         WakeConditionVariable(&model.work);
+   }
+
+   /* A late wake can cover several contexts. Retire the oldest first. */
+   return ticks() >= op->due && op->due == next_due();
+}
+
 /* Work off what can be, but for the newest operations of each context. */
 static void
 run(uint32_t keep)
 {
-   bool progress;
+   bool progress, any = false;
    do {
       progress = false;
       for (uint32_t i = 0; i < model.contexts.count; i++) {
@@ -345,22 +399,92 @@ run(uint32_t keep)
          if (!context || context->running)
             continue;
          context->running = true;
-         while (context->pending > keep) {
+         /* Backlog holds off new work, never completion of a running job. */
+         while (context->pending > keep || (context->first && context->first->due)) {
             struct op *op = context->first;
-            if (op->kind == OP_WAIT && !reached(op))
+            if (op->kind == OP_WAIT && !reached(op)) {
+               context->blocked = true;
                break;
+            }
+            if (op->kind == OP_SUBMIT && !finished(context, op))
+               break;
+            if (context->blocked) {
+               context->blocked = false;
+               context->resumed = ticks();
+            }
             context->first = op->next;
             if (!context->first)
                context->last = &context->first;
             context->pending--;
             execute(context, op);
             free(op);
-            progress = true;
+            any = progress = true;
          }
          context->running = false;
       }
    } while (progress);
-   WakeAllConditionVariable(&model.changed);
+   if (any)
+      WakeAllConditionVariable(&model.changed);
+}
+
+/* When the GPU is done with what it works on, 0 if it does nothing */
+static LONGLONG
+next_due(void)
+{
+   LONGLONG next = 0;
+   for (uint32_t i = 0; i < model.contexts.count; i++) {
+      const struct context *context = model.contexts.items[i];
+      const LONGLONG due = context && context->first ? context->first->due : 0;
+      if (due && (!next || due < next))
+         next = due;
+   }
+   return next;
+}
+
+static DWORD WINAPI
+gpu_main(void *unused)
+{
+   LARGE_INTEGER frequency;
+   (void)unused;
+   QueryPerformanceFrequency(&frequency);
+   enter();
+   while (model.gpu_thread == GetCurrentThreadId()) {
+      run(model.backlog);
+      const LONGLONG due = next_due(), left = due - ticks();
+      DWORD timeout = INFINITE;
+      if (due)
+         timeout = left > 0 ? (left * 1000 + frequency.QuadPart - 1) / frequency.QuadPart : 0;
+      SleepConditionVariableCS(&model.work, &model.lock, timeout);
+   }
+   leave();
+   return 0;
+}
+
+static bool
+used_by_gpu(uint32_t fence)
+{
+   for (uint32_t i = 0; i < model.contexts.count; i++) {
+      const struct context *context = model.contexts.items[i];
+      for (const struct op *op = context ? context->first : NULL; op; op = op->next) {
+         for (uint32_t j = 0; op->kind != OP_SUBMIT && j < op->count; j++) {
+            if (op->handles[j] == fence)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* The kernel keeps what the GPU uses until it is done with it: with a fence,
+ * or with everything.  Here, whoever gives it up waits for that. */
+static void
+finish(uint32_t fence)
+{
+   run(0);
+   while (next_due() && (!fence || used_by_gpu(fence))) {
+      SleepConditionVariableCS(&model.changed, &model.lock, INFINITE);
+      run(0);
+   }
 }
 
 static void
@@ -369,6 +493,10 @@ enqueue(struct context *context, struct op *op)
    *context->last = op;
    context->last = &op->next;
    context->pending++;
+   if (op->kind == OP_SUBMIT && model.duration) {
+      op->duration = model.duration;
+      op->queued = ticks();
+   }
    run(model.backlog);
 }
 
@@ -383,6 +511,8 @@ sync_gpu(struct context *context, enum op_kind kind, uint32_t count, const uint3
       model.counts.gpu_signals++;
    if (injected(kind == OP_WAIT ? NVK_KMT_GPU_WAIT : NVK_KMT_GPU_SIGNAL, &status))
       return status;
+   if (model.removed)
+      return TG_KMT_DEVICE_REMOVED;
    if (!context || !count || count > MAX_SYNCS) {
       failure("%s of %u fences", kind == OP_WAIT ? "wait" : "signal", count);
       return TG_KMT_INVALID_PARAMETER;
@@ -422,6 +552,8 @@ submit(struct context *context, uint64_t address, const void *payload, uint32_t 
    model.counts.submissions++;
    if (injected(NVK_KMT_SUBMIT, &status))
       return status;
+   if (model.removed)
+      return TG_KMT_DEVICE_REMOVED;
    const uint32_t bytes = tg_native_payload_command_bytes(context ? context->handle : 0, address, payload,
                                                           payload_bytes, count, allocations, MAX_PRIMARIES);
    if (!bytes) {
@@ -507,6 +639,16 @@ wait_cpu(uint32_t count, const uint32_t *handles, const uint64_t *values, bool a
    }
 }
 
+static void
+signal_cpu(struct fence *fence, uint64_t value)
+{
+   if (model.removed)
+      return;
+   InterlockedExchange64((volatile LONG64 *)&fence->value, value);
+   WakeAllConditionVariable(&model.changed);
+   run(model.backlog);
+}
+
 static LONG
 create_context(uint32_t device, struct context **out)
 {
@@ -524,7 +666,7 @@ create_context(uint32_t device, struct context **out)
 static void
 destroy_context(struct context *context)
 {
-   run(0);
+   finish(0);
    if (context->pending)
       failure("a context was destroyed with %u operations which nothing completes", context->pending);
    while (context->first) {
@@ -534,6 +676,21 @@ destroy_context(struct context *context)
    }
    table_remove(&model.contexts, context->handle);
    free(context);
+
+   /* The test can unload the DLL after the last context goes away.
+    * Join outside the lock. A new context can start its own worker in
+    * the meantime, so the old worker checks its thread id on wake.
+    */
+   if (!model.contexts.live && model.gpu) {
+      HANDLE gpu = model.gpu;
+      model.gpu = NULL;
+      model.gpu_thread = 0;
+      WakeAllConditionVariable(&model.work);
+      leave();
+      WaitForSingleObject(gpu, INFINITE);
+      CloseHandle(gpu);
+      enter();
+   }
 }
 
 static LONG
@@ -554,7 +711,7 @@ create_fence(uint32_t device, uint64_t initial, struct fence **out)
 static void
 destroy_fence(struct fence *fence)
 {
-   run(0);
+   finish(fence->handle);
    table_remove(&model.fences, fence->handle);
    free(fence);
 }
@@ -641,6 +798,7 @@ tg_kmt_open_device(struct tg_kmt_device *dev, const struct tg_gpu_adapter_info *
 {
    static const volatile uint64_t paged = 1;
    enter();
+   model.removed = false;
    *dev = (struct tg_kmt_device) {
       .adapter = 1, .handle = TAG_DEVICE << 24 | ++model.devices, .paging_queue = 1,
       .paging = {.handle = 1, .value = &paged}, .budget = adapter->memory_budget_bytes,
@@ -654,7 +812,7 @@ LONG
 tg_kmt_close_device(struct tg_kmt_device *dev)
 {
    enter();
-   run(0);
+   finish(0);
    uint32_t left[3] = {0};
    for (uint32_t i = 0; i < model.allocations.count; i++) {
       const struct allocation *a = model.allocations.items[i];
@@ -757,8 +915,7 @@ tg_kmt_free(struct tg_kmt_device *dev, struct tg_kmt_allocation *allocation)
       leave();
       return INVALID_HANDLE;
    }
-   /* The kernel keeps memory until the GPU is done with it. */
-   run(0);
+   finish(0);
    for (uint32_t i = 0; i < model.map_count;) {
       if (model.maps[i].allocation == allocation->handle)
          remove_maps(model.maps[i].va, model.maps[i].end);
@@ -862,7 +1019,7 @@ tg_kmt_free_va(const struct tg_kmt_device *dev, struct tg_kmt_va *va)
    LONG status = TG_KMT_INVALID_PARAMETER;
    (void)dev;
    enter();
-   run(0);
+   finish(0);
    for (uint32_t i = 0; i < model.range_count; i++) {
       if (model.ranges[i].base != va->reserved_base)
          continue;
@@ -897,7 +1054,7 @@ tg_kmt_map(const struct tg_kmt_device *dev, const struct tg_kmt_va *va, uint64_t
       status = TG_KMT_INVALID_PARAMETER;
       goto done;
    }
-   run(0);
+   finish(0);
    const uint64_t base = va->address + va_offset;
    remove_maps(base, base + size);
    insert_map((struct mapping) {base, base + size, a->cpu + offset, allocation->handle});
@@ -958,8 +1115,7 @@ tg_kmt_signal_cpu(const struct tg_kmt_device *dev, uint32_t handle, uint64_t val
    struct fence *fence = get_fence(handle);
    model.counts.cpu_signals++;
    if (fence) {
-      InterlockedExchange64((volatile LONG64 *)&fence->value, value);
-      run(model.backlog);
+      signal_cpu(fence, value);
    } else {
       failure("CPU signal of an unknown fence %x", handle);
    }
@@ -1211,8 +1367,7 @@ runtime_signal_cpu(void *data, void *token, uint64_t value)
    struct fence *fence = token;
    enter_runtime(data);
    model.counts.cpu_signals++;
-   InterlockedExchange64((volatile LONG64 *)&fence->value, value);
-   run(model.backlog);
+   signal_cpu(fence, value);
    leave();
    return VK_SUCCESS;
 }
@@ -1222,7 +1377,7 @@ static VkResult
 runtime_quiesce(void *data)
 {
    enter_runtime(data);
-   run(0);
+   finish(0);
    model.quiesced = true;
    leave();
    return VK_SUCCESS;
@@ -1286,7 +1441,10 @@ nvk_stream_mapped(uint64_t va, uint64_t end)
 EXPORT uint32_t
 nvk_stream_failures(void)
 {
-   return model.failures;
+   enter();
+   const uint32_t failures = model.failures;
+   leave();
+   return failures;
 }
 
 EXPORT struct nvk_kmt_counts
@@ -1325,6 +1483,45 @@ nvk_kmt_set_backlog(uint32_t operations)
    enter();
    model.backlog = operations;
    run(operations);
+   leave();
+}
+
+EXPORT void
+nvk_kmt_set_duration(uint32_t microseconds)
+{
+   LARGE_INTEGER frequency;
+   QueryPerformanceFrequency(&frequency);
+   enter();
+   model.duration = frequency.QuadPart * microseconds / 1000000;
+   leave();
+}
+
+EXPORT void
+nvk_kmt_remove_device(void)
+{
+   enter();
+   model.removed = true;
+   for (uint32_t i = 0; i < model.contexts.count; i++) {
+      struct context *context = model.contexts.items[i];
+      if (!context)
+         continue;
+      while (context->first) {
+         struct op *next = context->first->next;
+         free(context->first);
+         context->first = next;
+      }
+      context->last = &context->first;
+      context->pending = 0;
+      context->blocked = false;
+   }
+   for (uint32_t i = 0; i < model.fences.count; i++) {
+      struct fence *fence = model.fences.items[i];
+      if (fence)
+         InterlockedExchange64((volatile LONG64 *)&fence->value, UINT64_MAX);
+   }
+   model.gpu_free = 0;
+   WakeConditionVariable(&model.work);
+   WakeAllConditionVariable(&model.changed);
    leave();
 }
 
