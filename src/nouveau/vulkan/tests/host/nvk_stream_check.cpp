@@ -34,6 +34,8 @@
 extern "C" {
 #include "nvk_scene.h"
 #include "drf.h"
+#include "clb06f.h"
+#include "clb0b5.h"
 #include "clb197.h"
 #include "clb1c0.h"
 #include "clb1c0qmd.h"
@@ -51,6 +53,83 @@ struct UboState {
    uint32_t size = 0;
 };
 
+/* What a barrier has to see to.  Shaders store through a cache of their own
+ * and read through one for constants, one for textures and one for the rest;
+ * dispatches are described in memory; and the front end of the channel reads
+ * the arguments of indirect commands ahead of everything. */
+enum : uint32_t {
+   NEED_WAIT = 1 << 0,
+   NEED_WRITE_BACK = 1 << 1,
+   NEED_LOADS = 1 << 2,
+   NEED_CONSTANTS = 1 << 3,
+   NEED_TEXTURES = 1 << 4,
+   NEED_DISPATCHES = 1 << 5,
+   NEED_FRONT_END = 1 << 6,
+};
+
+struct BarrierNeeds {
+   uint32_t any = 0;
+   uint32_t after_wait = 0; /* of these in the right order */
+};
+
+/* From the tables of the specification, not from the driver */
+struct BarrierScope {
+   VkPipelineStageFlags2 stages;
+   VkAccessFlags2 access;
+   uint32_t needs;
+};
+
+const BarrierScope before_barriers[] = {
+   {VK_PIPELINE_STAGE_2_NONE, 0, 0},
+   {VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, 0},
+   {VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT, 0},
+   {VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK},
+   {VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, NEED_WAIT | NEED_WRITE_BACK}, /* fills buffers */
+   {VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, NEED_WAIT},
+   {VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, NEED_WAIT},
+};
+
+const BarrierScope after_barriers[] = {
+   {VK_PIPELINE_STAGE_2_NONE, 0, 0},
+   {VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, 0},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, 0},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT,
+    NEED_LOADS | NEED_CONSTANTS | NEED_TEXTURES | NEED_DISPATCHES | NEED_FRONT_END},
+   {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT, NEED_LOADS | NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_SHADER_READ_BIT, NEED_LOADS | NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, 0},
+   {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT, NEED_LOADS | NEED_CONSTANTS},
+   {VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT, NEED_LOADS},
+   {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT, NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT, NEED_LOADS | NEED_CONSTANTS},
+   {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT, NEED_LOADS},
+   {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, 0},
+   {VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, NEED_FRONT_END | NEED_DISPATCHES},
+   {VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT, 0},
+   {VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, 0},
+   {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, 0},
+   {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, NEED_LOADS | NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, NEED_LOADS | NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, NEED_TEXTURES},
+   {VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT, NEED_FRONT_END},
+};
+
 /* What the application asked for, tracked from the API calls alone. */
 struct Expected {
    scene_ubo_mode mode = SCENE_UBO_SET;
@@ -65,6 +144,7 @@ struct Expected {
    uint32_t vb_stride = 0;
    float push[16] = {};
    UboState compute_ubo;
+   BarrierNeeds needs; /* of the barriers since the command before */
 };
 
 /* One command buffer's draws in order; submission replays them. */
@@ -99,6 +179,7 @@ public:
       model_.on_clear = [this](uint32_t v) { log("clear %x\n", v); log_state(nullptr); };
       model_.on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
       model_.on_copy = [this](const StreamCopy &c) { copy_seen(c); };
+      model_.on_barrier = [this](uint32_t m, uint32_t v) { barrier_seen(m, v); };
       for (unsigned i = 0; i < SCENE_SETS; i++) {
          for (unsigned b = 0; b < SCENE_UBOS; b++)
             sets_[i][b] = {constant((i + b) * SCENE_STEP), SCENE_STEP};
@@ -141,13 +222,17 @@ public:
    uint64_t checked_ubos = 0, promoted_ubos = 0, checked_draws = 0, checked_root_reads = 0;
    uint64_t set_updates = 0, secondaries = 0;
    uint64_t passes = 0, internal_draws = 0;
+   uint64_t barriers = 0, command_buffers = 0;
 
 private:
    static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
    {
       auto *self = static_cast<Check *>(data);
       if (!self->failed())
-         self->model_.exec(pushes, count);
+         self->model_.exec(pushes, count, self->submission_goes_on_);
+#ifdef _WIN32
+      self->submission_goes_on_ = true;
+#endif
    }
 
    void log(const char *format, ...) __attribute__((format(printf, 2, 3)))
@@ -196,6 +281,8 @@ private:
    void draw_seen(const StreamDraw &d);
    void dispatch_seen(const uint32_t *qmd);
    void copy_seen(const StreamCopy &c);
+   void barrier_seen(uint32_t method, uint32_t value);
+   void check_barriers(const BarrierNeeds &needs);
    void check_ubo(const StageShader &shader, unsigned set, unsigned binding, unsigned element, const UboState &want);
    void check_textures(const nvk_probe_shader &shader);
    uint32_t handle_word(const nvk_probe_shader &shader, unsigned binding);
@@ -216,6 +303,9 @@ private:
    bool bind_pipeline(const Pipeline *again = nullptr);
    void step();
    void draw();
+   void dispatch();
+   void barrier();
+   void submit(const VkCommandBuffer *cmds, unsigned count);
    void execute_secondary();
    void execute_whole_passes();
    VkCommandBuffer secondary();
@@ -250,13 +340,17 @@ private:
    bool extra_known_ = false;        /* everything was pushed to EXTRA_SET */
    uint32_t direct_handles_[SCENE_HANDLES] = {};
    UboState sets_[SCENE_SETS][SCENE_UBOS]; /* contents of the scene's ubo_sets */
-   bool bound_[SCENE_SETS] = {};     /* by the command buffer in progress */
+   bool bound_[SCENE_SETS] = {};     /* by what gets submitted next */
    UboState many_set_[SCENE_MANY_UBOS];
    bool many_set_bound_ = false;
    VkDescriptorPool extra_pool_ = VK_NULL_HANDLE;
    VkDescriptorSet extra_sets_[SCENE_UBO_MODES][EXTRA_SETS] = {}; /* where they are not pushed */
    bool in_secondary_ = false;       /* the primary one waits for this */
    bool pass_fixed_ = false;         /* the render pass must not end */
+   VkCommandBufferUsageFlags usage_ = 0; /* of the command buffers */
+   bool submission_goes_on_ = false; /* the queue has sent a part of it */
+   BarrierNeeds needs_;              /* since the last draw or dispatch recorded */
+   BarrierNeeds seen_;               /* since the last one the hardware got */
    std::vector<VkCommandBuffer> secondaries_;
    std::vector<ExpectedDraw> expected_;
    size_t next_expected_ = 0;
@@ -478,6 +572,8 @@ Check::draw_seen(const StreamDraw &d)
    const std::string wrong = passes_->check(model_, *want.pass, want.samples);
    if (!wrong.empty())
       error("%s (render pass %s)", wrong.c_str(), want.pass->text().c_str());
+   if (!views_seen_)
+      check_barriers(want.state.needs);
 
    const Expected &e = want.state;
    for (unsigned i = 0; i < STAGES; i++) {
@@ -569,6 +665,51 @@ Check::draw_seen(const StreamDraw &d)
    next_expected_++;
 }
 
+void
+Check::barrier_seen(uint32_t m, uint32_t v)
+{
+   uint32_t seen = 0;
+   switch (m) {
+   case NVB06F_WFI:
+      seen = v == NVB06F_WFI_SCOPE_ALL ? NEED_WAIT | NEED_FRONT_END : 0;
+      break;
+   case NVB197_WAIT_FOR_IDLE: /* these methods are the same for compute */
+      seen = NEED_WAIT;
+      break;
+   case NVB197_INVALIDATE_SHADER_CACHES:
+      seen = NEED_WAIT | (NVVAL_GET(v, NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA) ? NEED_WRITE_BACK : 0);
+      break;
+   case NVB197_INVALIDATE_SHADER_CACHES_NO_WFI: case NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI:
+      seen = (NVVAL_GET(v, NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA) ? NEED_LOADS : 0) |
+             (NVVAL_GET(v, NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT) ? NEED_CONSTANTS : 0);
+      break;
+   case NVB197_INVALIDATE_TEXTURE_DATA_CACHE: case NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI:
+      seen = NVVAL_GET(v, NVB197, INVALIDATE_TEXTURE_DATA_CACHE, LINES) ==
+             NVB197_INVALIDATE_TEXTURE_DATA_CACHE_LINES_ALL ? NEED_TEXTURES : 0;
+      break;
+   case NVB1C0_INVALIDATE_SKED_CACHES:
+      seen = NEED_DISPATCHES;
+      break;
+   case NVB0B5_LAUNCH_DMA: /* without data; other engines wait for this one when they take over */
+      seen = NVVAL_GET(v, NVB0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE) ==
+             NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED &&
+             NVVAL_GET(v, NVB0B5, LAUNCH_DMA, FLUSH_ENABLE) ? NEED_WAIT : 0;
+      break;
+   }
+   seen_.any |= seen;
+   if ((seen | seen_.after_wait) & NEED_WAIT)
+      seen_.after_wait |= seen;
+}
+
+void
+Check::check_barriers(const BarrierNeeds &needs)
+{
+   const uint32_t missing = (needs.any & ~seen_.any) | (needs.after_wait & ~seen_.after_wait);
+   if (missing)
+      error("a barrier before this did not do %x", missing);
+   seen_ = {};
+}
+
 /* Linear images which the hardware cannot render to */
 void
 Check::copy_seen(const StreamCopy &c)
@@ -594,6 +735,7 @@ Check::dispatch_seen(const uint32_t *qmd)
       return;
    }
    const Expected &e = expected_dispatches_[next_dispatch_++];
+   check_barriers(e.needs);
    const uint32_t groups[3] = {
       uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_WIDTH)),
       uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_HEIGHT)),
@@ -1141,10 +1283,11 @@ Check::start_state(const Expected *before)
 void
 Check::begin()
 {
-   change_sets();
-   memset(bound_, 0, sizeof(bound_));
-   many_set_bound_ = false;
-   nvk_host_begin(&vk_, cmd_);
+   VkCommandBufferBeginInfo info = {};
+   info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+   info.flags = usage_;
+   NVK_HOST_VK(vk_.BeginCommandBuffer(cmd_, &info));
+   command_buffers++;
    now_ = {};
    state_.begin(cmd_);
    begin_pass(passes_->next());
@@ -1216,7 +1359,7 @@ Check::execute_whole_passes()
    inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
    VkCommandBufferBeginInfo info = {};
    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-   info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+   info.flags = usage_;
    info.pInheritanceInfo = &inheritance;
    NVK_HOST_VK(vk_.BeginCommandBuffer(cmd_, &info));
    now_ = {};
@@ -1305,7 +1448,104 @@ Check::draw()
    } else {
       vk_.CmdDraw(cmd_, d.count, d.instances, d.first, d.first_instance);
    }
+   d.state.needs = needs_;
+   needs_ = {};
    expected_.push_back(d);
+}
+
+void
+Check::dispatch()
+{
+   vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
+   const unsigned set = pick(2);
+   vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute_layout, 0, 1, &s_.compute_sets[set], 0,
+                             nullptr);
+   vk_.CmdDispatch(cmd_, 8, 8, 1);
+   Expected e;
+   e.compute_ubo = {constant(set * SCENE_STEP), SCENE_STEP};
+   e.needs = needs_;
+   needs_ = {};
+   expected_dispatches_.push_back(e);
+}
+
+/* One or more barriers in one command, each for one or more things which can
+ * happen before and after it */
+void
+Check::barrier()
+{
+   const auto side = [this](const BarrierScope *table, size_t entries, VkPipelineStageFlags2 &stages,
+                            VkAccessFlags2 &access) {
+      uint32_t needs = 0;
+      for (unsigned n = pick(2) ? 1 : 1 + pick(3); n; n--) {
+         const BarrierScope &scope = table[pick(entries)];
+         stages |= scope.stages;
+         access |= scope.access;
+         needs |= scope.needs;
+      }
+      return needs;
+   };
+   const auto scopes = [&](auto &b) {
+      const uint32_t before = side(before_barriers, std::size(before_barriers), b.srcStageMask, b.srcAccessMask);
+      const uint32_t needs = before | side(after_barriers, std::size(after_barriers), b.dstStageMask, b.dstAccessMask);
+      needs_.any |= needs;
+      if (before & NEED_WAIT)
+         needs_.after_wait |= needs;
+   };
+   const auto queues = [&](auto &b) {
+      b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      const unsigned foreign = pick(8); /* something outside of Vulkan gives or takes it */
+      if (foreign >= 2)
+         return;
+      b.srcQueueFamilyIndex = foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : 0;
+      b.dstQueueFamilyIndex = foreign ? 0 : VK_QUEUE_FAMILY_FOREIGN_EXT;
+      needs_.any |= NEED_FRONT_END;
+   };
+
+   VkMemoryBarrier2 memory[2] = {};
+   VkBufferMemoryBarrier2 buffers[2] = {};
+   VkImageMemoryBarrier2 images[2] = {};
+   VkDependencyInfo dep = {};
+   dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   dep.pMemoryBarriers = memory;
+   dep.pBufferMemoryBarriers = buffers;
+   dep.pImageMemoryBarriers = images;
+   for (unsigned n = pick(2) ? 1 : 1 + pick(4); n; n--) {
+      switch (pick(4)) {
+      case 0: case 1:
+         if (dep.memoryBarrierCount == std::size(memory))
+            break;
+         memory[dep.memoryBarrierCount].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+         scopes(memory[dep.memoryBarrierCount++]);
+         break;
+      case 2: {
+         if (dep.bufferMemoryBarrierCount == std::size(buffers))
+            break;
+         VkBufferMemoryBarrier2 &b = buffers[dep.bufferMemoryBarrierCount++];
+         b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+         b.buffer = pick(2) ? s_.storage.handle : s_.constants.handle;
+         b.size = VK_WHOLE_SIZE;
+         scopes(b);
+         queues(b);
+         break;
+      }
+      case 3: {
+         if (dep.imageMemoryBarrierCount == std::size(images))
+            break;
+         const auto &all = passes_->images();
+         const PassImage &image = *std::next(all.begin(), pick(all.size()));
+         VkImageMemoryBarrier2 &b = images[dep.imageMemoryBarrierCount++];
+         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+         b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+         b.image = image.handle;
+         b.subresourceRange = {image.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+         scopes(b);
+         queues(b);
+         break;
+      }
+      }
+   }
+   vk_.CmdPipelineBarrier2(cmd_, &dep);
+   barriers++;
 }
 
 void
@@ -1367,34 +1607,19 @@ Check::step()
       break;
    case 23:
       end_pass();
-      if (pick(2)) {
-         vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
-         const unsigned set = pick(2);
-         vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute_layout, 0, 1,
-                                   &s_.compute_sets[set], 0, nullptr);
-         vk_.CmdDispatch(cmd_, 8, 8, 1);
-         Expected e;
-         e.compute_ubo = {constant(set * SCENE_STEP), SCENE_STEP};
-         expected_dispatches_.push_back(e);
-      }
+      if (pick(2))
+         dispatch();
       begin_pass(passes_->next());
       break;
-   case 24: {
-      VkMemoryBarrier2 barrier = {};
-      barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-      barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-      barrier.srcAccessMask = pick(2) ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-      barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-      barrier.dstAccessMask = pick(2) ? VK_ACCESS_2_MEMORY_READ_BIT : VK_ACCESS_2_SHADER_READ_BIT;
-      VkDependencyInfo dep = {};
-      dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-      dep.memoryBarrierCount = 1;
-      dep.pMemoryBarriers = &barrier;
+   case 24:
       end_pass();
-      vk_.CmdPipelineBarrier2(cmd_, &dep);
+      for (unsigned n = 1 + pick(3); n; n--) {
+         barrier();
+         if (!pick(3))
+            dispatch();
+      }
       begin_pass(pick(2) ? passes_->next() : RenderPass(*pass_));
       break;
-   }
    case 25: {
       VkClearAttachment clears[2] = {};
       unsigned n = 0;
@@ -1455,6 +1680,27 @@ Check::step()
    }
 }
 
+/* With one or more batches in one call */
+void
+Check::submit(const VkCommandBuffer *cmds, unsigned count)
+{
+   std::vector<VkCommandBufferSubmitInfo> infos(count);
+   std::vector<VkSubmitInfo2> batches;
+   for (unsigned i = 0; i < count; i++) {
+      infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+      infos[i].commandBuffer = cmds[i];
+      if (!i || !pick(3)) {
+         batches.push_back({});
+         batches.back().sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+         batches.back().pCommandBufferInfos = &infos[i];
+      }
+      batches.back().commandBufferInfoCount++;
+   }
+   submission_goes_on_ = false;
+   NVK_HOST_VK(vk_.QueueSubmit2(vk_.queue, batches.size(), batches.data(), VK_NULL_HANDLE));
+   NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
+}
+
 void
 Check::run(unsigned seed, unsigned ops, bool use_private)
 {
@@ -1462,7 +1708,9 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
    passes_->restart();
    private_ = use_private;
    log("== seed %u\n", seed);
-   cmd_ = nvk_host_command_buffer(&vk_, s_.commands);
+   VkCommandBuffer primaries[4];
+   for (VkCommandBuffer &cmd : primaries)
+      cmd = nvk_host_command_buffer(&vk_, s_.commands);
    for (unsigned done = 0; done < ops && !failed();) {
       expected_.clear();
       expected_dispatches_.clear();
@@ -1470,18 +1718,36 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
       next_expected_ = next_dispatch_ = 0;
       views_seen_ = 0;
       resolves_ = 0;
-      const uint64_t internal = internal_draws;
-      begin();
-      const unsigned length = 1 + pick(400);
-      for (unsigned i = 0; i < length && done < ops; i++, done++) {
-         for (unsigned n = pick(4); n; n--)
-            step();
-         draw();
+      needs_ = seen_ = {};
+      uint64_t internal = internal_draws;
+      memset(bound_, 0, sizeof(bound_));
+      many_set_bound_ = false;
+      change_sets();
+
+      /* Often one long command buffer, sometimes several which go together,
+       * and what has been recorded can be submitted more than once. */
+      const unsigned count = pick(3) ? 1 : 2 + pick(std::size(primaries) - 1);
+      const bool twice = !pick(6);
+      usage_ = twice ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      for (unsigned c = 0; c < count; c++) {
+         cmd_ = primaries[c];
+         begin();
+         const unsigned length = 1 + pick(count > 1 ? 50 : 400);
+         for (unsigned i = 0; i < length && done < ops; i++, done++) {
+            for (unsigned n = pick(4); n; n--)
+               step();
+            draw();
+         }
+         end_pass();
+         NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
       }
-      end_pass();
-      NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
-      nvk_host_submit(&vk_, cmd_);
-      NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
+      submit(primaries, count);
+      if (twice && !failed() && next_expected_ == expected_.size() && next_dispatch_ == expected_dispatches_.size()) {
+         log("again\n");
+         internal = internal_draws;
+         next_expected_ = next_dispatch_ = 0;
+         submit(primaries, count);
+      }
       if (!secondaries_.empty())
          vk_.FreeCommandBuffers(vk_.device, s_.commands, secondaries_.size(), secondaries_.data());
       secondaries_.clear();
@@ -1493,7 +1759,7 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
       if (!failed() && (resolves_ ? resolves < resolves_ : resolves != 0))
          error("%" PRIu64 " internal draws for %u resolves", resolves, resolves_);
    }
-   vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd_);
+   vk_.FreeCommandBuffers(vk_.device, s_.commands, std::size(primaries), primaries);
 }
 
 }
@@ -1534,8 +1800,9 @@ main(int argc, char **argv)
    printf("read from sets in hardware slots %" PRIu64 ", through set addresses %" PRIu64 ", from dynamic buffers in the "
           "root table %" PRIu64 ", with the start of the set's %" PRIu64 "\n", check.bindings().set_slots,
           check.bindings().set_addresses, check.bindings().dynamic_buffers, check.bindings().dynamic_starts);
-   printf("render passes %" PRIu64 ", internal draws %" PRIu64 ", secondary command buffers %" PRIu64 "\n",
-          check.passes, check.internal_draws, check.secondaries);
+   printf("render passes %" PRIu64 ", internal draws %" PRIu64 ", barriers %" PRIu64 ", command buffers %" PRIu64
+          " and secondary ones %" PRIu64 "\n",
+          check.passes, check.internal_draws, check.barriers, check.command_buffers, check.secondaries);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);

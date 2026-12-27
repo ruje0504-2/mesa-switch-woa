@@ -328,12 +328,29 @@ struct nvk_pass_shadow {
    struct nvk_render_target zeta;
 };
 
+/** Shaders which this command buffer has put into hardware
+ *
+ * By hardware shader type.  All zero stands for not knowing anything, and
+ * nothing else in here is valid for a type without a setup_id.
+ */
+struct nvk_shader_shadow {
+   /* Types which are known to be disabled.  They may keep their program. */
+   uint8_t disabled;
+   uint8_t num_gprs[6];
+   uint32_t programs[6];
+   uint64_t setup_ids[6];
+
+   /* What the last stage before rasterization has set up */
+   uint64_t vtgm_setup_id;
+};
+
 struct nvk_graphics_state {
    struct nvk_rendering_state render;
    struct nvk_descriptor_state descriptors;
 
    VkShaderStageFlags shaders_dirty;
    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
+   struct nvk_shader_shadow hw_shaders;
 
    /* Union of what the shaders in cbuf_groups read */
    struct nvk_root_reads root_reads;

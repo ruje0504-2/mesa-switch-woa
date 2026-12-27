@@ -566,7 +566,7 @@ Passes::begin_secondary(VkCommandBuffer cmd, const RenderPass &p, uint32_t sampl
    inheritance.pNext = &rendering;
    VkCommandBufferBeginInfo info = {};
    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-   info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+   info.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
    info.pInheritanceInfo = &inheritance;
    NVK_HOST_VK(vk_.BeginCommandBuffer(cmd, &info));
 }

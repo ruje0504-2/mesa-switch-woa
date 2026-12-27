@@ -828,8 +828,12 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
    if (access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
+   /* Copies of buffers are done by shaders and so is vkCmdFillBuffer(), which
+    * is one of the clear commands.
+    */
    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
-       (stages & VK_PIPELINE_STAGE_2_COPY_BIT))
+       (stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                  VK_PIPELINE_STAGE_2_CLEAR_BIT)))
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
    if (access & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
@@ -1267,6 +1271,12 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
    for (uint32_t i = 0; i < stage_count; i++) {
       struct nvk_shader *shader =
          container_of(shaders[i], struct nvk_shader, vk);
+      const bool compute = stages[i] == MESA_SHADER_COMPUTE ||
+                           stages[i] == MESA_SHADER_KERNEL;
+
+      /* Usually true for the stages which nobody uses */
+      if (!compute && cmd->state.gfx.shaders[stages[i]] == shader)
+         continue;
 
       if (shader != NULL && (shader->info.slm_size | shader->info.crs_size)) {
          VkResult result = nvk_device_ensure_slm(dev, shader->info.slm_size,
@@ -1277,8 +1287,7 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
          }
       }
 
-      if (stages[i] == MESA_SHADER_COMPUTE ||
-          stages[i] == MESA_SHADER_KERNEL)
+      if (compute)
          nvk_cmd_bind_compute_shader(cmd, shader);
       else
          nvk_cmd_bind_graphics_shader(cmd, stages[i], shader);
@@ -1287,9 +1296,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
 
 #define NVK_VK_GRAPHICS_STAGE_BITS (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
 
-/* Marks the slots of the bound shaders which depend on any of the sets.  A
- * shader which is bound but not flushed yet gets all its slots marked by
- * nvk_cmd_flush_gfx_shaders().
+/* Marks the slots of the shaders in cbuf_groups which depend on any of the
+ * sets.  Others may be bound already but not flushed yet.  They take over the
+ * marks of slots which have the same buffer, and look at all others anyway.
  */
 static inline void
 nvk_cmd_dirty_cbufs_for_sets(struct nvk_cmd_buffer *cmd, uint32_t sets)

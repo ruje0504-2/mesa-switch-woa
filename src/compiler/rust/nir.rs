@@ -10,6 +10,14 @@ use std::marker::PhantomData;
 use std::mem::offset_of;
 use std::str;
 
+// Bindgen packs bit-fields like GCC does. Compilers for Windows may do that in
+// another way, and then this side would find other values than C has written.
+const _: () = assert!(
+    offset_of!(shader_info, __bindgen_anon_1)
+        == rust_shader_info_stage_offset as usize,
+    "bit-fields have another layout in C, see src/meson.build"
+);
+
 unsafe impl Send for nir_shader_compiler_options {}
 unsafe impl Sync for nir_shader_compiler_options {}
 
