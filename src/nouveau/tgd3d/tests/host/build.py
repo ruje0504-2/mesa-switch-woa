@@ -22,7 +22,10 @@ resource shader shader_cache state trace upload vk""".split()
 # NVK of the same tree and keep the kernel's side in host_runtime.cpp. The
 # contract tests bring their own substitutes for both and take the driver's
 # whole runtime half as shipped.
-AROUND = 'windows absent vulkan runtime d3d'.split()
+AROUND = 'windows absent vulkan runtime'.split()
+EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d']}
+# The benchmarks are linked once more with host_memory.cpp, as <name>-counts.
+COUNTED = ['bench', 'bench9']
 CONTRACTS = {
     'host': ['windows', 'absent'],
     'driver': 'runtime runtime_queue dxgi'.split(),
@@ -86,7 +89,7 @@ def main():
     host = {}
     programs = {}
     for n in args.programs:
-        parts = CONTRACTS if n == 'contracts' else {'host': AROUND, 'driver': [], 'tests': []}
+        parts = CONTRACTS if n == 'contracts' else {'host': AROUND + EXTRA[n], 'driver': [], 'tests': []}
         objs = [compile_one(here / f'tgd3d_{n}.cpp')]
         for f in parts['host']:
             if f not in host:
@@ -95,6 +98,10 @@ def main():
         objs += [compile_one(tgd3d / f'tgd3d_{f}.cpp') for f in parts['driver']]
         objs += [compile_one(tgd3d / 'tests' / f'{f}.cpp') for f in parts['tests']]
         programs[n] = objs
+        if n in COUNTED:
+            if 'memory' not in host:
+                host['memory'] = compile_one(here / 'host_memory.cpp')
+            programs[f'{n}-counts'] = objs + [host['memory']]
     dxbc_lib = args.dxbc_lib
     dxbc_objects = []
     if not dxbc_lib:
@@ -135,7 +142,8 @@ def main():
     for name, objs in programs.items():
         out = args.out / f'tgd3d-{name}'
         parts = [str(l) for l in (model if name == 'stream_check' else []) + libs if l.exists()]
-        r = subprocess.run([args.cxx, '-o', str(out), *map(str, objs), *map(str, core), str(dxbc_lib),
+        wrap = ['-Wl,--wrap=memcpy'] if name.endswith('-counts') else []
+        r = subprocess.run([args.cxx, '-o', str(out), *wrap, *map(str, objs), *map(str, core), str(dxbc_lib),
                             '-Wl,--start-group', *parts, '-Wl,--end-group',
                             '-ldl', '-lpthread', '-lm', '-lz', '-lzstd'], capture_output=True, text=True)
         if r.returncode:

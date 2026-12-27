@@ -1,0 +1,79 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * A Direct3D 9 device for the host programs, opened and driven through the
+ * device function table the Direct3D 9 runtime gets, and Shader Model 2
+ * shaders assembled from what they should read.
+ */
+#ifndef TGD3D_HOST_D3D9_WRAPPER_H
+#define TGD3D_HOST_D3D9_WRAPPER_H
+
+#include "host_support.h"
+
+#include <d3d9.h>
+#include <d3dumddi.h>
+#include <initializer_list>
+#include <vector>
+
+namespace host {
+
+/* Reads of a generated shader; every one of them reaches an output. */
+struct Shader9Desc {
+   uint32_t constants = 4;    /* float registers c0..cN-1 */
+   uint32_t textures = 0;     /* pixel shader: 2D samplers s0..sN-1 */
+   uint32_t salt = 0;         /* makes otherwise equal shaders differ */
+};
+/* Inputs are POSITION, COLOR0 and TEXCOORD0; the position is transformed by
+ * c0..c3 and the other registers are added to the color. */
+std::vector<UINT> assemble9_vertex(const Shader9Desc &desc);
+std::vector<UINT> assemble9_pixel(const Shader9Desc &desc);
+
+struct Vertex9 { float x, y, z; UINT color; float u, v; };
+
+/* Every call which fails ends the program, with the exception of those which
+ * return an HRESULT. */
+class Device9 {
+public:
+   explicit Device9(Adapter &adapter);
+   ~Device9();
+   Device9(const Device9 &) = delete;
+
+   HANDLE surface(UINT width, UINT height, D3DDDIFORMAT format, bool target);
+   HANDLE texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, const void *data);
+   HANDLE vertex_buffer(UINT bytes, bool dynamic, const void *data = nullptr);
+   HANDLE index_buffer(UINT bytes, bool dynamic, const void *data = nullptr, UINT index_size = 2);
+   HANDLE declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements);
+   HANDLE vertex_shader(const std::vector<UINT> &code);
+   HANDLE pixel_shader(const std::vector<UINT> &code);
+
+   void state(D3DRENDERSTATETYPE state, UINT value);
+   void stage(UINT stage, D3DDDITEXTURESTAGESTATETYPE state, UINT value);
+   void bind_texture(UINT stage, HANDLE texture);
+   void stream(UINT index, HANDLE buffer, UINT offset, UINT stride);
+   void indices(HANDLE buffer, UINT index_size = 2);
+   void vs_constants(UINT first, UINT count, const void *data);
+   void ps_constants(UINT first, UINT count, const void *data);
+   void target(HANDLE color, HANDLE depth);
+   void viewport(UINT width, UINT height, UINT x = 0, UINT y = 0);
+   void clear(UINT color, bool depth);
+   enum Lock { Plain, NoOverwrite, Discard, ReadOnly };
+   void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind);
+   void unlock(HANDLE buffer);
+   void draw(UINT first_vertex, UINT triangles);
+   void draw_indexed(INT base, UINT minimum, UINT vertices, UINT start, UINT triangles);
+   void flush();
+   void check(HRESULT hr, const char *what) const;
+
+   /* What the runtime sets before the application gets the device. */
+   void initialize();
+
+   D3DDDI_DEVICEFUNCS ddi = {};
+   HANDLE handle = nullptr;
+
+private:
+   HANDLE buffer(UINT bytes, bool dynamic, const void *data, UINT index_size);
+   D3DDDI_DEVICECALLBACKS callbacks = {};
+};
+
+}
+
+#endif
