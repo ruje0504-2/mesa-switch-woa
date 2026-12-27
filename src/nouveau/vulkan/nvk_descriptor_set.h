@@ -35,6 +35,13 @@ struct nvk_descriptor_pool {
    struct nvkmd_mem *mem;
    void *host_mem;
 
+   /* Of mem, or host_mem which has no address */
+   void *map;
+   uint64_t addr;
+
+   /* What the CPU writes to mem has to be flushed for the GPU. */
+   bool needs_sync;
+
    /** Whether sets only ever go away all at once
     *
     * Clients which never free single sets typically allocate them for one
@@ -50,6 +57,15 @@ struct nvk_descriptor_pool {
    struct nvk_descriptor_pool_block *first_block;
    struct nvk_descriptor_pool_block *block;
    struct util_dynarray layouts;
+
+   /* The base of each new set.  Has neither private data nor a name. */
+   struct vk_object_base set_base;
+
+   /* What each entry of a new set's dynamic_buffers is.  It lives here
+    * because compilers turn storing constant zeros in a loop into a call of
+    * memset(), which takes longer than the few entries that sets have.
+    */
+   union nvk_buffer_descriptor null_buffer;
 
    /* Only if !linear */
    struct list_head sets;
@@ -73,10 +89,13 @@ struct nvk_descriptor_set {
    uint64_t mem_offset_B;
    uint32_t size_B;
 
+   /* Same as in the pool */
+   bool needs_sync;
+
    /* Dynamic buffers, then copies of the uniform buffer descriptors for which
     * nvk_descriptor_set_binding_layout::ubo_copy_index is not zero.
     */
-   uint32_t buffer_count;
+   uint16_t buffer_count;
    union nvk_buffer_descriptor dynamic_buffers[];
 };
 

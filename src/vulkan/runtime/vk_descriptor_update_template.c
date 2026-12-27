@@ -29,13 +29,12 @@
 #include "vk_device.h"
 #include "vk_log.h"
 
-VKAPI_ATTR VkResult VKAPI_CALL
-vk_common_CreateDescriptorUpdateTemplate(VkDevice _device,
+VkResult
+vk_descriptor_update_template_create(struct vk_device *device,
    const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
-   const VkAllocationCallbacks *pAllocator,
-   VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
+   size_t driver_data_size,
+   struct vk_descriptor_update_template **template_out)
 {
-   VK_FROM_HANDLE(vk_device, device, _device);
    struct vk_descriptor_update_template *template;
 
    uint32_t entry_count = 0;
@@ -44,7 +43,10 @@ vk_common_CreateDescriptorUpdateTemplate(VkDevice _device,
          entry_count++;
    }
 
-   size_t size = sizeof(*template) + entry_count * sizeof(template->entries[0]);
+   const size_t driver_data_offset =
+      align_uintptr(sizeof(*template) +
+                    entry_count * sizeof(template->entries[0]), 8);
+   const size_t size = driver_data_offset + driver_data_size;
 
    /* Because we're reference counting and lifetimes may not be what the
     * client expects, these have to be allocated off the device and not as
@@ -61,6 +63,7 @@ vk_common_CreateDescriptorUpdateTemplate(VkDevice _device,
    template->type = pCreateInfo->templateType;
    template->bind_point = pCreateInfo->pipelineBindPoint;
    template->ref_cnt = 1;
+   template->driver_data = (char *)template + driver_data_offset;
 
    if (template->type == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET)
       template->set = pCreateInfo->set;
@@ -84,6 +87,25 @@ vk_common_CreateDescriptorUpdateTemplate(VkDevice _device,
       };
    }
    assert(entry_idx == entry_count);
+
+   *template_out = template;
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_CreateDescriptorUpdateTemplate(VkDevice _device,
+   const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator,
+   VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
+{
+   VK_FROM_HANDLE(vk_device, device, _device);
+   struct vk_descriptor_update_template *template;
+
+   VkResult result =
+      vk_descriptor_update_template_create(device, pCreateInfo, 0, &template);
+   if (result != VK_SUCCESS)
+      return result;
 
    *pDescriptorUpdateTemplate =
       vk_descriptor_update_template_to_handle(template);
