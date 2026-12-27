@@ -2,7 +2,15 @@
 
 ## Switch Lite 当前日用基线（2026-12-27）
 
-[桌面基线](graphics-baseline.json)已更新至 KMD `0.1.0.165`（`375d0837`）。其余 9 项组件沿用 .164，tgd3d 为 `9aaa2ca0`，NVK 为 `b2272ede`。启动 `161371` 的 11 个设备均为 Code 0。[永久许可](owner-baseline-165-20261227/permanent-readback.json)写入后执行 Windows 重启，[启动 161460 读回](owner-baseline-165-20261227/permanent-restart.json)确认显卡为 Code 0，10 项组件均匹配，DWM 和资源管理器各加载 3 个预期模块。没有待处理或一次性许可。保留 [.164 回退记录](owner-baseline-165-20261227/previous-device-baseline.json)。本轮未做断电冷启动、游戏或性能验收。
+[当前桌面基线](graphics-baseline.json)使用 `bec0efe0` 的 tgd3d 和 NVK，保留 `375d0837` 的签名内核驱动 `0.1.0.165`、原固件和 Vulkan 转发器。本地整合提交为 `ca2cc51f`。
+
+机主在启动 `161930` 指定这套桌面为日用基线，并要求不重启。[授权前快照](owner-baseline-165-bec0efe0-20261227/activation.json)中的 11 个设备均已启动且错误码为 0。[永久许可回读](owner-baseline-165-bec0efe0-20261227/permanent-readback.json)确认 10 项组件哈希一致，GPU Code 0，DWM 和资源管理器的进程号保持为 1300 和 5764，各自加载的 3 个图形模块均匹配。没有一次性许可、试用令牌或待处理的授权。
+
+[旧版 6d35815e](owner-baseline-165-bec0efe0-20261227/previous-device-baseline.json)保留作回退，[恢复检查](owner-baseline-165-bec0efe0-20261227/permanent-grant.json)只核对了文件和记录。未执行回退或重启，未验证永久许可下的下一次开机、实屏、游戏或性能。保留全部 [82 条未结故障](owner-baseline-165-bec0efe0-20261227/selection-faults.json)。
+
+## 历史记录 · .165 初版与 H.264 硬解
+
+[初版桌面](owner-baseline-165-20261227/qualification.json)使用 KMD `0.1.0.165`（`375d0837`）。其余 9 项组件沿用 .164，tgd3d 为 `9aaa2ca0`，NVK 为 `b2272ede`。启动 `161371` 的 11 个设备均为 Code 0。[永久许可](owner-baseline-165-20261227/permanent-readback.json)写入后执行 Windows 重启，[启动 161460 读回](owner-baseline-165-20261227/permanent-restart.json)确认显卡为 Code 0，10 项组件均匹配，DWM 和资源管理器各加载 3 个预期模块。没有待处理或一次性许可。保留 [.164 回退记录](owner-baseline-165-20261227/previous-device-baseline.json)。本轮未做断电冷启动、游戏或性能验收。
 
 **1080p H.264 首帧分配已通过，持续播放仍是开放问题。** .165 将 1920×1088 所需的 8,982,784 字节连续工作区提前到参考图像表面之前申请。同一段 1920×1080、30 帧/秒的本地样片在 .164 上首帧即失败，诊断模块记录到 `0xC000009A`。在 .165 上，两条路径都返回了完整的 240 帧。[真机测试记录](owner-baseline-165-20261227/nvdec-1080p.json)
 
