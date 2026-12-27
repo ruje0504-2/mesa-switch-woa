@@ -2096,10 +2096,11 @@ draw_or_dispatch(uint32_t c)
       if (!c) {
          /* See nvk_descriptor_state_check_flush() */
          desc->reads = t->reads;
+         desc->memory_sets = t->reads.sets | t->memory_sets;
          if (tracking->sets_stale & t->reads.sets || (tracking->starts_stale && t->reads.dynamic_starts) ||
              (tracking->dynamic_stale && t->reads.dynamic_buffers))
             desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
-         if (desc->push_dirty & (t->reads.sets | t->memory_sets))
+         if (desc->push_dirty & desc->memory_sets)
             desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
       }
    }

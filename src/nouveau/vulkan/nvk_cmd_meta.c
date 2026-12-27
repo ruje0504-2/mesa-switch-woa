@@ -105,13 +105,18 @@ union nvk_meta_save_generic {
    struct nvk_meta_save_compute compute;
 };
 
-/* The application's descriptors stay in the set they have been pushed to */
+/* The application's descriptors stay in the set they have been pushed to.  For
+ * ours, nothing is bound until vk_meta pushes some.
+ */
 static struct nvk_descriptor_set_binding
 nvk_meta_begin_push_desc(struct nvk_cmd_buffer *cmd,
                          struct nvk_descriptor_state *desc)
 {
    const struct nvk_descriptor_set_binding desc0 = desc->sets[0];
-   desc->sets[0].push = cmd->meta_push;
+   desc->sets[0] = (struct nvk_descriptor_set_binding) {
+      .type = NVK_DESCRIPTOR_SET_TYPE_NONE,
+      .push = cmd->meta_push,
+   };
    cmd->meta_push = NULL;
    return desc0;
 }
