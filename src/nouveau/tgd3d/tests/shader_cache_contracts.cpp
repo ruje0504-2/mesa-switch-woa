@@ -88,6 +88,9 @@ static void shortcut_failures(Device &dev, const VkShaderCreateInfoEXT &info)
    ++dev.adapter->vk.caps.cbSlots;
    CHECK(!lookup());
    --dev.adapter->vk.caps.cbSlots;
+   dev.vk.Binding.owner = reinterpret_cast<VkDevice>(uintptr_t(1)); // constant buffers without a set object
+   CHECK(!lookup());
+   dev.vk.Binding.owner = VK_NULL_HANDLE;
    shader.reflected = true;
    CHECK(lookup() && alias.source == &shader);
    shader.reflected = false;

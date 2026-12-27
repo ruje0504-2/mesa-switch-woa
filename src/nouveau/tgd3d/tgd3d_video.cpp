@@ -317,8 +317,7 @@ static HRESULT APIENTRY VideoDecoderBeginFrame(D3D10DDI_HDEVICE hDevice,
     /* Hold backing, not runtime-private view/resource memory. Begin/End may
      * span application releases; the slice cannot retire in that interval. */
     dec->output = res->slice;
-    ++dec->output.chunk->live;
-    ++dec->dev->liveSlices;
+    slice_hold(dec->output);
     ++dec->output.chunk->videoWrites;
     dec->output_layout = res->layout[view->first_array];
     dec->output_slot = view->first_array;

@@ -9,6 +9,10 @@
  *    backing memory), index/vertex/target/program addresses;
  *  - cache invalidations and waits as an ordered event list.
  *
+ * A command buffer may only rely on what the queue has set up and on what it
+ * sets itself. When a primary one starts, everything earlier command buffers
+ * wrote becomes a leftover: registers and constants get a nonsense value.
+ *
  * It does not execute shaders or produce pixels.  Before a stream reaches the
  * model it can be passed through the unmodified KMD validator.
  */
@@ -21,11 +25,13 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 struct StreamCbuf {
    bool valid = false;
+   bool leftover = false; /* bound by an earlier command buffer */
    uint64_t address = 0;
    uint32_t size = 0;
 };
@@ -48,7 +54,7 @@ struct StreamCopy {
 
 struct StreamCounters {
    uint64_t submissions = 0, pushes = 0, words = 0;
-   uint64_t packets = 0, macros = 0;
+   uint64_t packets = 0, macros = 0, command_buffers = 0;
    uint64_t draws = 0, dispatches = 0, clears = 0, copies = 0;
    uint64_t cbuf_binds = 0, inline_constant_words = 0;
    uint64_t validated_bytes = 0;
@@ -76,12 +82,20 @@ public:
    ~StreamModel();
 
    /* Feeds one EXEC. Returns false with `error` set on the first problem. */
-   bool exec(const nvk_stream_push *pushes, uint32_t count);
+   /* Windows sends the command buffers of a submission in several parts;
+    * 'continues' tells that this is not the first one. */
+   bool exec(const nvk_stream_push *pushes, uint32_t count, bool continues = false);
 
    /* Method state; `method` is a byte address as in the class headers. */
    uint32_t reg3d(uint32_t method) const { return state_[0][method / 4]; }
    uint32_t regcs(uint32_t method) const { return state_[1][method / 4]; }
    const StreamCbuf &cbuf(unsigned group, unsigned slot) const { return cbufs_[group][slot]; }
+   /* Not written since the command buffer started, only by an earlier one. */
+   bool leftover3d(uint32_t method) const { return owner_[method / 4] == LEFTOVER; }
+   static uint32_t leftover_value(uint32_t method) { return 0xbad00000 | method; }
+   /* Whether a draw can depend on a method, going by the methods which switch
+    * its part of the hardware on or off. */
+   bool matters(uint32_t method, bool indexed) const;
    uint64_t address3d(uint32_t method_hi) const
    {
       return (uint64_t)reg3d(method_hi) << 32 | reg3d(method_hi + 4);
@@ -126,11 +140,20 @@ private:
                 uint32_t *consumed);
    bool lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, uint64_t value);
    void finish_draw();
+   void begin_commands();
    void fail(const std::string &message);
    void fail_at(const char *what, const nvk_stream_push &push, uint32_t index, uint32_t count, size_t at);
 
    std::vector<uint32_t> state_[8];
+   /* Who wrote a 3D-class method last. */
+   enum Owner : uint8_t { QUEUE, COMMANDS, KEEPING_MACRO, LEFTOVER };
+   std::vector<Owner> owner_;
+   Owner writer_ = QUEUE;
+   std::vector<uint32_t> shadow_; /* values for a replay, and whose they are */
+   std::vector<Owner> shadow_owner_;
+   std::set<uint64_t> constants_; /* addresses of the inline constants command buffers wrote */
    StreamCbuf cbufs_[5][18];
+   bool cbuf_owned_[5][18] = {};  /* set by command buffers */
    StreamCbuf selector_;
    uint32_t load_offset_ = 0;
    uint64_t samples_ = 0; /* see report() */

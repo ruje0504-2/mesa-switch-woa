@@ -22,6 +22,7 @@
 #include "nouveau/vulkan/nvkmd/windows/shared_resource_abi.h"
 #include "vulkan/util/vk_wsi_win32_runtime.h"
 
+#include <atomic>
 #include <list>
 #include <memory>
 #include <new>
@@ -117,22 +118,58 @@ uint32_t format_numeric_class(DXGI_FORMAT format); /* 0 float/norm, 1 uint, 2 si
 /* Host-visible suballocation                                           */
 
 struct Resource;
+struct Chunk;
+
+/* Storage nobody holds any more, but which commands may still use: one slot
+ * of a slab, or another chunk as a whole. */
+struct Retirement {
+   Retirement *next = nullptr;
+   Chunk *chunk = nullptr;
+};
+enum { RETIREMENT_BUCKETS = 64 };
+struct RetirementBucket {
+   uint64_t seq = 0; /* latest use of any entry */
+   Retirement *first = nullptr;
+};
+
+enum class ChunkKind : uint8_t {
+   Linear,    /* filled once, starts over when every slice is back */
+   Dedicated, /* one slice */
+   Slab,      /* slots of one size, each reused on its own */
+};
+
 struct Chunk {
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceMemory memory = VK_NULL_HANDLE;
    RuntimeResource *runtime = nullptr; // dedicated application backing, modern DDI only
    uint8_t *cpu = nullptr;
+   uint64_t address = 0;       /* on the GPU, with direct bindings only */
    VkDeviceSize size = 0;
-   VkDeviceSize used = 0;
-   uint32_t live = 0;       /* slices held by a resource or by unfinished GPU work */
-   uint32_t videoWrites = 0; /* decoder Begin/End holds CPU mapping and residency */
-   uint32_t unqueuedDeferred = 0; /* deferred-slice OOM fallback while still in flight */
-   uint64_t unqueuedSeq = 0;
-   bool dedicated = false;
-   Resource *reuseOwner = nullptr; /* never transfer application backing to another owner */
-   Chunk *reuseNext = nullptr;
-   VkDeviceSize reuseCharge = 0;
-   bool cached = false;
+   VkDeviceSize used = 0;      /* everything behind is free */
+   VkDeviceSize charge = 0;    /* what it counts against the limits of idle storage */
+   uint32_t index = 0;         /* in Device::chunks */
+   uint32_t live = 0;          /* slices held; in a slab also slots which wait for the GPU */
+   uint32_t videoWrites = 0;   /* decoder Begin/End holds CPU mapping and residency */
+   ChunkKind kind = ChunkKind::Linear;
+   uint8_t slabClass = 0;
+   uint32_t slotSize = 0;
+   std::unique_ptr<Retirement[]> slots;
+   Retirement *freeSlots = nullptr; /* below `used` */
+   uint64_t idleSince = 0;     /* submission after which a slab had no live slot */
+   /* The last use of the slices given back so far, unless this is a slab.
+    * `retirement` is queued while `retiring`, for that or an earlier use. */
+   uint64_t lastUse = 0;
+   Retirement retirement;
+   bool retiring = false;
+   Chunk *prev = nullptr, *next = nullptr; /* idle chunks, or slabs with free slots */
+};
+
+struct SlabList { Chunk *first = nullptr, *last = nullptr; };
+/* All slabs with slots of one size. */
+struct SlabClass {
+   SlabList partial;   /* some slots are live, others free */
+   SlabList idle;      /* no slot is live, latest first */
+   uint32_t count = 0; /* including full ones */
 };
 
 struct Slice {
@@ -142,6 +179,7 @@ struct Slice {
    explicit operator bool() const { return chunk != nullptr; }
    uint8_t *cpu() const { return chunk->cpu + offset; }
    VkBuffer buffer() const { return chunk->buffer; }
+   uint64_t address() const { return chunk->address + offset; }
 };
 
 /* ------------------------------------------------------------------ */
@@ -214,8 +252,8 @@ struct Resource {
    VkDeviceSize size = 0;
    uint64_t sliceLastUse = 0;
    uint64_t sliceLastWrite = 0;   /* last GPU write into the slice (staging readback) */
-   Chunk *idleSlices = nullptr; /* completed private dynamic-buffer backing, same hRT owner */
-   uint32_t idleSliceCount = 0;
+   bool offered = false;          /* pooled storage; the runtime tracks its own allocations */
+   uint16_t cbSlots[STAGE_COUNT] = {}; /* constant-buffer slots which bind this buffer */
 
    /* Image storage. */
    ImageStorage storage;
@@ -248,11 +286,12 @@ struct View {
    VkImageViewCreateInfo info = {};
    /* One Vulkan view per backing image: a flip chain settles after one
     * rotation of every buffer and then creates nothing per frame. */
-   struct Entry { VkImage image; VkImageView view; bool arrayed; } cache[6] = {};
+   struct Entry { VkImage image; VkImageView view; bool arrayed; uint32_t handle; } cache[6] = {};
    /* Buffer SRV. Recreated when the buffer is renamed. */
    Slice counter;                    /* structured UAV's optional append/consume counter */
    VkBufferView bufferView = VK_NULL_HANDLE;
    VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
+   uint32_t bufferHandle = 0;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 0;
    VkFormat bufferFormat = VK_FORMAT_UNDEFINED;
    uint32_t width = 0, height = 0, layers = 1, mip = 0;
@@ -341,6 +380,7 @@ struct RasterizerState {
 struct Sampler {
    Device *dev;
    VkSampler sampler;
+   uint32_t handle;
 };
 
 struct ElementLayout {
@@ -456,6 +496,7 @@ struct Shader {
    uint64_t uavMask = 0, uavBufferMask = 0;
    uint32_t inputRegisters = 0;     /* VS: v# registers read */
    uint32_t outputRegisters = 0;    /* PS: o# registers written */
+   bool reads_srv(UINT slot) const { return srvMask[slot / 32] >> (slot % 32) & 1; }
    bool reflected = false;
    bool usesTexelBuffers = false;
    UINT groupSize = 0;
@@ -484,6 +525,7 @@ enum Dirty : uint32_t {
    DIRTY_TEXEL_BUFFERS = 1u << 11,
    DIRTY_STATIC = 1u << 12,       /* state set once per command buffer */
    DIRTY_GRAPHICS_UAVS = 1u << 13,
+   DIRTY_CONSTANTS = 1u << 14,    /* which slots: StageBindings::cbDirty */
    DIRTY_ALL = 0xffffffffu,
 };
 
@@ -496,12 +538,21 @@ struct StageBindings {
    View *srv[D3D_SRV_SLOTS] = {};
    Sampler *sampler[D3D_SAMPLER_SLOTS] = {};
    uint32_t cbDirty = 0;
+   /* With direct bindings: slots whose handle in the command buffer may not
+    * be the one the current shader has to see. */
+   uint32_t samplerDirty = ~0u, srvDirty[D3D_SRV_SLOTS / 32] = {~0u, ~0u, ~0u, ~0u};
    VkShaderEXT bound = VK_NULL_HANDLE;
+
+   void textures_changed() { samplerDirty = ~0u; for (auto &word : srvDirty) word = ~0u; }
 };
 
 struct VertexBinding {
    Resource *buffer = nullptr;
    UINT stride = 0, offset = 0;
+   bool operator==(const VertexBinding &v) const
+   {
+      return buffer == v.buffer && stride == v.stride && offset == v.offset;
+   }
 };
 
 struct PendingClear {
@@ -509,8 +560,6 @@ struct PendingClear {
    VkClearValue value;
    VkImageAspectFlags aspects;
 };
-
-struct DeferredSlice { Slice slice; uint64_t seq; };
 
 enum class DeferredType : uint8_t {
    Image, Memory, ImageView, BufferView, Sampler, Shader, QueryPool, Runtime, PipelineLayout, SetLayout,
@@ -528,20 +577,128 @@ struct SubmittedCommands {
    std::vector<VkDescriptorPool> pools;
 };
 
+/* Waits a moment for the thread inside a DeviceDdiMutex, for the polls-th time. */
+void ddi_lock_poll(unsigned polls);
+
 /* Trim notifications can enter from a runtime worker even for a device
  * created with SINGLETHREADED. Keep its cache/resource walk in the same
  * ownership domain as recording. Recursive entry is needed by the DDI11
- * shims, which call the existing DDI10 table on the calling thread. */
+ * shims, which call the existing DDI10 table on the calling thread.
+ *
+ * Every call into the driver takes this lock, and nearly all of them come from
+ * the same thread. After some entries in a row the section therefore grants
+ * that thread a cheaper way in: it raises a flag, `inside`, which nobody else
+ * writes. Another thread takes the section, makes the grant invalid and waits
+ * for the flag to fall. The one writes `inside` and then reads `valid`, the
+ * other writes `valid` and then reads `inside`, all sequentially consistent:
+ * they cannot miss each other. A grant belongs to one thread for good, and only
+ * that thread makes it valid again, while it holds the section. (A new thread
+ * may get the TEB of one which has ended; the system orders the two.) */
 struct DeviceDdiMutex {
    CRITICAL_SECTION section;
-   unsigned depth = 0;
+   unsigned depth = 0; /* entries of the thread inside */
    unsigned amortizedThread = 0;
    bool amortizedPending = false;
    bool inAmortized = false;
+
+   struct Grant {
+      std::atomic<void *> thread{nullptr};
+      std::atomic<bool> valid{false}, inside{false};
+   };
+   enum : unsigned { FIRST_GRANT_ENTRIES = 64, LAST_GRANT_ENTRIES = 4096 };
+   std::atomic<Grant *> current{nullptr}; /* the valid one, if any */
+   Grant *entered = nullptr;              /* by which the thread inside came in, not by the section */
+   /* Entries in a row by the last thread which took the section, and how many
+    * it takes for a grant: twice as many after each one withdrawn. */
+   void *lastThread = nullptr;
+   unsigned entries = 0, entriesForGrant = FIRST_GRANT_ENTRIES;
+   bool closing = false;
+   Grant grants[32]; /* threads beyond that always take the section */
+
    DeviceDdiMutex() { InitializeCriticalSection(&section); }
    ~DeviceDdiMutex() { DeleteCriticalSection(&section); }
    DeviceDdiMutex(const DeviceDdiMutex &) = delete;
    DeviceDdiMutex &operator=(const DeviceDdiMutex &) = delete;
+
+   void enter()
+   {
+      Grant *own = current.load(std::memory_order_relaxed);
+      if (own && own->thread.load(std::memory_order_relaxed) == NtCurrentTeb()) {
+         if (own->inside.load(std::memory_order_relaxed)) {
+            ++depth;
+            return;
+         }
+         own->inside.store(true, std::memory_order_seq_cst);
+         if (own->valid.load(std::memory_order_seq_cst)) {
+            entered = own;
+            depth = 1;
+            return;
+         }
+         own->inside.store(false, std::memory_order_release);
+      }
+      enter_section();
+   }
+
+   void leave()
+   {
+      const bool last = --depth == 0;
+      if (Grant *own = entered) {
+         if (last) {
+            entered = nullptr;
+            own->inside.store(false, std::memory_order_release);
+         }
+         return;
+      }
+      if (last)
+         count_entry();
+      LeaveCriticalSection(&section);
+   }
+
+   /* Holds the section itself, which waiting on a condition variable needs,
+    * and has everyone else take it too from now on. */
+   void enter_to_close()
+   {
+      enter_section();
+      closing = true;
+   }
+
+private:
+   void enter_section()
+   {
+      EnterCriticalSection(&section);
+      /* Null for a nested entry: only withdrawn ones get here. */
+      if (Grant *other = current.load(std::memory_order_relaxed)) {
+         other->valid.store(false, std::memory_order_seq_cst);
+         for (unsigned polls = 0; other->inside.load(std::memory_order_seq_cst); ++polls)
+            ddi_lock_poll(polls);
+         current.store(nullptr, std::memory_order_relaxed);
+         lastThread = nullptr;
+         if (entriesForGrant < LAST_GRANT_ENTRIES)
+            entriesForGrant *= 2;
+      }
+      ++depth;
+   }
+
+   void count_entry()
+   {
+      void *const self = NtCurrentTeb();
+      if (lastThread != self) {
+         lastThread = self;
+         entries = 0;
+      }
+      if (++entries < entriesForGrant || closing)
+         return;
+      entries = 0;
+      for (Grant &grant : grants) {
+         void *const thread = grant.thread.load(std::memory_order_relaxed);
+         if (thread && thread != self)
+            continue;
+         grant.thread.store(self, std::memory_order_relaxed);
+         grant.valid.store(true, std::memory_order_relaxed);
+         current.store(&grant, std::memory_order_relaxed);
+         break;
+      }
+   }
 };
 
 struct FrameCounters {
@@ -550,10 +707,22 @@ struct FrameCounters {
    uint32_t vertexBinds = 0, indexBinds = 0;
 };
 
+/* The streams as bound in the command buffer. The size is 0 only for those
+ * which were not bound yet. */
 struct VertexBufferBindings {
    VkBuffer buffers[16]{};
    VkDeviceSize offsets[16]{}, sizes[16]{}, strides[16]{};
-   uint32_t count = 0;
+};
+
+/* Multisampling of the draws. */
+struct SampleState {
+   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+   VkSampleMask mask = 0;
+   bool centered = false;
+   bool operator==(const SampleState &v) const
+   {
+      return samples == v.samples && mask == v.mask && centered == v.centered;
+   }
 };
 
 struct FrameStats {
@@ -612,6 +781,10 @@ struct Device : DeviceSlot {
    bool barrierDedup = true;
    bool workSinceBarrier = true; // Preserve the first dependency in each recording.
    bool rendering = false;
+   /* The open render pass has a complete draw in it, and its shaders write
+    * nothing but the targets and read none of them. Until the pass ends, the
+    * next draws depend on nothing except the state which is dirty. */
+   bool passReady = false;
    std::vector<VkCommandBuffer> freeCommands;
    std::list<SubmittedCommands> submittedCommands;
    std::vector<VkDescriptorPool> framePools, freePools;
@@ -623,7 +796,12 @@ struct Device : DeviceSlot {
    std::vector<VkBufferView> descriptorBuffers;
    VkDescriptorSetLayout setLayouts[SET_GRAPHICS_UAV + 1] = {};
    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+   /* SRV slots of each stage whose view shaders find through a handle in the
+    * root table, like all samplers. Zero if only descriptor sets are used. */
+   uint32_t directSrvs = 0;
+   uint32_t handles[NVK_TGD3D_MAX_HANDLES] = {}; /* of the current command buffer; ~0 is unknown */
    VkShaderEXT blitVertex[4] = {}, blitFragment = VK_NULL_HANDLE;
+   VkDescriptorSetLayout blitSetLayout = VK_NULL_HANDLE; /* with direct bindings only */
    VkPipelineLayout blitPipelineLayout = VK_NULL_HANDLE;
    VkSampler blitPointSampler = VK_NULL_HANDLE;
 
@@ -641,6 +819,11 @@ struct Device : DeviceSlot {
    const volatile UINT64 *runtimeFenceValue = nullptr;
    D3DKMT_HANDLE pagingQueue = 0, pagingFence = 0;
    const volatile UINT64 *pagingFenceValue = nullptr;
+   /* Set with the first runtime allocation evicted or offered: from then on
+    * every use looks whether its allocation is one of those, see buffer_use()
+    * and image_use(). `usedAbsent` lists the ones the recording uses. */
+   bool residencyChanged = false;
+   RuntimeResource *usedAbsent = nullptr;
 
    /* Host-visible storage */
    std::vector<Chunk *> chunks;
@@ -650,16 +833,12 @@ struct Device : DeviceSlot {
    uint32_t idleChunkCount = 0; // Free pooled chunks, excluding the current reserve.
    Chunk *idleDedicated[29]{}; // Four size classes per doubling, 256 KiB through 32 MiB
    VkDeviceSize idleDedicatedBytes = 0;
+   SlabClass slabs[36]; // By slot size, four per doubling, 256 bytes through 256 KiB
+   VkDeviceSize slabBytes = 0, idleSlabBytes = 0, peakSlabBytes = 0;
    int resourceSliceReusePolicy = -1; /* process-scoped A/B control, read once */
-   VkDeviceSize idleResourceSliceBytes = 0, peakResourceSliceBytes = 0;
-   uint32_t idleResourceSliceCount = 0, peakResourceSliceCount = 0;
-   uint64_t resourceSliceAllocations = 0, resourceSliceReuses = 0;
-   std::list<DeferredSlice> deferredSlices;
-   std::list<DeferredSlice> freeDeferredSlices;
-   size_t liveSlices = 0;
-   /* Chunks whose unqueuedDeferred is nonzero. retire() scans dev->chunks only
-    * while this is nonzero; otherwise it would visit every chunk per call. */
-   size_t unqueuedDeferredChunks = 0;
+   uint64_t renames = 0, renameAllocations = 0; /* new storage for buffers; slabs created for it */
+   RetirementBucket retirements[RETIREMENT_BUCKETS]; /* by sequence */
+   uint64_t retiredSeq = 0; /* the buckets of all sequences up to here were visited */
    std::list<Deferred> deferred;
    std::list<Deferred> freeDeferred;
    size_t deferredReserved = 0;
@@ -677,6 +856,7 @@ struct Device : DeviceSlot {
    View *graphicsUav[D3D_UAV_SLOTS] = {};
    ElementLayout *inputLayout = nullptr;
    VertexBinding vb[16];
+   uint32_t vertexSlots = 0; /* streams the emitted input layout reads */
    VertexBufferBindings emittedVB;
    VkBuffer emittedIB = VK_NULL_HANDLE;
    VkDeviceSize emittedIBOffset = 0;
@@ -699,6 +879,8 @@ struct Device : DeviceSlot {
    UINT scissorCount = 0;
    D3D10_DDI_RECT scissors[16] = {};
    uint32_t dirty = DIRTY_ALL;
+   uint64_t vsKey = 0, psKey = 0; /* of the variants which are bound */
+   SampleState emittedSamples;
    uint32_t renderWidth = 0, renderHeight = 0;
    uint32_t boundColorCount = 0;
    VkSampleCountFlagBits renderSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -709,6 +891,7 @@ struct Device : DeviceSlot {
    Query *queriesWithSpares = nullptr;
    size_t querySparePools = 0; /* Query::spare entries across all queries */
    VkSampler defaultSampler = VK_NULL_HANDLE;
+   uint32_t defaultSamplerHandle = 0;
    uint64_t writeSerial = 1, barrierSerial = 0, bufferWriteSerial = 0;
 
    FrameStats stats;
@@ -739,17 +922,13 @@ static inline Device *DD(DXGI_DDI_HDEVICE h) { return reinterpret_cast<DeviceSlo
 
 struct DeviceDdiScope {
    Device *dev;
-   explicit DeviceDdiScope(Device *value) : dev(value) {
-      if (dev) {
-         EnterCriticalSection(&dev->ddiMutex.section);
-         ++dev->ddiMutex.depth;
-      }
+   explicit DeviceDdiScope(Device *value, bool closing = false) : dev(value) {
+      if (!dev) return;
+      if (closing) dev->ddiMutex.enter_to_close();
+      else dev->ddiMutex.enter();
    }
    ~DeviceDdiScope() {
-      if (dev) {
-         --dev->ddiMutex.depth;
-         LeaveCriticalSection(&dev->ddiMutex.section);
-      }
+      if (dev) dev->ddiMutex.leave();
    }
    DeviceDdiScope(const DeviceDdiScope &) = delete;
    DeviceDdiScope &operator=(const DeviceDdiScope &) = delete;
@@ -760,8 +939,13 @@ struct AmortizedToken {
    D3D10DDI_HRTCORELAYER coreLayer = {};
 };
 
-AmortizedToken amortized_prepare(Device *dev);
+AmortizedToken amortized_begin(Device *dev);
 void amortized_finish(Device *dev, AmortizedToken token);
+/* For the end of each call into the driver; only submissions ask for it. */
+inline AmortizedToken amortized_prepare(Device *dev)
+{
+   return __builtin_expect(dev && dev->ddiMutex.amortizedPending, 0) ? amortized_begin(dev) : AmortizedToken{};
+}
 
 inline Device *ddi_scope_device(D3D10DDI_HDEVICE h)
 {
@@ -818,6 +1002,43 @@ static inline bool runtime_private_allocations(const Device *dev)
    return dev->nvk && dev->interfaceVersion >= D3D11_1_DDI_INTERFACE_VERSION;
 }
 
+/* How graphics shaders find their resources, a part of their identity. */
+static inline uint32_t binding_model(const Device *dev)
+{
+   return dev->vk.Binding.owner ? 1 + dev->directSrvs : 0;
+}
+/* Handles of a stage: the samplers, last one first, then the SRVs, so that
+ * the slots used most are neighbours and get written together. */
+static inline uint32_t direct_sampler_binding(const Device *dev, uint32_t stage, uint32_t slot)
+{
+   return stage * (D3D_SAMPLER_SLOTS + dev->directSrvs) + D3D_SAMPLER_SLOTS - 1 - slot;
+}
+static inline uint32_t direct_srv_binding(const Device *dev, uint32_t stage, uint32_t slot)
+{
+   return stage * (D3D_SAMPLER_SLOTS + dev->directSrvs) + D3D_SAMPLER_SLOTS + slot;
+}
+/* Binding of an SRV slot without a handle in SET_TBUF. */
+static inline uint32_t indirect_srv_binding(uint32_t stage, uint32_t slot, bool buffer)
+{
+   return (2 * stage + !buffer) * D3D_SRV_SLOTS + slot;
+}
+/* Slots of a stage hold other constant buffers or other storage of them. */
+static inline void constants_changed(Device *dev, uint32_t stage, uint32_t slots)
+{
+   StageBindings &s = dev->stage[stage];
+   s.cbDirty |= slots;
+   /* Other slots matter once a shader which reads them gets bound. */
+   if (stage < GRAPHICS_STAGE_COUNT && s.shader && (s.shader->cbMask & slots))
+      dev->dirty |= DIRTY_CONSTANTS;
+}
+/* All views and samplers have to be looked at again before the next draw. */
+static inline void textures_changed(Device *dev)
+{
+   for (auto &stage : dev->stage)
+      stage.textures_changed();
+   dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+}
+
 /* tgd3d_device.cpp */
 void device_fill_table(D3D10DDI_DEVICEFUNCS *table);
 /* Typed bridge under development; not advertised until all required modern
@@ -831,8 +1052,6 @@ void release_device(DeviceSlot *slot);
 void release_device(DeviceSlot *slot, void (*releaseChildren)(void *), void *owner);
 HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER, D3D10DDIARG_CREATEDEVICE *);
 void mark_amortized_processing(Device *dev);
-AmortizedToken amortized_prepare(Device *dev);
-void amortized_finish(Device *dev, AmortizedToken token);
 
 /* tgd3d_cmd.cpp: command recording, submission and the queue fence */
 VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write = nullptr);
@@ -881,10 +1100,11 @@ void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
-void resource_slice_detach(Resource *res);
 HRESULT slice_map(Device *dev, Slice slice);
 void slice_unmap(Device *dev, Slice slice);
+void slice_hold(Slice slice); /* one more owner; each releases it */
 void slice_release(Device *dev, Slice slice, uint64_t lastUse);
+void slices_retire(Device *dev, uint64_t done);
 void upload_destroy(Device *dev);
 void upload_trim(Device *dev);
 
@@ -896,10 +1116,13 @@ void create_resource_with_stride(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATERESOU
 void resource_creation_error(Device *dev, HRESULT hr, DXGI_DDI_PRIMARY_DESC *primary = nullptr);
 VkImageView view_get(View *view, bool arrayed = false);
 VkBufferView view_get_buffer(View *view);
+uint32_t view_get_handle(View *view, bool arrayed); /* of an SRV, for direct bindings; zero on failure */
 void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args,
                                void *memory, UINT flags);
 void resource_unbind(Device *dev, Resource *res);
 RuntimeResource *resource_runtime(const Resource *res);
+bool resource_is_offered(const Resource *res);
+void buffer_use(Device *dev, Resource *res, bool write = false);
 HRESULT image_create(Device *dev, Resource *res);
 void storage_destroy(Device *dev, ImageStorage &storage, bool immediate);
 
@@ -980,12 +1203,6 @@ void dxgi_fill_residency12(DXGI1_2_DDI_BASE_FUNCTIONS *table);
 HRESULT APIENTRY TrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args);
 HRESULT trim_memory(Device *dev);
 uint64_t resource_last_use(const Resource *res);
-struct ResidencyScan {
-   uint64_t scanned = 0;
-   uint64_t used = 0;
-   uint64_t makeResidentTicks = 0;
-};
-HRESULT prepare_resource_residency(Device *dev, ResidencyScan *scan = nullptr);
 bool direct_flip_compatible(Device *dev, const Resource *source, const Resource *target);
 HRESULT rotated_blit(Device *dev, const DXGI_DDI_ARG_BLT *args, const RECT *source = nullptr);
 HRESULT blit_bgra_targets(Device *dev, Resource *dst, UINT dstSub, const RECT &target,
@@ -1013,6 +1230,15 @@ bool runtime_requires_resource_lifetime(const RuntimeResource *resource);
 bool runtime_is_offered(const RuntimeResource *resource);
 HRESULT runtime_make_resident(Device *dev, RuntimeResource *resource);
 HRESULT runtime_evict(RuntimeResource *resource, uint64_t *bytes, uint64_t *remaining_budget = nullptr);
+/* The recording uses the allocation, which was evicted or offered before if it
+ * is absent now. prepare_resource_residency() restores all of those before the
+ * recording is submitted; it fails for one which is still offered. */
+void runtime_use(Device *dev, RuntimeResource *resource);
+struct ResidencyRestore {
+   uint64_t allocations = 0;
+   uint64_t ticks = 0;
+};
+HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore = nullptr);
 HRESULT trim_residency_for_allocation(Device *dev, RuntimeResource *exclude,
                                      uint64_t requested, uint64_t *released);
 HRESULT runtime_offer(Device *dev, RuntimeResource *const *resources, UINT count,
@@ -1051,6 +1277,18 @@ HRESULT runtime_bind_image(Device *dev, RuntimeResource *resource, VkImage image
                            VkDeviceMemory *memory, uint32_t *written_allocation = nullptr);
 HRESULT runtime_bind_buffer(Device *dev, RuntimeResource *resource, VkBuffer buffer,
                             VkDeviceMemory *memory);
+
+/* The recording uses the storage which the buffer or staging texture has now.
+ * Every such use goes through here, and through image_use() for images: both
+ * the lifetime of the storage and its residency depend on it. */
+inline void buffer_use(Device *dev, Resource *res, bool write)
+{
+   res->sliceLastUse = dev->recordingSeq();
+   if (write)
+      res->sliceLastWrite = res->sliceLastUse;
+   if (dev->residencyChanged)
+      runtime_use(dev, resource_runtime(res));
+}
 
 }
 

@@ -88,6 +88,15 @@ struct nvk_cbuf {
 PRAGMA_DIAGNOSTIC_POP
 static_assert(sizeof(struct nvk_cbuf) == 8, "This struct has no holes");
 
+static inline bool
+nvk_cbufs_match(const struct nvk_cbuf *a, const struct nvk_cbuf *b)
+{
+   return memcmp(a, b, sizeof(*a)) == 0;
+}
+
+/** Slots before hold the root table and the constant data of the shader */
+#define NVK_FIRST_STABLE_CBUF_SLOT 2
+
 /** Granularity at which push constants are tracked and uploaded */
 #define NVK_ROOT_PUSH_BLOCK_SIZE 16
 
@@ -109,6 +118,17 @@ struct nvk_root_reads {
 };
 static_assert(sizeof(struct nvk_root_reads) == 8, "This struct has no holes");
 
+static inline void
+nvk_root_reads_add(struct nvk_root_reads *reads,
+                   const struct nvk_root_reads *others)
+{
+   uint64_t a, b;
+   memcpy(&a, reads, sizeof(a));
+   memcpy(&b, others, sizeof(b));
+   a |= b;
+   memcpy(reads, &a, sizeof(a));
+}
+
 struct nvk_cbuf_map {
    uint32_t cbuf_count;
    struct nvk_cbuf cbufs[16];
@@ -129,6 +149,11 @@ struct nvk_shader {
    uint16_t cbuf_slots;                    /* everything but the root table */
    uint16_t set_cbuf_slots[NVK_MAX_SETS];  /* slots which depend on a set */
    uint32_t cbuf_memory_sets;              /* sets bound as a cbuf themselves */
+
+   /* Graphics shaders with the same id have the same descriptors in all slots
+    * from NVK_FIRST_STABLE_CBUF_SLOT on.
+    */
+   uint64_t cbufs_id;
 
    /* Slot for each uniform buffer of set 0 which is found through its
     * descriptor, 0 if there is none.  For nvk_tgd3d_set_constant_buffers().
@@ -170,6 +195,15 @@ struct nvk_shader {
    uint16_t push_dw_count;
    uint16_t vtgm_push_dw_count;
    uint32_t *push_dw;
+
+   /* Nearly all shaders of a stage need the same setup and only differ in
+    * their program and its number of registers.  setup_id identifies what
+    * else push_dw contains, and vtgm_setup_id what follows after
+    * push_dw_count for the last stage before rasterization.  They are never
+    * zero, unless push_dw always has to be emitted as a whole.
+    */
+   uint64_t setup_id;
+   uint64_t vtgm_setup_id;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_shader, vk.base, VkShaderEXT,

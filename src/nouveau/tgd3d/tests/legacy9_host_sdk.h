@@ -62,6 +62,7 @@ inline void InitializeCriticalSection(CRITICAL_SECTION *) {}
 inline void DeleteCriticalSection(CRITICAL_SECTION *) {}
 inline void EnterCriticalSection(CRITICAL_SECTION *lock) { lock->lock(); }
 inline void LeaveCriticalSection(CRITICAL_SECTION *lock) { lock->unlock(); }
+inline void *NtCurrentTeb() { static thread_local char teb; return &teb; }
 struct SRWLOCK { void *owner; };
 #define SRWLOCK_INIT {}
 struct CONDITION_VARIABLE { void *owner; };
@@ -412,6 +413,8 @@ struct D3DDDI_DEVICEFUNCS {
    HRESULT (APIENTRY *pfnDrawIndexedPrimitive2)(HANDLE, const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *, UINT, const void *, const UINT *);
    HRESULT (APIENTRY *pfnDrawPrimitive)(HANDLE, const D3DDDIARG_DRAWPRIMITIVE *, const UINT *);
    HRESULT (APIENTRY *pfnDrawPrimitive2)(HANDLE, const D3DDDIARG_DRAWPRIMITIVE2 *);
+   HRESULT (APIENTRY *pfnLock)(HANDLE, D3DDDIARG_LOCK *);
+   HRESULT (APIENTRY *pfnUnlock)(HANDLE, const D3DDDIARG_UNLOCK *);
 };
 
 /* Paired Mesa-internal contracts, opaque to the legacy9 DDI under test ---- */
@@ -427,3 +430,5 @@ struct nvk_tgd3d_raster_state {
 };
 using PFN_nvk_tgd3d_set_raster_state = void (*)(VkCommandBuffer, const nvk_tgd3d_raster_state *);
 using PFN_nvk_tgd3d_set_state = void (*)(VkCommandBuffer, const void *);
+enum { NVK_TGD3D_MAX_CONSTANT_BUFFERS = 80, NVK_TGD3D_MAX_HANDLES = 256 };
+struct nvk_tgd3d_binding_api { VkDevice owner; void *opaque; };

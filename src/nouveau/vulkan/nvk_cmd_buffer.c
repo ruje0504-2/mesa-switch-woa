@@ -828,8 +828,12 @@ nvk_barrier_flushes_waits(VkPipelineStageFlags2 stages,
    if (access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
+   /* Copies of buffers are done by shaders and so is vkCmdFillBuffer(), which
+    * is one of the clear commands.
+    */
    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) &&
-       (stages & VK_PIPELINE_STAGE_2_COPY_BIT))
+       (stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                  VK_PIPELINE_STAGE_2_CLEAR_BIT)))
       barriers |= NVK_BARRIER_FLUSH_SHADER_DATA;
 
    if (access & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
@@ -891,6 +895,45 @@ nvk_barrier_invalidates(VkPipelineStageFlags2 stages,
    return barriers;
 }
 
+typedef enum nvk_barrier (*nvk_barrier_func)(VkPipelineStageFlags2 stages,
+                                             VkAccessFlags2 access);
+
+static ALWAYS_INLINE enum nvk_barrier
+nvk_recall_barriers(struct nvk_barrier_memo *memos, nvk_barrier_func func,
+                    VkPipelineStageFlags2 stages, VkAccessFlags2 access)
+{
+   /* Both have few bits set, and often the same ones */
+   const uint64_t hash =
+      (stages ^ (access << 23 | access >> 41)) * UINT64_C(0x9e3779b97f4a7c15);
+   struct nvk_barrier_memo *memo = &memos[hash >> (64 - NVK_BARRIER_MEMOS_LOG2)];
+
+   if (unlikely(memo->stages != stages || memo->access != access)) {
+      *memo = (struct nvk_barrier_memo) {
+         .stages = stages,
+         .access = access,
+         .barriers = func(stages, access),
+      };
+   }
+
+   return memo->barriers;
+}
+
+static inline enum nvk_barrier
+nvk_cmd_flushes_waits(struct nvk_cmd_buffer *cmd,
+                      VkPipelineStageFlags2 stages, VkAccessFlags2 access)
+{
+   return nvk_recall_barriers(cmd->flush_memos, nvk_barrier_flushes_waits,
+                              stages, access);
+}
+
+static inline enum nvk_barrier
+nvk_cmd_invalidates(struct nvk_cmd_buffer *cmd,
+                    VkPipelineStageFlags2 stages, VkAccessFlags2 access)
+{
+   return nvk_recall_barriers(cmd->invalidate_memos, nvk_barrier_invalidates,
+                              stages, access);
+}
+
 void
 nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
                        const VkDependencyInfo *dep,
@@ -914,21 +957,21 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
              dep->imageMemoryBarrierCount == 0);
 
       const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[0];
-      barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
-                                            VK_ACCESS_2_MEMORY_READ_BIT |
-                                            VK_ACCESS_2_MEMORY_WRITE_BIT);
+      barriers |= nvk_cmd_flushes_waits(cmd, bar->srcStageMask,
+                                        VK_ACCESS_2_MEMORY_READ_BIT |
+                                        VK_ACCESS_2_MEMORY_WRITE_BIT);
    }
 
    for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
       const VkMemoryBarrier2 *bar = &dep->pMemoryBarriers[i];
-      barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
-                                            bar->srcAccessMask);
+      barriers |= nvk_cmd_flushes_waits(cmd, bar->srcStageMask,
+                                        bar->srcAccessMask);
    }
 
    for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
       const VkBufferMemoryBarrier2 *bar = &dep->pBufferMemoryBarriers[i];
-      barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
-                                            bar->srcAccessMask);
+      barriers |= nvk_cmd_flushes_waits(cmd, bar->srcStageMask,
+                                        bar->srcAccessMask);
 
       if (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
          barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
@@ -936,8 +979,8 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
 
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &dep->pImageMemoryBarriers[i];
-      barriers |= nvk_barrier_flushes_waits(bar->srcStageMask,
-                                            bar->srcAccessMask);
+      barriers |= nvk_cmd_flushes_waits(cmd, bar->srcStageMask,
+                                        bar->srcAccessMask);
 
       if (bar->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
          barriers |= NVK_BARRIER_HOST_WFI_INVALIDATE_SYSMEM;
@@ -1056,8 +1099,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
             bar->dstStageMask, dst_access,
             NVK_SWITCH_BARRIER_MEMORY, 0);
 #endif
-         barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                             dst_access);
+         barriers |= nvk_cmd_invalidates(cmd, bar->dstStageMask, dst_access);
       }
 
       for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
@@ -1069,8 +1111,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
             bar->dstStageMask, dst_access,
             NVK_SWITCH_BARRIER_BUFFER, buffer->vk.usage);
 #endif
-         barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                             dst_access);
+         barriers |= nvk_cmd_invalidates(cmd, bar->dstStageMask, dst_access);
 
          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
@@ -1084,8 +1125,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
             bar->dstStageMask, dst_access,
             NVK_SWITCH_BARRIER_IMAGE, 0);
 #endif
-         barriers |= nvk_barrier_invalidates(bar->dstStageMask,
-                                             dst_access);
+         barriers |= nvk_cmd_invalidates(cmd, bar->dstStageMask, dst_access);
 
          if (bar->dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
             barriers |= NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM;
@@ -1267,6 +1307,12 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
    for (uint32_t i = 0; i < stage_count; i++) {
       struct nvk_shader *shader =
          container_of(shaders[i], struct nvk_shader, vk);
+      const bool compute = stages[i] == MESA_SHADER_COMPUTE ||
+                           stages[i] == MESA_SHADER_KERNEL;
+
+      /* Usually true for the stages which nobody uses */
+      if (!compute && cmd->state.gfx.shaders[stages[i]] == shader)
+         continue;
 
       if (shader != NULL && (shader->info.slm_size | shader->info.crs_size)) {
          VkResult result = nvk_device_ensure_slm(dev, shader->info.slm_size,
@@ -1277,8 +1323,7 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
          }
       }
 
-      if (stages[i] == MESA_SHADER_COMPUTE ||
-          stages[i] == MESA_SHADER_KERNEL)
+      if (compute)
          nvk_cmd_bind_compute_shader(cmd, shader);
       else
          nvk_cmd_bind_graphics_shader(cmd, stages[i], shader);
@@ -1287,9 +1332,9 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
 
 #define NVK_VK_GRAPHICS_STAGE_BITS (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
 
-/* Marks the slots of the bound shaders which depend on any of the sets.  A
- * shader which is bound but not flushed yet gets all its slots marked by
- * nvk_cmd_flush_gfx_shaders().
+/* Marks the slots of the shaders in cbuf_groups which depend on any of the
+ * sets.  Others may be bound already but not flushed yet.  They take over the
+ * marks of slots which have the same buffer, and look at all others anyway.
  */
 static inline void
 nvk_cmd_dirty_cbufs_for_sets(struct nvk_cmd_buffer *cmd, uint32_t sets)

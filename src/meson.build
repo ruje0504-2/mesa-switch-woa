@@ -6,6 +6,15 @@ mesa_python_path = [
   join_paths(dir_source_root, 'src/vulkan/util/'),
 ]
 
+# Some bindgen versions use GCC bit-field packing for NIR even on MinGW.
+# Limit the workaround to NVK builds without tgd3d. The Direct3D DDI must
+# retain MS packing. Mixed builds use the native layout and the nir.rs check.
+if (with_nouveau_vk and not with_tgd3d and host_machine.system() == 'windows' and
+    cc.get_argument_syntax() == 'gcc' and cc.has_argument('-mno-ms-bitfields'))
+  pre_args += '-mno-ms-bitfields'
+  add_project_arguments('-mno-ms-bitfields', language : ['c', 'cpp'])
+endif
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')

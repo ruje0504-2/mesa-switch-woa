@@ -137,7 +137,7 @@ static void APIENTRY SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTAT
    dev->blend = obj<BlendState>(handle);
    memcpy(dev->blendFactor, factor, sizeof(dev->blendFactor));
    dev->sampleMask = sample_mask;
-   dev->dirty |= DIRTY_BLEND | DIRTY_SHADERS;   /* dual-source selects a pixel shader variant */
+   dev->dirty |= DIRTY_BLEND;
 }
 
 /* ------------------------------------------------------------------ */
@@ -216,8 +216,10 @@ static void APIENTRY SetRasterizerState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRAST
    if (old_samples != new_samples ||
        (dev->rasterizer && dev->rasterizer->forceSampleCount) != (next && next->forceSampleCount))
       end_rendering(dev);
+   const bool old_scissor = dev->rasterizer && dev->rasterizer->desc.ScissorEnable;
+   const bool new_scissor = next && next->desc.ScissorEnable;
    dev->rasterizer = obj<RasterizerState>(handle);
-   dev->dirty |= DIRTY_RASTERIZER | DIRTY_SCISSORS;
+   dev->dirty |= DIRTY_RASTERIZER | (old_scissor != new_scissor ? DIRTY_SCISSORS : 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -246,6 +248,7 @@ static void APIENTRY CreateSampler(D3D10DDI_HDEVICE hDevice, const D3D10_DDI_SAM
    Sampler *sampler = new (handle.pDrvPrivate) Sampler();
    sampler->dev = dev;
    sampler->sampler = VK_NULL_HANDLE;
+   sampler->handle = dev->defaultSamplerHandle; /* in case of failure */
    const bool nonSeamlessCube = (UINT(desc->Filter) & sampler_non_seamless_cube_bit) != 0;
    if (nonSeamlessCube && !dev->caps->nonSeamlessCubeMap) {
       TG_ERROR(dev, DXGI_ERROR_UNSUPPORTED);
@@ -307,6 +310,8 @@ static void APIENTRY CreateSampler(D3D10DDI_HDEVICE hDevice, const D3D10_DDI_SAM
       TG_ERROR(dev, E_OUTOFMEMORY);
       return;
    }
+   if (dev->directSrvs)
+      sampler->handle = dev->vk.Binding.get_sampler_handle(sampler->sampler);
    deferredReserve.commit();
 }
 
@@ -318,7 +323,7 @@ static void APIENTRY DestroySampler(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSAMPLER 
       for (auto &bound : stage.sampler)
          if (bound == sampler) {
             bound = nullptr;
-            dev->dirty |= DIRTY_TEXTURES;
+            textures_changed(dev);
          }
    defer(dev, DeferredType::Sampler, (uint64_t)sampler->sampler, dev->lastSeq());
 }
@@ -364,7 +369,7 @@ static void APIENTRY DestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HEL
    Device *dev = D(hDevice);
    if (dev->inputLayout == obj<ElementLayout>(handle)) {
       dev->inputLayout = nullptr;
-      dev->dirty |= DIRTY_VERTEX_INPUT | DIRTY_SHADERS;
+      dev->dirty |= DIRTY_VERTEX_INPUT;
    }
 }
 
@@ -374,7 +379,7 @@ static void APIENTRY IaSetInputLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMEN
    if (dev->inputLayout == obj<ElementLayout>(handle))
       return;
    dev->inputLayout = obj<ElementLayout>(handle);
-   dev->dirty |= DIRTY_VERTEX_INPUT | DIRTY_SHADERS;   /* integer inputs select a VS variant */
+   dev->dirty |= DIRTY_VERTEX_INPUT;
 }
 
 static void APIENTRY IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT start, UINT count,
@@ -383,21 +388,20 @@ static void APIENTRY IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT start, UI
 {
    Device *dev = D(hDevice);
    for (UINT i = 0; i < count && start + i < 16; i++) {
-      VertexBinding &vb = dev->vb[start + i];
-      Resource *buffer = R(buffers[i]);
-      if (vb.stride != strides[i])
-         dev->dirty |= DIRTY_VERTEX_INPUT;
-      vb.buffer = buffer;
-      vb.stride = strides[i];
-      vb.offset = offsets[i];
+      const VertexBinding vb = {R(buffers[i]), strides[i], offsets[i]};
+      if (dev->vb[start + i] == vb)
+         continue;
+      dev->vb[start + i] = vb;
+      dev->dirty |= DIRTY_VERTEX_BUFFERS;
    }
-   dev->dirty |= DIRTY_VERTEX_BUFFERS;
 }
 
 static void APIENTRY IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE buffer,
                                       DXGI_FORMAT format, UINT offset)
 {
    Device *dev = D(hDevice);
+   if (dev->indexBuffer == R(buffer) && dev->indexFormat == format && dev->indexOffset == offset)
+      return;
    dev->indexBuffer = R(buffer);
    dev->indexFormat = format;
    dev->indexOffset = offset;
@@ -443,10 +447,12 @@ void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
       const VkDeviceSize bytes = sizes ? VkDeviceSize(sizes[i]) * 16 : 65536;
       if (s.cb[start + i] != buffer || s.cbOffset[start + i] != offset ||
           s.cbBytes[start + i] != bytes) {
+         if (Resource *previous = s.cb[start + i]) previous->cbSlots[stage] &= ~(1u << (start + i));
+         if (buffer) buffer->cbSlots[stage] |= 1u << (start + i);
          s.cb[start + i] = buffer;
          s.cbOffset[start + i] = offset;
          s.cbBytes[start + i] = bytes;
-         s.cbDirty |= 1u << (start + i);
+         constants_changed(dev, stage, 1u << (start + i));
       }
    }
 }
@@ -464,7 +470,10 @@ void set_shader_resources(Device *dev, Stage stage, UINT start, UINT count,
       View *view = static_cast<View *>(views[i].pDrvPrivate);
       if (s.srv[start + i] != view) {
          s.srv[start + i] = view;
-         dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+         s.srvDirty[(start + i) / 32] |= 1u << ((start + i) % 32);
+         /* Other slots matter once a shader which reads them gets bound. */
+         if (s.shader && s.shader->reads_srv(start + i))
+            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
       }
    }
 }
@@ -482,7 +491,9 @@ void set_samplers(Device *dev, Stage stage, UINT start, UINT count,
       Sampler *sampler = obj<Sampler>(samplers[i]);
       if (s.sampler[start + i] != sampler) {
          s.sampler[start + i] = sampler;
-         dev->dirty |= DIRTY_TEXTURES;
+         s.samplerDirty |= 1u << (start + i);
+         if (s.shader && s.shader->samplerMask >> (start + i) & 1)
+            dev->dirty |= DIRTY_TEXTURES;
       }
    }
 }
@@ -522,11 +533,21 @@ static void APIENTRY SetRenderTargets(D3D10DDI_HDEVICE hDevice, const D3D10DDI_H
    if (!memcmp(next, dev->rtv, sizeof(next)) && dsv == dev->dsv)
       return;
    end_rendering(dev);
-   memcpy(dev->rtv, next, sizeof(next));
-   dev->dsv = dsv;
+   /* Blending and the variant of the pixel shader depend on the formats,
+    * multisampling on having a target at all. begin_rendering() looks at the
+    * size, the samples and the number of targets. */
+   auto format = [](const View *view) { return view ? view->formatFlags & (FMT_UINT | FMT_SINT | FMT_ALPHA_ONE) : 0; };
+   for (UINT i = 0; i < D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+      if (format(next[i]) != format(dev->rtv[i]))
+         dev->dirty |= DIRTY_BLEND;
+   if (!dsv != !dev->dsv)
+      dev->dirty |= DIRTY_BLEND;
    /* A different DSV can change the write masks without changing the bound
     * depth/stencil state object (read-only depth or stencil planes). */
-   dev->dirty |= DIRTY_BLEND | DIRTY_SCISSORS | DIRTY_SHADERS | DIRTY_DEPTH_STENCIL;
+   if ((dsv ? dsv->dsvFlags : 0) != (dev->dsv ? dev->dsv->dsvFlags : 0))
+      dev->dirty |= DIRTY_DEPTH_STENCIL;
+   memcpy(dev->rtv, next, sizeof(next));
+   dev->dsv = dsv;
 }
 
 static void APIENTRY SetViewports(D3D10DDI_HDEVICE hDevice, UINT count, UINT clear,
@@ -538,10 +559,10 @@ static void APIENTRY SetViewports(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
    if (dev->viewportCount == count &&
        (!count || !memcmp(dev->viewports, viewports, sizeof(*viewports) * count)))
       return;
+   dev->dirty |= DIRTY_VIEWPORTS | (dev->viewportCount != count ? DIRTY_SCISSORS : 0);
    dev->viewportCount = count;
    if (dev->viewportCount)
       memcpy(dev->viewports, viewports, sizeof(*viewports) * dev->viewportCount);
-   dev->dirty |= DIRTY_VIEWPORTS | DIRTY_SCISSORS;
 }
 
 static void APIENTRY SetScissorRects(D3D10DDI_HDEVICE hDevice, UINT count, UINT clear,
@@ -570,11 +591,12 @@ static void APIENTRY SoSetTargets(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
       if (!res) continue;
       if (!dev->caps || !dev->caps->transformFeedback) { TG_ERROR(dev, E_NOTIMPL); return; }
       if (res->dev != dev || !(res->bind & D3D10_DDI_BIND_STREAM_OUTPUT) || !res->soCounter || !res->slice || !offsets ||
-          runtime_is_offered(resource_runtime(res)) || res->size > dev->caps->maxFeedbackBuffer ||
+          resource_is_offered(res) || res->size > dev->caps->maxFeedbackBuffer ||
           (offsets[i] != UINT_MAX && ((offsets[i] & 3) || offsets[i] > res->size))) {
          TG_ERROR(dev, E_INVALIDARG); return;
       }
    }
+   dev->passReady = false; /* the next draw may have to capture */
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    for (UINT i = 0; i < count; ++i) {
       Resource *res = static_cast<Resource *>(buffers[i].pDrvPrivate);

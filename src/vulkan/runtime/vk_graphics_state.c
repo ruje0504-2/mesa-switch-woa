@@ -11,6 +11,9 @@
 #include "vk_standard_sample_locations.h"
 #include "vk_util.h"
 
+#include "util/mesa-blake3.h"
+#include "util/u_math.h"
+
 #include <assert.h>
 #include <math.h>
 
@@ -2160,13 +2163,48 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
    BITSET_AND(dyn->set, dyn->set, needed);
 }
 
+static ALWAYS_INLINE enum vk_static_state_kind
+static_state_kind(enum mesa_vk_dynamic_graphics_state state)
+{
+   if (state >= MESA_VK_DYNAMIC_VI &&
+       state <= MESA_VK_DYNAMIC_VI_BINDING_STRIDES)
+      return VK_STATIC_STATE_KIND_VI;
+
+   if (state >= MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE &&
+       state <= MESA_VK_DYNAMIC_RS_LINE_STIPPLE)
+      return VK_STATIC_STATE_KIND_RS;
+
+   if (state >= MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE &&
+       state <= MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE)
+      return VK_STATIC_STATE_KIND_DS;
+
+   if ((state >= MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE &&
+        state <= MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) ||
+       state == MESA_VK_DYNAMIC_CB_BLEND_ADVANCED)
+      return VK_STATIC_STATE_KIND_CB;
+
+   return VK_STATIC_STATE_KIND_OTHER;
+}
+
+/* To be called whenever a state gets another value.  state is a constant. */
+static ALWAYS_INLINE void
+state_changed(struct vk_dynamic_graphics_state *dyn,
+              enum mesa_vk_dynamic_graphics_state state)
+{
+   const enum vk_static_state_kind kind = static_state_kind(state);
+
+   BITSET_SET(dyn->set, state);
+   BITSET_SET(dyn->dirty, state);
+   if (BITSET_TEST(dyn->static_sets[kind], state))
+      dyn->static_ids[kind] = 0;
+}
+
 #define SET_DYN_VALUE(dst, STATE, state, value) do {        \
    if (!BITSET_TEST((dst)->set, MESA_VK_DYNAMIC_##STATE) || \
        (dst)->state != (value)) {                           \
       (dst)->state = (value);                               \
       assert((dst)->state == (value));                      \
-      BITSET_SET(dst->set, MESA_VK_DYNAMIC_##STATE);        \
-      BITSET_SET(dst->dirty, MESA_VK_DYNAMIC_##STATE);      \
+      state_changed(dst, MESA_VK_DYNAMIC_##STATE);          \
    }                                                        \
 } while(0)
 
@@ -2180,29 +2218,86 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
    if (!BITSET_TEST((dst)->set, MESA_VK_DYNAMIC_##STATE) ||       \
        memcmp((dst)->state + start, src, __state_size)) {         \
       memcpy((dst)->state + start, src, __state_size);            \
-      BITSET_SET(dst->set, MESA_VK_DYNAMIC_##STATE);              \
-      BITSET_SET(dst->dirty, MESA_VK_DYNAMIC_##STATE);            \
+      state_changed(dst, MESA_VK_DYNAMIC_##STATE);                \
    }                                                              \
 } while(0)
 
-void
-vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
-                               const struct vk_dynamic_graphics_state *src)
+static const uint32_t dynamic_state_part_sizes[VK_DYNAMIC_STATE_PART_COUNT] = {
+   [VK_DYNAMIC_STATE_PART_MAIN] = sizeof(struct vk_dynamic_graphics_state),
+   [VK_DYNAMIC_STATE_PART_VI] = sizeof(struct vk_vertex_input_state),
+   [VK_DYNAMIC_STATE_PART_SAMPLE_LOCATIONS] =
+      sizeof(struct vk_sample_locations_state),
+};
+
+/* Which bytes of dynamic state something is set in, and what they belong to */
+struct dynamic_state_fields {
+   struct {
+      uint8_t mask[sizeof(struct vk_dynamic_graphics_state)];
+      uint8_t state[sizeof(struct vk_dynamic_graphics_state)];
+   } parts[VK_DYNAMIC_STATE_PART_COUNT];
+};
+
+static void
+note_field(struct dynamic_state_fields *fields,
+           const struct vk_dynamic_graphics_state *dyn,
+           enum mesa_vk_dynamic_graphics_state state,
+           const void *field, size_t size)
+{
+   const void *const parts[VK_DYNAMIC_STATE_PART_COUNT] = {
+      [VK_DYNAMIC_STATE_PART_MAIN] = dyn,
+      [VK_DYNAMIC_STATE_PART_VI] = dyn->vi,
+      [VK_DYNAMIC_STATE_PART_SAMPLE_LOCATIONS] = dyn->ms.sample_locations,
+   };
+
+   for (uint32_t p = 0; p < ARRAY_SIZE(parts); p++) {
+      if (parts[p] == NULL || (uintptr_t)field < (uintptr_t)parts[p])
+         continue;
+
+      const size_t offset = (uintptr_t)field - (uintptr_t)parts[p];
+      if (offset + size > dynamic_state_part_sizes[p])
+         continue;
+
+      memset(&fields->parts[p].mask[offset], 0xff, size);
+      memset(&fields->parts[p].state[offset], state, size);
+      return;
+   }
+   UNREACHABLE("Not a field of dynamic state");
+}
+
+/* Goes through all fields which are set in src.  Copies them to dst or, if
+ * fields isn't NULL, only notes down which ones they are.
+ */
+static ALWAYS_INLINE void
+copy_or_note_fields(struct vk_dynamic_graphics_state *dst,
+                    const struct vk_dynamic_graphics_state *src,
+                    struct dynamic_state_fields *fields)
 {
 #define IS_SET_IN_SRC(STATE) \
    BITSET_TEST(src->set, MESA_VK_DYNAMIC_##STATE)
 
-#define COPY_MEMBER(STATE, state) \
-   SET_DYN_VALUE(dst, STATE, state, src->state)
+#define COPY_MEMBER(STATE, state) do {                               \
+   if (fields == NULL) {                                             \
+      SET_DYN_VALUE(dst, STATE, state, src->state);                  \
+   } else {                                                          \
+      note_field(fields, src, MESA_VK_DYNAMIC_##STATE,               \
+                 &src->state, sizeof(src->state));                   \
+   }                                                                 \
+} while (0)
 
-#define COPY_ARRAY(STATE, state, count) \
-   SET_DYN_ARRAY(dst, STATE, state, 0, count, src->state)
+#define COPY_ARRAY(STATE, state, count) do {                         \
+   if (fields == NULL) {                                             \
+      SET_DYN_ARRAY(dst, STATE, state, 0, count, src->state);        \
+   } else {                                                          \
+      note_field(fields, src, MESA_VK_DYNAMIC_##STATE,               \
+                 src->state, sizeof(*src->state) * (count));         \
+   }                                                                 \
+} while (0)
 
 #define COPY_IF_SET(STATE, state) \
-   if (IS_SET_IN_SRC(STATE)) SET_DYN_VALUE(dst, STATE, state, src->state)
+   if (IS_SET_IN_SRC(STATE)) COPY_MEMBER(STATE, state)
 
    if (IS_SET_IN_SRC(VI)) {
-      assert(dst->vi != NULL);
+      assert(fields != NULL || dst->vi != NULL);
       COPY_MEMBER(VI, vi->bindings_valid);
       u_foreach_bit(b, src->vi->bindings_valid) {
          COPY_MEMBER(VI, vi->bindings[b].stride);
@@ -2296,7 +2391,7 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
    COPY_IF_SET(MS_SAMPLE_LOCATIONS_ENABLE, ms.sample_locations_enable);
 
    if (IS_SET_IN_SRC(MS_SAMPLE_LOCATIONS)) {
-      assert(dst->ms.sample_locations != NULL);
+      assert(fields != NULL || dst->ms.sample_locations != NULL);
       COPY_MEMBER(MS_SAMPLE_LOCATIONS, ms.sample_locations->per_pixel);
       COPY_MEMBER(MS_SAMPLE_LOCATIONS, ms.sample_locations->grid_size.width);
       COPY_MEMBER(MS_SAMPLE_LOCATIONS, ms.sample_locations->grid_size.height);
@@ -2396,27 +2491,226 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
 
    COPY_IF_SET(ATTACHMENT_FEEDBACK_LOOP_ENABLE, feedback_loops);
 
-   /* rasterization_order_access is not dynamic state, so propagate it
-    * unconditionally when copying (e.g., secondary command buffer execution).
-    */
-   dst->rasterization_order_access |= src->rasterization_order_access;
-
 #undef IS_SET_IN_SRC
-#undef MARK_DIRTY
 #undef COPY_MEMBER
 #undef COPY_ARRAY
 #undef COPY_IF_SET
+}
 
+static inline void
+set_states(struct vk_dynamic_graphics_state *dst, const BITSET_WORD *set)
+{
    for (uint32_t w = 0; w < ARRAY_SIZE(dst->dirty); w++) {
       /* If it's in the source but isn't set in the destination at all, mark
        * it dirty.  It's possible that the default values just happen to equal
        * the value from src.
        */
-      dst->dirty[w] |= src->set[w] & ~dst->set[w];
+      dst->dirty[w] |= set[w] & ~dst->set[w];
 
       /* Everything that was in the source is now in the destination */
-      dst->set[w] |= src->set[w];
+      dst->set[w] |= set[w];
    }
+}
+
+void
+vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+                               const struct vk_dynamic_graphics_state *src)
+{
+   copy_or_note_fields(dst, src, NULL);
+
+   /* rasterization_order_access is not dynamic state, so propagate it
+    * unconditionally when copying (e.g., secondary command buffer execution).
+    */
+   dst->rasterization_order_access |= src->rasterization_order_access;
+
+   set_states(dst, src->set);
+}
+
+/* Finds the words which have a field of one kind.  Only counts them if state
+ * is NULL.  start is the number of words before, returns the number including
+ * them.
+ */
+static uint32_t
+get_static_state_words(const struct dynamic_state_fields *fields,
+                       const struct vk_dynamic_graphics_state *src,
+                       enum vk_static_state_kind kind,
+                       enum vk_dynamic_state_part part,
+                       uint32_t start, struct vk_static_state *state)
+{
+   const void *const parts[VK_DYNAMIC_STATE_PART_COUNT] = {
+      [VK_DYNAMIC_STATE_PART_MAIN] = src,
+      [VK_DYNAMIC_STATE_PART_VI] = src->vi,
+      [VK_DYNAMIC_STATE_PART_SAMPLE_LOCATIONS] = src->ms.sample_locations,
+   };
+   const uint32_t part_size = dynamic_state_part_sizes[part];
+
+   uint32_t count = start;
+   for (uint32_t end = 0; end < part_size;) {
+      /* The last word starts early if the struct doesn't end with a word. */
+      struct vk_static_state_word word;
+      const uint32_t first = end;
+      const uint32_t offset = MIN2(first, part_size - sizeof(word.mask));
+      end = offset + sizeof(word.mask);
+
+      struct vk_static_state_owners owners;
+      memcpy(&owners, &fields->parts[part].state[offset], sizeof(owners));
+
+      uint8_t mask[sizeof(word.mask)] = { 0 };
+      for (uint32_t i = first; i < end; i++) {
+         if (static_state_kind(fields->parts[part].state[i]) == kind)
+            mask[i - offset] = fields->parts[part].mask[i];
+      }
+
+      memcpy(&word.mask, mask, sizeof(word.mask));
+      if (word.mask == 0)
+         continue;
+
+      if (state != NULL) {
+         memcpy(&word.value, (const char *)parts[part] + offset,
+                sizeof(word.value));
+         word.value &= word.mask;
+         state->words[count] = word;
+         state->offsets[count] = offset;
+         state->owners[count] = owners;
+      }
+      count++;
+   }
+
+   return count;
+}
+
+struct vk_static_state *
+vk_static_state_create(const struct vk_device *device,
+                       const VkAllocationCallbacks *alloc,
+                       const struct vk_dynamic_graphics_state *src)
+{
+   struct dynamic_state_fields fields;
+   memset(&fields, 0, sizeof(fields));
+   copy_or_note_fields(NULL, src, &fields);
+
+   uint32_t word_count = 0;
+   for (uint32_t k = 0; k < VK_STATIC_STATE_KIND_COUNT; k++) {
+      for (uint32_t p = 0; p < VK_DYNAMIC_STATE_PART_COUNT; p++) {
+         word_count =
+            get_static_state_words(&fields, src, k, p, word_count, NULL);
+      }
+   }
+
+   VK_MULTIALLOC(ma);
+   VK_MULTIALLOC_DECL_SIZE(&ma, struct vk_static_state, state,
+                           sizeof(struct vk_static_state) +
+                           word_count * sizeof(struct vk_static_state_word));
+   VK_MULTIALLOC_DECL(&ma, struct vk_static_state_owners, owners, word_count);
+   VK_MULTIALLOC_DECL(&ma, uint16_t, offsets, word_count);
+   if (!vk_multialloc_zalloc2(&ma, &device->alloc, alloc,
+                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
+      return NULL;
+
+   state->offsets = offsets;
+   state->owners = owners;
+   state->rasterization_order_access = src->rasterization_order_access;
+
+   for (uint32_t s = 0; s < MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX; s++) {
+      if (BITSET_TEST(src->set, s))
+         BITSET_SET(state->sets[static_state_kind(s)], s);
+   }
+
+   uint32_t start = 0;
+   for (uint32_t k = 0; k < VK_STATIC_STATE_KIND_COUNT; k++) {
+      uint32_t end = start;
+      for (uint32_t p = 0; p < VK_DYNAMIC_STATE_PART_COUNT; p++) {
+         end = get_static_state_words(&fields, src, k, p, end, state);
+         state->word_ends[k][p] = end;
+      }
+
+      struct mesa_blake3 ctx;
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, &k, sizeof(k));
+      _mesa_blake3_update(&ctx, state->sets[k], sizeof(state->sets[k]));
+      if (k == VK_STATIC_STATE_KIND_OTHER) {
+         _mesa_blake3_update(&ctx, &state->rasterization_order_access,
+                             sizeof(state->rasterization_order_access));
+      }
+      for (uint32_t p = 0; p < VK_DYNAMIC_STATE_PART_COUNT; p++) {
+         const uint32_t part_end = state->word_ends[k][p] - start;
+         _mesa_blake3_update(&ctx, &part_end, sizeof(part_end));
+      }
+      _mesa_blake3_update(&ctx, &offsets[start],
+                          (end - start) * sizeof(offsets[0]));
+      _mesa_blake3_update(&ctx, &state->words[start],
+                          (end - start) * sizeof(state->words[0]));
+
+      blake3_hash hash;
+      _mesa_blake3_final(&ctx, hash);
+      STATIC_ASSERT(sizeof(state->ids[k]) <= sizeof(hash));
+      memcpy(&state->ids[k], hash, sizeof(state->ids[k]));
+
+      /* 0 stands for not knowing what is set. */
+      state->ids[k] |= 1;
+
+      start = end;
+   }
+   assert(start == word_count);
+
+   return state;
+}
+
+static ALWAYS_INLINE void
+copy_static_words(struct vk_dynamic_graphics_state *dst, void *part,
+                  const struct vk_static_state *src,
+                  uint32_t start, uint32_t end)
+{
+   const uint16_t *offsets = src->offsets;
+
+   for (uint32_t i = start; i < end; i++) {
+      void *at = (char *)part + offsets[i];
+      uint64_t word;
+      memcpy(&word, at, sizeof(word));
+
+      uint64_t diff = (word ^ src->words[i].value) & src->words[i].mask;
+      if (diff == 0)
+         continue;
+
+      word ^= diff;
+      memcpy(at, &word, sizeof(word));
+
+      /* Now the lowest byte is the first one in memory. */
+      diff = util_cpu_to_le64(diff);
+      do {
+         const uint32_t byte = (ffsll(diff) - 1) / 8;
+         BITSET_SET(dst->dirty, src->owners[i].state[byte]);
+         diff &= ~(0xffull << (byte * 8));
+      } while (diff);
+   }
+}
+
+void
+vk_dynamic_graphics_state_copy_stale(struct vk_dynamic_graphics_state *dst,
+                                     const struct vk_static_state *src)
+{
+   uint32_t start = 0;
+   for (uint32_t k = 0; k < VK_STATIC_STATE_KIND_COUNT; k++) {
+      const uint16_t *ends = src->word_ends[k];
+
+      if (dst->static_ids[k] != src->ids[k]) {
+         copy_static_words(dst, dst, src, start,
+                           ends[VK_DYNAMIC_STATE_PART_MAIN]);
+         copy_static_words(dst, dst->vi, src,
+                           ends[VK_DYNAMIC_STATE_PART_MAIN],
+                           ends[VK_DYNAMIC_STATE_PART_VI]);
+         copy_static_words(dst, dst->ms.sample_locations, src,
+                           ends[VK_DYNAMIC_STATE_PART_VI],
+                           ends[VK_DYNAMIC_STATE_PART_SAMPLE_LOCATIONS]);
+         set_states(dst, src->sets[k]);
+
+         dst->static_ids[k] = src->ids[k];
+         BITSET_COPY(dst->static_sets[k], src->sets[k]);
+      }
+
+      start = ends[VK_DYNAMIC_STATE_PART_COUNT - 1];
+   }
+
+   dst->rasterization_order_access |= src->rasterization_order_access;
 }
 
 void
@@ -2589,10 +2883,8 @@ vk_common_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer,
    }
    dyn->vi->attributes_valid = attributes_valid;
 
-   BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VI);
-   BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VI);
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
+   state_changed(dyn, MESA_VK_DYNAMIC_VI);
+   state_changed(dyn, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
 }
 
 void

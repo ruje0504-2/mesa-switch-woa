@@ -8,6 +8,7 @@
 #include "vulkan/util/vk_internal_exts.h"
 
 #include <string.h>
+#include <utility>
 
 namespace tgd3d {
 
@@ -543,7 +544,6 @@ static void retire_resource_image(Device *dev, ImageStorage &storage)
 static void resource_fail(Device *dev, Resource *res, HRESULT hr,
                           DXGI_DDI_PRIMARY_DESC *primary = nullptr)
 {
-   resource_slice_detach(res);
    if (res->slice)
       slice_release(dev, res->slice, std::max(res->sliceLastUse, res->sliceLastWrite));
    slice_release(dev, res->soCounter, res->soCounterLastUse);
@@ -780,6 +780,11 @@ RuntimeResource *resource_runtime(const Resource *res)
       res->slice ? res->slice.chunk->runtime : nullptr;
 }
 
+bool resource_is_offered(const Resource *res)
+{
+   return res->offered || runtime_is_offered(resource_runtime(res));
+}
+
 void resource_unbind(Device *dev, Resource *res)
 {
    for (auto &target : dev->soTargets)
@@ -792,7 +797,7 @@ void resource_unbind(Device *dev, Resource *res)
       for (auto &srv : stage.srv)
          if (srv && srv->res == res) {
             srv = nullptr;
-            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+            textures_changed(dev);
          }
    for (auto &rtv : dev->rtv)
       if (rtv && rtv->res == res) {
@@ -801,12 +806,11 @@ void resource_unbind(Device *dev, Resource *res)
    if (dev->dsv && dev->dsv->res == res) {
       end_rendering(dev); dev->dsv = nullptr; dev->dirty = DIRTY_ALL;
    }
-   for (auto &stage : dev->stage)
-      for (UINT i = 0; i < D3D_CB_SLOTS; i++)
-         if (stage.cb[i] == res) {
-            stage.cb[i] = nullptr;
-            stage.cbDirty |= 1u << i;
-         }
+   for (unsigned s = 0; s < STAGE_COUNT; ++s) {
+      constants_changed(dev, s, res->cbSlots[s]);
+      for (uint32_t mask = std::exchange(res->cbSlots[s], 0); mask; mask &= mask - 1)
+         dev->stage[s].cb[__builtin_ctz(mask)] = nullptr;
+   }
    for (auto &vb : dev->vb)
       if (vb.buffer == res) {
          vb.buffer = nullptr;
@@ -825,7 +829,6 @@ static void APIENTRY DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURC
    Resource *res = R(hResource);
    flush_pending_clears(dev, nullptr);
    resource_unbind(dev, res);
-   resource_slice_detach(res);
    for (auto &map : res->maps)
       if (map.upload)
          slice_release(dev, map.upload, 0);
@@ -856,7 +859,8 @@ static VkImageViewType arrayed_type(VkImageViewType type, bool arrayed)
    }
 }
 
-VkImageView view_get(View *view, bool arrayed)
+/* The Vulkan view of the current backing image, null on failure. */
+static const View::Entry *view_entry(View *view, bool arrayed)
 {
    Resource *res = view->res;
    const VkImage image = res->storage.image;
@@ -867,14 +871,14 @@ VkImageView view_get(View *view, bool arrayed)
    View::Entry *slot = nullptr;
    for (auto &entry : view->cache) {
       if (entry.view && entry.image == image && entry.arrayed == key)
-         return entry.view;
+         return &entry;
       if (!entry.view && !slot)
          slot = &entry;
    }
    DeferredReserveScope deferredReserve(dev, 1);
    if (!deferredReserve.ok()) {
       TG_ERROR(dev, E_OUTOFMEMORY);
-      return VK_NULL_HANDLE;
+      return nullptr;
    }
    VkImageViewCreateInfo info = view->info;
    info.image = image;
@@ -888,7 +892,7 @@ VkImageView view_get(View *view, bool arrayed)
    const VkResult result = dev->vk.CreateImageView(dev->vkdev, &info, nullptr, &handle);
    if (result != VK_SUCCESS) {
       TG_ERROR(dev, resource_result(result));
-      return VK_NULL_HANDLE;
+      return nullptr;
    }
    if (!slot) {
       /* More backings than slots: drop the oldest entry once the queue has
@@ -901,8 +905,16 @@ VkImageView view_get(View *view, bool arrayed)
       *slot = {};
    }
    deferredReserve.commit();
-   *slot = {image, handle, key};
-   return handle;
+   *slot = {image, handle, key, 0};
+   if (dev->directSrvs && view->type == ViewType::SRV)
+      slot->handle = dev->vk.Binding.get_image_handle(handle);
+   return slot;
+}
+
+VkImageView view_get(View *view, bool arrayed)
+{
+   const View::Entry *entry = view_entry(view, arrayed);
+   return entry ? entry->view : VK_NULL_HANDLE;
 }
 
 VkBufferView view_get_buffer(View *view)
@@ -934,7 +946,17 @@ VkBufferView view_get_buffer(View *view)
    view->bufferView = nextView;
    view->bufferViewBuffer = buffer;
    view->bufferViewOffset = offset;
+   if (dev->directSrvs && view->type == ViewType::SRV)
+      view->bufferHandle = dev->vk.Binding.get_texel_buffer_handle(nextView);
    return view->bufferView;
+}
+
+uint32_t view_get_handle(View *view, bool arrayed)
+{
+   if (view->res->kind == ResKind::Buffer)
+      return view_get_buffer(view) ? view->bufferHandle : 0;
+   const View::Entry *entry = view_entry(view, arrayed);
+   return entry ? entry->handle : 0;
 }
 
 static View *view_init(Device *dev, void *memory, Resource *res, ViewType type, DXGI_FORMAT format)
@@ -965,7 +987,7 @@ static void view_destroy(Device *dev, View *view)
       for (auto &srv : stage.srv)
          if (srv == view) {
             srv = nullptr;
-            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+            textures_changed(dev);
          }
    for (auto &rtv : dev->rtv) {
       if (rtv == view) {
@@ -1315,18 +1337,23 @@ static void APIENTRY DestroyDepthStencilView(D3D10DDI_HDEVICE hDevice, D3D10DDI_
 
 static void buffer_renamed(Device *dev, Resource *res)
 {
+   /* A view may skip several renames. Vulkan can recycle a destroyed
+    * VkBuffer value at the same offset with a different GPU address.
+    * Invalidate the key now, keeping the old view for deferred release. */
+   for (View *view = res->views; view; view = view->next)
+      view->bufferViewBuffer = VK_NULL_HANDLE;
    if (res->bind & D3D10_DDI_BIND_VERTEX_BUFFER)
       dev->dirty |= DIRTY_VERTEX_BUFFERS;
    if (res->bind & D3D10_DDI_BIND_INDEX_BUFFER)
       dev->dirty |= DIRTY_INDEX_BUFFER;
-   if (res->bind & D3D10_DDI_BIND_CONSTANT_BUFFER) {
-      for (auto &stage : dev->stage)
-         for (unsigned i = 0; i < D3D_CB_SLOTS; i++)
-            if (stage.cb[i] == res)
-               stage.cbDirty |= 1u << i;
-   }
-   if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE)
+   for (unsigned s = 0; s < STAGE_COUNT; ++s)
+      constants_changed(dev, s, res->cbSlots[s]);
+   if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE) {
       dev->dirty |= DIRTY_TEXEL_BUFFERS;
+      for (auto &stage : dev->stage)
+         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); ++word)
+            stage.srvDirty[word] |= stage.shader->srvBufferMask[word];
+   }
    if (res->bind & D3D11_DDI_BIND_UNORDERED_ACCESS)
       dev->dirty |= DIRTY_GRAPHICS_UAVS;
 }
@@ -1373,7 +1400,7 @@ static void APIENTRY ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hR
    out->pData = nullptr;
    out->RowPitch = out->DepthPitch = 0;
    if (res->samples != VK_SAMPLE_COUNT_1_BIT) { TG_ERROR(dev, E_INVALIDARG); return; }
-   if (runtime_is_offered(resource_runtime(res))) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
+   if (resource_is_offered(res)) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
    const bool reads = type == D3D10_DDI_MAP_READ || type == D3D10_DDI_MAP_READWRITE;
    const bool writes = type != D3D10_DDI_MAP_READ;
    HRESULT hr = S_OK;
@@ -1503,7 +1530,7 @@ static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10
    Device *dev = D(hDevice);
    Resource *res = R(hDst);
    HRESULT hr = S_OK;
-   if (runtime_is_offered(resource_runtime(res))) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
+   if (resource_is_offered(res)) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
    if (res->samples != VK_SAMPLE_COUNT_1_BIT) { TG_ERROR(dev, E_INVALIDARG); return; }
    if (res->kind == ResKind::Buffer) {
       const VkDeviceSize begin = box ? (VkDeviceSize)box->left : 0;
@@ -1626,7 +1653,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
         dst->width != src->width || dst->height != src->height || src->centeredSamples != dst->centeredSamples))) {
       TG_ERROR(dev, E_INVALIDARG); return false;
    }
-   if (runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst))) {
+   if (resource_is_offered(src) || resource_is_offered(dst)) {
       TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return false;
    }
    HRESULT hr = S_OK;
@@ -1659,7 +1686,8 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       }
       dev->vk.CmdCopyBuffer(cmd, overlap ? scratch.buffer() : src->slice.buffer(), dst->slice.buffer(), 1, &region);
       buffer_written(dev);
-      src->sliceLastUse = dst->sliceLastUse = dst->sliceLastWrite = dev->recordingSeq();
+      buffer_use(dev, src);
+      buffer_use(dev, dst, true);
       if (overlap) slice_release(dev, scratch, dev->recordingSeq());
       dev->stats.copyBytes += end - begin;
       return true;
@@ -1795,7 +1823,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       barrier_for_read(dev, src->storage.writeSerial);
    } else {
       barrier_for_read(dev, dev->writeSerial);
-      src->sliceLastUse = dev->recordingSeq();
+      buffer_use(dev, src);
    }
    if (dst->kind == ResKind::Image)
       image_use(dev, dst->storage, true);
@@ -1822,7 +1850,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       region.imageExtent = extent;
       dev->vk.CmdCopyImageToBuffer(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL,
                                    dst->slice.buffer(), 1, &region);
-      dst->sliceLastUse = dst->sliceLastWrite = dev->recordingSeq();
+      buffer_use(dev, dst, true);
       buffer_written(dev);
       dev->stats.copyBytes += bytes;
    } else {
@@ -1877,7 +1905,7 @@ static void APIENTRY ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice, D3D10D
        src->mipHeight(srcSub % src->mips) != dst->mipHeight(dstSub % dst->mips)) {
       TG_ERROR(dev, E_INVALIDARG); return;
    }
-   if (runtime_is_offered(resource_runtime(src)) || runtime_is_offered(resource_runtime(dst))) {
+   if (resource_is_offered(src) || resource_is_offered(dst)) {
       TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return;
    }
    VkFormat srcFormat, dstFormat;

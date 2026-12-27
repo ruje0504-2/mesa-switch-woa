@@ -65,6 +65,9 @@ struct ShaderInput {
 
 struct ShaderInterface {
    std::array<uint32_t, shader_buffer_count> bufferBytes{};
+   // How far the code reads into each buffer: for a register bank up to the
+   // highest register it names, or all of it when it addresses relatively.
+   std::array<uint32_t, shader_buffer_count> usedBytes{};
    std::shared_ptr<const dxbc_spv::ir::IoMap> inputs, outputs;
    std::vector<uint8_t> outputIdentity; // Serialize once, not on each VS switch/draw.
    std::array<ShaderInput, 16> attributes{};

@@ -4,6 +4,7 @@
 #include "tgd3d_legacy9_shader.h"
 #include "tgd3d_legacy9_constants.h"
 #include "tgd3d_legacy9_buffer.h"
+#include "tgd3d_legacy9_fixed.h"
 #include "tgd3d_legacy9_texture.h"
 #include "tgd3d_legacy9_multisample.h"
 #include "tgd3d_legacy9_sampler.h"
@@ -419,6 +420,27 @@ void predicate_output_oracle(const ir::Builder &module, ShaderStage stage, uint3
    require(found == 4, "predicate oracle observes all four scalar output components");
 }
 
+// Whatever the optimized code still loads of a register bank lies in the part
+// which the reflection says is read; the rest of the bank may be left out.
+void register_range_oracle(const ir::Builder &module, const ShaderInterface &reflection) {
+   for (uint32_t slot = 0; slot < shader_buffer_count; ++slot)
+      require(reflection.usedBytes[slot] <= reflection.bufferBytes[slot], "no more is read than there is");
+   for (auto [it, end] = module.getCode(); it != end; ++it) {
+      if (it->getOpCode() != ir::OpCode::eBufferLoad) continue;
+      const auto &declaration = module.getOpForOperand(module.getOpForOperand(*it, 0), 0);
+      const uint32_t slot = uint32_t(declaration.getOperand(2)), used = reflection.usedBytes[slot];
+      const auto &address = module.getOpForOperand(*it, 1);
+      if (slot > uint32_t(ShaderBuffer::Bool)) {
+         require(used == reflection.bufferBytes[slot], "other parameter blocks are whole");
+      } else if (address.isConstant()) {
+         const uint32_t stride = declaration.getType().getSubType(0).byteSize(), number = uint32_t(address.getOperand(0));
+         require((number + 1) * stride <= used, "a register the code names is in the part that is read");
+      } else {
+         require(used == reflection.bufferBytes[slot], "a computed register number may be any");
+      }
+   }
+}
+
 void compile_fixture(const Fixture &f, const char *out, std::shared_ptr<const ShaderSource> source = {}, uint32_t classes = 0,
                      uint32_t expectedOutput = 0) {
    if (!source) source = snapshot(f);
@@ -439,6 +461,7 @@ void compile_fixture(const Fixture &f, const char *out, std::shared_ptr<const Sh
       if (it->getOpCode() == ir::OpCode::eBufferLoad)
          require(uint32_t(it->getOperand(2)) == 4, "scalar-layout load alignment, not vector size");
    ir::legalizeIr(*module, {});
+   register_range_oracle(*module, reflection);
    if (out) {
       std::ofstream file(std::string(out) + "/" + f.name + ".ir");
       ir::Disassembler(*module, {}).disassemble(file);
@@ -614,41 +637,143 @@ void vertex_input_controls(const char *out) {
    require(!lower_vertex_input_w(*pixel, 3), "vertex format lowering cannot alter pixel stages");
 }
 
+void register_range_controls() {
+   struct { const char *name; uint32_t floats, ints, bools; } const expected[] = {
+      {"vs_2_0", 0, 0, 0}, {"ps_2_0", 1, 0, 0}, {"ps_2_0_mrt", 4, 0, 0}, {"vs_3_0_custom", 2, 0, 0},
+      {"vs_2_0_legacy_zero", 0, 0, 0}, // Both registers are defined by the code itself.
+      {"vs_2_1_ff2vs", 256, 0, 0},     // c255
+      {"vs_2_0_loop", 1, 1, 0}, {"ps_3_0_flow", 4, 1, 1}, {"vs_3_0_sampler3", 1, 0, 0},
+      {"vs_3_0_relative", 256, 0, 0}, {"vs_2_0_ff2vs_lighting_loop", 256, 1, 0},
+   };
+   for (const auto &e : expected) {
+      const auto reflection = snapshot(fixture(e.name))->reflection();
+      const auto used = [&](ShaderBuffer slot) { return reflection->usedBytes[uint32_t(slot)]; };
+      require(used(ShaderBuffer::Float) == e.floats * 16 && used(ShaderBuffer::Int) == e.ints * 16 &&
+         used(ShaderBuffer::Bool) == e.bools * 4, "exact ranges of the register banks");
+   }
+   const auto sampled = snapshot(fixture("ps_2_0_texture_modulate"))->reflection();
+   require(sampled->usedBytes[uint32_t(ShaderBuffer::Sampler)] == pixel_sampler_count * 28 &&
+      sampled->usedBytes[uint32_t(ShaderBuffer::Fog)] == sampled->bufferBytes[uint32_t(ShaderBuffer::Fog)], "whole parameter blocks");
+}
+
+// Generated shaders are found by the state they were generated from: equal keys
+// have to mean one program and one hash, whatever the ignored state holds.
+void fixed_key_controls() {
+   uint32_t seed = 1;
+   const auto below = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+   const FixedKeyHash hash;
+   uint32_t programs = 0, equal = 0, others = 0;
+   for (uint32_t n = 0; n < 40000; ++n) {
+      FixedPixelKey key;
+      for (auto &s : key.stages) {
+         const auto argument = [&] { return below(7) | below(4) << 4; };
+         s.color = {below(5) ? 2 + below(25) : 1, argument(), argument(), argument()};
+         s.alpha = {1 + below(17), argument(), argument(), argument()};
+         s.result = below(2) ? 5 : 1;
+         s.dimension = below(3) ? 2 + below(3) : 0;
+         s.projected = below(3) ? 0 : 2 + below(3);
+      }
+      key.specular = below(2) != 0;
+      const auto code = fixed_pixel_code(key);
+      require(!code.empty(), "valid stage state generates a program");
+      ++programs;
+      const uint32_t active = key.active();
+      for (uint32_t change = 0; change < 4; ++change) {
+         auto other = key;
+         const uint32_t i = below(8);
+         auto &s = other.stages[i];
+         switch (below(5)) {
+         case 0: s.color[below(4)] ^= 1; break;
+         case 1: s.alpha[below(4)] ^= 1; break;
+         case 2: s.result ^= 4; break;
+         case 3: s.projected ^= 2; break;
+         default: other.specular = !other.specular;
+         }
+         const bool ignored = i > active && other.specular == key.specular;
+         require(!ignored || other == key, "stages behind the end of the chain are ignored");
+         if (other == key) {
+            ++equal;
+            require(hash(other) == hash(key) && fixed_pixel_code(other) == code, "equal pixel keys are one program");
+         } else {
+            others += hash(other) != hash(key);
+         }
+      }
+   }
+   require(programs == 40000 && equal > 40000 && others > 20000, "both kinds of changes occur");
+   FixedTransformedKey vertex;
+   std::set<size_t> hashes{hash(vertex)};
+   for (uint32_t i = 0; i < fixed_texture_stages; ++i) {
+      auto other = vertex;
+      other.coordinateIndex[i] ^= 1;
+      require(!(other == vertex) && hashes.insert(hash(other)).second, "coordinate sets are part of the vertex key");
+      other = vertex;
+      other.projected[i] = 3;
+      require(!(other == vertex) && hashes.insert(hash(other)).second, "projection is part of the vertex key");
+   }
+   for (uint32_t i = 0; i < 4; ++i) {
+      auto other = vertex;
+      if (i == 0) other.colors = 1;
+      if (i == 1) other.coordinates = 1;
+      if (i == 2) other.pointSize = true;
+      if (i == 3) other.fog = true;
+      require(!(other == vertex) && hashes.insert(hash(other)).second, "vertex elements are part of the vertex key");
+   }
+}
+
 void constant_controls() {
    ShaderConstants values;
    for (auto stage : {ShaderStage::Vertex, ShaderStage::Pixel}) {
       for (auto bank : {ShaderBuffer::Float, ShaderBuffer::Int, ShaderBuffer::Bool}) {
          const uint32_t limit = ShaderConstants::register_limit(stage, bank);
+         const uint32_t stride = bank == ShaderBuffer::Bool ? 4 : 16;
          uint32_t bits[4]{0x7fc01234, 0x80000000, 0, 0xffffffff};
-         require(values.dirty(stage, bank), "initial constants require upload");
-         values.uploaded(stage, bank);
-         require(!values.dirty(stage, bank), "only completed upload clears bank");
+         require(values.take_changes(stage, bank) == 0, "initial constants require upload");
+         require(values.take_changes(stage, bank) == UINT32_MAX, "a change is reported once");
          require(values.update(stage, bank, limit, 0, nullptr) == ConstantUpdate::Unchanged, "empty boundary update");
          require(values.update(stage, bank, limit, 1, bits) == ConstantUpdate::Invalid, "constant end bound");
          require(values.update(stage, bank, UINT32_MAX, 1, bits) == ConstantUpdate::Invalid, "constant first overflow");
          require(values.update(stage, bank, 0, UINT32_MAX, bits) == ConstantUpdate::Invalid, "constant count overflow");
-         require(values.update(stage, bank, 0, 1, nullptr) == ConstantUpdate::Invalid && !values.dirty(stage, bank),
+         require(values.update(stage, bank, 0, 1, nullptr) == ConstantUpdate::Invalid && values.take_changes(stage, bank) == UINT32_MAX,
             "invalid update leaves bank unchanged");
          require(values.update(stage, bank, limit - 1, 1, bits) == ConstantUpdate::Changed, "last legal register");
-         values.uploaded(stage, bank);
-         require(values.update(stage, bank, limit - 1, 1, bits) == ConstantUpdate::Unchanged && !values.dirty(stage, bank),
+         require(values.take_changes(stage, bank) == (limit - 1) * stride, "a change starts at its register");
+         require(values.update(stage, bank, limit - 1, 1, bits) == ConstantUpdate::Unchanged && values.take_changes(stage, bank) == UINT32_MAX,
             "exact duplicate does not trigger another GPU upload");
-         require(values.bytes(stage, bank) == limit * (bank == ShaderBuffer::Bool ? 4 : 16), "API units match scalar CBV layout");
+         // Registers which stay the same in front of the first different one are no change.
+         std::vector<uint32_t> all(limit * stride / 4);
+         std::memcpy(all.data(), values.data(stage, bank), all.size() * 4);
+         for (uint32_t number : {limit - 1, limit / 2, 5u, 0u}) {
+            all[number * stride / 4] ^= 1;
+            require(values.update(stage, bank, 0, limit, all.data()) == ConstantUpdate::Changed, "one register of many");
+            const uint32_t from = values.take_changes(stage, bank);
+            require(from <= number * stride && number * stride - from < 16, "the change is found where it is");
+            require(!std::memcmp(values.data(stage, bank), all.data(), all.size() * 4), "and stored");
+         }
+         all[0] ^= 1;
+         all[7 * stride / 4] ^= 1;
+         require(values.update(stage, bank, 7, 1, &all[7 * stride / 4]) == ConstantUpdate::Changed &&
+            values.update(stage, bank, 0, 1, &all[0]) == ConstantUpdate::Changed &&
+            values.update(stage, bank, 7, 1, &all[7 * stride / 4]) == ConstantUpdate::Unchanged &&
+            values.take_changes(stage, bank) == 0, "the lowest of several changes counts");
+         require(values.bytes(stage, bank) == limit * stride, "API units match scalar CBV layout");
       }
    }
    const uint32_t raw[]{0, 2, 0xffffffff, 0x80000000};
    const uint32_t normalized[]{0, 1, 1, 1};
    require(values.update(ShaderStage::Vertex, ShaderBuffer::Bool, 0, 4, raw) == ConstantUpdate::Changed, "boolean truth values");
    require(!std::memcmp(values.data(ShaderStage::Vertex, ShaderBuffer::Bool), normalized, sizeof(raw)), "normalized scalar U32 bool bank");
-   values.uploaded(ShaderStage::Vertex, ShaderBuffer::Bool);
+   values.take_changes(ShaderStage::Vertex, ShaderBuffer::Bool);
    require(values.update(ShaderStage::Vertex, ShaderBuffer::Bool, 0, 4, normalized) == ConstantUpdate::Unchanged &&
-      !values.dirty(ShaderStage::Vertex, ShaderBuffer::Bool), "equivalent BOOL encodings do not upload");
+      values.take_changes(ShaderStage::Vertex, ShaderBuffer::Bool) == UINT32_MAX, "equivalent BOOL encodings do not upload");
    uint32_t exact[]{0x7fc01234, 0x80000000, 0xff800000, 0x3f800001};
    require(values.update(ShaderStage::Vertex, ShaderBuffer::Float, 0, 1, exact) == ConstantUpdate::Changed, "float payload snapshot");
    const auto *stored = static_cast<const uint32_t *>(values.data(ShaderStage::Vertex, ShaderBuffer::Float));
    require(!std::memcmp(stored, exact, sizeof(exact)), "NaN payload, signed zero and precision are not normalized");
    exact[0] = 0;
-   require(stored[0] == 0x7fc01234 && !values.dirty(ShaderStage::Pixel, ShaderBuffer::Float), "owned data and stage isolation");
+   require(stored[0] == 0x7fc01234 && values.take_changes(ShaderStage::Pixel, ShaderBuffer::Float) == UINT32_MAX,
+      "owned data and stage isolation");
+   require(values.take_changes(ShaderStage(2), ShaderBuffer::Float) == UINT32_MAX &&
+      values.take_changes(ShaderStage::Vertex, ShaderBuffer::Fog) == UINT32_MAX, "nothing to report about other banks");
    require(values.update(ShaderStage(2), ShaderBuffer::Float, 0, 1, raw) == ConstantUpdate::Invalid &&
       values.update(ShaderStage::Vertex, ShaderBuffer::Fog, 0, 1, raw) == ConstantUpdate::Invalid, "typed bank validation");
 }
@@ -1320,7 +1445,9 @@ void legacy9_shader_contracts() {
    texture_volume_controls();
    texture_block_controls();
    multisample_controls();
+   register_range_controls();
    constant_controls();
+   fixed_key_controls();
    invalid_controls();
    std::printf("legacy9 shader: %zu CPU assertions passed; no Windows/GPU execution\n", checks);
 }
@@ -1340,7 +1467,9 @@ int main(int argc, char **argv) {
    texture_volume_controls();
    texture_block_controls();
    multisample_controls();
+   register_range_controls();
    constant_controls();
+   fixed_key_controls();
    invalid_controls();
    std::printf("legacy9 shader: %zu CPU assertions passed; no Windows/GPU execution\n", checks);
 }

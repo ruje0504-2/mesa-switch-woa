@@ -9,7 +9,8 @@
  *  - the shader contracts which compile HLSL (d3dcompiler is a Windows DLL),
  *  - the ones about video, the Direct3D 9 adapter capabilities, child
  *    processes and handle counts.
- * The order of the others is the one of ../contracts.cpp.
+ * The order of the others is the one of ../contracts.cpp. Those about tracing
+ * are here because they need the host's stand-in for ETW.
  *
  * tgd3d-contracts [first [last]]: with numbers, only that part of the list.
  */
@@ -40,17 +41,64 @@ PFN_vkVoidFunction get_instance_proc_addr(VkInstance, const char *) { return nul
 Fence *fence_from_handle(uint32_t) { return nullptr; }
 }
 
+/* Has to come first: a session which exists before the provider is registered
+ * gets the first event already. */
+static void trace_registration_contract()
+{
+   CHECK(trace_listening.load() && !host::trace_writes);
+   host::trace_control(4, 1);
+   trace(TGD3D_TRACE_OPEN_ADAPTER, S_OK, 1, 2);
+   CHECK(host::trace_writes == 1 && trace_listening.load());
+   host::trace_control(0, 0);
+   CHECK(!trace_listening.load());
+   std::puts("PASS: the first event reaches a session which waited for the provider");
+}
+
+static void trace_session_contract()
+{
+   const uint64_t qpc[4] = {1, 2, 3, 4}, value[6] = {1, 2, 3, 4, 5, 6};
+   trace(TGD3D_TRACE_OPEN_ADAPTER, S_OK, 1, 2);
+   uint64_t queries = host::trace_enabled_queries, writes = host::trace_writes;
+   auto events = [&] {
+      trace(TGD3D_TRACE_PACKED_STATE, S_OK, 1, 2);
+      trace(TGD3D_TRACE_RESIDENCY_ERROR, E_FAIL, 1, 2);
+      trace_timing(TGD3D_TIMING_SUBMIT, S_OK, 1, 1, qpc, value);
+   };
+   auto seen = [&](uint64_t asked, uint64_t written) {
+      const bool same = host::trace_enabled_queries == queries + asked && host::trace_writes == writes + written;
+      queries = host::trace_enabled_queries; writes = host::trace_writes;
+      return same;
+   };
+   // ETW is not asked about single events while nobody listens.
+   for (unsigned i = 0; i < 100; ++i) events();
+   CHECK(!trace_enabled(TGD3D_TRACE_LEGACY9_DRAW) && !trace_enabled(TGD3D_TRACE_ERROR) && !trace_timing_enabled());
+   CHECK(seen(0, 0));
+   // With a session its level decides about each of them.
+   host::trace_control(2, 1);
+   CHECK(!trace_enabled(TGD3D_TRACE_LEGACY9_DRAW) && trace_enabled(TGD3D_TRACE_ERROR) && !trace_timing_enabled());
+   CHECK(seen(3, 0)); events(); CHECK(seen(3, 1));
+   host::trace_control(4, 1);
+   CHECK(trace_enabled(TGD3D_TRACE_LEGACY9_DRAW) && trace_enabled(TGD3D_TRACE_ERROR) && trace_timing_enabled());
+   CHECK(seen(3, 0)); events(); CHECK(seen(3, 3));
+   host::trace_control(4, 2); // another keyword
+   events(); CHECK(seen(3, 0));
+   host::trace_control(0, 0);
+   events(); CHECK(seen(0, 0) && !trace_timing_enabled());
+   std::puts("PASS: events cost no call without a session and follow its level and keyword with one");
+}
+
 struct Contract { const char *name; void (*run)(); };
 #define C(name) {#name, [] { name(); }}
 static const Contract contracts[] = {
+   C(trace_registration_contract), C(trace_session_contract),
    C(clear_view_dimensions_contract), C(legacy_depth_rect_clear_contract), C(legacy9_blend_ddi_contracts),
    C(legacy9_shader_contracts), C(legacy9_shader_ddi_contracts), C(submission_record_contract), C(recycle_failure_contract),
-   C(residency_scan_contract), C(ambiguous_submit_idle_contract), C(final_quiesce_contract), C(recording_and_frame_boundaries),
+   C(residency_use_contract), C(ambiguous_submit_idle_contract), C(final_quiesce_contract), C(recording_and_frame_boundaries),
    C(submission_contract), C(nonblocking_map), C(incomplete_fence_keeps_resources), C(amortized_processing_contract),
    C(retirement_oom_contract), C(completion_failure_propagates), C(removed_fence_never_completes), C(displayable_write_batches),
    C(shared_ownership_contract), C(ddi11_contracts), C(overlap_contracts), C(clear_view_contract), C(device_error_contract),
    C(rotated_views), C(graphics_storage_layout), C(state_rebind_contract), C(descriptor_contract), C(descriptor_scratch_contract),
-   C(draw_error_contract), C(empty_box_contract), C(packed_raster_contract), C(immutable_raster_contract), C(immutable_depth_contract),
+   C(direct_binding_contract), C(repeated_draw_contract), C(draw_error_contract), C(empty_box_contract), C(packed_raster_contract), C(immutable_raster_contract), C(immutable_depth_contract),
    C(immutable_blend_contract), C(packed_additional_contract), C(indirect_draw_contract), C(readonly_depth_contract),
    C(color_tir_contract), C(independent_blend_contract), C(msaa_draw_resolve_contract), C(msaa_resolve_write_batches),
    C(msaa_srv_binding_contract), C(query_contract), C(query_failure_contract), C(so_producer_contract),

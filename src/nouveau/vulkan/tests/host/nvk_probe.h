@@ -20,6 +20,7 @@ struct nvk_probe_shader {
    const void *shader;
    uint32_t group;     /* constant-buffer group of its stage */
    uint32_t program;   /* offset programmed into SET_PIPELINE_PROGRAM */
+   uint32_t registers; /* which each thread needs */
    uint32_t bindings;  /* hardware constant-buffer slots in use */
 };
 
@@ -49,6 +50,10 @@ int nvk_probe_set_slot(const struct nvk_probe_shader *shader, uint32_t set);
 /* Hardware slot of the shader's own constant data and where that lies, or -1. */
 int nvk_probe_data_slot(const struct nvk_probe_shader *shader, uint64_t *address);
 
+/* Does this macro remember in scratch registers what the hardware holds? Then
+ * its registers and constants stay known from one command buffer to the next. */
+bool nvk_probe_macro_keeps_state(uint32_t macro);
+
 /* Where a bound buffer or the first plane of a bound image lies. */
 uint64_t nvk_probe_buffer_address(VkBuffer buffer);
 uint64_t nvk_probe_image_address(VkImage image);
@@ -61,7 +66,11 @@ uint32_t nvk_probe_root_push(void);
 /* Written by the driver's draw macros. */
 uint32_t nvk_probe_root_base_vertex(void);
 uint32_t nvk_probe_root_base_instance(void);
+uint32_t nvk_probe_root_view_index(void);
 uint32_t nvk_probe_root_size(void);
+/* How far a read with a dynamic index can get which starts at this offset:
+ * to the end of what the driver keeps for draws or of an array. */
+uint32_t nvk_probe_root_part_end(uint32_t offset);
 
 #ifdef __cplusplus
 }

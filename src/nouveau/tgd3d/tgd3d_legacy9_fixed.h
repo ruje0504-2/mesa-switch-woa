@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
@@ -26,8 +28,19 @@ struct FixedPixelStage {
 struct FixedPixelKey {
    std::array<FixedPixelStage, fixed_texture_stages> stages{};
    bool specular = false;
+   // A stage that is off, or whose color starts from a texture that is not
+   // there, ends the chain. Its other state and the stages behind it are inert.
+   uint32_t active() const {
+      uint32_t count = 0;
+      while (count < fixed_texture_stages && stages[count].color[0] != 1 &&
+             (stages[count].dimension || (stages[count].color[1] & 15) != 2)) ++count;
+      return count;
+   }
+   // Equal keys generate the same program.
    bool operator==(const FixedPixelKey &key) const {
-      return stages == key.stages && specular == key.specular;
+      const uint32_t count = active();
+      return specular == key.specular && count == key.active() &&
+             std::equal(stages.begin(), stages.begin() + count, key.stages.begin());
    }
 };
 
@@ -165,11 +178,11 @@ inline std::vector<uint32_t> fixed_pixel_code(const FixedPixelKey &key) {
    w.code.push_back(0xffff0200); // Retain common D3D9 alpha-test and fog lowering.
    w.op(31, {0x80000000, dst(1, 0)});
    w.op(31, {0x80000000, dst(1, 1)});
-   uint32_t active = 0, samples = 0;
+   const uint32_t active = key.active();
+   uint32_t samples = 0;
    bool preColor = false, preAlpha = false;
-   for (uint32_t i = 0; i < fixed_texture_stages; ++i) {
+   for (uint32_t i = 0; i < active; ++i) {
       const auto &s = key.stages[i];
-      if (s.color[0] == 1 || (!s.dimension && (s.color[1] & 15) == 2)) break;
       if (!fixed_operation_valid(s.color[0], false) || !fixed_operation_valid(s.alpha[0], true) ||
           (s.result != 1 && s.result != 5) || (s.dimension && (s.dimension < 2 || s.dimension > 4)) ||
           (s.projected && (s.projected < 2 || s.projected > 4))) return {};
@@ -183,7 +196,6 @@ inline std::vector<uint32_t> fixed_pixel_code(const FixedPixelKey &key) {
          w.op(31, {0x80000000u | (s.dimension << 27), dst(10, i)});
       }
       preColor = s.color[0] == 17; preAlpha = s.alpha[0] == 17;
-      ++active;
    }
    for (uint32_t i = 0; i < 4; ++i) {
       const uint32_t bits = i == 0 ? 0x3f000000 : i == 1 ? 0x3f800000 : i == 2 ? 0x40000000 : 0x40800000;
@@ -236,6 +248,30 @@ struct FixedTransformedKey {
    bool operator==(const FixedTransformedKey &key) const {
       return colors == key.colors && coordinates == key.coordinates && pointSize == key.pointSize &&
              fog == key.fog && coordinateIndex == key.coordinateIndex && projected == key.projected;
+   }
+};
+
+struct FixedKeyHash {
+   size_t operator()(const FixedPixelKey &key) const {
+      uint64_t hash = key.specular;
+      for (uint32_t i = 0, count = key.active(); i < count; ++i) {
+         const auto &s = key.stages[i];
+         for (uint32_t word : s.color) hash = mix(hash, word);
+         for (uint32_t word : s.alpha) hash = mix(hash, word);
+         hash = mix(hash, s.result | s.dimension << 8 | s.projected << 16);
+      }
+      return size_t(hash);
+   }
+   size_t operator()(const FixedTransformedKey &key) const {
+      uint64_t hash = mix(0, key.colors | key.coordinates << 8 | uint32_t(key.pointSize) << 16 | uint32_t(key.fog) << 17);
+      for (uint32_t word : key.coordinateIndex) hash = mix(hash, word);
+      for (uint32_t word : key.projected) hash = mix(hash, word);
+      return size_t(hash);
+   }
+private:
+   static uint64_t mix(uint64_t hash, uint32_t word) {
+      hash = (hash ^ word) * 0x9e3779b97f4a7c15u;
+      return hash ^ hash >> 32;
    }
 };
 

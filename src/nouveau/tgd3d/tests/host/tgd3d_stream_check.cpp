@@ -143,7 +143,6 @@ private:
    void clear_seen(uint32_t value) override;
    void check_stage(const ExpectStage &e, unsigned s);
    void check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format, uint64_t address);
-   uint32_t handle(const ExpectStage &e, unsigned s, bool sampler, unsigned slot);
 
    /* ---------------------------------------------------------------- */
    /* Workload                                                           */
@@ -283,16 +282,7 @@ Check::clear_seen(uint32_t v)
       surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(rt))] = now;
    }
    seen.clears++;
-   state_seen(false);
-}
-
-/* The word a shader loads to address a texture or a sampler. */
-uint32_t
-Check::handle(const ExpectStage &e, unsigned s, bool sampler, unsigned slot)
-{
-   const Device *dev = device_->state();
-   const uint32_t binding = s * SET1_STRIDE + (sampler ? slot : D3D_SAMPLER_SLOTS + slot);
-   return bindings_->set_word(e.shader, SET_TEX, nvk_probe_binding_offset(dev->setLayouts[SET_TEX], binding, 0));
+   state_seen(nullptr);
 }
 
 void
@@ -303,6 +293,8 @@ Check::check_stage(const ExpectStage &e, unsigned s)
    char what[64];
    if (reg(NVB197_SET_PIPELINE_PROGRAM(stage_slot[s])) != e.shader.program)
       error("%s is not bound", e.name.c_str());
+   if (reg(NVB197_SET_PIPELINE_REGISTER_COUNT(stage_slot[s])) != e.shader.registers)
+      error("%s does not have %u registers", e.name.c_str(), e.shader.registers);
    bindings_->check_data(e.shader);
 
    for (const auto &c : e.constants) {
@@ -336,9 +328,11 @@ Check::check_stage(const ExpectStage &e, unsigned s)
    }
 
    for (const ExpectTexture &t : e.textures) {
-      const uint32_t index = handle(e, s, false, t.slot) & 0xfffff;
+      const auto [index, read] = slot_word(dev, e.shader, s, Slot::Image, t.slot);
       seen.textures++;
       snprintf(what, sizeof(what), "%s texture %u", stage, t.slot);
+      if (!read)
+         error("%s: the shader was compiled without its use", what);
       if (!t.present || !index) {
          if (t.present || index)
             error("%s: header %u, should be %s", what, index, t.present ? "a texture" : "empty");
@@ -379,7 +373,10 @@ Check::check_stage(const ExpectStage &e, unsigned s)
    }
 
    for (const auto &want : e.samplers) {
-      const uint32_t *h = sampler_header(handle(e, s, true, want.first) >> 20);
+      const auto [index, read] = slot_word(dev, e.shader, s, Slot::Sampler, want.first);
+      if (!read)
+         error("%s sampler %u: the shader was compiled without its use", stage, want.first);
+      const uint32_t *h = sampler_header(index);
       if (!h)
          return;
       const int lod = NVVAL_GET(h[2], NVB197, TEXSAMP2, MAX_LOD_CLAMP);
@@ -391,10 +388,11 @@ Check::check_stage(const ExpectStage &e, unsigned s)
    }
 
    for (const ExpectTexels &t : e.texels) {
-      const uint32_t offset = nvk_probe_binding_offset(dev->setLayouts[SET_TBUF], s * D3D_SRV_SLOTS + t.slot, 0);
-      const uint32_t index = bindings_->set_word(e.shader, SET_TBUF, offset) & 0xfffff;
+      const auto [index, read] = slot_word(dev, e.shader, s, Slot::Buffer, t.slot);
       seen.texels++;
       snprintf(what, sizeof(what), "%s texel buffer", stage);
+      if (!read)
+         error("%s %u: the shader was compiled without its use", what, t.slot);
       if (!t.range.data || !index) {
          if (t.range.data || index)
             error("%s %u: header %u, should be %s", what, t.slot, index, t.range.data ? "a buffer" : "empty");
@@ -412,6 +410,7 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       if (same(address, t.range, what, t.slot))
          read_linear(address, t.range.bytes, what);
    }
+   slots_done(e.shader, e.name.c_str());
 }
 
 void
@@ -531,7 +530,7 @@ Check::draw_seen(const StreamDraw &d)
       surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
-   state_seen(true, streams);
+   state_seen(&d, streams);
    expected_.pop_front();
    executed_++;
    seen.draws++;
@@ -1617,9 +1616,7 @@ Check::step()
    case 37: if (chance(30)) ddi.pfnFlush(h, 0); break;
    case 38:
       if (chance(20)) {
-         VulkanConfig config;
-         config.latency = pick(4);
-         vulkan_configure(config);
+         set_latency(pick(4));
          late_ = chance(80);
       }
       break;
@@ -1687,6 +1684,8 @@ Check::report() const
           " in hardware slots), textures %" PRIu64 " (%" PRIu64 " contents), samplers %" PRIu64 ", texel buffers %" PRIu64
           ", vertex streams %" PRIu64 ", index buffers %" PRIu64 "\n", s.draws, s.dropped, s.constants, s.promoted, s.textures,
           s.surfaces, s.samplers, s.texels, s.streams, s.indices);
+   printf("shader resources and samplers found through handles %" PRIu64 ", through descriptor sets %" PRIu64 "\n",
+          gpu_.handles, gpu_.descriptors);
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
           ", events %" PRIu64 ", occlusion queries %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);

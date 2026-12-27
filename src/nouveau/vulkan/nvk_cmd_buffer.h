@@ -12,6 +12,7 @@
 #include "nvk_descriptor_set.h"
 #include "nvk_descriptor_types.h"
 #include "nvk_image.h"
+#include "nvk_image_view.h"
 #include "nvk_shader.h"
 
 #include "util/compiler.h"
@@ -245,19 +246,19 @@ void nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
                                    const void *data);
 
 struct nvk_attachment {
-   VkRenderingAttachmentFlagBitsKHR flags;
-
-   VkFormat vk_format;
    struct nvk_image_view *iview;
-
-   VkResolveModeFlagBits resolve_mode;
    struct nvk_image_view *resolve_iview;
+
+   VkRenderingAttachmentFlagBitsKHR flags;
+   VkFormat vk_format;
+   VkResolveModeFlagBits resolve_mode;
 
    /* Needed to track the value of storeOp in case we need to copy images for
     * the DRM_FORMAT_MOD_LINEAR case */
    VkAttachmentStoreOp store_op;
 };
 
+/** The render pass we're in.  All zero outside of one. */
 struct nvk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -266,16 +267,81 @@ struct nvk_rendering_state {
    uint32_t view_mask;
    uint32_t samples;
 
-   uint32_t color_att_count;
-   struct nvk_attachment color_att[NVK_MAX_RTS];
-   struct nvk_attachment depth_att;
-   struct nvk_attachment stencil_att;
-   struct nvk_attachment fsr_att;
-
    /* True if all the conditions are met to allow rendering to linear */
    bool linear;
    bool zcull_enabled;
    uint8_t tir_samples;
+
+   /* Something has to be resolved in the end */
+   bool has_resolve;
+
+   /* Color attachments which are linear images but rendered to as tiled ones */
+   uint8_t tiled_shadows;
+
+   struct nvk_attachment depth_att;
+   struct nvk_attachment stencil_att;
+   struct nvk_attachment fsr_att;
+
+   /* All zero from color_att_count on */
+   uint32_t color_att_count;
+   struct nvk_attachment color_att[NVK_MAX_RTS];
+};
+
+/** What dynamic state depends on besides itself */
+struct nvk_pass_traits {
+   uint8_t color_att_count;
+   bool has_depth;
+   bool has_float_depth;
+   bool has_stencil;
+};
+
+/** Render pass state which this command buffer has put into hardware
+ *
+ * Render passes often go on with the targets of the one before because all
+ * that happened in between was a copy or a barrier.  All zero stands for not
+ * knowing anything.
+ */
+struct nvk_pass_shadow {
+   /* What dynamic state which isn't dirty was last emitted for */
+   bool traits_known;
+   struct nvk_pass_traits traits;
+
+   bool view_mask_known;
+   bool area_known;
+   bool sample_layout_known;
+   bool zcull_off;
+   uint32_t view_mask;
+   VkRect2D area;
+
+   enum nil_sample_layout sample_layout;
+
+   /* Slots which have the target in color[], and slots without any.  The
+    * latter have a number of layers, too.
+    */
+   uint8_t color_on;
+   uint8_t color_off;
+   uint32_t color_off_layers;
+   struct nvk_render_target color[NVK_MAX_RTS];
+
+   bool zeta_on;
+   bool zeta_off;
+   struct nvk_render_target zeta;
+};
+
+/** Shaders which this command buffer has put into hardware
+ *
+ * By hardware shader type.  All zero stands for not knowing anything, and
+ * nothing else in here is valid for a type without a setup_id.
+ */
+struct nvk_shader_shadow {
+   /* Types which are known to be disabled.  They may keep their program. */
+   uint8_t disabled;
+   uint8_t num_gprs[6];
+   uint32_t programs[6];
+   uint64_t setup_ids[6];
+
+   /* What the last stage before rasterization has set up */
+   uint64_t vtgm_setup_id;
 };
 
 struct nvk_graphics_state {
@@ -284,6 +350,7 @@ struct nvk_graphics_state {
 
    VkShaderStageFlags shaders_dirty;
    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
+   struct nvk_shader_shadow hw_shaders;
 
    /* Union of what the shaders in cbuf_groups read */
    struct nvk_root_reads root_reads;
@@ -331,6 +398,8 @@ struct nvk_graphics_state {
       VkDeviceAddressRangeKHR buffers[MESA_VK_MAX_VERTEX_BINDINGS];
    } vertex_fetch;
 
+   struct nvk_pass_shadow pass;
+
    /* Used for meta save/restore */
    VkDeviceAddressRangeKHR vb0;
 
@@ -352,6 +421,20 @@ struct nvk_cmd_push {
    bool incomplete;
    bool no_prefetch;
 };
+
+/** Remembers what a barrier needs for its stages and accesses
+ *
+ * The runtime goes through all stages and accesses there are to tell which
+ * of them belong together, but applications only use a few combinations.
+ * All zero is a valid entry: no stages and no accesses need nothing.
+ */
+struct nvk_barrier_memo {
+   VkPipelineStageFlags2 stages;
+   VkAccessFlags2 access;
+   uint32_t barriers; /* enum nvk_barrier */
+};
+
+#define NVK_BARRIER_MEMOS_LOG2 3
 
 struct nvk_cmd_buffer {
    struct vk_command_buffer vk;
@@ -392,6 +475,10 @@ struct nvk_cmd_buffer {
    struct util_dynarray pushes;
 
    uint8_t prev_subc;
+
+   /* These don't depend on anything, so they outlive a reset. */
+   struct nvk_barrier_memo flush_memos[1 << NVK_BARRIER_MEMOS_LOG2];
+   struct nvk_barrier_memo invalidate_memos[1 << NVK_BARRIER_MEMOS_LOG2];
 
 #ifdef HAVE_SWITCH_PLATFORM
    bool switch_mme_sync_pending;

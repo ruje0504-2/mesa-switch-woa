@@ -254,13 +254,16 @@ static VkCommandBuffer ensure_cmd(Device *dev)
    dev->cmdHasWork = false;
    /* A new command buffer inherits no state. */
    dev->dirty = DIRTY_ALL;
-   dev->emittedVB.count = 0;
+   dev->emittedVB = {};
    dev->emittedIB = VK_NULL_HANDLE;
    dev->workSinceBarrier = true;
    for (auto &stage : dev->stage) {
       stage.cbDirty = ~0u;
+      stage.textures_changed();
       stage.bound = VK_NULL_HANDLE;
    }
+   if (dev->directSrvs)
+      memset(dev->handles, 0xff, sizeof(dev->handles));
    dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
    /* Each submit waits for the preceding completion timeline value. */
    dev->barrierSerial = dev->writeSerial;
@@ -275,7 +278,7 @@ void end_rendering(Device *dev)
    query_pass_end(dev, dev->cmd);
    dev->vk.CmdEndRendering(dev->cmd);
    dev->workSinceBarrier = true;
-   dev->rendering = false;
+   dev->rendering = dev->passReady = false;
 }
 
 VkCommandBuffer cmd_draw(Device *dev)
@@ -353,7 +356,7 @@ void command_barrier(Device *dev)
    dev->cmdHasWork = true;
    dev->barrierSerial = dev->writeSerial;
    dev->workSinceBarrier = false;
-   if (trace_timing_enabled()) ++dev->frame.commandBarriers;
+   ++dev->frame.commandBarriers;
 }
 
 void image_use(Device *dev, ImageStorage &storage, bool write)
@@ -370,6 +373,8 @@ void image_use(Device *dev, ImageStorage &storage, bool write)
       }
    }
    storage.lastUse = dev->recordingSeq();
+   if (dev->residencyChanged)
+      runtime_use(dev, storage.runtime);
    if (storage.externalShared && storage.acquireSeq != dev->recordingSeq()) {
       end_rendering(dev);
       VkCommandBuffer cmd = ensure_cmd(dev);
@@ -676,33 +681,7 @@ void retire(Device *dev, bool force)
          ++it;
       }
    }
-   for (auto it = dev->deferredSlices.begin(); it != dev->deferredSlices.end();) {
-      if (it->seq <= done) {
-         Slice slice = it->slice;
-         auto doneIt = it++;
-         dev->freeDeferredSlices.splice(dev->freeDeferredSlices.end(), dev->deferredSlices, doneIt);
-         slice_release(dev, slice, 0);
-      } else {
-         ++it;
-      }
-   }
-   /* Only the slice_release OOM fallback marks chunks; it also removes the
-    * device. Skip the whole-chunk walk while no chunk is marked. */
-   for (size_t i = 0; dev->unqueuedDeferredChunks && i < dev->chunks.size();) {
-      Chunk *chunk = dev->chunks[i];
-      if (!chunk->unqueuedDeferred || (!force && chunk->unqueuedSeq > done)) {
-         ++i;
-         continue;
-      }
-      const uint32_t count = chunk->unqueuedDeferred;
-      chunk->unqueuedDeferred = 0;
-      chunk->unqueuedSeq = 0;
-      --dev->unqueuedDeferredChunks;
-      for (uint32_t n = 0; n < count; ++n)
-         slice_release(dev, {chunk, 0, 0}, 0);
-      if (i < dev->chunks.size() && dev->chunks[i] == chunk)
-         ++i;
-   }
+   slices_retire(dev, done);
    while (dev->deferred.empty() && dev->freeDeferred.size() > dev->deferredReserved + 64)
       dev->freeDeferred.pop_back();
 }
@@ -817,10 +796,10 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       /* Restore evicted backing before either queue can execute this batch.
        * Paging completion is independent of, and cannot advance, the render fence. */
       const bool timing = trace_timing_enabled();
-      ResidencyScan scan;
-      const uint64_t scanBegin = timing ? qpc_now() : 0;
-      const HRESULT residency = prepare_resource_residency(dev, timing ? &scan : nullptr);
-      const uint64_t scanEnd = timing ? qpc_now() : 0;
+      ResidencyRestore restore;
+      const uint64_t restoreBegin = timing ? qpc_now() : 0;
+      const HRESULT residency = prepare_resource_residency(dev, timing ? &restore : nullptr);
+      const uint64_t restoreEnd = timing ? qpc_now() : 0;
       if (FAILED(residency)) {
          TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
          return dev->lost;
@@ -923,9 +902,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       VkResult result = dev->vk.QueueSubmit2(dev->queue, 1, &submit, VK_NULL_HANDLE);
       trace(TGD3D_TRACE_SUBMIT_PHASE, result == VK_SUCCESS ? S_OK : E_FAIL, 2, value);
       if (timing) {
-         const uint64_t qpc[4] = {scanBegin, scanEnd, 0, 0};
-         const uint64_t counts[6] = {scan.scanned, scan.used, (uintptr_t)dev, (uint32_t)result,
-                                     scan.makeResidentTicks, 0};
+         const uint64_t qpc[4] = {restoreBegin, restoreEnd, 0, 0};
+         const uint64_t counts[6] = {restore.allocations, restore.allocations, (uintptr_t)dev, (uint32_t)result,
+                                     restore.ticks, 0};
          trace_timing(TGD3D_TIMING_RESIDENCY_SCAN, result == VK_SUCCESS ? S_OK : E_FAIL,
                       value, 0, qpc, counts);
       }

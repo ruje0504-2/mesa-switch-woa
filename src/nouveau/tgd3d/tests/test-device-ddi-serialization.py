@@ -57,6 +57,7 @@ void DeleteCriticalSection(CRITICAL_SECTION *) {}
 thread_local unsigned lockEntries = 0;
 void EnterCriticalSection(CRITICAL_SECTION *p) { p->lock(); ++lockEntries; }
 void LeaveCriticalSection(CRITICAL_SECTION *p) { p->unlock(); }
+static void *NtCurrentTeb() { static thread_local char teb; return &teb; }
 void WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv->notify_all(); }
 void SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD) { cv->wait(*cs); }
 void AcquireSRWLockExclusive(SRWLOCK *m) { m->lock(); }
@@ -83,6 +84,7 @@ struct Adapter {
 static inline std::atomic<int> device_destructions{0};
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
+static void ddi_lock_poll(unsigned) { std::this_thread::yield(); }
 ''' + mutex + r'''
 struct Device {
  DeviceDdiMutex ddiMutex;
@@ -105,7 +107,12 @@ Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 struct Args { Device *hDevice; };
 Device *DD(Device *h) { return h; }
 
-''' + scope + '\nnamespace legacy9 { struct LegacyDevice { DeviceSlot slot; };\n' + legacy_resolver + r'''
+''' + scope + r'''
+namespace legacy9 {
+enum : uint32_t { STALE_ALL = UINT32_MAX };
+struct LegacyDevice { DeviceSlot slot; uint32_t stale = 0; };
+constexpr bool marks_changes(UINT slot) { return slot == 1; } // Production lists table slots of D3DDDI_DEVICEFUNCS.
+''' + legacy_resolver + r'''
 static struct { unsigned calls = 0, slot = 0; HRESULT result = S_OK; } refused;
 void report_failure(HANDLE h, UINT slot, HRESULT result, uint64_t) {
  Device *d = legacy_scope_device(h);
@@ -193,6 +200,8 @@ int main() {
   struct { void (*pfnSet)(HANDLE); } table{};
   TGD3D_LEGACY9_ENTRY(&table, pfnSet, LegacyMarked);
   table.pfnSet(&slot);
+  assert(slot.stale == legacy9::STALE_ALL);
+  slot.stale = 0;
   assert(d.value == 21 && d.ddiRefs == 1 && !d.ddiMutex.amortizedPending && !d.ddiMutex.inAmortized);
   // Only a failure is reported: inside the scope, with its slot, result kept.
   struct { void (*pfnSet)(HANDLE); int (*pfnResult)(HANDLE, int); } results{};
@@ -201,8 +210,19 @@ int main() {
   assert(results.pfnResult(&slot, S_OK) == S_OK && results.pfnResult(&slot, 1) == 1 && !refused.calls);
   assert(results.pfnResult(&slot, -5) == -5 && refused.calls == 1 && refused.slot == 1 && refused.result == -5);
   assert(results.pfnResult(nullptr, -6) == -6 && refused.calls == 2 && refused.result == -6);
+  // Calls that do not say what they change have the next draw look at everything,
+  // even if they fail. Without a device there is nothing to mark.
+  assert(!slot.stale);
+  struct { int (*pfnResult)(HANDLE, int); } other{};
+  TGD3D_LEGACY9_ENTRY(&other, pfnResult, LegacyResult);
+  assert(other.pfnResult(&slot, S_OK) == S_OK && slot.stale == legacy9::STALE_ALL);
+  slot.stale = 0;
+  assert(other.pfnResult(&slot, -5) == -5 && slot.stale == legacy9::STALE_ALL && refused.calls == 3 && !refused.slot);
+  assert(other.pfnResult(nullptr, 1) == 1 && refused.calls == 3);
  }
- {
+ // The drawing thread is inside by the section, or without it by a grant.
+ for (unsigned calls : {0u, 2 * DeviceDdiMutex::FIRST_GRANT_ENTRIES}) {
+  draw_entered = release_draw = trim_attempted = trim_entered = false;
   Device a, b;
   a.adapter = b.adapter = &adapter;
   Table table{};
@@ -212,8 +232,11 @@ int main() {
   TGD3D_LEGACY9_ENTRY(&legacy, pfnDraw, LegacyDraw);
   legacy9::LegacyDevice legacySlot{{&a}};
   std::thread drawing([&]{
+   Table quick{}; TGD3D_DEVICE_ENTRY(&quick, pfnDraw, Inner);
+   for (unsigned i = 0; i < calls; ++i) assert(quick.pfnDraw({&a}, 1) == int(i) + 1);
+   assert(lockEntries == (calls ? +DeviceDdiMutex::FIRST_GRANT_ENTRIES : 0));
    const unsigned before = lockEntries;
-   assert(legacy.pfnDraw(&legacySlot,7)==7 && lockEntries == before + 1);
+   assert(legacy.pfnDraw(&legacySlot,7)==7 && lockEntries == before + !calls);
   });
   bounded_wait(draw_entered);
   Args arg{&a};
@@ -225,11 +248,13 @@ int main() {
   assert(nested.pfnDraw({&b}, 3) == 3);
   assert(table.pfnTrim(nullptr) == -1);
   release_draw=true; drawing.join(); trimming.join();
-  assert(trim_entered && a.value==0 && b.value==3);
+  assert(trim_entered && a.value==0 && b.value==3 && !a.ddiMutex.current && !a.ddiMutex.depth);
   for(int i=0; i<1000; ++i) assert(nested.pfnDraw({&b}, 1) == i+4);
  }
 
  // Amortized processing: same thread, outside lock, reentrant DDI, nested single-shot.
+ // The thread comes in by the section, or without it by a grant.
+ for (unsigned calls : {0u, 2 * DeviceDdiMutex::FIRST_GRANT_ENTRIES}) {
  static Device *cb_dev = nullptr;
  static Table *cb_table = nullptr;
  static DWORD cb_thread = 0;
@@ -238,11 +263,15 @@ int main() {
  Device *c = new Device();
  c->adapter = &adapter;
  c->hRTCoreLayer = {c};
+ Table quick{}; TGD3D_DEVICE_ENTRY(&quick, pfnDraw, Inner);
+ for (unsigned i = 0; i < calls; ++i) assert(quick.pfnDraw({c}, 0) == 0);
+ assert(!c->ddiMutex.current == !calls);
+ cb_count = 0;
  c->performAmortizedProcessing = [](D3D10DDI_HRTCORELAYER layer) {
   auto *d = static_cast<Device *>(layer.handle);
   cb_count++;
   cb_thread = GetCurrentThreadId();
-  cb_depth_zero = (d->ddiMutex.depth == 0);
+  cb_depth_zero = (d->ddiMutex.depth == 0 && !d->ddiMutex.entered);
   cb_in_amortized = d->ddiMutex.inAmortized;
   cb_unlocked = d->ddiMutex.section.try_lock();
   if (cb_unlocked) d->ddiMutex.section.unlock();
@@ -253,6 +282,7 @@ int main() {
  TGD3D_DEVICE_ENTRY(&amb, pfnDestroy, ReentrantDestroy);
  TGD3D_DEVICE_ENTRY(&amb, pfnDraw, Outer);
  cb_dev = c; cb_table = &amb;
+ const unsigned entered = lockEntries;
  const DWORD main_tid = GetCurrentThreadId();
  amb.pfnFlush({c});
  assert(cb_count == 1 && cb_thread == main_tid && cb_unlocked && cb_depth_zero && cb_in_amortized);
@@ -260,7 +290,7 @@ int main() {
  // Nested entry executes amortized callback only once at outermost exit.
  cb_count = 0;
  assert(amb.pfnDraw({c}, 5) == 115);
- assert(cb_count == 1 && c->value == 215);
+ assert(cb_count == 1 && c->value == 215 && (lockEntries == entered) == !!calls);
  // Release waits cleanly across threads when callback is in flight.
  device_destructions = 0;
  std::atomic<bool> in_cb{false}, dtor_started{false}, proceed_cb{false};
@@ -288,6 +318,7 @@ int main() {
  dtor_thread.join();
  releaser_thread.join();
  assert(!slot.state && device_destructions == 1 && !adapter.undrainedDevices);
+ }
 
  // Undrained device_teardown keeps dev alive on adapter.undrainedDevices.
  Device *d = new Device();

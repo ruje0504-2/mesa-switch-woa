@@ -434,6 +434,18 @@ uint32_t buffer_slot(ir::BuiltIn builtin)
    }
 }
 
+// The end of what a load may read from a buffer. Register banks are loaded one
+// register at a time; one not named by a constant may be any of them.
+uint32_t load_end(const ir::Builder &builder, const ir::Op &load, const ir::Type &buffer)
+{
+   const auto &address = builder.getOpForOperand(load, 1);
+   if (buffer.isArrayType() && address.isConstant() && address.getType().isScalarType()) {
+      const uint32_t next = uint32_t(address.getOperand(0)) + 1;
+      if (next && next < buffer.computeTopLevelMemberCount()) return buffer.byteOffset(next);
+   }
+   return buffer.byteSize();
+}
+
 void append_u32(std::vector<uint8_t> &out, uint32_t value)
 {
    for (uint32_t i = 0; i < 4; ++i) out.push_back(uint8_t(value >> (8 * i)));
@@ -469,6 +481,7 @@ bool lower_inputs(ir::Builder &builder, ShaderInterface &reflection)
             if (load.getOpCode() == ir::OpCode::eDebugName) continue;
             if (load.getOpCode() != ir::OpCode::eInputLoad) return false;
             const auto access = buffer_type(load.getType());
+            reflection.usedBytes[slot] = std::max(reflection.usedBytes[slot], load_end(builder, load, type));
             auto descriptor = builder.addBefore(use, ir::Op::DescriptorLoad(ir::ScalarType::eCbv, def, builder.makeConstant(0u)));
             auto value = ir::Op::BufferLoad(access, descriptor, ir::SsaDef(load.getOperand(1)), access.byteAlignment());
             // Do not promise InBounds: a relative constant index may be outside
@@ -703,7 +716,7 @@ std::unique_ptr<dxbc_spv::ir::Builder> ShaderSource::convert(ShaderInterface *re
    auto builder = m_lineGeometry ? m_lineGeometry->convert() : std::make_unique<ir::Builder>();
    ShaderInterface result{};
    if (m_lineGeometry) {
-      result.bufferBytes[uint32_t(ShaderBuffer::Float)] = 32;
+      result.bufferBytes[uint32_t(ShaderBuffer::Float)] = result.usedBytes[uint32_t(ShaderBuffer::Float)] = 32;
    } else {
       sm3::Converter::Options options{};
       options.name = "main";

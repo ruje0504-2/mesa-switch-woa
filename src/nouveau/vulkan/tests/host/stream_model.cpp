@@ -8,6 +8,7 @@
 
 #define _Static_assert static_assert
 extern "C" {
+#include "nvk_probe.h"
 #include "drf.h"
 #include "clb06f.h"
 #include "clb197.h"
@@ -102,6 +103,9 @@ StreamModel::StreamModel()
 {
    for (auto &s : state_)
       s.assign(METHODS, 0);
+   owner_.assign(METHODS, QUEUE);
+   shadow_.assign(METHODS, 0);
+   shadow_owner_.assign(METHODS, QUEUE);
 }
 
 StreamModel::~StreamModel() = default;
@@ -155,7 +159,11 @@ StreamModel::call_macro(uint32_t slot, const uint32_t *params, uint32_t count)
    nv_device_info info = {};
    info.cls_eng3d = MAXWELL_B;
    const uint32_t start = mme_->start[slot];
+   const Owner writer = writer_;
+   if (nvk_probe_macro_keeps_state(slot))
+      writer_ = KEEPING_MACRO;
    mme_sim_core(&info, (MME_RAM - start) * 4, &mme_->ram[start], &ops, &run);
+   writer_ = writer;
    if (run.starved)
       fail("macro " + std::to_string(slot) + " read past its parameters");
 }
@@ -170,6 +178,168 @@ StreamModel::finish_draw()
    if (on_draw)
       on_draw(pending_);
    events.clear();
+}
+
+bool
+StreamModel::matters(uint32_t m, bool indexed) const
+{
+   const auto within = [m](uint32_t first, uint32_t last) { return m >= first && m <= last; };
+   const auto on = [this](uint32_t method) { return (reg3d(method) & 1) != 0; };
+
+   /* One stage of the pipeline */
+   for (unsigned j = 0; j < 6; j++) {
+      if (m == NVB197_SET_PIPELINE_PROGRAM(j) || m == NVB197_SET_PIPELINE_BINDING(j) ||
+          m == NVB197_SET_PIPELINE_REGISTER_COUNT(j))
+         return on(NVB197_SET_PIPELINE_SHADER(j));
+   }
+
+   /* What only acts on primitives which get rasterized. Vulkan ignores the
+    * state of a pipeline for these if it discards them all. */
+   if (!on(NVB197_SET_RASTER_ENABLE)) {
+      static const char *const later[] = {
+         "SET_VIEWPORT_", "SET_SCISSOR_", "SET_DEPTH_", "SET_STENCIL_", "SET_BACK_STENCIL_", "SET_TWO_SIDED_STENCIL_",
+         "SET_BLEND_", "SET_LOGIC_OP", "SET_SAMPLE_MASK_", "SET_ANTI_ALIAS_",
+      };
+      const char *name = strstr(stream_method_name(m), "SET_");
+      for (const char *prefix : later) {
+         if (name && !strncmp(name, prefix, strlen(prefix)))
+            return false;
+      }
+   }
+
+   /* One color target or viewport. A viewport comes with a scissor. */
+   for (unsigned j = 0; j < 8; j++) {
+      if (m == NVB197_SET_CT_WRITE(j) || m == NVB197_SET_BLEND(j) ||
+          within(NVB197_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j), NVB197_SET_BLEND_PER_TARGET_ALPHA_DEST_COEFF(j)))
+         return reg3d(NVB197_SET_COLOR_TARGET_FORMAT(j)) != NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED;
+      if (within(NVB197_SET_WINDOW_CLIP_HORIZONTAL(j), NVB197_SET_WINDOW_CLIP_VERTICAL(j)))
+         return on(NVB197_SET_WINDOW_CLIP_ENABLE);
+   }
+   for (unsigned j = 0; j < 32; j++) {
+      if (within(NVB197_SET_VERTEX_STREAM_A_FORMAT(j), NVB197_SET_VERTEX_STREAM_A_FREQUENCY(j)) ||
+          within(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(j), NVB197_SET_VERTEX_STREAM_LIMIT_A_A(j) + 4) ||
+          m == NVB197_SET_VERTEX_STREAM_INSTANCE_A(j))
+         return NVVAL_GET(reg3d(NVB197_SET_VERTEX_STREAM_A_FORMAT(j)), NVB197, SET_VERTEX_STREAM_A_FORMAT, ENABLE);
+   }
+   for (unsigned j = 1; j < 16; j++) {
+      if (within(NVB197_SET_SCISSOR_HORIZONTAL(j), NVB197_SET_SCISSOR_VERTICAL(j)) ||
+          within(NVB197_SET_VIEWPORT_SCALE_X(j), NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE(j)) ||
+          within(NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(j), NVB197_SET_VIEWPORT_CLIP_MAX_Z(j)))
+         return on(NVB197_SET_SCISSOR_ENABLE(j));
+   }
+
+   for (unsigned j = 0; j < 4; j++) {
+      const uint32_t first = NVB197_SET_STREAM_OUT_LAYOUT_SELECT(j, 0);
+      if (within(first, first + 31 * 4)) /* four components each */
+         return reg3d(NVB197_SET_STREAM_OUT_CONTROL_COMPONENT_COUNT(j)) > m - first;
+   }
+
+   switch (m) {
+   /* Things to do rather than state */
+   case NVB197_CLEAR_REPORT_VALUE:
+   case NVB197_CLEAR_ZCULL_REGION: case NVB197_LOAD_ZCULL: case NVB197_STORE_ZCULL:
+   case NVB197_FLUSH_PENDING_WRITES:
+   /* Clears */
+   case NVB197_SET_COLOR_CLEAR_VALUE(0): case NVB197_SET_COLOR_CLEAR_VALUE(1):
+   case NVB197_SET_COLOR_CLEAR_VALUE(2): case NVB197_SET_COLOR_CLEAR_VALUE(3):
+   case NVB197_SET_Z_CLEAR_VALUE: case NVB197_SET_STENCIL_CLEAR_VALUE:
+   case NVB197_SET_CLEAR_RECT_HORIZONTAL: case NVB197_SET_CLEAR_RECT_VERTICAL:
+   case NVB197_SET_CLEAR_SURFACE_CONTROL:
+      return false;
+
+   case NVB197_SET_PATCH:
+      return on(NVB197_SET_PIPELINE_SHADER(3));
+
+   case NVB197_SET_API_MANDATED_EARLY_Z:
+   case NVB197_SET_PIXEL_SHADER_INTERLOCK_CONTROL:
+   case NVB197_SET_POST_Z_PS_IMASK:
+   case NVB197_SET_SUBTILING_PERF_KNOB_A: case NVB197_SET_SUBTILING_PERF_KNOB_B:
+   case NVB197_SET_ZCULL_BOUNDS:
+      return on(NVB197_SET_PIPELINE_SHADER(5));
+
+   case NVB197_SET_ZT_A: case NVB197_SET_ZT_B:
+   case NVB197_SET_ZT_FORMAT: case NVB197_SET_ZT_BLOCK_SIZE: case NVB197_SET_ZT_ARRAY_PITCH:
+   case NVB197_SET_ZT_SIZE_A: case NVB197_SET_ZT_SIZE_B: case NVB197_SET_ZT_SIZE_C:
+   case NVB197_SET_ZT_LAYER: case NVB197_SET_ZT_SPARSE: case NVB197_SET_Z_COMPRESSION:
+      return on(NVB197_SET_ZT_SELECT);
+
+   case NVB197_SET_ZCULL_STORAGE_A: case NVB197_SET_ZCULL_STORAGE_B:
+   case NVB197_SET_ZCULL_STORAGE_C: case NVB197_SET_ZCULL_STORAGE_D:
+   case NVB197_SET_ZCULL_REGION_LOCATION: case NVB197_SET_ZCULL_REGION_ALIQUOTS:
+   case NVB197_SET_ZCULL_REGION_FORMAT:
+   case NVB197_SET_ZCULL_REGION_SIZE_A: case NVB197_SET_ZCULL_REGION_SIZE_B: case NVB197_SET_ZCULL_REGION_SIZE_C:
+   case NVB197_SET_ZCULL_REGION_PIXEL_OFFSET_A: case NVB197_SET_ZCULL_REGION_PIXEL_OFFSET_B:
+   case NVB197_SET_ZCULL_REGION_PIXEL_OFFSET_C:
+   case NVB197_SET_ZCULL_CRITERION: case NVB197_SET_ZCULL_DIR_FORMAT:
+   case NVB197_SET_ZCULL_SUBREGION: case NVB197_SET_ZCULL_SUBREGION_ALLOCATION:
+   case NVB197_ASSIGN_ZCULL_SUBREGIONS: case NVB197_SET_ZCULL_SUBREGION_REPORT_TYPE:
+      return reg3d(NVB197_SET_ACTIVE_ZCULL_REGION) != 0x3f;
+
+   case NVB197_SET_INDEX_BUFFER_A: case NVB197_SET_INDEX_BUFFER_B:
+   case NVB197_SET_INDEX_BUFFER_C: case NVB197_SET_INDEX_BUFFER_D:
+   case NVB197_SET_INDEX_BUFFER_E:
+      return indexed;
+   case NVB197_SET_DA_PRIMITIVE_RESTART_INDEX: return indexed && on(NVB197_SET_DA_PRIMITIVE_RESTART);
+   case NVB197_OGL_SET_CULL_FACE: return on(NVB197_OGL_SET_CULL);
+   case NVB197_SET_LINE_STIPPLE_PARAMETERS: return on(NVB197_SET_LINE_STIPPLE);
+   case NVB197_SET_DEPTH_BOUNDS_MIN: case NVB197_SET_DEPTH_BOUNDS_MAX: return on(NVB197_SET_DEPTH_BOUNDS_TEST);
+   case NVB197_SET_WINDOW_CLIP_TYPE: return on(NVB197_SET_WINDOW_CLIP_ENABLE);
+   default: return true;
+   }
+}
+
+/* A primary command buffer starts: what others left behind means nothing. */
+void
+StreamModel::begin_commands()
+{
+   counters.command_buffers++;
+   writer_ = COMMANDS;
+   const auto forget = [](uint32_t m, Owner &owner, uint32_t &v) {
+      if (owner != COMMANDS)
+         return;
+      owner = LEFTOVER;
+      /* A macro reads the format of a stream back and changes only its part;
+       * the enable bit belongs to the one which keeps it in a scratch. */
+      if (m >= NVB197_SET_VERTEX_STREAM_A_FORMAT(0) && m < NVB197_SET_VERTEX_STREAM_A_FORMAT(32) &&
+          (m - NVB197_SET_VERTEX_STREAM_A_FORMAT(0)) % 16 == 0)
+         v = (v & ~0xfffu) | 0xbad;
+      else
+         v = leftover_value(m);
+   };
+   for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
+      const uint32_t v = reg3d(m);
+      switch (m) {
+      /* Whoever switches these on has to switch them off again. */
+      case NVB197_SET_RENDER_ENABLE_OVERRIDE:
+      case NVB197_SET_ZPASS_PIXEL_COUNT:
+         if (v || shadow_[m / 4])
+            fail(std::string("the command buffer before left ") + stream_method_name(m) + " on");
+         break;
+      /* A filter for redundant writes makes no difference. */
+      case NVB197_SET_MME_SHADOW_RAM_CONTROL:
+         if (v != NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_TRACK &&
+             v != NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_TRACK_WITH_FILTER)
+            fail("the command buffer before left the shadow RAM without tracking");
+         break;
+      default:
+         forget(m, owner_[m / 4], state_[0][m / 4]);
+         forget(m, shadow_owner_[m / 4], shadow_[m / 4]);
+         break;
+      }
+   }
+   for (unsigned g = 0; g < 5; g++) {
+      for (unsigned s = 0; s < 18; s++) {
+         if (cbuf_owned_[g][s])
+            cbufs_[g][s] = {.valid = true, .leftover = true, .address = 0xbad0000000, .size = 65536};
+         cbuf_owned_[g][s] = false;
+      }
+   }
+   for (uint64_t address : constants_) {
+      auto *cpu = static_cast<uint32_t *>(nvk_stream_map(address, 4));
+      if (cpu)
+         *cpu = 0xbadc0000 | (address & 0xfff);
+   }
+   constants_.clear();
 }
 
 bool
@@ -208,12 +378,47 @@ StreamModel::lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, ui
 void
 StreamModel::method3d(uint32_t m, uint32_t v)
 {
+   /* The instances of a draw follow each other with nothing in between, but
+    * a macro can go on with the next view. */
+   if (in_draw_) {
+      switch (m) {
+      case NVB197_BEGIN:
+         if (NVVAL_GET(v, NVB197, BEGIN, INSTANCE_ID) == NVB197_BEGIN_INSTANCE_ID_FIRST)
+            finish_draw();
+         break;
+      case NVB197_END: case NVB197_PIPE_NOP:
+      case NVB197_SET_VERTEX_ARRAY_START: case NVB197_DRAW_VERTEX_ARRAY:
+      case NVB197_SET_INDEX_BUFFER_F: case NVB197_DRAW_INDEX_BUFFER:
+         break;
+      default:
+         finish_draw();
+         break;
+      }
+   }
+
    const bool state = m >= 0x100 && m < NVB197_SET_MME_SHADOW_SCRATCH(0) &&
                       !(m >= NVB197_LOAD_CONSTANT_BUFFER_OFFSET && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) &&
                       !(m >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && m <= NVB197_BIND_GROUP_CONSTANT_BUFFER(4));
+   /* The shadow RAM knows what a method held before the driver switched to
+    * passthrough, and puts that back in place of the value of a replay. */
+   const bool shadowed = state && m != NVB197_SET_MME_SHADOW_RAM_CONTROL;
+   const uint32_t mode = NVVAL_GET(reg3d(NVB197_SET_MME_SHADOW_RAM_CONTROL), NVB197, SET_MME_SHADOW_RAM_CONTROL, MODE);
+   Owner writer = writer_;
+   if (shadowed && mode == NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_REPLAY) {
+      v = shadow_[m / 4];
+      writer = shadow_owner_[m / 4];
+   }
    if (state && state_[0][m / 4] != v && lost(StreamFault::STATE, m, state_[0][m / 4], v))
       return;
+   /* As long as command buffers only repeat what the queue has set up, others
+    * can rely on it. */
+   if (writer != COMMANDS || owner_[m / 4] != QUEUE || state_[0][m / 4] != v)
+      owner_[m / 4] = writer;
    state_[0][m / 4] = v;
+   if (shadowed && mode != NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_PASSTHROUGH) {
+      shadow_[m / 4] = v;
+      shadow_owner_[m / 4] = owner_[m / 4];
+   }
 
    const auto event = [&](const char *what) {
       char text[96];
@@ -231,6 +436,10 @@ StreamModel::method3d(uint32_t m, uint32_t v)
          fail("inline constant outside the selected buffer");
       else if (*cpu != v && !lost(StreamFault::CONSTANT, load_offset_, *cpu, v))
          *cpu = v;
+      if (writer_ == COMMANDS)
+         constants_.insert(selector_.address + load_offset_);
+      else
+         constants_.erase(selector_.address + load_offset_);
       load_offset_ += 4;
       counters.inline_constant_words++;
       return;
@@ -248,6 +457,7 @@ StreamModel::method3d(uint32_t m, uint32_t v)
          StreamCbuf &now = cbufs_[g][slot];
          counters.cbuf_binds++;
          const bool changed = now.valid != next.valid || now.address != next.address || now.size != next.size;
+         cbuf_owned_[g][slot] = writer_ != QUEUE;
          if (changed && lost(StreamFault::BIND, g << 8 | slot, now.address, next.address))
             return;
          now = next;
@@ -388,12 +598,21 @@ StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
       copy(v);
    }
    if (subc == 1) {
-      if (m == NVB1C0_INVALIDATE_SHADER_CACHES || m == NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI ||
-          m == NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE || m == NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI ||
-          m == NVB1C0_WAIT_FOR_IDLE) {
+      /* The names do not tell which class it was: both have the same caches
+       * and data, and going from one to the other waits for the one before. */
+      const char *what = nullptr;
+      switch (m) {
+      case NVB1C0_WAIT_FOR_IDLE: what = "WAIT_FOR_IDLE"; break;
+      case NVB1C0_INVALIDATE_SHADER_CACHES: what = "INVALIDATE_SHADER_CACHES"; break;
+      case NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI: what = "INVALIDATE_SHADER_CACHES_NO_WFI"; break;
+      case NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE: what = "INVALIDATE_TEXTURE_DATA_CACHE"; break;
+      case NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: what = "INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI"; break;
+      case NVB1C0_INVALIDATE_SKED_CACHES: what = "INVALIDATE_SKED_CACHES"; break;
+      }
+      if (what) {
          finish_draw();
-         char text[64];
-         snprintf(text, sizeof(text), "COMPUTE %04x %x", m, v);
+         char text[96];
+         snprintf(text, sizeof(text), "%s %x", what, v);
          events.emplace_back(text);
          if (on_barrier)
             on_barrier(m, v);
@@ -437,6 +656,14 @@ StreamModel::copy(uint32_t launch)
       (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS) + 1 : 1);
    c.dst_line_bytes = reg(NVB0B5_LINE_LENGTH_IN) * size *
       (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS) + 1 : 1);
+   if (!c.src_line_bytes || !c.lines) { /* only waits for those before */
+      char text[96];
+      snprintf(text, sizeof(text), "copy engine LAUNCH_DMA %x", launch);
+      events.emplace_back(text);
+      if (on_barrier)
+         on_barrier(NVB0B5_LAUNCH_DMA, launch);
+      return;
+   }
    counters.copies++;
    if (on_copy)
       on_copy(c);
@@ -531,6 +758,14 @@ StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push 
          qmd_.assign(data, data + TG_GPU_QMD_WORDS);
          continue;
       }
+      /* Every command buffer starts with a NOP, and only primary ones go on
+       * with this. */
+      if (subc == 0 && addr == NVB197_NO_OPERATION && n < count &&
+          NVVAL_GET(words[n], NVB06F, DMA_INCR, SUBCHANNEL) == 1 &&
+          NVVAL_GET(words[n], NVB06F, DMA_INCR, ADDRESS) * 4 == NVB1C0_INVALIDATE_SKED_CACHES) {
+         finish_draw();
+         begin_commands();
+      }
       uint32_t m = addr;
       for (uint32_t i = 0; i < length; i++) {
          method(subc, m, data[i]);
@@ -581,14 +816,21 @@ StreamModel::fail_at(const char *what, const nvk_stream_push &push, uint32_t ind
    snprintf(text, sizeof(text), "%s: push %u of %u, word %zu/%zu, header %08x (subchannel %u, %s)", what, index,
             count, at, total, header, (unsigned)NVVAL_GET(header, NVB06F, DMA_INCR, SUBCHANNEL),
             stream_method_name(NVVAL_GET(header, NVB06F, DMA_INCR, ADDRESS) * 4));
-   fail(text);
+   std::string message = text;
+   for (size_t i = at + 1; i < total && i < at + 5; i++) {
+      snprintf(text, sizeof(text), "%s%08x", i == at + 1 ? ", followed by " : " ", push.words[i]);
+      message += text;
+   }
+   fail(message);
 }
 
 bool
-StreamModel::exec(const nvk_stream_push *pushes, uint32_t count)
+StreamModel::exec(const nvk_stream_push *pushes, uint32_t count, bool continues)
 {
    counters.submissions++;
    counters.pushes += count;
+   if (!continues)
+      writer_ = QUEUE; /* the queue may bring its own state up to date first */
 
    std::vector<tg_win_exec_slice> slices(count);
    for (uint32_t i = 0; i < count; i++) {

@@ -12,14 +12,44 @@
 
 namespace tgd3d {
 
+/* Fills the bindings of SET_TEX and SET_TBUF for direct bindings. */
+static void direct_texture_bindings(const Device *dev, std::vector<VkDescriptorSetLayoutBinding> *bindings)
+{
+   for (uint32_t stage = 0; stage < GRAPHICS_STAGE_COUNT; stage++) {
+      const VkShaderStageFlags flags = graphics_stage_flag(stage);
+      if (direct_srv_binding(dev, stage, dev->directSrvs) > NVK_TGD3D_MAX_HANDLES)
+         break;
+      /* Handles are found by position, so no stage may leave a gap. */
+      for (uint32_t i = D3D_SAMPLER_SLOTS; i-- > 0;)
+         bindings[SET_TEX].push_back({direct_sampler_binding(dev, stage, i), VK_DESCRIPTOR_TYPE_SAMPLER,
+                                      1, flags, nullptr});
+      for (uint32_t i = 0; i < dev->directSrvs; i++)
+         bindings[SET_TEX].push_back({direct_srv_binding(dev, stage, i), VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                      1, flags, nullptr});
+      if (!dev->caps->graphicsStageSupported(stage))
+         continue;
+      for (const bool buffer : {true, false})
+         for (uint32_t i = dev->directSrvs; i < D3D_SRV_SLOTS; i++)
+            bindings[SET_TBUF].push_back({indirect_srv_binding(stage, i, buffer),
+                                          buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER :
+                                                   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                          1, flags, nullptr});
+   }
+}
+
 HRESULT device_layouts_create(Device *dev)
 {
    const VulkanCaps &caps = *dev->caps;
+   /* Five stages with 16 samplers and 32 SRVs fit, or, without domain shaders,
+    * all 16 textures of three kinds which a Direct3D 9 shader may name. The
+    * application has to use more than 32 SRVs in a stage to leave this path. */
+   if (dev->vk.Binding.owner)
+      dev->directSrvs = dev->interfaceVersion == D3D9_RUNTIME_INTERFACE ? 48 : 32;
    std::vector<VkDescriptorSetLayoutBinding> bindings[SET_GRAPHICS_UAV + 1];
    try {
       bindings[SET_CB].reserve(GRAPHICS_STAGE_COUNT * caps.cbSlots);
       bindings[SET_TEX].reserve(GRAPHICS_STAGE_COUNT * SET1_STRIDE);
-      bindings[SET_TBUF].reserve(GRAPHICS_STAGE_COUNT * D3D_SRV_SLOTS);
+      bindings[SET_TBUF].reserve(2 * GRAPHICS_STAGE_COUNT * D3D_SRV_SLOTS);
       bindings[SET_GRAPHICS_UAV].reserve((2 + __builtin_popcount(caps.graphicsUavStages)) * caps.graphicsUavSlots);
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
    for (uint32_t slot = 0; slot < caps.graphicsUavSlots; ++slot) {
@@ -39,6 +69,8 @@ HRESULT device_layouts_create(Device *dev)
       for (uint32_t i = 0; i < caps.cbSlots; i++)
          bindings[SET_CB].push_back({stage * caps.cbSlots + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                      1, flags, nullptr});
+      if (dev->directSrvs)
+         continue;
       for (uint32_t i = 0; i < D3D_SAMPLER_SLOTS; i++)
          bindings[SET_TEX].push_back({stage * SET1_STRIDE + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, flags,
                                       nullptr});
@@ -49,10 +81,18 @@ HRESULT device_layouts_create(Device *dev)
                                        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, flags, nullptr});
       }
    }
+   if (dev->directSrvs)
+      direct_texture_bindings(dev, bindings);
+   const nvk_tgd3d_handle_set_info handles = {VK_STRUCTURE_TYPE_NVK_TGD3D_HANDLE_SET_INFO_MESA};
    for (uint32_t set = 0; set < caps.graphicsSetCount(); set++) {
       VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
       /* An immutable set snapshot fits all 3 x 14 D3D10 constant buffers.
-       * NVK's push descriptor limit is 32, below that DDI requirement. */
+       * NVK's push descriptor limit is 32, below that DDI requirement, but
+       * its private interface takes all of them. */
+      if (set == SET_CB && dev->vk.Binding.owner)
+         info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+      if (set == SET_TEX && dev->directSrvs)
+         info.pNext = &handles;
       info.bindingCount = (uint32_t)bindings[set].size();
       info.pBindings = bindings[set].data();
       const VkResult result = dev->vk.CreateDescriptorSetLayout(dev->vkdev, &info, nullptr, &dev->setLayouts[set]);
@@ -75,6 +115,8 @@ HRESULT device_layouts_create(Device *dev)
    sampler.compareOp = VK_COMPARE_OP_NEVER;
    if (dev->vk.CreateSampler(dev->vkdev, &sampler, nullptr, &dev->defaultSampler) != VK_SUCCESS)
       return E_OUTOFMEMORY;
+   if (dev->directSrvs)
+      dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
    return S_OK;
 }
 
@@ -190,17 +232,159 @@ static void prepare_reads(Device *dev)
                image_use(dev, res->storage, false);
                barrier_for_read(dev, res->storage.writeSerial);
             } else if (res->kind == ResKind::Buffer) {
-               res->sliceLastUse = dev->recordingSeq();
+               buffer_use(dev, res);
             }
          }
       }
    }
 }
 
+static bool srv_arrayed(uint8_t kind)
+{
+   return kind == 4 || kind == 6 || kind == 8 || kind == 10;
+}
+
+/* Brings Device::handles and its copy in the command buffer up to date. Only
+ * what differs gets written, in ascending order and in few packets. */
+class HandleWriter {
+public:
+   HandleWriter(Device *device, VkCommandBuffer command) : dev(device), cmd(command) { }
+   ~HandleWriter() { flush(); }
+   void set(uint32_t n, uint32_t handle)
+   {
+      if (dev->handles[n] == handle)
+         return;
+      dev->handles[n] = handle;
+      if (n > end + 2) { /* as long as the start of another packet */
+         flush();
+         first = n;
+      }
+      end = n + 1;
+   }
+
+private:
+   void flush()
+   {
+      if (first < end)
+         dev->vk.Binding.set_handles(cmd, first, end - first, dev->handles + first);
+   }
+   Device *dev;
+   VkCommandBuffer cmd;
+   uint32_t first = 0, end = 0;
+};
+
+/* The SRV slots beyond the reach of handles, in an ordinary set. */
+static bool bind_indirect_srvs(Device *dev, VkCommandBuffer cmd)
+{
+   constexpr uint32_t max = GRAPHICS_STAGE_COUNT * D3D_SRV_SLOTS;
+   auto &writes = dev->descriptorWrites;
+   auto &images = dev->descriptorImages;
+   auto &buffers = dev->descriptorBuffers;
+   writes.clear(); images.clear(); buffers.clear();
+   try {
+      writes.reserve(max); images.reserve(max); buffers.reserve(max); /* never reallocated below */
+   } catch (const std::bad_alloc &) {
+      TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+      return false;
+   }
+   VkDescriptorSet set = descriptor_set_alloc(dev, SET_TBUF);
+   if (!set)
+      return false;
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      const StageBindings &stage = dev->stage[s];
+      const Shader *shader = stage.shader;
+      for (uint32_t slot = dev->directSrvs; shader && slot < D3D_SRV_SLOTS; slot++) {
+         if (!shader->reads_srv(slot))
+            continue;
+         const uint8_t kind = shader->srvKind[slot];
+         const bool buffer = shader->srvBufferMask[slot / 32] >> (slot % 32) & 1;
+         View *view = stage.srv[slot];
+         if (view && !srv_matches(kind, view))
+            view = nullptr;
+         VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+         write.dstSet = set;
+         write.dstBinding = indirect_srv_binding(s, slot, buffer);
+         write.descriptorCount = 1;
+         if (buffer) {
+            buffers.push_back(view ? view_get_buffer(view) : VK_NULL_HANDLE);
+            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            write.pTexelBufferView = &buffers.back();
+            if (view && !buffers.back())
+               return false;
+         } else {
+            images.push_back({VK_NULL_HANDLE, view ? view_get(view, srv_arrayed(kind)) : VK_NULL_HANDLE,
+                              VK_IMAGE_LAYOUT_GENERAL});
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            write.pImageInfo = &images.back();
+            if (view && !images.back().imageView)
+               return false;
+         }
+         writes.push_back(write);
+      }
+   }
+   dev->vk.UpdateDescriptorSets(dev->vkdev, (uint32_t)writes.size(), writes.data(), 0, nullptr);
+   dev->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dev->pipelineLayout,
+                                 SET_TBUF, 1, &set, 0, nullptr);
+   dev->texelBufferSet = set;
+   return true;
+}
+
+/* A handle stays in the command buffer until another one takes its place, so
+ * a draw only has to look at the slots which changed since the last draw with
+ * the same shader. */
+static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
+{
+   const uint32_t direct = dev->directSrvs;
+   bool indirect = false;
+   {
+      HandleWriter out(dev, cmd);
+      for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+         StageBindings &stage = dev->stage[s];
+         const Shader *shader = stage.shader;
+         if (!shader)
+            continue;
+         for (uint32_t mask = stage.samplerDirty & shader->samplerMask; mask;) {
+            const uint32_t slot = 31 - __builtin_clz(mask); /* in ascending order of bindings */
+            const Sampler *sampler = stage.sampler[slot];
+            mask &= ~(1u << slot);
+            out.set(direct_sampler_binding(dev, s, slot), sampler ? sampler->handle : dev->defaultSamplerHandle);
+         }
+         stage.samplerDirty &= ~shader->samplerMask;
+         for (uint32_t word = 0; word < std::size(stage.srvDirty); word++) {
+            for (uint32_t mask = stage.srvDirty[word] & shader->srvMask[word]; mask; mask &= mask - 1) {
+               const uint32_t slot = word * 32 + __builtin_ctz(mask);
+               if (slot >= direct) {
+                  indirect = true;
+                  break;
+               }
+               View *view = stage.srv[slot];
+               uint32_t handle = 0;
+               /* An empty or mismatched slot reads zero, as Direct3D defines. */
+               if (view && srv_matches(shader->srvKind[slot], view)) {
+                  handle = view_get_handle(view, srv_arrayed(shader->srvKind[slot]));
+                  if (!handle)
+                     return false;
+               }
+               out.set(direct_srv_binding(dev, s, slot), handle);
+            }
+         }
+      }
+   }
+   if (indirect && !bind_indirect_srvs(dev, cmd))
+      return false;
+   for (auto &stage : dev->stage)
+      if (stage.shader)
+         for (uint32_t word = 0; word < std::size(stage.srvDirty); word++)
+            stage.srvDirty[word] &= ~stage.shader->srvMask[word];
+   return true;
+}
+
 static bool bind_textures(Device *dev, VkCommandBuffer cmd)
 {
    if (!(dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
       return true;
+   if (dev->directSrvs)
+      return bind_textures_direct(dev, cmd);
    bool any = false, any_buffers = false;
    for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       const Shader *shader = dev->stage[s].shader;
@@ -265,7 +449,7 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
                VkImageView handle = VK_NULL_HANDLE;
                /* An empty or mismatched slot reads zero, as Direct3D defines. */
                if (view && srv_matches(kind, view)) {
-                  handle = view_get(view, kind == 4 || kind == 6 || kind == 8 || kind == 10);
+                  handle = view_get(view, srv_arrayed(kind));
                   if (!handle)
                      return false;
                }
@@ -325,8 +509,43 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
    return true;
 }
 
+/* A slot keeps its buffer until the end of the command buffer, whichever
+ * shaders get bound, and all slots are dirty in a new one. So the first draw
+ * which reads a slot is the only one that has to set it and to extend the
+ * lifetime of the buffer. */
+static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
+{
+   nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
+   uint32_t count = 0;
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      StageBindings &stage = dev->stage[s];
+      if (!stage.shader)
+         continue;
+      uint32_t mask = stage.cbDirty & stage.shader->cbMask;
+      stage.cbDirty &= ~mask;
+      for (; mask; mask &= mask - 1) {
+         const uint32_t slot = __builtin_ctz(mask);
+         Resource *res = stage.cb[slot];
+         const VkDeviceSize offset = stage.cbOffset[slot], bytes = stage.cbBytes[slot];
+         auto &buffer = buffers[count++];
+         buffer = {0, 0, s * dev->caps->cbSlots + slot}; /* reads zero */
+         if (res && res->slice && offset < res->size && bytes) {
+            buffer.address = res->slice.address() + offset;
+            buffer.size = uint32_t(std::min(bytes, res->size - offset));
+            buffer_use(dev, res);
+         }
+      }
+   }
+   if (count)
+      dev->vk.Binding.set_constant_buffers(cmd, SET_CB, count, buffers);
+}
+
 static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
 {
+   if (dev->vk.Binding.owner) {
+      set_constant_buffers_direct(dev, cmd);
+      return true;
+   }
    bool dirty = false;
    for (UINT s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       auto &stage = dev->stage[s];
@@ -336,7 +555,7 @@ static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
       /* Every draw extends lifetime, even when its descriptor is reused. */
       for (uint32_t mask = stage.shader->cbMask; mask; mask &= mask - 1)
          if (Resource *res = stage.cb[__builtin_ctz(mask)])
-            res->sliceLastUse = dev->recordingSeq();
+            buffer_use(dev, res);
    }
    if (!dirty)
       return true;
@@ -363,7 +582,6 @@ static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
          if (res && res->slice && offset < res->size && bytes) {
             info = {res->slice.buffer(), res->slice.offset + offset,
                     std::min(bytes, res->size - offset)};
-            res->sliceLastUse = dev->recordingSeq();
          } else {
             info = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};   /* reads zero */
          }
@@ -510,7 +728,7 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
       return false;
    dev->vk.CmdBeginRendering(cmd, &info);
    dev->rendering = true;
-   if (trace_timing_enabled()) ++dev->stats.renderPasses;
+   ++dev->stats.renderPasses;
    query_pass_begin(dev, cmd);
    if (dev->renderWidth != width || dev->renderHeight != height || dev->boundColorCount != colors)
       dev->dirty |= DIRTY_SCISSORS | DIRTY_BLEND;
@@ -551,27 +769,31 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    if (dirty & (DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_STATIC)) {
       const auto samples = dev->rasterizer ? dev->rasterizer->samples : VK_SAMPLE_COUNT_1_BIT;
       const auto tir_samples = dev->boundColorCount ? dev->caps->tirColorSamples : dev->caps->tirSamples;
-      const auto targetSamples = dev->boundColorCount || dev->dsv ? dev->renderSamples :
-         (tir_samples & samples ? VK_SAMPLE_COUNT_1_BIT : samples);
-      vk.CmdSetRasterizationSamplesEXT(cmd, targetSamples);
-      if (caps.sampleLocations) {
-         const bool centered = dev->renderCenteredSamples ||
-            (targetSamples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer && dev->rasterizer->legacyCenterSamples);
-         vk.CmdSetSampleLocationsEnableEXT(cmd, centered);
-         if (centered) {
-            VkSampleLocationEXT locations[8];
-            for (auto &location : locations) location = {0.5f, 0.5f};
-            VkSampleLocationsInfoEXT info = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
-            info.sampleLocationsPerPixel = targetSamples;
-            info.sampleLocationGridSize = {1, 1};
-            info.sampleLocationsCount = targetSamples;
-            info.pSampleLocations = locations;
-            vk.CmdSetSampleLocationsEXT(cmd, &info);
-         }
-      }
+      const bool targets = dev->boundColorCount || dev->dsv;
+      SampleState state;
+      state.samples = targets ? dev->renderSamples : (tir_samples & samples ? VK_SAMPLE_COUNT_1_BIT : samples);
+      state.centered = dev->renderCenteredSamples ||
+         (state.samples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer && dev->rasterizer->legacyCenterSamples);
       // D3D11 ignores the output-merger sample mask for UAV-only rasterization.
-      const VkSampleMask sample_mask = dev->boundColorCount || dev->dsv ? dev->sampleMask : ~0u;
-      vk.CmdSetSampleMaskEXT(cmd, targetSamples, &sample_mask);
+      state.mask = targets ? dev->sampleMask : ~0u;
+      if ((dirty & DIRTY_STATIC) || !(state == dev->emittedSamples)) {
+         vk.CmdSetRasterizationSamplesEXT(cmd, state.samples);
+         if (caps.sampleLocations) {
+            vk.CmdSetSampleLocationsEnableEXT(cmd, state.centered);
+            if (state.centered) {
+               VkSampleLocationEXT locations[8];
+               for (auto &location : locations) location = {0.5f, 0.5f};
+               VkSampleLocationsInfoEXT info = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
+               info.sampleLocationsPerPixel = state.samples;
+               info.sampleLocationGridSize = {1, 1};
+               info.sampleLocationsCount = state.samples;
+               info.pSampleLocations = locations;
+               vk.CmdSetSampleLocationsEXT(cmd, &info);
+            }
+         }
+         vk.CmdSetSampleMaskEXT(cmd, state.samples, &state.mask);
+         dev->emittedSamples = state;
+      }
    }
    if (dirty & DIRTY_TOPOLOGY) {
       VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -773,7 +995,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       }
       vk.CmdSetViewportWithCount(cmd, viewport_count, viewports);
    }
-   if (dirty & (DIRTY_SCISSORS | DIRTY_VIEWPORTS)) {
+   if (dirty & DIRTY_SCISSORS) {
       VkRect2D rects[16];
       const bool enabled = dev->rasterizer && dev->rasterizer->desc.ScissorEnable;
       for (uint32_t i = 0; i < viewport_count; i++) {
@@ -801,12 +1023,8 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    if (!(dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS)))
       return;
 
-   const ElementLayout *layout = dev->inputLayout;
-   uint32_t slot_mask = 0;
-   if (layout)
-      for (UINT i = 0; i < layout->count; i++)
-         slot_mask |= 1u << layout->elements[i].InputSlot;
    if (dirty & DIRTY_VERTEX_INPUT) {
+      const ElementLayout *layout = dev->inputLayout;
       VkVertexInputBindingDescription2EXT bindings[16];
       VkVertexInputAttributeDescription2EXT attributes[32];
       uint32_t binding_count = 0, attribute_count = 0;
@@ -838,40 +1056,49 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          }
       }
       vk.CmdSetVertexInputEXT(cmd, binding_count, bindings, attribute_count, attributes);
+      dev->vertexSlots = seen_bindings;
    }
-   if ((dirty & (DIRTY_VERTEX_BUFFERS | DIRTY_VERTEX_INPUT)) && slot_mask) {
-      VkBuffer buffers[16];
-      VkDeviceSize offsets[16], sizes[16], strides[16];
-      const uint32_t count = 32 - __builtin_clz(slot_mask);
-      for (uint32_t i = 0; i < count; i++) {
-         const VertexBinding &vb = dev->vb[i];
-         Resource *res = vb.buffer;
-         if (res && res->slice && vb.offset < res->size) {
-            buffers[i] = res->slice.buffer();
-            offsets[i] = res->slice.offset + vb.offset;
-            sizes[i] = res->size - vb.offset;
-            res->sliceLastUse = dev->recordingSeq();
-         } else {
-            buffers[i] = VK_NULL_HANDLE;     /* an unbound stream reads zero */
-            offsets[i] = 0;
-            sizes[i] = VK_WHOLE_SIZE;
-         }
-         strides[i] = vb.stride;
+   /* Streams which the layout does not read keep what they have. This also
+    * sets the stride, so another one needs no new input layout. */
+   VertexBufferBindings &bound = dev->emittedVB;
+   uint32_t changed = 0;
+   for (uint32_t mask = dev->vertexSlots; mask; mask &= mask - 1) {
+      const uint32_t i = __builtin_ctz(mask);
+      const VertexBinding &vb = dev->vb[i];
+      Resource *res = vb.buffer;
+      VkBuffer buffer = VK_NULL_HANDLE;     /* an unbound stream reads zero */
+      VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
+      if (res && res->slice && vb.offset < res->size) {
+         buffer = res->slice.buffer();
+         offset = res->slice.offset + vb.offset;
+         size = res->size - vb.offset;
+         buffer_use(dev, res);
       }
-      auto &last = dev->emittedVB;
-      const size_t handles = count * sizeof(*buffers), bytes = count * sizeof(*offsets);
-      if (last.count != count || std::memcmp(last.buffers, buffers, handles) ||
-          std::memcmp(last.offsets, offsets, bytes) || std::memcmp(last.sizes, sizes, bytes) ||
-          std::memcmp(last.strides, strides, bytes)) {
-         vk.CmdBindVertexBuffers2(cmd, 0, count, buffers, offsets, sizes, strides);
-         last.count = count;
-         std::memcpy(last.buffers, buffers, handles);
-         std::memcpy(last.offsets, offsets, bytes);
-         std::memcpy(last.sizes, sizes, bytes);
-         std::memcpy(last.strides, strides, bytes);
-         if (trace_timing_enabled()) ++dev->frame.vertexBinds;
-      }
+      if (bound.buffers[i] == buffer && bound.offsets[i] == offset && bound.sizes[i] == size &&
+          bound.strides[i] == vb.stride)
+         continue;
+      bound.buffers[i] = buffer;
+      bound.offsets[i] = offset;
+      bound.sizes[i] = size;
+      bound.strides[i] = vb.stride;
+      changed |= 1u << i;
    }
+   if (changed) {
+      const uint32_t first = __builtin_ctz(changed), end = 32 - __builtin_clz(changed);
+      vk.CmdBindVertexBuffers2(cmd, first, end - first, bound.buffers + first, bound.offsets + first,
+                               bound.sizes + first, bound.strides + first);
+      ++dev->frame.vertexBinds;
+   }
+}
+
+/* 0b101 -> 0b110011 */
+static uint32_t register_pairs(uint32_t mask)
+{
+   mask = (mask | mask << 8) & 0x00ff00ff;
+   mask = (mask | mask << 4) & 0x0f0f0f0f;
+   mask = (mask | mask << 2) & 0x33333333;
+   mask = (mask | mask << 1) & 0x55555555;
+   return mask * 3;
 }
 
 static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
@@ -883,19 +1110,14 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    Shader *ds = dev->stage[STAGE_DS].shader;
    if (!vs)
       return false;
-   uint32_t vs_key = 0;
+   /* The classes of the inputs, see ElementLayout::numericClasses. */
+   const uint32_t vs_key = dev->inputLayout ? dev->inputLayout->numericClasses & register_pairs(vs->inputRegisters) : 0;
    // Low16 encode output numeric classes, bit31 encodes dual-source. The
    // previously unused high bits distinguish the actual storage sample count.
    uint64_t ps_key = uint64_t(dev->renderSamples - 1) << 32;
    if (dev->renderSamples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer &&
        dev->rasterizer->forceSampleCount && dev->rasterizer->samples == VK_SAMPLE_COUNT_1_BIT)
       ps_key |= PS_FORCED_SINGLE_COVERAGE_BIT;
-   if (dev->inputLayout) {
-      for (uint32_t mask = vs->inputRegisters; mask; mask &= mask - 1) {
-         const uint32_t reg = __builtin_ctz(mask);
-         vs_key |= dev->inputLayout->numericClasses & (3u << (2 * reg));
-      }
-   }
    if (ps) {
       for (uint32_t mask = ps->outputRegisters; mask; mask &= mask - 1) {
          const uint32_t reg = __builtin_ctz(mask);
@@ -907,6 +1129,8 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
       if (blend_uses_dual_source(dev->blend))
          ps_key |= 1u << 31;
    }
+   if (!(dev->dirty & (DIRTY_SHADERS | DIRTY_STATIC)) && vs_key == dev->vsKey && ps_key == dev->psKey)
+      return true;
    VkShaderEXT handles[GRAPHICS_STAGE_COUNT]{};
    const bool passthrough = gs && gs->soPassthrough;
    if (passthrough && !ds) handles[STAGE_VS] = shader_variant(vs, vs_key, gs->so);
@@ -934,29 +1158,55 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    }
    if (count)
       dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+   dev->vsKey = vs_key;
+   dev->psKey = ps_key;
    return true;
 }
 
-/* Returns the command buffer positioned inside a render pass with all bound
- * state applied, or null when Direct3D defines the draw as a no-op. */
-static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+/* What a draw writes besides the targets. */
+struct DrawOutput {
+   uint64_t uavs = 0;
+   bool capturing = false;
+   explicit operator bool() const { return uavs || capturing; }
+};
+
+/* State which draw_valid() depends on. */
+constexpr uint32_t DIRTY_VALIDITY = DIRTY_SHADERS | DIRTY_TOPOLOGY | DIRTY_VIEWPORTS | DIRTY_RASTERIZER;
+
+/* False when Direct3D defines the draw as a no-op, or it is not supported. */
+static bool draw_valid(const Device *dev, DrawOutput *output)
 {
-   if (FAILED(dev->lost) || !dev->stage[STAGE_VS].shader)
-      return VK_NULL_HANDLE;
+   if (!dev->stage[STAGE_VS].shader)
+      return false;
    const Shader *hs = dev->stage[STAGE_HS].shader, *ds = dev->stage[STAGE_DS].shader;
    const UINT points = patch_points(dev->topology);
    if (points || hs || ds) {
       if (!points || !hs || !ds || points != hs->inputControlPoints || hs->tessDomain != ds->tessDomain)
-         return VK_NULL_HANDLE;
+         return false;
    }
-   if (indexed && (!dev->indexBuffer || !dev->indexBuffer->slice))
-      return VK_NULL_HANDLE;
-   uint64_t slots = 0;
    for (UINT s = 0; s < GRAPHICS_STAGE_COUNT; ++s)
-      if (const Shader *sh = dev->stage[s].shader) slots |= sh->uavMask;
+      if (const Shader *sh = dev->stage[s].shader) output->uavs |= sh->uavMask;
    const Shader *gs = dev->stage[STAGE_GS].shader;
-   const bool capturing = gs && gs->so && gs->so->stride && dev->soTargets[0];
-   if (!dev->viewportCount && !slots && !capturing) return VK_NULL_HANDLE;
+   output->capturing = gs && gs->so && gs->so->stride && dev->soTargets[0];
+   if (!dev->viewportCount && !*output) return false;
+   if (dev->rasterizer && dev->rasterizer->samples > VK_SAMPLE_COUNT_1_BIT &&
+       (dev->dsv || !(dev->caps->tirColorSamples & dev->rasterizer->samples))) {
+      bool attachments = dev->dsv != nullptr;
+      for (const View *rtv : dev->rtv) attachments |= rtv != nullptr;
+      if (attachments) {
+         // Older NVK and other Vulkan implementations retain the original
+         // rejection. The separate private query proves the color-TIR contract.
+         trace_message("Forced multisampling with an attachment is unsupported");
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Orders the draw after everything it depends on and leaves a render pass
+ * open for it. */
+static bool enter_pass(Device *dev, const DrawOutput &output)
+{
    flush_pending_clears(dev, dev->dsv ? dev->dsv : dev->rtv[0]);
    ImageStorage *writes[D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + D3D_UAV_SLOTS];
    UINT count = 0;
@@ -964,46 +1214,75 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       if (dev->rtv[i]) writes[count++] = &dev->rtv[i]->res->storage;
    if (dev->dsv) writes[count++] = &dev->dsv->res->storage;
    const UINT attachments = count;
-   if (attachments && dev->rasterizer && dev->rasterizer->samples > VK_SAMPLE_COUNT_1_BIT &&
-       (dev->dsv || !(dev->caps->tirColorSamples & dev->rasterizer->samples))) {
-      // Older NVK and other Vulkan implementations retain the original
-      // rejection. The separate private query proves the color-TIR contract.
-      trace_message("Forced multisampling with an attachment is unsupported");
-      return VK_NULL_HANDLE;
-   }
-   for (uint64_t mask = slots; mask; mask &= mask - 1) {
+   for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
       const View *v = dev->graphicsUav[__builtin_ctzll(mask)];
       if (v && v->res->kind == ResKind::Image) writes[count++] = &v->res->storage;
    }
    if (!prepare_image_writes(dev, writes, count))
-      return VK_NULL_HANDLE;
+      return false;
    prepare_reads(dev);
    // SO targets may have been read as vertex/indirect data in the preceding
    // draw. Order those reads as well as earlier SO writes before capturing.
-   if (capturing) end_rendering(dev);
-   if (slots) {
+   if (output.capturing) end_rendering(dev);
+   if (output.uavs) {
       // UAVs can read and write in the same draw, including after an SRV or
       // indirect read in the previous draw. Complete these uses before the pass.
       end_rendering(dev);
       for (UINT i = attachments; i < count; ++i)
          image_use(dev, *writes[i], false);
-   } else if (!capturing) {
+   } else if (!output.capturing) {
       barrier_for_read(dev, dev->bufferWriteSerial);
    }
-   if (FAILED(dev->lost) || (!dev->rendering && !begin_rendering(dev, slots || capturing)))
+   if (FAILED(dev->lost) || (!dev->rendering && !begin_rendering(dev, bool(output))))
+      return false;
+   return cmd_draw(dev) != VK_NULL_HANDLE;
+}
+
+/* Does a shader read an image which the open pass writes? Every draw then
+ * has to wait for the one before. */
+static bool reads_targets(const Device *dev)
+{
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      const Shader *shader = dev->stage[s].shader;
+      for (uint32_t word = 0; shader && word < std::size(shader->srvMask); word++) {
+         for (uint32_t mask = shader->srvMask[word]; mask; mask &= mask - 1) {
+            const View *view = dev->stage[s].srv[word * 32 + __builtin_ctz(mask)];
+            if (view && view->res->kind == ResKind::Image && view->res->storage.writeSerial > dev->barrierSerial)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Returns the command buffer positioned inside a render pass with all bound
+ * state applied, or null when Direct3D defines the draw as a no-op. */
+static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+{
+   if (FAILED(dev->lost) || (indexed && (!dev->indexBuffer || !dev->indexBuffer->slice)))
       return VK_NULL_HANDLE;
-   VkCommandBuffer cmd = cmd_draw(dev);
-   if (!cmd)
+   DrawOutput output;
+   if (!dev->passReady || (dev->dirty & DIRTY_VALIDITY)) {
+      if (!draw_valid(dev, &output))
+         return VK_NULL_HANDLE;
+      if (output)
+         dev->passReady = false;
+   }
+   /* This ends the pass if a new resource has to be waited for. */
+   if (dev->passReady && (dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
+      prepare_reads(dev);
+   if (!dev->passReady && !enter_pass(dev, output))
       return VK_NULL_HANDLE;
+   const VkCommandBuffer cmd = dev->cmd;
    constexpr uint32_t shaderState = DIRTY_SHADERS | DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_VERTEX_INPUT | DIRTY_STATIC;
    if ((dev->dirty & shaderState) && !bind_shaders(dev, cmd))
       return VK_NULL_HANDLE;
    emit_state(dev, cmd);
-   if (!bind_constant_buffers(dev, cmd))
+   if ((dev->dirty & DIRTY_CONSTANTS) && !bind_constant_buffers(dev, cmd))
       return VK_NULL_HANDLE;
    if (!bind_textures(dev, cmd))
       return VK_NULL_HANDLE;
-   if (slots && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
+   if (output.uavs && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
       return VK_NULL_HANDLE;
    if (indexed && (dev->dirty & DIRTY_INDEX_BUFFER)) {
       Resource *res = dev->indexBuffer;
@@ -1015,25 +1294,25 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
          dev->emittedIB = buffer;
          dev->emittedIBOffset = offset;
          dev->emittedIBType = type;
-         if (trace_timing_enabled()) ++dev->frame.indexBinds;
+         ++dev->frame.indexBinds;
       }
+      buffer_use(dev, res);
       dev->dirty &= ~DIRTY_INDEX_BUFFER;
    }
-   if (indexed)
-      dev->indexBuffer->sliceLastUse = dev->recordingSeq();
-   for (uint64_t mask = slots; mask; mask &= mask - 1) {
+   for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
       View *v = dev->graphicsUav[__builtin_ctzll(mask)];
       if (!v) continue;
       if (v->res->kind == ResKind::Image) {
          image_use(dev, v->res->storage, true);
       } else {
-         v->res->sliceLastUse = v->res->sliceLastWrite = dev->recordingSeq();
+         buffer_use(dev, v->res, true);
          buffer_written(dev);
       }
    }
    if (FAILED(dev->lost)) return VK_NULL_HANDLE;
    dev->dirty &= DIRTY_INDEX_BUFFER;
-   if (trace_timing_enabled()) ++dev->stats.draws;
+   if (!dev->passReady)
+      dev->passReady = !output && !reads_targets(dev);
    return cmd;
 }
 
@@ -1042,8 +1321,16 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
 template<typename DrawCommand>
 static void record_draw(Device *dev, bool indexed, DrawCommand draw)
 {
+   /* The common case of a draw with the same state as the one before. */
+   if (dev->passReady && !(dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER))) && SUCCEEDED(dev->lost)) {
+      ++dev->stats.draws;
+      draw(dev->cmd);
+      return;
+   }
+   RemovalOnlyErrorScope errors(dev);
    VkCommandBuffer cmd = prepare_draw(dev, indexed);
    if (!cmd) return;
+   ++dev->stats.draws;
    Shader *gs = dev->stage[STAGE_GS].shader;
    Resource *target = dev->soTargets[0];
    if (!gs || !gs->so || !gs->so->stride || !target) {
@@ -1056,21 +1343,20 @@ static void record_draw(Device *dev, bool indexed, DrawCommand draw)
    draw(cmd);
    dev->vk.CmdEndTransformFeedbackEXT(cmd, 0, 1, &counter, &target->soCounter.offset);
    target->soVertexStride = gs->so->stride;
-   target->soCounterLastUse = target->sliceLastUse = target->sliceLastWrite = dev->recordingSeq();
+   target->soCounterLastUse = dev->recordingSeq();
+   buffer_use(dev, target, true);
    buffer_written(dev);
 }
 
 static void APIENTRY Draw(D3D10DDI_HDEVICE hDevice, UINT count, UINT start)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, 1, start, 0); });
 }
 
 static void APIENTRY DrawIndexed(D3D10DDI_HDEVICE hDevice, UINT count, UINT start, INT base)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, 1, start, base, 0); });
 }
 
@@ -1078,7 +1364,6 @@ static void APIENTRY DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT in
                                    UINT start_instance)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, instances, start, start_instance); });
 }
 
@@ -1086,7 +1371,6 @@ static void APIENTRY DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT count, 
                                           UINT start, INT base, UINT start_instance)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, instances, start, base, start_instance); });
 }
 
@@ -1100,7 +1384,7 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
        !(args->misc & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS) ||
        (offset & 3) || offset > args->size || bytes > args->size - offset ||
        offset > args->slice.size || bytes > args->slice.size - offset ||
-       runtime_is_offered(resource_runtime(args))) {
+       resource_is_offered(args)) {
       TG_ERROR(dev, E_INVALIDARG);
       return;
    }
@@ -1112,7 +1396,7 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
     * buffer writes before indirect reads; retirement follows the same real
     * completion sequence as vertex/index buffers, including after renaming. */
    record_draw(dev, indexed, [&](VkCommandBuffer cmd) {
-      args->sliceLastUse = dev->recordingSeq();
+      buffer_use(dev, args);
       if (indexed)
          dev->vk.CmdDrawIndexedIndirect(cmd, args->slice.buffer(), args->slice.offset + offset, 1, bytes);
       else
@@ -1141,7 +1425,8 @@ static void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice)
    Resource *source = vb.buffer;
    if (!source || !source->soCounter || !source->soVertexStride) return;
    record_draw(dev, false, [&](VkCommandBuffer cmd) {
-      source->sliceLastUse = source->soCounterLastUse = dev->recordingSeq();
+      source->soCounterLastUse = dev->recordingSeq();
+      buffer_use(dev, source);
       dev->vk.CmdDrawIndirectByteCountEXT(cmd, 1, 0, source->soCounter.buffer(), source->soCounter.offset,
                                           vb.offset, source->soVertexStride);
    });

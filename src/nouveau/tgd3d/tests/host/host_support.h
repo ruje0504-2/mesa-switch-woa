@@ -40,7 +40,7 @@ struct VulkanConfig {
    /* Submissions the "GPU" still owes when a new one arrives. */
    unsigned latency = 0;
    bool count = false;     /* count calls per entry point; costs time */
-   bool private_api = true; /* let the driver see tgd3d's private queries */
+   bool listings = false;  /* have the driver keep the listings of shaders */
 };
 void vulkan_configure(const VulkanConfig &config);
 PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance instance, const char *name);

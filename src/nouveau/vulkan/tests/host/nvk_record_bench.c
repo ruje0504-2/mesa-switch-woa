@@ -4,13 +4,22 @@
  *
  * Usage: nvk-record-bench <libvulkan_nouveau.so> <spirv-dir> [case-substring]
  *
- * Each line reports user-mode instructions and nanoseconds per operation.
- * Instruction counts are stable on a busy machine and are the number to
- * compare; the time is the fastest of several passes and is only indicative.
+ * Each line reports user-mode instructions, cycles and nanoseconds per
+ * operation. Instruction counts are stable on a busy machine and are the first
+ * number to compare, but they hide what a single instruction can do, like
+ * clearing an array. The cycles show that; they are the best of several passes
+ * and vary by some percent. The time is only indicative.
  * Nothing is executed by a GPU, so this says nothing about frame rate.
+ *
+ * With libnvk_stream_shim.so preloaded instead of the usual shim, each line
+ * reports the command words per operation and how many constant buffers they
+ * bind. The kernel driver for Windows copies and checks every word, and looks
+ * up the address of every constant buffer.
  */
 #include "nvk_scene.h"
+#include "stream_shim.h"
 
+#include <dlfcn.h>
 #include <linux/perf_event.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -18,26 +27,26 @@
 #include <time.h>
 #include <unistd.h>
 
-static int instruction_fd = -1;
+static int instruction_fd = -1, cycle_fd = -1;
 
-static void
-counter_open(void)
+static int
+counter_open(uint64_t event)
 {
    struct perf_event_attr attr = {
       .type = PERF_TYPE_HARDWARE,
       .size = sizeof(attr),
-      .config = PERF_COUNT_HW_INSTRUCTIONS,
+      .config = event,
       .exclude_kernel = 1,
       .exclude_hv = 1,
    };
-   instruction_fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+   return syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
 }
 
 static uint64_t
-counter_read(void)
+counter_read(int fd)
 {
    uint64_t value = 0;
-   if (instruction_fd >= 0 && read(instruction_fd, &value, sizeof(value)) != sizeof(value))
+   if (fd >= 0 && read(fd, &value, sizeof(value)) != sizeof(value))
       value = 0;
    return value;
 }
@@ -50,12 +59,35 @@ now_ns(void)
    return t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
 }
 
+struct stream_counts {
+   uint64_t words, buffers;
+};
+
+static void
+count_words(void *data, uint32_t channel, const struct nvk_stream_push *pushes, uint32_t count)
+{
+   struct stream_counts *counts = data;
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t *words = pushes[i].words, n = pushes[i].bytes / 4;
+      counts->words += n;
+      /* Packets: 1 and 5 with incrementing methods, 3 without, 4 with data */
+      for (uint32_t w = 0; words && w < n;) {
+         const uint32_t header = words[w++], method = (header & 0xfff) * 4, type = header >> 29;
+         const uint32_t value = type == 4 ? header >> 16 & 0x1fff : w < n ? words[w] : 0;
+         if (!(header >> 13 & 7) && method >= 0x2410 && method < 0x2410 + 5 * 0x20 && !(method & 0xf))
+            counts->buffers += value & 1;
+         w += type == 4 ? 0 : header >> 16 & 0x1fff;
+      }
+   }
+}
+
 struct bench {
    struct nvk_host *vk;
    struct scene *s;
    VkCommandBuffer cmd;
    enum scene_ubo_mode mode;
    VkDescriptorPool pool; /* reset before each pass */
+   struct nvk_host_image images[2], multisampled; /* to copy */
 };
 
 typedef void (*op_fn)(struct bench *b, unsigned i);
@@ -259,26 +291,60 @@ op_push_constants(struct bench *b, unsigned i)
 }
 
 static void
+bind_pipeline(struct bench *b, enum scene_pipeline pipeline)
+{
+   b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b->s->layouts[b->mode].pipelines[pipeline]);
+   draw(b);
+}
+
+static void
 op_pipeline(struct bench *b, unsigned i)
 {
-   b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b->s->layouts[b->mode].pipelines[i & 1]);
+   bind_pipeline(b, i & 1 ? SCENE_PIPELINE_BLENDED : SCENE_PIPELINE_BASIC);
+}
+
+static void
+op_pipeline_shaders(struct bench *b, unsigned i)
+{
+   bind_pipeline(b, i & 1 ? SCENE_PIPELINE_MATERIAL : SCENE_PIPELINE_BASIC);
+}
+
+static void
+op_pipeline_fragment(struct bench *b, unsigned i)
+{
+   bind_pipeline(b, i & 1 ? SCENE_PIPELINE_FRAGMENT : SCENE_PIPELINE_BASIC);
+}
+
+static void
+op_pipeline_same(struct bench *b, unsigned i)
+{
+   bind_pipeline(b, SCENE_PIPELINE_BASIC);
+}
+
+static void
+bind_shaders(struct bench *b, enum scene_program program)
+{
+   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+   b->vk->CmdBindShadersEXT(b->cmd, 2, stages, b->s->layouts[b->mode].shaders[program]);
    draw(b);
 }
 
 static void
 op_shader_object(struct bench *b, unsigned i)
 {
-   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-   b->vk->CmdBindShadersEXT(b->cmd, 2, stages, b->s->layouts[b->mode].shaders[i & 1]);
-   draw(b);
+   bind_shaders(b, i & 1 ? SCENE_CONSTANTS : SCENE_BASIC);
+}
+
+static void
+op_shader_object_material(struct bench *b, unsigned i)
+{
+   bind_shaders(b, i & 1 ? SCENE_MATERIAL : SCENE_BASIC);
 }
 
 static void
 op_shader_object_same(struct bench *b, unsigned i)
 {
-   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-   b->vk->CmdBindShadersEXT(b->cmd, 2, stages, b->s->layouts[b->mode].shaders[0]);
-   draw(b);
+   bind_shaders(b, SCENE_BASIC);
 }
 
 static void
@@ -320,6 +386,104 @@ op_dispatch_set(struct bench *b, unsigned i)
    b->vk->CmdDispatch(b->cmd, 8, 8, 1);
 }
 
+/* Transfers.  All of them are small, as the GPU does the work for each byte. */
+
+static void
+op_copy_buffer(struct bench *b, unsigned i)
+{
+   b->vk->CmdCopyBuffer(b->cmd, b->s->constants.handle, b->s->storage.handle, 1,
+                        &(VkBufferCopy) {(i & 15) * 256, (i & 7) * 4096, 256});
+}
+
+static void
+op_update_buffer(struct bench *b, unsigned i)
+{
+   const float data[64] = {i};
+   b->vk->CmdUpdateBuffer(b->cmd, b->s->storage.handle, (i & 15) * 256, sizeof(data), data);
+}
+
+static void
+op_fill_buffer(struct bench *b, unsigned i)
+{
+   b->vk->CmdFillBuffer(b->cmd, b->s->storage.handle, (i & 15) * 256, 256, i);
+}
+
+static const VkImageSubresourceLayers color_layer = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+
+static void
+op_copy_buffer_image(struct bench *b, unsigned i)
+{
+   b->vk->CmdCopyBufferToImage(b->cmd, b->s->constants.handle, b->images[i & 1].handle, VK_IMAGE_LAYOUT_GENERAL, 1,
+                               &(VkBufferImageCopy) {
+      .bufferOffset = (i & 7) * 4096, .imageSubresource = color_layer, .imageExtent = {32, 32, 1},
+   });
+}
+
+static void
+op_copy_image_buffer(struct bench *b, unsigned i)
+{
+   b->vk->CmdCopyImageToBuffer(b->cmd, b->images[i & 1].handle, VK_IMAGE_LAYOUT_GENERAL, b->s->storage.handle, 1,
+                               &(VkBufferImageCopy) {
+      .bufferOffset = (i & 7) * 4096, .imageSubresource = color_layer, .imageExtent = {32, 32, 1},
+   });
+}
+
+static void
+op_copy_image(struct bench *b, unsigned i)
+{
+   b->vk->CmdCopyImage(b->cmd, b->images[i & 1].handle, VK_IMAGE_LAYOUT_GENERAL,
+                       b->images[~i & 1].handle, VK_IMAGE_LAYOUT_GENERAL, 1, &(VkImageCopy) {
+      .srcSubresource = color_layer, .dstSubresource = color_layer, .extent = {32, 32, 1},
+   });
+}
+
+static void
+op_blit_image(struct bench *b, unsigned i)
+{
+   b->vk->CmdBlitImage(b->cmd, b->images[i & 1].handle, VK_IMAGE_LAYOUT_GENERAL,
+                       b->images[~i & 1].handle, VK_IMAGE_LAYOUT_GENERAL, 1, &(VkImageBlit) {
+      .srcSubresource = color_layer, .srcOffsets = {{0, 0, 0}, {64, 64, 1}},
+      .dstSubresource = color_layer, .dstOffsets = {{0, 0, 0}, {32, 32, 1}},
+   }, VK_FILTER_LINEAR);
+}
+
+static void
+op_resolve_image(struct bench *b, unsigned i)
+{
+   b->vk->CmdResolveImage(b->cmd, b->multisampled.handle, VK_IMAGE_LAYOUT_GENERAL,
+                          b->images[i & 1].handle, VK_IMAGE_LAYOUT_GENERAL, 1, &(VkImageResolve) {
+      .srcSubresource = color_layer, .dstSubresource = color_layer, .extent = {64, 64, 1},
+   });
+}
+
+static void
+op_clear_image(struct bench *b, unsigned i)
+{
+   b->vk->CmdClearColorImage(b->cmd, b->images[i & 1].handle, VK_IMAGE_LAYOUT_GENERAL,
+                             &(VkClearColorValue) {.float32 = {i & 1}}, 1,
+                             &(VkImageSubresourceRange) {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+}
+
+/* With what the driver has to do for the next draw.  Compare with
+ * render_pass. */
+static void
+op_copy_image_pass(struct bench *b, unsigned i)
+{
+   b->vk->CmdEndRendering(b->cmd);
+   op_copy_image(b, i);
+   scene_begin_rendering(b->s, b->cmd, i & 1);
+   draw(b);
+}
+
+static void
+op_copy_buffer_pass(struct bench *b, unsigned i)
+{
+   b->vk->CmdEndRendering(b->cmd);
+   op_copy_buffer(b, i);
+   scene_begin_rendering(b->s, b->cmd, i & 1);
+   draw(b);
+}
+
 /* A plausible game mix: constants every draw, textures every fourth, vertex
  * and index buffers every second, shaders every sixteenth. */
 static void
@@ -346,7 +510,7 @@ struct bench_case {
    const char *name;
    op_fn op;
    enum scene_ubo_mode mode;
-   enum { RECORD, COMPUTE, SUBMIT, PIPELINE } kind;
+   enum { RECORD, COMPUTE, TRANSFER, SUBMIT, PIPELINE } kind;
 };
 
 static const struct bench_case cases[] = {
@@ -366,7 +530,11 @@ static const struct bench_case cases[] = {
    {"vertex_input", op_vertex_input, SCENE_UBO_SET, RECORD},
    {"push_constants", op_push_constants, SCENE_UBO_SET, RECORD},
    {"pipeline", op_pipeline, SCENE_UBO_SET, PIPELINE},
+   {"pipeline_shaders", op_pipeline_shaders, SCENE_UBO_SET, PIPELINE},
+   {"pipeline_fragment", op_pipeline_fragment, SCENE_UBO_SET, PIPELINE},
+   {"pipeline_same", op_pipeline_same, SCENE_UBO_SET, PIPELINE},
    {"shader_object", op_shader_object, SCENE_UBO_SET, RECORD},
+   {"shader_object_material", op_shader_object_material, SCENE_UBO_SET, RECORD},
    {"shader_object_same", op_shader_object_same, SCENE_UBO_SET, RECORD},
    {"render_pass", op_render_pass, SCENE_UBO_SET, RECORD},
    {"barrier", op_barrier, SCENE_UBO_SET, RECORD},
@@ -376,8 +544,20 @@ static const struct bench_case cases[] = {
    {"tgd3d_ubo", op_ubo, SCENE_UBO_DIRECT, RECORD},
    {"tgd3d_texture", op_texture, SCENE_UBO_DIRECT, RECORD},
    {"tgd3d_mix", op_mix, SCENE_UBO_DIRECT, RECORD},
+   {"tgd3d_material", op_shader_object_material, SCENE_UBO_DIRECT, RECORD},
    {"dispatch", op_dispatch, SCENE_UBO_SET, COMPUTE},
    {"dispatch_set", op_dispatch_set, SCENE_UBO_SET, COMPUTE},
+   {"copy_buffer", op_copy_buffer, SCENE_UBO_SET, TRANSFER},
+   {"update_buffer", op_update_buffer, SCENE_UBO_SET, TRANSFER},
+   {"fill_buffer", op_fill_buffer, SCENE_UBO_SET, TRANSFER},
+   {"copy_buffer_image", op_copy_buffer_image, SCENE_UBO_SET, TRANSFER},
+   {"copy_image_buffer", op_copy_image_buffer, SCENE_UBO_SET, TRANSFER},
+   {"copy_image", op_copy_image, SCENE_UBO_SET, TRANSFER},
+   {"blit_image", op_blit_image, SCENE_UBO_SET, TRANSFER},
+   {"resolve_image", op_resolve_image, SCENE_UBO_SET, TRANSFER},
+   {"clear_image", op_clear_image, SCENE_UBO_SET, TRANSFER},
+   {"copy_buffer_pass", op_copy_buffer_pass, SCENE_UBO_SET, RECORD},
+   {"copy_image_pass", op_copy_image_pass, SCENE_UBO_SET, RECORD},
    {"submit_draw", op_draw_indexed, SCENE_UBO_SET, SUBMIT},
 };
 
@@ -385,6 +565,8 @@ static void
 begin_case(struct bench *b, const struct bench_case *c)
 {
    nvk_host_begin(b->vk, b->cmd);
+   if (c->kind == TRANSFER)
+      return;
    if (c->kind == COMPUTE) {
       b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute);
       b->vk->CmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute_layout, 0, 1,
@@ -395,16 +577,33 @@ begin_case(struct bench *b, const struct bench_case *c)
    scene_default_state(b->s, b->cmd);
    scene_bind(b->s, b->cmd, c->mode);
    if (c->kind == PIPELINE)
-      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b->s->layouts[c->mode].pipelines[0]);
+      bind_pipeline(b, SCENE_PIPELINE_BASIC);
    draw(b);
 }
 
 static void
 end_case(struct bench *b, const struct bench_case *c)
 {
-   if (c->kind != COMPUTE)
+   if (c->kind != COMPUTE && c->kind != TRANSFER)
       b->vk->CmdEndRendering(b->cmd);
    NVK_HOST_VK(b->vk->EndCommandBuffer(b->cmd));
+}
+
+typedef void (*set_exec_fn)(nvk_stream_exec_fn exec, void *data);
+
+static struct stream_counts
+count_case(struct bench *b, const struct bench_case *c, unsigned ops, set_exec_fn set_exec)
+{
+   struct stream_counts counts = {};
+   NVK_HOST_VK(b->vk->ResetDescriptorPool(b->vk->device, b->pool, 0));
+   begin_case(b, c);
+   for (unsigned i = 0; i < ops; i++)
+      c->op(b, i);
+   end_case(b, c);
+   set_exec(count_words, &counts);
+   nvk_host_submit(b->vk, b->cmd);
+   set_exec(NULL, NULL);
+   return counts;
 }
 
 int
@@ -417,11 +616,13 @@ main(int argc, char **argv)
    const char *filter = argc > 3 ? argv[3] : NULL;
    const char *repeat = getenv("NVK_BENCH_PASSES");
    const unsigned passes = repeat ? atoi(repeat) : 9;
+   const set_exec_fn set_exec = (set_exec_fn)dlsym(RTLD_DEFAULT, "nvk_stream_set_exec");
    struct nvk_host host;
    struct scene scene;
    nvk_host_open(&host, argv[1], NULL);
    scene_create(&scene, &host, argv[2]);
-   counter_open();
+   instruction_fd = counter_open(PERF_COUNT_HW_INSTRUCTIONS);
+   cycle_fd = counter_open(PERF_COUNT_HW_CPU_CYCLES);
    struct bench b = {.vk = &host, .s = &scene};
    b.cmd = nvk_host_command_buffer(&host, scene.commands);
    NVK_HOST_VK(host.CreateDescriptorPool(host.device, &(VkDescriptorPoolCreateInfo) {
@@ -430,36 +631,58 @@ main(int argc, char **argv)
       .poolSizeCount = 1,
       .pPoolSizes = &(VkDescriptorPoolSize) {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 * SCENE_UBOS},
    }, NULL, &b.pool));
+   for (unsigned i = 0; i < 2; i++) {
+      b.images[i] = nvk_host_image_create(&host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_1_BIT,
+                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                          VK_IMAGE_USAGE_SAMPLED_BIT);
+   }
+   b.multisampled = nvk_host_image_create(&host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_4_BIT,
+                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
 
    for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
       const struct bench_case *c = &cases[n];
       if ((filter && !strstr(c->name, filter)) || c->mode >= scene.modes)
          continue;
       b.mode = c->mode;
+      if (set_exec) {
+         /* What the second half of the operations adds, or a whole submission */
+         const unsigned ops = c->kind == SUBMIT ? 0 : 256;
+         const struct stream_counts half = count_case(&b, c, ops, set_exec);
+         const struct stream_counts all = ops ? count_case(&b, c, 2 * ops, set_exec) : half;
+         printf("%-22s words/op %7.2f   constant buffers/op %5.2f\n", c->name,
+                ops ? (double)(all.words - half.words) / ops : all.words,
+                ops ? (double)(all.buffers - half.buffers) / ops : all.buffers);
+         fflush(stdout);
+         continue;
+      }
       const unsigned ops = c->kind == SUBMIT ? 64 : 2048;
-      uint64_t best_ns = UINT64_MAX, best_instructions = UINT64_MAX;
+      uint64_t best_ns = UINT64_MAX, best_cycles = UINT64_MAX, best_instructions = UINT64_MAX;
       for (unsigned pass = 0; pass < passes + 1; pass++) {
-         uint64_t t0, t1, i0, i1;
+         uint64_t t0, t1, c0, c1, i0, i1;
          NVK_HOST_VK(host.ResetDescriptorPool(host.device, b.pool, 0));
          if (c->kind == SUBMIT) {
             t0 = now_ns();
-            i0 = counter_read();
+            c0 = counter_read(cycle_fd);
+            i0 = counter_read(instruction_fd);
             for (unsigned i = 0; i < ops; i++) {
                begin_case(&b, c);
                end_case(&b, c);
                nvk_host_submit(&host, b.cmd);
             }
-            i1 = counter_read();
+            i1 = counter_read(instruction_fd);
+            c1 = counter_read(cycle_fd);
             t1 = now_ns();
          } else {
             begin_case(&b, c);
             for (unsigned i = 0; i < 64; i++)
                c->op(&b, i);
             t0 = now_ns();
-            i0 = counter_read();
+            c0 = counter_read(cycle_fd);
+            i0 = counter_read(instruction_fd);
             for (unsigned i = 0; i < ops; i++)
                c->op(&b, i);
-            i1 = counter_read();
+            i1 = counter_read(instruction_fd);
+            c1 = counter_read(cycle_fd);
             t1 = now_ns();
             end_case(&b, c);
          }
@@ -467,16 +690,21 @@ main(int argc, char **argv)
             continue; /* first pass warms allocations */
          if (t1 - t0 < best_ns)
             best_ns = t1 - t0;
+         if (c1 - c0 < best_cycles)
+            best_cycles = c1 - c0;
          if (i1 - i0 < best_instructions)
             best_instructions = i1 - i0;
       }
-      printf("%-20s instructions/op %9.1f   ns/op %9.1f\n", c->name,
-             (double)best_instructions / ops, (double)best_ns / ops);
+      printf("%-22s instructions/op %9.1f   cycles/op %9.1f   ns/op %8.1f\n", c->name,
+             (double)best_instructions / ops, (double)best_cycles / ops, (double)best_ns / ops);
       fflush(stdout);
    }
 
    host.FreeCommandBuffers(host.device, scene.commands, 1, &b.cmd);
    host.DestroyDescriptorPool(host.device, b.pool, NULL);
+   for (unsigned i = 0; i < 2; i++)
+      nvk_host_image_finish(&host, &b.images[i]);
+   nvk_host_image_finish(&host, &b.multisampled);
    scene_destroy(&scene);
    nvk_host_close(&host);
    return 0;

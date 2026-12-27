@@ -59,6 +59,7 @@ struct RuntimeResource {
    Mapping *mappings;
    RuntimeResource *next_owner, **owner_link;
    Device *owner_device;
+   RuntimeResource *next_used, **used_link; /* in Device::usedAbsent */
    RuntimeResource *next_parked;
    VkImage parked_image;
    VkDeviceMemory parked_memory;
@@ -258,8 +259,18 @@ static void owner_unmap_cpu(void *context)
    (void)context;
 }
 
+static void unlink_use(RuntimeResource *p)
+{
+   if (!p->used_link) return;
+   *p->used_link = p->next_used;
+   if (p->next_used) p->next_used->used_link = p->used_link;
+   p->next_used = nullptr;
+   p->used_link = nullptr;
+}
+
 static void unlink_owner(RuntimeResource *p)
 {
+   unlink_use(p);
    AcquireSRWLockExclusive(&p->owner_device->runtimeOwnersLock);
    *p->owner_link = p->next_owner;
    if (p->next_owner) p->next_owner->owner_link = p->owner_link;
@@ -624,6 +635,7 @@ HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining_b
          evict.AllocationList = &p->memory.allocation;
          hr = rt_trace(p, 13, p->callbacks.pfnEvictCb(p->device, &evict), p->memory.size);
          if (SUCCEEDED(hr)) {
+            p->owner_device->residencyChanged = true;
             p->resident = p->residency_requested = false;
             p->residency_fence = 0;
             *bytes = p->memory.size;
@@ -633,6 +645,34 @@ HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining_b
    }
    ReleaseSRWLockExclusive(&p->lock);
    return hr;
+}
+
+void runtime_use(Device *dev, RuntimeResource *p)
+{
+   if (!p || p->used_link || (p->resident && !p->offered && !p->dead)) return;
+   p->next_used = dev->usedAbsent;
+   if (p->next_used) p->next_used->used_link = &p->next_used;
+   p->used_link = &dev->usedAbsent;
+   dev->usedAbsent = p;
+}
+
+/* An allocation can only be evicted or offered while neither submitted work nor
+ * the recording uses it, so looking at each use is enough: what is not listed
+ * was resident at its first use and still is. */
+HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore)
+{
+   if (restore) *restore = {};
+   while (RuntimeResource *p = dev->usedAbsent) {
+      const uint64_t enter = restore ? qpc_now() : 0;
+      const HRESULT hr = runtime_make_resident(dev, p);
+      if (restore) {
+         ++restore->allocations;
+         restore->ticks += qpc_now() - enter;
+      }
+      if (FAILED(hr)) return hr;
+      unlink_use(p);
+   }
+   return S_OK;
 }
 
 static HRESULT make_ready(Device *dev, RuntimeResource *p, uint64_t bytes,
@@ -765,6 +805,7 @@ HRESULT runtime_offer(Device *dev, RuntimeResource *const *resources, UINT count
    offer.HandleList = handles.get(); offer.NumAllocations = unique; offer.Priority = priority;
    /* Caller already flushed references and queued the runtime GPU gate.
     * VidMm defers discarding until pending GPU work is complete. */
+   dev->residencyChanged = true;
    hr = dev->kt.pfnOfferAllocationsCb(dev->hRTDevice.handle, &offer);
    for (UINT i = 0; i < count; ++i) {
       RuntimeResource *p = resources[i];

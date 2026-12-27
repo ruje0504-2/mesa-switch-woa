@@ -804,6 +804,18 @@ nvk_max_shader_push_dw(const struct nvk_physical_device *pdev,
    return max_dw_count;
 }
 
+/* Never returns 0 */
+static uint64_t
+nvk_hash_id(const void *data, size_t size)
+{
+   blake3_hash hash;
+   _mesa_blake3_compute(data, size, hash);
+
+   uint64_t id;
+   memcpy(&id, hash, sizeof(id));
+   return id | 1;
+}
+
 static VkResult
 nvk_shader_fill_push(struct nvk_device *dev,
                      struct nvk_shader *shader,
@@ -865,6 +877,11 @@ nvk_shader_fill_push(struct nvk_device *dev,
    P_NVC397_SET_PIPELINE_REGISTER_COUNT(p, idx, shader->info.num_gprs);
    P_NVC397_SET_PIPELINE_BINDING(p, idx,
       nvk_pipeline_bind_group(shader->info.stage, has_task_shader));
+
+   /* nvk_cmd_emit_shader() knows how to emit each of the above alone.  The
+    * binding always is the same for a type without mesh shaders.
+    */
+   const uint16_t setup_start = nv_push_dw_count(&push);
 
    if (shader->info.stage == MESA_SHADER_TESS_CTRL ||
        shader->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -1059,6 +1076,13 @@ nvk_shader_fill_push(struct nvk_device *dev,
    assert(max_dw_count ==
           nvk_max_shader_push_dw(pdev, shader->info.stage, false));
 
+   const bool has_setup_ids = pdev->info.cls_eng3d < VOLTA_A;
+   if (has_setup_ids) {
+      shader->setup_id =
+         nvk_hash_id(&push_dw[setup_start],
+                     (shader->push_dw_count - setup_start) * sizeof(*push_dw));
+   }
+
    if (shader->info.stage != MESA_SHADER_FRAGMENT &&
        shader->info.stage != MESA_SHADER_TESS_CTRL) {
       max_dw_count += 8;
@@ -1124,6 +1148,13 @@ nvk_shader_fill_push(struct nvk_device *dev,
       shader->vtgm_push_dw_count = nv_push_dw_count(&push);
       assert(max_dw_count ==
              nvk_max_shader_push_dw(pdev, shader->info.stage, true));
+
+      if (has_setup_ids) {
+         shader->vtgm_setup_id =
+            nvk_hash_id(&push_dw[shader->push_dw_count],
+                        (shader->vtgm_push_dw_count -
+                         shader->push_dw_count) * sizeof(*push_dw));
+      }
    }
 
    assert(nv_push_dw_count(&push) <= max_dw_count);
@@ -1149,6 +1180,7 @@ nvk_shader_init_cbuf_slots(struct nvk_shader *shader)
    for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
       const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
       switch (cbuf->type) {
+      case NVK_CBUF_TYPE_INVALID:
       case NVK_CBUF_TYPE_ROOT_DESC:
          continue;
       case NVK_CBUF_TYPE_DESC_SET:
@@ -1170,6 +1202,12 @@ nvk_shader_init_cbuf_slots(struct nvk_shader *shader)
       }
       shader->cbuf_slots |= BITFIELD_BIT(c);
    }
+
+   const struct nvk_cbuf *stable =
+      &shader->cbuf_map.cbufs[NVK_FIRST_STABLE_CBUF_SLOT];
+   shader->cbufs_id =
+      nvk_hash_id(stable, sizeof(shader->cbuf_map.cbufs) -
+                          NVK_FIRST_STABLE_CBUF_SLOT * sizeof(*stable));
 }
 
 static void

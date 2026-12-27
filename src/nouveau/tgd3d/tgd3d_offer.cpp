@@ -31,7 +31,7 @@ static HRESULT owner_error(const Resource *res, UINT index, UINT reason, HRESULT
       const auto *owner = resource_runtime(res);
       bool mapped = false;
       for (const auto &map : res->maps) mapped |= map.mapped;
-      const UINT state = (owner ? 1u : 0u) | (runtime_is_offered(owner) ? 2u : 0u) |
+      const UINT state = (owner ? 1u : 0u) | (resource_is_offered(res) ? 2u : 0u) |
          (res->bufferMapped ? 4u : 0u) | (mapped ? 8u : 0u) |
          ((res->slice && res->slice.chunk->videoWrites) ? 16u : 0u) |
          (res->primary ? 32u : 0u) | (runtime_is_displayable(owner) ? 64u : 0u);
@@ -41,9 +41,14 @@ static HRESULT owner_error(const Resource *res, UINT index, UINT reason, HRESULT
    return hr;
 }
 
+/* Lists the runtime's allocations among the resources. A buffer whose contents
+ * were replaced while in use has none any more, but a slice of storage which
+ * other resources may share. Nothing can be discarded there: offering it only
+ * keeps the resource from being used until it is reclaimed. */
 static HRESULT owners(Device *dev, const DXGI_DDI_HRESOURCE *resources, UINT count,
-                       bool offered, RuntimeResource **out)
+                       bool offered, RuntimeResource **out, UINT *runtimeCount)
 {
+   *runtimeCount = 0;
    if (count && !resources) return E_INVALIDARG;
    for (UINT i = 0; i < count; ++i) {
       const auto *res = reinterpret_cast<const Resource *>(resources[i]);
@@ -61,9 +66,11 @@ static HRESULT owners(Device *dev, const DXGI_DDI_HRESOURCE *resources, UINT cou
        * allocation below; retain the scanout restriction. */
       if (res->misc & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE)
          return owner_error(res, i, 5, E_INVALIDARG);
-      out[i] = resource_runtime(res);
-      if (!out[i]) return owner_error(res, i, 6, DXGI_ERROR_UNSUPPORTED);
-      if (runtime_is_offered(out[i]) != offered) return owner_error(res, i, 7, E_INVALIDARG);
+      RuntimeResource *owner = resource_runtime(res);
+      if (!owner && !(res->kind == ResKind::Buffer && res->slice && runtime_private_allocations(dev)))
+         return owner_error(res, i, 6, DXGI_ERROR_UNSUPPORTED);
+      if (resource_is_offered(res) != offered) return owner_error(res, i, 7, E_INVALIDARG);
+      if (owner) out[(*runtimeCount)++] = owner;
    }
    return S_OK;
 }
@@ -82,21 +89,21 @@ static HRESULT APIENTRY OfferResources(DXGI_DDI_ARG_OFFERRESOURCES *args)
       return residency_error(dev, 3, args->Resources, DXGI_ERROR_UNSUPPORTED);
    std::unique_ptr<RuntimeResource *[]> list(new (std::nothrow) RuntimeResource *[args->Resources]);
    if (!list) return residency_error(dev, 4, args->Resources, E_OUTOFMEMORY);
-   HRESULT hr = owners(dev, args->pResources, args->Resources, false, list.get());
+   UINT count = 0;
+   HRESULT hr = owners(dev, args->pResources, args->Resources, false, list.get(), &count);
    if (FAILED(hr)) return residency_error(dev, 5, args->Resources, hr);
    hr = flush(dev, true); // real NVK submission -> runtime GPU wait; no CPU render-fence completion
    if (FAILED(hr) || FAILED(dev->lost))
       return residency_error(dev, 6, args->Resources, FAILED(hr) ? hr : dev->lost);
-   for (UINT i = 0; i < args->Resources; ++i) {
-      auto *res = reinterpret_cast<Resource *>(args->pResources[i]);
-      resource_slice_detach(res);
-      if (FAILED(dev->lost)) return residency_error(dev, 7, args->Resources, dev->lost);
-      if (res->slice) slice_unmap(dev, res->slice);
-   }
-   hr = runtime_offer(dev, list.get(), args->Resources, args->Priority);
+   for (UINT i = 0; i < args->Resources; ++i)
+      slice_unmap(dev, reinterpret_cast<Resource *>(args->pResources[i])->slice);
+   if (count) hr = runtime_offer(dev, list.get(), count, args->Priority);
    if (SUCCEEDED(hr))
-      for (UINT i = 0; i < args->Resources; ++i)
-         resource_unbind(dev, reinterpret_cast<Resource *>(args->pResources[i]));
+      for (UINT i = 0; i < args->Resources; ++i) {
+         auto *res = reinterpret_cast<Resource *>(args->pResources[i]);
+         res->offered = !resource_runtime(res);
+         resource_unbind(dev, res);
+      }
    /* On failure the resource remains usable. Its next CPU access remaps via
     * slice_map; no stale mapping survives a dropped Lock2 mapping. */
    return residency_error(dev, 8, args->Resources, residency_result(dev, hr));
@@ -111,9 +118,18 @@ static HRESULT APIENTRY ReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *args)
    if (!dev->nvk) return residency_error(dev, 0x103, args->Resources, DXGI_ERROR_UNSUPPORTED);
    std::unique_ptr<RuntimeResource *[]> list(new (std::nothrow) RuntimeResource *[args->Resources]);
    if (!list) return residency_error(dev, 0x104, args->Resources, E_OUTOFMEMORY);
-   HRESULT hr = owners(dev, args->pResources, args->Resources, true, list.get());
+   UINT count = 0;
+   HRESULT hr = owners(dev, args->pResources, args->Resources, true, list.get(), &count);
    if (FAILED(hr)) return residency_error(dev, 0x105, args->Resources, hr);
-   hr = runtime_reclaim(dev, list.get(), args->Resources, args->pDiscarded);
+   if (count) hr = runtime_reclaim(dev, list.get(), count, args->pDiscarded);
+   if (SUCCEEDED(hr))
+      for (UINT i = args->Resources; i--;) {
+         auto *res = reinterpret_cast<Resource *>(args->pResources[i]);
+         res->offered = false;
+         // From the last one, for the results of the runtime's allocations only move up.
+         if (args->pDiscarded)
+            args->pDiscarded[i] = resource_runtime(res) ? args->pDiscarded[--count] : FALSE;
+      }
    /* Successful reclaim proves the paging fence, not render-fence completion.
     * Buffers/staging surfaces reacquire their CPU mapping only on CPU access. */
    return residency_error(dev, 0x108, args->Resources, residency_result(dev, hr));
@@ -135,32 +151,6 @@ uint64_t resource_last_use(const Resource *res)
 {
    return res->kind == ResKind::Image ? res->storage.lastUse :
       std::max(res->sliceLastUse, res->sliceLastWrite);
-}
-
-template<bool count>
-static HRESULT prepare_residency(Device *dev, ResidencyScan *scan)
-{
-   for (Resource *res = dev->resources; res; res = res->next) {
-      if constexpr (count) ++scan->scanned;
-      if (resource_last_use(res) <= dev->submitted) continue;
-      uint64_t enter;
-      if constexpr (count) {
-         ++scan->used;
-         enter = qpc_now();
-      }
-      HRESULT hr = runtime_make_resident(dev, resource_runtime(res));
-      if constexpr (count) scan->makeResidentTicks += qpc_now() - enter;
-      if (FAILED(hr)) return hr;
-   }
-   return S_OK;
-}
-
-HRESULT prepare_resource_residency(Device *dev, ResidencyScan *scan)
-{
-   if (!scan)
-      return prepare_residency<false>(dev, nullptr);
-   *scan = {};
-   return prepare_residency<true>(dev, scan);
 }
 
 HRESULT trim_memory(Device *dev)

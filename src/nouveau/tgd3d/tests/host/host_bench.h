@@ -2,10 +2,12 @@
  *
  * Runs the cases of a Direct3D benchmark and prints one line for each.
  *
- * Every line reports user-mode instructions and nanoseconds per operation,
- * recording and submission included. Instruction counts are stable on a busy
- * machine and are the number to compare; the time is the fastest pass and only
- * indicative. --calls lists the Vulkan calls per operation instead, how many
+ * Every line reports user-mode instructions, cycles and nanoseconds per
+ * operation, recording and submission included. Instruction counts are stable
+ * on a busy machine and are the first number to compare, but they hide what a
+ * single instruction can do, like clearing an array. The cycles show that; they
+ * are the best pass and vary by some percent. The time is only indicative.
+ * --calls lists the Vulkan calls per operation instead, how many
  * bytes went into mapped GPU memory and how many were read back from it: that
  * memory is write-combined on Windows, where reading it is very slow, but
  * ordinary cached memory here. No GPU runs anything, so none of this says
@@ -27,17 +29,17 @@ namespace host {
 
 class Counter {
 public:
-   Counter()
+   explicit Counter(uint64_t event)
    {
       perf_event_attr attr = {};
       attr.type = PERF_TYPE_HARDWARE;
       attr.size = sizeof(attr);
-      attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+      attr.config = event;
       attr.exclude_kernel = attr.exclude_hv = 1;
       fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
    }
    ~Counter() { if (fd >= 0) close(fd); }
-   uint64_t instructions() const
+   uint64_t value() const
    {
       uint64_t value = 0;
       if (fd >= 0 && read(fd, &value, sizeof(value)) != sizeof(value)) value = 0;
@@ -90,13 +92,13 @@ template<typename Scene> struct BenchCase {
 template<typename Scene, size_t count>
 void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const BenchOptions &options)
 {
-   const Counter counter;
+   const Counter instructions(PERF_COUNT_HW_INSTRUCTIONS), cycles(PERF_COUNT_HW_CPU_CYCLES);
    bool exact = false;
    for (const auto &c : cases) exact |= options.filter && !strcmp(c.name, options.filter);
    for (const auto &c : cases) {
       if (options.filter && (exact ? strcmp(c.name, options.filter) != 0 : !strstr(c.name, options.filter))) continue;
       scene.prepare(c.name);
-      uint64_t best_ns = UINT64_MAX, best = UINT64_MAX;
+      uint64_t best_ns = UINT64_MAX, best_cycles = UINT64_MAX, best = UINT64_MAX;
       for (unsigned pass = 0; pass < options.passes + 3; pass++) {
          scene.begin();
          for (unsigned i = 0; i < 64; i++) c.op(scene, i);
@@ -104,13 +106,14 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
             reset_call_counts();
             memory_counters = {};
          }
-         const uint64_t t0 = counter.nanoseconds(), i0 = counter.instructions();
+         const uint64_t t0 = Counter::nanoseconds(), c0 = cycles.value(), i0 = instructions.value();
          for (unsigned i = 0; i < c.ops; i++) c.op(scene, i);
          scene.end();
-         const uint64_t i1 = counter.instructions(), t1 = counter.nanoseconds();
+         const uint64_t i1 = instructions.value(), c1 = cycles.value(), t1 = Counter::nanoseconds();
          if (pass == 2 && options.config.count) break;
          if (pass < 3) continue; /* the first passes fill caches and pools */
          best_ns = std::min(best_ns, t1 - t0);
+         best_cycles = std::min(best_cycles, c1 - c0);
          best = std::min(best, i1 - i0);
       }
       if (options.config.count) {
@@ -123,8 +126,8 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
             if (calls[n].calls * 20 >= c.ops) printf(" %s %.2f", calls[n].name, double(calls[n].calls) / c.ops);
          printf("\n");
       } else {
-         printf("%-16s instructions/op %9.1f   ns/op %9.1f   %s\n", c.name, double(best) / c.ops,
-                double(best_ns) / c.ops, c.what);
+         printf("%-17s instructions/op %9.1f   cycles/op %9.1f   ns/op %8.1f   %s\n", c.name, double(best) / c.ops,
+                double(best_cycles) / c.ops, double(best_ns) / c.ops, c.what);
       }
       fflush(stdout);
    }

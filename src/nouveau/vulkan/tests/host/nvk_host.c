@@ -1,8 +1,57 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_host.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#undef CreateSemaphore
+#else
 #include <dlfcn.h>
+#endif
 #include <string.h>
+
+#ifdef _WIN32
+static void *
+open_library(const char *name)
+{
+   HMODULE library = LoadLibraryA(name);
+   if (!library)
+      fprintf(stderr, "%s: error %lu\n", name, GetLastError());
+   return library;
+}
+
+static void *
+library_symbol(void *library, const char *name)
+{
+   return (void *)GetProcAddress(library, name);
+}
+
+static void
+close_library(void *library)
+{
+   FreeLibrary(library);
+}
+#else
+static void *
+open_library(const char *name)
+{
+   void *library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+   if (!library)
+      fprintf(stderr, "%s\n", dlerror());
+   return library;
+}
+
+static void *
+library_symbol(void *library, const char *name)
+{
+   return dlsym(library, name);
+}
+
+static void
+close_library(void *library)
+{
+   dlclose(library);
+}
+#endif
 
 static bool
 has_extension(const VkExtensionProperties *props, uint32_t count, const char *name)
@@ -18,13 +67,11 @@ void
 nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
 {
    memset(host, 0, sizeof(*host));
-   host->library = dlopen(library, RTLD_NOW | RTLD_LOCAL);
-   if (!host->library) {
-      fprintf(stderr, "%s\n", dlerror());
+   host->library = open_library(library);
+   if (!host->library)
       abort();
-   }
    host->GetInstanceProcAddr =
-      (PFN_vkGetInstanceProcAddr)dlsym(host->library, "vk_icdGetInstanceProcAddr");
+      (PFN_vkGetInstanceProcAddr)library_symbol(host->library, "vk_icdGetInstanceProcAddr");
    NVK_HOST_CHECK(host->GetInstanceProcAddr);
    host->CreateInstance =
       (PFN_vkCreateInstance)host->GetInstanceProcAddr(NULL, "vkCreateInstance");
@@ -84,6 +131,13 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
       VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
       VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
+      VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+      VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+      VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+      VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME,
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME,
    };
    const char *enabled[sizeof(wanted) / sizeof(wanted[0])];
    uint32_t enabled_count = 0;
@@ -93,13 +147,51 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       else
          fprintf(stderr, "nvk_host: %s is not exposed\n", wanted[i]);
    }
+   host->has_format_modifiers =
+      has_extension(exts, ext_count, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
    free(exts);
 
    /* Enable everything the driver reports for the structures below, exactly
     * as tgd3d does through its own query. */
+   VkPhysicalDeviceTransformFeedbackFeaturesEXT stream_out = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+      .pNext = (void *)pNext,
+   };
+   VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+      .pNext = &stream_out,
+   };
+   VkPhysicalDeviceLineRasterizationFeaturesEXT lines = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
+      .pNext = &provoking_vertex,
+   };
+   VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+      .pNext = &lines,
+   };
+   VkPhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+      .pNext = &depth_clip,
+   };
+   VkPhysicalDeviceColorWriteEnableFeaturesEXT color_write = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+      .pNext = &depth_clip_control,
+   };
+   VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
+      .pNext = &color_write,
+   };
+   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT pipeline_library = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .pNext = &divisor,
+   };
+   VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_attachments = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+      .pNext = &pipeline_library,
+   };
    VkPhysicalDeviceShaderObjectFeaturesEXT shader_object = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-      .pNext = (void *)pNext,
+      .pNext = &unused_attachments,
    };
    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
@@ -125,9 +217,13 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &features13,
    };
+   VkPhysicalDeviceVulkan11Features features11 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+      .pNext = &features12,
+   };
    VkPhysicalDeviceFeatures2 features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = &features12,
+      .pNext = &features11,
    };
    host->GetPhysicalDeviceFeatures2(host->physical, &features);
 
@@ -187,7 +283,7 @@ nvk_host_close(struct nvk_host *host)
    NVK_HOST_VK(host->DeviceWaitIdle(host->device));
    host->DestroyDevice(host->device, NULL);
    host->DestroyInstance(host->instance, NULL);
-   dlclose(host->library);
+   close_library(host->library);
 }
 
 static VkDeviceMemory
@@ -247,7 +343,7 @@ nvk_host_buffer_finish(struct nvk_host *host, struct nvk_host_buffer *buffer)
 
 struct nvk_host_image
 nvk_host_image_create(struct nvk_host *host, VkFormat format, uint32_t width, uint32_t height,
-                      VkImageUsageFlags usage)
+                      VkSampleCountFlagBits samples, VkImageUsageFlags usage)
 {
    struct nvk_host_image image = {.format = format, .width = width, .height = height};
    NVK_HOST_VK(host->CreateImage(host->device, &(VkImageCreateInfo) {
@@ -257,7 +353,7 @@ nvk_host_image_create(struct nvk_host *host, VkFormat format, uint32_t width, ui
       .extent = {width, height, 1},
       .mipLevels = 1,
       .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = usage,
    }, NULL, &image.handle));
