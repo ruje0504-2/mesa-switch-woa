@@ -11,8 +11,10 @@
 #include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set.h"
 #include "nvk_device.h"
+#include "nvk_entrypoints.h"
 #include "nvk_physical_device.h"
 #include "nvk_shader.h"
+#include "nvkmd/nvkmd.h"
 #include "nvkmd/windows/submit_abi.h"
 
 #include "vk_alloc.h"
@@ -137,6 +139,65 @@ random_descriptors(struct nvk_descriptor_state *desc, struct nvk_descriptor_set 
    }
 }
 
+/* Change only the starting index of a set, without touching any dynamic
+ * buffer. A second dispatch with the old layout must keep seeing its table
+ * even if a later one uses the same slots with a different starting index.
+ * Record into private storage so no kernel or hardware is needed.
+ */
+static bool
+check_dynamic_starts(struct nvk_device *dev)
+{
+   static struct nvk_cmd_buffer cmd;
+   static alignas(256) uint8_t upload[NVK_CMD_MEM_SIZE];
+   struct nvkmd_va va = { .addr = 0x100000, .size_B = sizeof(upload) };
+   struct nvkmd_mem mem = { .va = &va, .size_B = sizeof(upload) };
+   struct nvk_cmd_mem block = { .mem = &mem, .map = upload };
+   uint32_t words[1024];
+   vk_object_base_init(&dev->vk, &cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd.upload_mem = &block;
+   cmd.push_mem_limit = words + ARRAY_SIZE(words);
+   nv_push_init(&cmd.push, words, ARRAY_SIZE(words), UINT8_MAX);
+   memset(upload, 0xa5, sizeof(upload));
+   dev->printf.bo = &mem;
+
+   struct nvk_shader shader = {
+      .info = { .stage = MESA_SHADER_COMPUTE, .num_gprs = 8, .cs.local_size = {1, 1, 1} },
+      .cbuf_map = {
+         .cbuf_count = 1,
+         .cbufs = { { .type = NVK_CBUF_TYPE_ROOT_DESC } },
+         .root_reads = { .dynamic_starts = true, .dynamic_buffers = true },
+      },
+   };
+   cmd.state.cs.shader = &shader;
+   struct nvk_descriptor_state *desc = &cmd.state.cs.descriptors;
+   struct nvk_root_descriptor_table *cpu = (void *)desc->root;
+   cpu->dynamic_buffers[0][0] = 0x40000;
+   cpu->dynamic_buffers[0][2] = 0x80000;
+   cpu->dynamic_buffers[2][0] = cpu->dynamic_buffers[2][2] = 256;
+
+   const uint8_t first[] = { 2, 2, 0, 0, 2 };
+   const struct nvk_root_descriptor_table *tables[ARRAY_SIZE(first)];
+   bool ok = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(first) && ok; i++) {
+      const uint8_t starts[NVK_MAX_SETS] = { [2] = first[i] };
+      nvk_descriptor_state_set_dynamic_starts(desc, starts);
+      nvk_CmdDispatch(nvk_cmd_buffer_to_handle(&cmd), 1, 1, 1);
+      tables[i] = cmd.state.cs.root_map;
+      ok = cmd.vk.record_result == VK_SUCCESS && tables[i] != NULL;
+      if (i && first[i] == first[i - 1])
+         ok &= tables[i] == tables[i - 1];
+      for (unsigned j = 0; j <= i && ok; j++) {
+         const uint8_t start = tables[j]->set_dynamic_buffer_start[2];
+         ok = start == first[j] &&
+              tables[j]->dynamic_buffers[0][start] == cpu->dynamic_buffers[0][first[j]];
+      }
+   }
+
+   dev->printf.bo = NULL;
+   vk_object_base_finish(&cmd.vk.base);
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -149,10 +210,21 @@ main(int argc, char **argv)
    static struct nvk_device dev;
    dev.vk.physical = &pdev.vk;
    dev.vk.alloc = *vk_default_allocator();
+   if (!check_dynamic_starts(&dev)) {
+      printf("FAIL: dynamic buffer start or shared root table changed incorrectly\n");
+      return 1;
+   }
+   printf("PASS: dynamic buffer starts and root table reuse\n");
 
    struct nvk_descriptor_set *sets[SETS];
    for (unsigned s = 0; s < SETS; s++) {
       sets[s] = calloc(1, sizeof(*sets[s]) + BUFFERS * sizeof(sets[s]->dynamic_buffers[0]));
+      if (!sets[s]) {
+         fprintf(stderr, "FAIL: allocating set %u\n", s);
+         for (unsigned i = 0; i < s; i++)
+            free(sets[i]);
+         return 1;
+      }
       sets[s]->buffer_count = BUFFERS;
    }
    static struct nvk_push_descriptor_set push;
@@ -180,7 +252,10 @@ main(int argc, char **argv)
          memset(slow_qmd, 0x5a, sizeof(slow_qmd));
          nvk_fill_qmd(&pdev, &shader, &desc, &root, size, fast_qmd, WORDS * 4);
          nvk_fill_qmd(&pdev, &slow, &desc, &root, size, slow_qmd, WORDS * 4);
-         if (memcmp(fast_qmd, slow_qmd, WORDS * 4) || fast_qmd[WORDS] != 0xa5a5a5a5) {
+         if (memcmp(fast_qmd, slow_qmd, WORDS * 4) || fast_qmd[WORDS] != 0xa5a5a5a5 ||
+             slow_qmd[WORDS] != 0x5a5a5a5a) {
+            if (fast_qmd[WORDS] != 0xa5a5a5a5 || slow_qmd[WORDS] != 0x5a5a5a5a)
+               printf("FAIL: shader %u dispatch %u wrote beyond the QMD\n", n, d);
             for (unsigned i = 0; i < WORDS; i++) {
                if (fast_qmd[i] != slow_qmd[i])
                   printf("FAIL: shader %u dispatch %u: word %u is %08x instead of %08x\n", n, d, i, fast_qmd[i],

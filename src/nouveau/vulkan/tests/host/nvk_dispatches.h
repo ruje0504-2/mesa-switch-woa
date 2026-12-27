@@ -97,7 +97,7 @@ private:
    };
 
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
-   VkDescriptorBufferInfo uniform(BufferPart &part);
+   VkDescriptorBufferInfo uniform(BufferPart &part, unsigned min_bytes = 48);
    VkDescriptorBufferInfo storage(BufferPart &part);
    void write(Set &set, bool all);
    void bind_shader(const ComputeShader &shader);

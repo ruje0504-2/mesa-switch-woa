@@ -203,15 +203,15 @@ Dispatches::~Dispatches()
 }
 
 VkDescriptorBufferInfo
-Dispatches::uniform(BufferPart &part)
+Dispatches::uniform(BufferPart &part, unsigned min_bytes)
 {
    if (!pick(8)) {
       part = {};
       return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
    }
    const uint32_t offset = pick(SCENE_SETS) * SCENE_STEP;
-   /* The parameter shader reads through c[2]. Keep the randomized bind sizes. */
-   const uint32_t size = pick(2) ? PART : std::max(48u, 16 + 16 * pick(63));
+   /* Cover all statically accessed vec4s even when the hardware rounds up the range. */
+   const uint32_t size = pick(2) ? PART : std::max(min_bytes, 16 + 16 * pick(63));
    part = {s_->constants.address + offset, (size + 255) & ~255u};
    return {s_->constants.handle, offset, size};
 }
@@ -260,7 +260,7 @@ Dispatches::write(Set &set, bool all)
          writes[n].dstArrayElement = first;
          writes[n].descriptorCount = CROWD - first;
          for (unsigned i = first; i < CROWD; i++)
-            infos[n + i - first] = uniform(set.crowd[i]);
+            infos[n + i - first] = uniform(set.crowd[i], 11 * 16); /* through c[10].w */
          break;
       }
       }
@@ -464,7 +464,7 @@ Dispatches::dispatch()
    use_layout(now_.shader->layout);
    if (push_words(reads) & ~now_.pushed)
       push(0, 32);
-   if ((reads & (CS_PARAMS | CS_MOVING | CS_DATA)) && !now_.sets[0])
+   if ((reads & (CS_PARAMS | CS_MOVING | CS_DATA | CS_CROWD)) && !now_.sets[0])
       bind_set();
    if ((reads & CS_PUSHED) && now_.descriptors != 7)
       push_descriptors(7);
