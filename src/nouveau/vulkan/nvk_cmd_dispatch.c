@@ -109,7 +109,7 @@ nvk_cmd_buffer_compute_cls(struct nvk_cmd_buffer *cmd)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-   return pdev->info.cls_compute;
+   return nvk_cls_compute(&pdev->info);
 }
 
 void
@@ -573,7 +573,7 @@ nvk_push_direct_dispatch(struct nvk_cmd_buffer *cmd,
                    TG_GPU_QMD_WORDS * sizeof(uint32_t));
    }
 
-   nvk_push_launch(p, pdev->info.cls_compute, qmd_addr);
+   nvk_push_launch(p, nvk_cls_compute(&pdev->info), qmd_addr);
 
    if (internal)
       P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
@@ -993,7 +993,7 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
          16 + (inline_qmd ? 1 + TG_GPU_QMD_RECORD_WORDS : 0);
       p = nvk_cmd_buffer_push(cmd, reserve_dw);
       /* Stall the command streamer */
-      if (pdev->info.cls_compute >= HOPPER_COMPUTE_A) {
+      if (nvk_cls_compute(&pdev->info) >= HOPPER_COMPUTE_A) {
          P_IMMD(p, NVC86F, WFI, 0);
       } else {
 #ifdef HAVE_SWITCH_PLATFORM

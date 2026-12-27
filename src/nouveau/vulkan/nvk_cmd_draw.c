@@ -46,7 +46,16 @@ nvk_cmd_buffer_3d_cls(struct nvk_cmd_buffer *cmd)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-   return pdev->info.cls_eng3d;
+   return nvk_cls_eng3d(&pdev->info);
+}
+
+/* Same as nvk_use_hw_root_table() for macros, which test_nvk_mme also builds
+ * for other GPUs than nvk_cls_eng3d()
+ */
+static bool
+nvk_mme_use_hw_root_table(const struct nv_device_info *devinfo)
+{
+   return devinfo->cls_eng3d >= TURING_A;
 }
 
 static uint32_t
@@ -3921,7 +3930,7 @@ nvk_mme_anti_alias_samples(uint32_t samples)
 static void
 emit_anti_alias_mask(struct mme_builder *b, struct mme_value mask)
 {
-   if (nvk_use_hw_root_table(b->devinfo, true))
+   if (nvk_mme_use_hw_root_table(b->devinfo))
       mme_mthd(b, NVC597_LOAD_ROOT_TABLE);
    mme_emit(b, mask);
 }
@@ -3988,7 +3997,7 @@ nvk_mme_set_anti_alias(struct mme_builder *b)
        */
       STATIC_ASSERT(sizeof(struct nak_sample_mask) == 2);
 
-      if (nvk_use_hw_root_table(b->devinfo, true)) {
+      if (nvk_mme_use_hw_root_table(b->devinfo)) {
          uint32_t root_table_selector;
          V_NVC597_SET_ROOT_TABLE_SELECTOR(root_table_selector, {
             .root_table = nvk_hw_root_table_index(draw.sample_masks),
@@ -4073,7 +4082,7 @@ nvk_mme_set_anti_alias_test_check(
    assert(results[1].mthd == NV9097_SET_HYBRID_ANTI_ALIAS_CONTROL);
    assert(results[1].data == expected[2]);
 
-   if (nvk_use_hw_root_table(devinfo, true)) {
+   if (nvk_mme_use_hw_root_table(devinfo)) {
       uint32_t root_table_selector;
       V_NVC597_SET_ROOT_TABLE_SELECTOR(root_table_selector, {
          .root_table = nvk_hw_root_table_index(draw.sample_masks),
@@ -4087,7 +4096,7 @@ nvk_mme_set_anti_alias_test_check(
    }
 
    for (int i = 0; i < 4; i++) {
-      if (nvk_use_hw_root_table(devinfo, true))
+      if (nvk_mme_use_hw_root_table(devinfo))
          assert(results[3 + i].mthd == NVC597_LOAD_ROOT_TABLE);
       else
          assert(results[3 + i].mthd == NV9097_LOAD_CONSTANT_BUFFER(i));
@@ -4755,7 +4764,7 @@ nvk_mme_bind_cbuf_desc(struct mme_builder *b)
    struct mme_value group_slot = mme_load(b);
 
    struct mme_value addr_lo, addr_hi, size;
-   if (nvk_use_bindless_cbuf(b->devinfo)) {
+   if (b->devinfo->cls_eng3d >= TURING_A) {
       if (b->devinfo->cls_eng3d >= TURING_A) {
          struct mme_value64 addr = mme_load_addr64(b);
          mme_tu104_read_fifoed(b, addr, mme_imm(2));
@@ -4765,7 +4774,7 @@ nvk_mme_bind_cbuf_desc(struct mme_builder *b)
       struct mme_value desc_lo = mme_load(b);
       struct mme_value desc_hi = mme_load(b);
 
-      if (nvk_use_bindless_cbuf_2(b->devinfo)) {
+      if (b->devinfo->cls_eng3d >= HOPPER_A) {
          /* The bottom 51 bits are addr >> 6 */
          addr_lo = mme_merge(b, mme_zero(), desc_lo, 6, 26, 0);
          addr_hi = mme_merge(b, mme_zero(), desc_lo, 0, 6, 26);
@@ -5364,7 +5373,7 @@ nvk_mme_set_cb0_mthd(struct mme_builder *b,
          mme_mthd(b, mthd);
          mme_emit(b, val);
 
-         if (nvk_use_hw_root_table(b->devinfo, true)) {
+         if (nvk_mme_use_hw_root_table(b->devinfo)) {
             uint32_t root_table_selector;
             V_NVC597_SET_ROOT_TABLE_SELECTOR(root_table_selector,{
                .root_table = cb0_offset / NVK_HW_ROOT_TABLE_SIZE,
@@ -6795,7 +6804,7 @@ nvk_cmd_begin_cond_render_mme(struct nvk_cmd_buffer *cmd,
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
 
-   if (pdev->info.cls_compute >= AMPERE_COMPUTE_B &&
+   if (nvk_cls_compute(&pdev->info) >= AMPERE_COMPUTE_B &&
        nvk_cmd_buffer_last_subchannel(cmd) != SUBC_NV9097)
       P_1INC(p, NV90C0, CALL_MME_MACRO(NVK_MME_BEGIN_COND_RENDER));
    else
@@ -6817,7 +6826,7 @@ nvk_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
    nvk_cmd_buffer_switch_mme_consumer(cmd);
 #endif
 
-   if (pdev->info.cls_eng3d >= TURING_A) {
+   if (nvk_cls_eng3d(&pdev->info) >= TURING_A) {
       nvk_cmd_begin_cond_render_mme(cmd, pConditionalRenderingBegin);
    } else {
       nvk_cmd_begin_cond_render_copy_engine(cmd, pConditionalRenderingBegin);

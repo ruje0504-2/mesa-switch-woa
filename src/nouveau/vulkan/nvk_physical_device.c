@@ -1547,6 +1547,14 @@ nvk_create_physical_device_from_nvkmd(struct nvk_instance *instance,
       goto fail_nvkmd;
    }
 
+#ifdef NVK_FIXED_CLS_ENG3D
+   if (nvkmd->dev_info.cls_eng3d != NVK_FIXED_CLS_ENG3D ||
+       nvkmd->dev_info.cls_compute != NVK_FIXED_CLS_COMPUTE) {
+      result = VK_ERROR_INCOMPATIBLE_DRIVER;
+      goto fail_nvkmd;
+   }
+#endif
+
    if (!nvk_is_conformant(&nvkmd->dev_info))
       vk_warn_non_conformant_implementation("NVK");
 

@@ -102,7 +102,7 @@ static_assert(nvk_root_descriptor_offset(push) % 8 == 0,
 static inline bool nvk_use_hw_root_table(const struct nv_device_info *info,
                                          bool is_gfx)
 {
-   return is_gfx && info->cls_eng3d >= TURING_A;
+   return is_gfx && nvk_cls_eng3d(info) >= TURING_A;
 }
 
 enum ENUM_PACKED nvk_descriptor_set_type {
@@ -899,7 +899,7 @@ nvk_cmd_buffer_get_cbuf_addr(const struct nvk_physical_device *pdev,
          /* Pre-Turing WDDM cannot submit the indirect packet.  Only an
           * incompatible set can reach this path there.
           */
-         if (pdev->info.cls_eng3d >= TURING_A)
+         if (nvk_cls_eng3d(&pdev->info) >= TURING_A)
             return false;
          break;
 #endif
