@@ -182,7 +182,11 @@ nvk_binding_descriptor_kind(const struct nvk_physical_device *pdev,
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      if (pdev->info.cls_eng3d < MAXWELL_A || nvk_use_edb_buffer_views(pdev))
+      /* Pushed views in descriptor buffer layouts can have a 16-byte
+       * stride even when the shader fetches just the first word.
+       */
+      if (pdev->info.cls_eng3d < MAXWELL_A ||
+          binding->stride != sizeof(struct nvk_buffer_view_descriptor))
          return NVK_DESCRIPTOR_KIND_OTHER;
       return NVK_DESCRIPTOR_KIND_BUFFER_VIEW;
 

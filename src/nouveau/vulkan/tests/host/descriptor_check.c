@@ -423,7 +423,10 @@ check_layout(const struct layout *l)
          continue;
       CHECK(binding->number < driver->binding_count);
       const struct nvk_descriptor_set_binding_layout *place = &driver->binding[binding->number];
-      const uint32_t size = descriptor_size(binding);
+      const bool padded = (l->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+                          is_texel(binding->type);
+      const uint32_t size = padded ? 16 : descriptor_size(binding);
+      const uint32_t alignment = padded ? 16 : descriptor_alignment(binding);
       CHECK(place->type == binding->type && place->array_size == binding->count && place->flags == binding->flags);
       if (is_dynamic(binding->type)) {
          CHECK(place->dynamic_buffer_index == dynamic);
@@ -431,7 +434,7 @@ check_layout(const struct layout *l)
          continue;
       }
       CHECK(place->stride == size);
-      CHECK(place->offset >= end && place->offset % descriptor_alignment(binding) == 0);
+      CHECK(place->offset >= end && place->offset % alignment == 0);
       if (binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
          variable = place->offset + size * binding->count;
       else
@@ -477,6 +480,12 @@ random_layout(struct layout *l, bool push)
                late ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
       .binding_count = pick(20) ? 1 + pick(BINDINGS) : 0,
    };
+
+   /* Pushed texel views still use a single word, but their stride is
+    * larger with descriptor buffer layouts.  Exercise both packing rules.
+    */
+   if (push && (seed_number & 1))
+      l->flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
 
    uint32_t number = pick(3) ? 0 : pick(4), total = 0;
    uint32_t dynamic_uniform = 0, dynamic_storage = 0;
@@ -559,6 +568,7 @@ finish_layout(struct layout *l, uint32_t like)
    VkDescriptorSetLayout empty;
    NVK_HOST_VK(host.CreateDescriptorSetLayout(host.device, &(VkDescriptorSetLayoutCreateInfo) {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = l->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
    }, NULL, &empty));
    for (uint32_t i = 0; i < l->set; i++)
       handles[i] = empty;
@@ -1092,13 +1102,18 @@ allocate_sets(struct pool *pool, uint32_t count, const struct layout **wanted, c
       .descriptorSetCount = variable || pick(2) ? count : 0,
       .pDescriptorCounts = variable_counts,
    };
-   return host.AllocateDescriptorSets(host.device, &(VkDescriptorSetAllocateInfo) {
+   const unsigned layout_bytes = pool->driver->layouts.size;
+   const VkResult result = host.AllocateDescriptorSets(host.device, &(VkDescriptorSetAllocateInfo) {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
       .pNext = variable || pick(2) ? &info : NULL,
       .descriptorPool = pool->handle,
       .descriptorSetCount = count,
       .pSetLayouts = set_layouts,
    }, handles);
+   /* A failed batch must not pin layouts until the next reset. */
+   if (result != VK_SUCCESS && pool->driver->linear)
+      CHECK(pool->driver->layouts.size == layout_bytes);
+   return result;
 }
 
 static void
@@ -1909,6 +1924,7 @@ main(int argc, char **argv)
    static const char *const instance_extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
    nvk_host_init_instance(&host, vk_icdGetInstanceProcAddr, ARRAY_SIZE(instance_extensions), instance_extensions);
    host.extensions[host.extension_count++] = VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME;
+   host.extensions[host.extension_count++] = VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
    host.allocator = &callbacks;
 
    /* Whether a device has seen names or private data never changes back, so
@@ -1919,6 +1935,9 @@ main(int argc, char **argv)
       operation_name = "device";
       NVK_HOST_VK(nvk_host_create_device(&host, &(VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT) {
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT,
+         .pNext = &(VkPhysicalDeviceDescriptorBufferFeaturesEXT) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+         },
          .mutableDescriptorType = true,
       }));
 #define X(name)                                                               \

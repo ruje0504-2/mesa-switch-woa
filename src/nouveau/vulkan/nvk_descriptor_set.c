@@ -301,9 +301,9 @@ write_ubo_desc(struct nvk_descriptor_writer *w,
                const VkDescriptorBufferInfo *const info,
                uint32_t binding, uint32_t elem)
 {
-   VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
-      vk_device_address_range(&buffer->vk, info->offset, info->range);
+      vk_device_address_range(buffer, info->offset, info->range);
 
    const union nvk_buffer_descriptor desc =
       nvk_ubo_descriptor(w->pdev, addr_range);
@@ -321,9 +321,9 @@ write_dynamic_ubo_desc(struct nvk_descriptor_writer *w,
                        const VkDescriptorBufferInfo *const info,
                        uint32_t binding, uint32_t elem)
 {
-   VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
-      vk_device_address_range(&buffer->vk, info->offset, info->range);
+      vk_device_address_range(buffer, info->offset, info->range);
 
    const struct nvk_descriptor_set_binding_layout *binding_layout =
       &w->layout->binding[binding];
@@ -348,9 +348,9 @@ write_ssbo_desc(struct nvk_descriptor_writer *w,
                 const VkDescriptorBufferInfo *const info,
                 uint32_t binding, uint32_t elem)
 {
-   VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
-      vk_device_address_range(&buffer->vk, info->offset, info->range);
+      vk_device_address_range(buffer, info->offset, info->range);
 
    const union nvk_buffer_descriptor desc = ssbo_desc(w->pdev, addr_range);
    write_desc(w, binding, elem, &desc, sizeof(desc));
@@ -361,9 +361,9 @@ write_dynamic_ssbo_desc(struct nvk_descriptor_writer *w,
                         const VkDescriptorBufferInfo *const info,
                         uint32_t binding, uint32_t elem)
 {
-   VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
-      vk_device_address_range(&buffer->vk, info->offset, info->range);
+      vk_device_address_range(buffer, info->offset, info->range);
 
    const struct nvk_descriptor_set_binding_layout *binding_layout =
       &w->layout->binding[binding];
@@ -512,6 +512,18 @@ write_any_api_descs(struct nvk_descriptor_writer *w,
       break;
 
    default:
+      /* pImageInfo is ignored for pushed immutable samplers.  Don't even
+       * advance it when updating more than one element.
+       */
+      if (write->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER &&
+          w->layout->binding[write->dstBinding].immutable_samplers) {
+         for (uint32_t i = 0; i < write->descriptorCount; i++) {
+            write_sampled_image_view_desc(w, NULL, write->dstBinding,
+                                          write->dstArrayElement + i,
+                                          write->descriptorType);
+         }
+         return;
+      }
       infos = write->pImageInfo;
       info_size = sizeof(*write->pImageInfo);
       break;
@@ -528,9 +540,9 @@ static ALWAYS_INLINE struct nvk_buffer_address
 get_ubo_addr(const VkDescriptorBufferInfo *info)
 {
    const uint32_t min_cbuf_alignment = 256;
-   VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
-      vk_device_address_range(&buffer->vk, info->offset, info->range);
+      vk_device_address_range(buffer, info->offset, info->range);
 
    assert(addr_range.address % min_cbuf_alignment == 0);
    assert(addr_range.size <= NVK_MAX_CBUF_SIZE);
@@ -545,9 +557,9 @@ get_ubo_addr(const VkDescriptorBufferInfo *info)
 static ALWAYS_INLINE struct nvk_buffer_address
 get_ssbo_addr(const VkDescriptorBufferInfo *info)
 {
-   VK_FROM_HANDLE(nvk_buffer, buffer, info->buffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, info->buffer);
    const VkDeviceAddressRangeKHR addr_range =
-      vk_device_address_range(&buffer->vk, info->offset, info->range);
+      vk_device_address_range(buffer, info->offset, info->range);
 
    assert(addr_range.size <= UINT32_MAX);
 
@@ -1280,6 +1292,7 @@ nvk_descriptor_pool_alloc_sets(struct nvk_device *dev,
    const uint32_t old_block_used_B =
       old_block != NULL ? old_block->used_B : 0;
    const uint64_t old_used_B = pool->linear_used_B;
+   const unsigned old_layouts_size = pool->layouts.size;
 
    const union nvk_buffer_descriptor null_buffer = pool->null_buffer;
 
@@ -1342,6 +1355,14 @@ nvk_descriptor_pool_alloc_sets(struct nvk_device *dev,
 fail:
    nvk_descriptor_pool_rewind(dev, pool, old_block, old_block_used_B,
                               old_used_B);
+   /* Only drop references appended by this batch.  Earlier sets may still
+    * use the same layouts.
+    */
+   while (pool->layouts.size > old_layouts_size) {
+      struct nvk_descriptor_set_layout *layout =
+         util_dynarray_pop(&pool->layouts, struct nvk_descriptor_set_layout *);
+      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+   }
    return result;
 }
 
@@ -1664,7 +1685,7 @@ nvk_descriptor_template_write(const struct nvk_physical_device *pdev,
    const struct nvk_descriptor_run *run = prepared->runs;
    for (uint32_t i = prepared->run_count; i > 0; i--, run++) {
       write_descs(pdev, run->kind, run->count,
-                  map + run->offset, &buffers[run->buffer],
+                  map + run->offset, buffers ? buffers + run->buffer : NULL,
                   data + run->info_offset, run->info_stride);
    }
 }
