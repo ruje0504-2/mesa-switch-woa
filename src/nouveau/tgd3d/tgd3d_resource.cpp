@@ -1338,6 +1338,11 @@ static void APIENTRY DestroyDepthStencilView(D3D10DDI_HDEVICE hDevice, D3D10DDI_
 
 static void buffer_renamed(Device *dev, Resource *res)
 {
+   /* A view may skip several renames. Vulkan can recycle a destroyed
+    * VkBuffer value at the same offset with a different GPU address.
+    * Invalidate the key now, keeping the old view for deferred release. */
+   for (View *view = res->views; view; view = view->next)
+      view->bufferViewBuffer = VK_NULL_HANDLE;
    if (res->bind & D3D10_DDI_BIND_VERTEX_BUFFER)
       dev->dirty |= DIRTY_VERTEX_BUFFERS;
    if (res->bind & D3D10_DDI_BIND_INDEX_BUFFER)
