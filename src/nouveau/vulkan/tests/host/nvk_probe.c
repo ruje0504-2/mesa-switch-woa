@@ -184,6 +184,23 @@ nvk_probe_root_size(void)
    return sizeof(struct nvk_root_descriptor_table);
 }
 
+uint32_t
+nvk_probe_root_part_end(uint32_t offset)
+{
+   const uint32_t ends[] = {
+      nvk_root_descriptor_offset(sets),
+      nvk_root_descriptor_offset(set_dynamic_buffer_start),
+      nvk_root_descriptor_offset(printf_buffer_addr),
+      nvk_root_descriptor_offset(dynamic_buffers),
+      nvk_root_descriptor_offset(push),
+   };
+   for (uint32_t i = 0; i < ARRAY_SIZE(ends); i++) {
+      if (offset < ends[i])
+         return ends[i];
+   }
+   return nvk_probe_root_size();
+}
+
 bool
 nvk_probe_macro_keeps_state(uint32_t macro)
 {

@@ -236,11 +236,49 @@ Passes::plain(unsigned target) const
    return p;
 }
 
-bool
-Passes::is_plain(const RenderPass &p) const
+RenderPass
+Passes::example(PassKind kind) const
 {
-   return p.colors == 1 && p.color[0].view && p.color[0].view->image->format == images_[0].format && p.depth.view &&
-          p.depth.view->image->format == images_[2].format && !p.stencil.view && p.samples == 1 && !p.view_mask;
+   const auto view = [&](const char *image) {
+      const auto found = std::find_if(views_.begin(), views_.end(), [&](const PassView &v) {
+         return v.image->name == image && !v.level && !v.layer;
+      });
+      return &*found;
+   };
+   RenderPass p = plain(0);
+   if (kind == PASS_PLAIN)
+      return p;
+   p.area = {{0, 0}, {WIDTH, HEIGHT}};
+   if (kind == PASS_MULTIVIEW) {
+      p.view_mask = 5;
+      p.color[0].view = view("bgra8");
+      p.depth.view = view("d24s8");
+      return p;
+   }
+   p.samples = 4;
+   p.colors = 3;
+   p.color[0].view = view("rgba16f x4");
+   p.color[2].view = view("rgba8 x4");
+   p.depth.view = p.stencil.view = view("d24s8 x4");
+   return p;
+}
+
+PassKind
+Passes::kind(const RenderPass &p) const
+{
+   const auto same = [](const PassAttachment &a, const PassAttachment &b) {
+      return a.view && b.view ? a.view->image->format == b.view->image->format : !a.view && !b.view;
+   };
+   for (unsigned kind = 0; kind < PASS_KINDS; kind++) {
+      const RenderPass e = example(PassKind(kind));
+      bool fits = p.samples == e.samples && p.view_mask == e.view_mask && p.colors == e.colors &&
+                  same(p.depth, e.depth) && same(p.stencil, e.stencil);
+      for (unsigned i = 0; i < e.colors; i++)
+         fits &= same(p.color[i], e.color[i]);
+      if (fits)
+         return PassKind(kind);
+   }
+   return PASS_OTHER;
 }
 
 std::vector<const PassView *>
@@ -402,9 +440,16 @@ Passes::next()
 {
    RenderPass p = last_;
    switch (pick(12)) {
-   case 0: case 1: case 2:
+   case 0: case 1:
       p = plain(pick(2));
       break;
+   case 2: {
+      p = example(PASS_SEVERAL);
+      for (PassAttachment *a : {&p.color[0], &p.color[2], &p.depth, &p.stencil})
+         choose_operations(*a);
+      fit(p, false);
+      break;
+   }
    case 3: case 4: /* go on */
       for (unsigned i = 0; i < p.colors; i++) {
          if (p.color[i].view)
@@ -456,19 +501,7 @@ Passes::no_attachments()
 RenderPass
 Passes::multiview()
 {
-   RenderPass p;
-   p.samples = 1;
-   p.view_mask = 5;
-   p.colors = 1;
-   for (const PassView &view : views_) {
-      if (view.layers < 3 || view.layer || view.level)
-         continue;
-      if (view.image->name == "bgra8")
-         p.color[0].view = &view;
-      if (view.image->name == "d24s8")
-         p.depth.view = &view;
-   }
-   p.area = {{0, 0}, {WIDTH, HEIGHT}};
+   const RenderPass p = example(PASS_MULTIVIEW);
    last_ = p;
    last_.view_mask = 0;
    return p;

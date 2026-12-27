@@ -193,6 +193,20 @@ StreamModel::matters(uint32_t m, bool indexed) const
          return on(NVB197_SET_PIPELINE_SHADER(j));
    }
 
+   /* What only acts on primitives which get rasterized. Vulkan ignores the
+    * state of a pipeline for these if it discards them all. */
+   if (!on(NVB197_SET_RASTER_ENABLE)) {
+      static const char *const later[] = {
+         "SET_VIEWPORT_", "SET_SCISSOR_", "SET_DEPTH_", "SET_STENCIL_", "SET_BACK_STENCIL_", "SET_TWO_SIDED_STENCIL_",
+         "SET_BLEND_", "SET_LOGIC_OP", "SET_SAMPLE_MASK_", "SET_ANTI_ALIAS_",
+      };
+      const char *name = strstr(stream_method_name(m), "SET_");
+      for (const char *prefix : later) {
+         if (name && !strncmp(name, prefix, strlen(prefix)))
+            return false;
+      }
+   }
+
    /* One color target or viewport. A viewport comes with a scissor. */
    for (unsigned j = 0; j < 8; j++) {
       if (m == NVB197_SET_CT_WRITE(j) || m == NVB197_SET_BLEND(j) ||
@@ -214,6 +228,12 @@ StreamModel::matters(uint32_t m, bool indexed) const
          return on(NVB197_SET_SCISSOR_ENABLE(j));
    }
 
+   for (unsigned j = 0; j < 4; j++) {
+      const uint32_t first = NVB197_SET_STREAM_OUT_LAYOUT_SELECT(j, 0);
+      if (within(first, first + 31 * 4)) /* four components each */
+         return reg3d(NVB197_SET_STREAM_OUT_CONTROL_COMPONENT_COUNT(j)) > m - first;
+   }
+
    switch (m) {
    /* Things to do rather than state */
    case NVB197_CLEAR_REPORT_VALUE:
@@ -226,6 +246,9 @@ StreamModel::matters(uint32_t m, bool indexed) const
    case NVB197_SET_CLEAR_RECT_HORIZONTAL: case NVB197_SET_CLEAR_RECT_VERTICAL:
    case NVB197_SET_CLEAR_SURFACE_CONTROL:
       return false;
+
+   case NVB197_SET_PATCH:
+      return on(NVB197_SET_PIPELINE_SHADER(3));
 
    case NVB197_SET_API_MANDATED_EARLY_Z:
    case NVB197_SET_PIXEL_SHADER_INTERLOCK_CONTROL:

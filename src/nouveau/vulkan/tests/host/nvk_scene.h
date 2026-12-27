@@ -48,7 +48,6 @@ struct scene {
    VkDescriptorSetLayout compute_set;
    VkPipelineLayout compute_layout;
    VkPipeline compute;
-   VkPipeline multiview; /* like layouts[SCENE_UBO_SET].pipelines[0], for views 0 and 2 */
    VkShaderModule modules[2][2], direct_module, compute_module;
 
    struct nvk_host_buffer constants; /* SCENE_STEP-spaced uniform data */

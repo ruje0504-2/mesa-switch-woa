@@ -85,6 +85,12 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
       VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
       VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+      VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+      VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+      VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME,
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME,
    };
    const char *enabled[sizeof(wanted) / sizeof(wanted[0])];
    uint32_t enabled_count = 0;
@@ -100,9 +106,45 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
 
    /* Enable everything the driver reports for the structures below, exactly
     * as tgd3d does through its own query. */
+   VkPhysicalDeviceTransformFeedbackFeaturesEXT stream_out = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+      .pNext = (void *)pNext,
+   };
+   VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+      .pNext = &stream_out,
+   };
+   VkPhysicalDeviceLineRasterizationFeaturesEXT lines = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
+      .pNext = &provoking_vertex,
+   };
+   VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+      .pNext = &lines,
+   };
+   VkPhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+      .pNext = &depth_clip,
+   };
+   VkPhysicalDeviceColorWriteEnableFeaturesEXT color_write = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+      .pNext = &depth_clip_control,
+   };
+   VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
+      .pNext = &color_write,
+   };
+   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT pipeline_library = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .pNext = &divisor,
+   };
+   VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_attachments = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+      .pNext = &pipeline_library,
+   };
    VkPhysicalDeviceShaderObjectFeaturesEXT shader_object = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-      .pNext = (void *)pNext,
+      .pNext = &unused_attachments,
    };
    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,

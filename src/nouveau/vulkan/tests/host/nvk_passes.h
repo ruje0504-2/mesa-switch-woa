@@ -49,6 +49,15 @@ struct PassAttachment {
    VkClearValue clear = {};
 };
 
+/* Kinds of passes for which there are pipelines */
+enum PassKind {
+   PASS_PLAIN,     /* one color and a depth attachment, like in the scene */
+   PASS_SEVERAL,   /* color attachments with a hole, stencil, four samples */
+   PASS_MULTIVIEW, /* views 0 and 2 */
+   PASS_KINDS,
+   PASS_OTHER = PASS_KINDS,
+};
+
 struct RenderPass {
    VkRect2D area = {};
    uint32_t layers = 1, view_mask = 0;
@@ -65,13 +74,11 @@ public:
    Passes(scene *s, std::mt19937 &rng);
    ~Passes();
 
-   /* The kind of pass that the scene's pipelines are made for */
-   RenderPass plain(unsigned target) const;
-   bool is_plain(const RenderPass &pass) const;
+   PassKind kind(const RenderPass &pass) const;
+   RenderPass example(PassKind kind) const;
    /* Any kind, but often one which has a lot in common with the last one. */
    RenderPass next();
    void restart() { last_ = plain(0); }
-   /* With two views, 0 and 2, in the formats of a plain one */
    RenderPass no_attachments();
    RenderPass multiview();
 
@@ -93,6 +100,7 @@ private:
    void add_view(const PassImage &image, uint32_t level, uint32_t layer, uint32_t layers);
    std::vector<const PassView *> candidates(bool color, uint32_t samples) const;
    const PassView *resolve_target(const PassAttachment &from, uint32_t layers);
+   RenderPass plain(unsigned target) const;
    void choose_operations(PassAttachment &a);
    void choose_colors(RenderPass &p, unsigned count);
    void choose_color(RenderPass &p, unsigned slot);

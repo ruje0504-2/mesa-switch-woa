@@ -36,7 +36,7 @@ module(struct nvk_host *host, const void *code, size_t size)
 
 static VkPipeline
 graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned variant,
-                  VkShaderModule fragment, uint32_t view_mask)
+                  VkShaderModule fragment)
 {
    struct nvk_host *host = s->host;
    const VkPipelineShaderStageCreateInfo stages[2] = {
@@ -75,7 +75,6 @@ graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned v
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &(VkPipelineRenderingCreateInfo) {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-         .viewMask = view_mask,
          .colorAttachmentCount = 1,
          .pColorAttachmentFormats = &s->color[0].format,
          .depthAttachmentFormat = s->depth.format,
@@ -141,7 +140,7 @@ create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2],
          .descriptorType = mode == SCENE_UBO_DYNAMIC ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC :
                                                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
          .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
       };
    }
    NVK_HOST_VK(host->CreateDescriptorSetLayout(host->device, &(VkDescriptorSetLayoutCreateInfo) {
@@ -208,7 +207,7 @@ create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2],
          }, NULL, &layout->shaders[v][i]));
       }
       layout->pipelines[v] =
-         graphics_pipeline(s, layout, v, mode == SCENE_UBO_DIRECT ? s->direct_module : s->modules[v][1], 0);
+         graphics_pipeline(s, layout, v, mode == SCENE_UBO_DIRECT ? s->direct_module : s->modules[v][1]);
    }
 }
 
@@ -325,7 +324,6 @@ scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
    s->modes = SCENE_UBO_VULKAN_MODES;
    for (unsigned mode = 0; mode < SCENE_UBO_VULKAN_MODES; mode++)
       create_layout(s, mode, code, size);
-   s->multiview = graphics_pipeline(s, &s->layouts[SCENE_UBO_SET], 0, s->modules[0][1], 5);
 #ifdef NVK_TGD3D_BINDING_VERSION
    if (host->binding.owner) {
       size_t direct_size;
@@ -508,7 +506,6 @@ scene_destroy(struct scene *s)
    host->DestroyDescriptorPool(host->device, s->reset_pool, NULL);
    host->DestroyDescriptorUpdateTemplate(host->device, s->ubo_template, NULL);
    host->DestroyPipeline(host->device, s->compute, NULL);
-   host->DestroyPipeline(host->device, s->multiview, NULL);
    host->DestroyShaderModule(host->device, s->compute_module, NULL);
    host->DestroyPipelineLayout(host->device, s->compute_layout, NULL);
    host->DestroyDescriptorSetLayout(host->device, s->compute_set, NULL);

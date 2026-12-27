@@ -112,6 +112,7 @@
    X(CmdSetDepthWriteEnable)                                                  \
    X(CmdSetDepthCompareOp)                                                    \
    X(CmdSetDepthBoundsTestEnable)                                             \
+   X(CmdSetDepthBounds)                                                       \
    X(CmdSetStencilTestEnable)                                                 \
    X(CmdSetStencilOp)                                                         \
    X(CmdSetStencilCompareMask)                                                \
@@ -136,9 +137,13 @@
    X(CmdSetProvokingVertexModeEXT)                                            \
    X(CmdSetLineRasterizationModeEXT)                                          \
    X(CmdSetLineStippleEnableEXT)                                              \
+   X(CmdSetLineStippleEXT)                                                    \
    X(CmdSetConservativeRasterizationModeEXT)                                  \
    X(CmdSetRasterizationStreamEXT)                                            \
    X(CmdSetSampleLocationsEnableEXT)                                          \
+   X(CmdSetSampleLocationsEXT)                                                \
+   X(CmdSetColorWriteEnableEXT)                                               \
+   X(CmdSetDepthClipNegativeOneToOneEXT)                                      \
    X(CmdDraw)                                                                 \
    X(CmdDrawIndexed)                                                          \
    X(CmdDrawIndirect)                                                         \

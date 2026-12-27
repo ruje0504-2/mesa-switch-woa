@@ -27,8 +27,8 @@ stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint3
          if (op.find("ldc") != std::string::npos && op.find(".b" + std::to_string(bits)) != std::string::npos)
             bytes = bits / 8;
       }
-      if (operand.find('r') != std::string::npos) /* indexed: any array it may reach into */
-         bytes = nvk_probe_root_size() - offset;
+      if (operand.find('r') != std::string::npos)
+         bytes = nvk_probe_root_part_end(offset) - offset;
       read(offset, bytes);
    }
    return true;

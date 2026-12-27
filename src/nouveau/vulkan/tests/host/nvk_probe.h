@@ -67,6 +67,9 @@ uint32_t nvk_probe_root_base_vertex(void);
 uint32_t nvk_probe_root_base_instance(void);
 uint32_t nvk_probe_root_view_index(void);
 uint32_t nvk_probe_root_size(void);
+/* How far a read with a dynamic index can get which starts at this offset:
+ * to the end of what the driver keeps for draws or of an array. */
+uint32_t nvk_probe_root_part_end(uint32_t offset);
 
 #ifdef __cplusplus
 }
