@@ -10,6 +10,7 @@
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 
+#include "util/u_atomic.h"
 #include "vk_format.h"
 #include "vk_internal_exts.h"
 
@@ -76,16 +77,27 @@ struct nvk_meta_save_gfx {
    VkDeviceAddressRangeKHR vb0;
    struct nvk_descriptor_set_binding desc0;
    struct nvk_buffer_address desc0_set_addr;
-   bool has_push_desc0;
-   struct nvk_push_descriptor_set push_desc0;
    uint8_t set_dynamic_buffer_start[NVK_MAX_SETS];
    uint8_t push[NVK_MAX_PUSH_SIZE];
    uint16_t push_known;
 };
 
+/* vk_meta binds a pipeline, pushes descriptors to set 0 and push constants.
+ * What the driver keeps about the root table belongs to what is in there.
+ */
 struct nvk_meta_save_compute {
-   struct nvk_compute_state state;
+   struct nvk_shader *shader;
    VkShaderStageFlags pipeline_shader_stages;
+   bool active_compute_invocations_query;
+   struct nvk_compute_root root;
+   struct nvk_descriptor_set_binding desc0;
+   uint32_t push_dirty;
+   uint32_t flush;
+   struct nvk_root_tracking tracking;
+   struct nvk_buffer_address desc0_set_addr;
+   uint32_t base_group[3];
+   uint32_t group_count[3];
+   uint8_t push[NVK_MAX_PUSH_SIZE];
 };
 
 union nvk_meta_save_generic {
@@ -93,11 +105,32 @@ union nvk_meta_save_generic {
    struct nvk_meta_save_compute compute;
 };
 
+/* The application's descriptors stay in the set they have been pushed to */
+static struct nvk_descriptor_set_binding
+nvk_meta_begin_push_desc(struct nvk_cmd_buffer *cmd,
+                         struct nvk_descriptor_state *desc)
+{
+   const struct nvk_descriptor_set_binding desc0 = desc->sets[0];
+   desc->sets[0].push = cmd->meta_push;
+   cmd->meta_push = NULL;
+   return desc0;
+}
+
+static void
+nvk_meta_end_push_desc(struct nvk_cmd_buffer *cmd,
+                       struct nvk_descriptor_state *desc,
+                       const struct nvk_descriptor_set_binding *desc0)
+{
+   assert(cmd->meta_push == NULL);
+   cmd->meta_push = desc->sets[0].push;
+   desc->sets[0] = *desc0;
+}
+
 static void
 nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
                    struct nvk_meta_save_gfx *save)
 {
-   const struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
    P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_PASSTHROUGH);
@@ -132,11 +165,8 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
 
    save->vb0 = cmd->state.gfx.vb0;
 
-   save->desc0 = desc->sets[0];
+   save->desc0 = nvk_meta_begin_push_desc(cmd, desc);
    nvk_descriptor_state_get_root(desc, sets[0], &save->desc0_set_addr);
-   save->has_push_desc0 = desc->sets[0].push != NULL;
-   if (save->has_push_desc0)
-      save->push_desc0 = *desc->sets[0].push;
 
    nvk_descriptor_state_get_root_array(desc, set_dynamic_buffer_start,
                                        0, NVK_MAX_SETS,
@@ -152,39 +182,20 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
 {
    struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
-   /* Meta pushes descriptors, too.  Get rid of them even if the application's
-    * aren't bound: with nvk_tgd3d_binding_api, buffers which it hasn't set
-    * when it starts to push some have to read as zero.
-    */
-   if (save->has_push_desc0)
-      *desc->sets[0].push = save->push_desc0;
-   else if (desc->sets[0].push != NULL)
-      memset(desc->sets[0].push, 0, sizeof(*desc->sets[0].push));
+   nvk_meta_end_push_desc(cmd, desc, &save->desc0);
 
    switch (save->desc0.type) {
    case NVK_DESCRIPTOR_SET_TYPE_NONE:
-      desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_NONE;
       break;
 
-   case NVK_DESCRIPTOR_SET_TYPE_SET: {
-      desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_SET;
-      desc->sets[0].set = save->desc0.set;
-      struct nvk_buffer_address addr = nvk_descriptor_set_addr(save->desc0.set);
-      nvk_descriptor_state_set_addr(desc, 0, addr);
+   case NVK_DESCRIPTOR_SET_TYPE_SET:
+   case NVK_DESCRIPTOR_SET_TYPE_BUFFER:
+      nvk_descriptor_state_set_addr(desc, 0, save->desc0_set_addr);
       break;
-   }
 
    case NVK_DESCRIPTOR_SET_TYPE_PUSH:
-      desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
-      desc->sets[0].set = NULL;
       desc->push_dirty |= BITFIELD_BIT(0);
       desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
-      break;
-
-   case NVK_DESCRIPTOR_SET_TYPE_BUFFER:
-      desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_BUFFER;
-      desc->sets[0].set = NULL;
-      nvk_descriptor_state_set_addr(desc, 0, save->desc0_set_addr);
       break;
 
    default:
@@ -248,10 +259,31 @@ static void
 nvk_meta_begin_compute(struct nvk_cmd_buffer *cmd,
                        struct nvk_meta_save_compute *save)
 {
-   assert(cmd->state.cs.descriptors.flush_root == NULL);
-   save->state = cmd->state.cs;
+   struct nvk_compute_state *cs = &cmd->state.cs;
+   struct nvk_descriptor_state *desc = &cs->descriptors;
+   const struct nvk_root_descriptor_table *root =
+      nvk_descriptor_state_root(desc);
+   assert(desc->flush_root == NULL);
+
+   save->shader = cs->shader;
    save->pipeline_shader_stages = cmd->vk.pipeline_shader_stages;
-   nvk_cmd_invalidate_compute_state(cmd);
+   save->active_compute_invocations_query =
+      cs->active_compute_invocations_query;
+   save->root = cs->root;
+
+   save->push_dirty = desc->push_dirty;
+   save->flush = desc->flush;
+   save->tracking = desc->tracking;
+   save->desc0_set_addr = root->sets[0];
+   memcpy(save->base_group, root->cs.base_group, sizeof(save->base_group));
+   memcpy(save->group_count, root->cs.group_count, sizeof(save->group_count));
+   memcpy(save->push, root->push, sizeof(save->push));
+   save->desc0 = nvk_meta_begin_push_desc(cmd, desc);
+
+   /* Meta dispatches don't count and get root tables of their own */
+   cs->shader = NULL;
+   cs->active_compute_invocations_query = false;
+   cs->root = (struct nvk_compute_root) { 0 };
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
    P_IMMD_WORD(p, NV90C0, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);
@@ -261,12 +293,28 @@ static void
 nvk_meta_end_compute(struct nvk_cmd_buffer *cmd,
                      struct nvk_meta_save_compute *save)
 {
+   struct nvk_compute_state *cs = &cmd->state.cs;
+   struct nvk_descriptor_state *desc = &cs->descriptors;
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
+
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
    P_IMMD_WORD(p, NV90C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
 
-   nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
-   cmd->state.cs = save->state;
+   nvk_meta_end_push_desc(cmd, desc, &save->desc0);
+   memcpy(root->push, save->push, sizeof(save->push));
+   memcpy(root->cs.group_count, save->group_count, sizeof(save->group_count));
+   memcpy(root->cs.base_group, save->base_group, sizeof(save->base_group));
+   root->sets[0] = save->desc0_set_addr;
+   desc->tracking = save->tracking;
+   desc->flush = save->flush;
+   desc->push_dirty = save->push_dirty;
+
+   cs->root = save->root;
+   cs->active_compute_invocations_query =
+      save->active_compute_invocations_query;
    cmd->vk.pipeline_shader_stages = save->pipeline_shader_stages;
+   cs->shader = save->shader;
 }
 
 static void
@@ -575,16 +623,78 @@ nvk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    }
 }
 
+/* The shaders with which vk_meta copies and fills buffers only read push
+ * constants.  Once there is a pipeline, we can run its shader like one of our
+ * own, which neither needs the pipeline nor changes what is bound.  So vk_meta
+ * only does the first operation of each kind.
+ */
+static void
+nvk_meta_keep_shader(struct nvk_cmd_buffer *cmd, struct nvk_shader **shader)
+{
+   /* Nothing is bound if vk_meta has failed */
+   if (cmd->state.cs.shader != NULL)
+      p_atomic_set(shader, cmd->state.cs.shader);
+}
+
+static void
+nvk_cmd_copy_buffer_region_meta(struct nvk_cmd_buffer *cmd,
+                                const VkCopyBufferInfo2 *info,
+                                const VkBufferCopy2 *region)
+{
+   VK_FROM_HANDLE(nvk_buffer, src, info->srcBuffer);
+   VK_FROM_HANDLE(nvk_buffer, dst, info->dstBuffer);
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+
+   uint64_t src_addr = vk_buffer_address(&src->vk, region->srcOffset);
+   uint64_t dst_addr = vk_buffer_address(&dst->vk, region->dstOffset);
+   uint64_t size = region->size;
+
+   const enum vk_meta_buffer_chunk_size_id chunk =
+      vk_meta_copy_buffer_chunk_size_id(src_addr, dst_addr, size);
+   struct nvk_shader *shader = p_atomic_read(&dev->meta_copy_buffer[chunk]);
+   if (unlikely(shader == NULL)) {
+      const VkCopyBufferInfo2 region_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+         .srcBuffer = info->srcBuffer,
+         .dstBuffer = info->dstBuffer,
+         .regionCount = 1,
+         .pRegions = region,
+      };
+      struct nvk_meta_save_compute save;
+      nvk_meta_begin_compute(cmd, &save);
+      vk_meta_copy_buffer(&cmd->vk, &dev->meta, &region_info);
+      nvk_meta_keep_shader(cmd, &dev->meta_copy_buffer[chunk]);
+      nvk_meta_end_compute(cmd, &save);
+      return;
+   }
+
+   /* The shader has 32 bits for offsets */
+   const uint32_t wg_size_B =
+      dev->meta.buffer_access.optimal_wg_size[chunk] << chunk;
+   const uint32_t max_size_B = ROUND_DOWN_TO(UINT32_MAX, wg_size_B);
+
+   while (size > 0) {
+      const struct vk_meta_copy_buffer_info push = {
+         .src_addr = src_addr,
+         .dst_addr = dst_addr,
+         .size = MIN2(size, max_size_B),
+      };
+      nvk_cmd_dispatch_shader(cmd, shader, &push, sizeof(push),
+                              DIV_ROUND_UP(push.size, wg_size_B), 1, 1);
+      src_addr += push.size;
+      dst_addr += push.size;
+      size -= push.size;
+   }
+}
+
 static void
 nvk_cmd_copy_buffer_meta(struct nvk_cmd_buffer *cmd,
                          const VkCopyBufferInfo2 *pCopyBufferInfo)
 {
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-
-   struct nvk_meta_save_compute save;
-   nvk_meta_begin_compute(cmd, &save);
-   vk_meta_copy_buffer(&cmd->vk, &dev->meta, pCopyBufferInfo);
-   nvk_meta_end_compute(cmd, &save);
+   for (uint32_t r = 0; r < pCopyBufferInfo->regionCount; r++) {
+      nvk_cmd_copy_buffer_region_meta(cmd, pCopyBufferInfo,
+                                      &pCopyBufferInfo->pRegions[r]);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -608,12 +718,38 @@ nvk_cmd_fill_buffer_meta(struct nvk_cmd_buffer *cmd,
                          VkDeviceSize size,
                          uint32_t data)
 {
+   VK_FROM_HANDLE(nvk_buffer, dst, dstBuffer);
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 
-   struct nvk_meta_save_compute save;
-   nvk_meta_begin_compute(cmd, &save);
-   vk_meta_fill_buffer(&cmd->vk, &dev->meta, dstBuffer, dstOffset, size, data);
-   nvk_meta_end_compute(cmd, &save);
+   struct nvk_shader *shader = p_atomic_read(&dev->meta_fill_buffer);
+   if (unlikely(shader == NULL)) {
+      struct nvk_meta_save_compute save;
+      nvk_meta_begin_compute(cmd, &save);
+      vk_meta_fill_buffer(&cmd->vk, &dev->meta, dstBuffer, dstOffset, size,
+                          data);
+      nvk_meta_keep_shader(cmd, &dev->meta_fill_buffer);
+      nvk_meta_end_compute(cmd, &save);
+      return;
+   }
+
+   uint64_t dst_addr = vk_buffer_address(&dst->vk, dstOffset);
+   size = vk_buffer_range(&dst->vk, dstOffset, size) & ~(VkDeviceSize)3;
+
+   const uint32_t wg_size_B = 4 *
+      dev->meta.buffer_access.optimal_wg_size[VK_META_BUFFER_4_BYTE_CHUNK];
+   const uint32_t max_size_B = ROUND_DOWN_TO(UINT32_MAX, wg_size_B);
+
+   while (size > 0) {
+      const struct vk_meta_fill_buffer_info push = {
+         .buf_addr = dst_addr,
+         .data = data,
+         .size = MIN2(size, max_size_B),
+      };
+      nvk_cmd_dispatch_shader(cmd, shader, &push, sizeof(push),
+                              DIV_ROUND_UP(push.size, wg_size_B), 1, 1);
+      dst_addr += push.size;
+      size -= push.size;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
