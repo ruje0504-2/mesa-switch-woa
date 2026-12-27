@@ -234,6 +234,10 @@ Programs::Programs(scene *s, const char *spirv_dir, const Passes &passes)
          create_pipeline(mode, PASS_SEVERAL, rng);
       for (unsigned i = 0; i < 4; i++)
          create_pipeline(mode, PASS_MULTIVIEW, rng);
+      /* Its library does not know how many dynamic buffers the sets before
+       * have, and linking alone does not tell the shader. */
+      for (unsigned i = 0; i < 2; i++)
+         create_pipeline(mode, PASS_PLAIN, rng, "array.frag");
    }
 }
 
@@ -325,7 +329,7 @@ Programs::create_objects(scene_ubo_mode mode)
 }
 
 void
-Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
+Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng, const char *linked_fragments)
 {
    const auto pick = [&](unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng); };
    Pipeline p;
@@ -338,7 +342,7 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
    bool used[STAGES] = {true};
    used[STAGE_CONTROL] = used[STAGE_EVALUATION] = !pick(4);
    used[STAGE_GEOMETRY] = !pick(5);
-   used[STAGE_FRAGMENT] = pick(8) != 0;
+   used[STAGE_FRAGMENT] = pick(8) != 0 || linked_fragments;
    VkShaderModule modules[STAGES] = {};
    const Source *chosen[STAGES] = {};
    for (unsigned stage = 0; stage < STAGES; stage++) {
@@ -347,7 +351,8 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
       std::vector<const Source *> candidates;
       for (const Source &source : sources) {
          /* With views the layer is not the shader's to choose. */
-         if (source.stage == stage && !((source.flags & SETS_LAYER) && kind == PASS_MULTIVIEW))
+         if (source.stage == stage && !((source.flags & SETS_LAYER) && kind == PASS_MULTIVIEW) &&
+             (stage != STAGE_FRAGMENT || !linked_fragments || !strcmp(source.name, linked_fragments)))
             candidates.push_back(&source);
       }
       chosen[stage] = candidates[pick(candidates.size())];
@@ -383,7 +388,9 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
    unsigned sets[2] = {}; /* before and in fragment shaders */
    for (unsigned stage = 0; stage < STAGES; stage++)
       sets[stage == STAGE_FRAGMENT] |= chosen[stage] ? chosen[stage]->sets() : 0;
-   p.handle = create(p, mode, modules, pick(3) == 0 ? sets : nullptr);
+   if (linked_fragments)
+      p.state.restart = false; /* no optimization while linking */
+   p.handle = create(p, mode, modules, pick(3) == 0 || linked_fragments ? sets : nullptr);
 
    VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_->commands);
    nvk_host_begin(&vk_, cmd);

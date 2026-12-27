@@ -191,7 +191,7 @@ private:
 
    void create_layouts(scene_ubo_mode mode);
    void create_objects(scene_ubo_mode mode);
-   void create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng);
+   void create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng, const char *linked_fragments = nullptr);
    VkPipeline create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule modules[STAGES],
                      const unsigned library_sets[2]);
    VkShaderModule load(const std::string &name, std::vector<uint32_t> &code);
