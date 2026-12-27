@@ -50,7 +50,7 @@ upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.r
 
 res_image_storage = slice_between(resource_cpp, "HRESULT image_create(Device *dev, Resource *res)\n{", "/* ------------------------------------------------------------------ */\n/* Texel transfer helpers")
 res_retire_image = slice_between(resource_cpp, "static void retire_resource_image(", "static void resource_fail(")
-res_view_get = slice_between(resource_cpp, "VkImageView view_get(", "static View *view_init(")
+res_view_get = slice_between(resource_cpp, "static const View::Entry *view_entry(", "static View *view_init(")
 res_view_destroy = slice_between(resource_cpp, "static void view_destroy(", "   view->~View();\n}", include_end=True)
 
 dxgi_present = slice_between(dxgi_cpp, "static HRESULT present_result(", "static bool inside(")
@@ -196,6 +196,7 @@ using VkImage = uintptr_t;
 using VkImageView = uintptr_t;
 using VkBufferView = uintptr_t;
 using VkSampler = uintptr_t;
+using VkSampleMask = uint32_t;
 using VkShaderEXT = uintptr_t;
 using VkPipelineLayout = uintptr_t;
 using VkDescriptorSetLayout = uintptr_t;
@@ -500,12 +501,13 @@ struct View {
    Resource *res = nullptr;
    View *next = nullptr;
    ViewType type = ViewType::SRV;
-   struct Entry { VkImage image = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; bool arrayed = false; };
+   struct Entry { VkImage image = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; bool arrayed = false; uint32_t handle = 0; };
    Entry cache[4]{};
    VkImageViewCreateInfo info{};
    VkBufferView bufferView = VK_NULL_HANDLE;
    VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 64;
+   uint32_t bufferHandle = 0;
    VkFormat bufferFormat = VK_FORMAT_R8G8B8A8_UNORM;
    Slice counter;
 };
@@ -521,6 +523,13 @@ struct Adapter {
    Device *undrainedDevices = nullptr;
 };
 struct VkDeviceApi {
+   /* Of the paired NVK. These tests bind everything through descriptor sets. */
+   struct {
+      VkDevice owner = 0;
+      uint64_t (*get_buffer_address)(VkBuffer) = nullptr;
+      uint32_t (*get_image_handle)(VkImageView) = nullptr;
+      uint32_t (*get_texel_buffer_handle)(VkBufferView) = nullptr;
+   } Binding;
    VkResult (*CreateBuffer)(VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *) = nullptr;
    void (*GetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements *) = nullptr;
    void (*DestroyBuffer)(VkDevice, VkBuffer, const VkAllocationCallbacks *) = nullptr;
@@ -630,6 +639,7 @@ struct Device : DeviceSlot {
    RuntimeResource *parkedImages = nullptr;
    std::vector<VkImage> sharedImages;
    struct { View *srv[16]{}; } stage[1]{};
+   uint32_t directSrvs = 0;
    View *computeUav[4]{}, *graphicsUav[4]{}, *rtv[4]{}, *dsv = nullptr;
    uint32_t dirty = 0;
    uint32_t dirtyUavs = 0;
@@ -665,6 +675,8 @@ static inline uint64_t qpc_nanoseconds(uint64_t dt) { return dt; }
 static inline Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 static inline Device *DD(DXGI_DDI_HDEVICE h) { return static_cast<Device *>(h); }
 static inline Resource *DR(DXGI_DDI_HRESOURCE h) { return reinterpret_cast<Resource *>(h); }
+
+static void textures_changed(Device *dev) { dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS; }
 
 /* Forward declarations for slices */
 void mark_amortized_processing(Device *dev);
