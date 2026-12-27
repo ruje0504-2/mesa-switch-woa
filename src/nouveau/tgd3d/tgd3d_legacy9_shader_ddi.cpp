@@ -40,8 +40,11 @@ struct UniformBuffer {
 struct Parameters {
    std::unique_ptr<UniformBuffer> gpu;
    std::vector<uint32_t> values;
-   bool dirty = true;
    uint64_t stateVersion = 0;
+   uint32_t current = 0; // The GPU copy is up to date in front of this byte.
+   // Draws may read further into the same values than the one that uploaded them.
+   bool changed = true;
+   uint32_t first = 0, needed = 0, kept = 0;
 };
 }
 
@@ -121,10 +124,17 @@ HRESULT upload_stage(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
       if (fixedFloat) {
          if (!fixed->constants || bytes > fixed->constantBytes) return E_INVALIDARG;
          data = fixed->constants;
-         p.dirty |= p.stateVersion != fixed->constantVersion;
+         if (p.stateVersion != fixed->constantVersion) {
+            p.stateVersion = fixed->constantVersion;
+            p.current = 0;
+            p.changed = true;
+         }
       } else if (slot < 3) {
          if (bytes > state.constants.bytes(stage, bank)) return E_INVALIDARG;
          data = state.constants.data(stage, bank);
+         const uint32_t from = state.constants.take_changes(stage, bank);
+         p.current = std::min(p.current, from);
+         p.changed |= from != UINT32_MAX;
       } else if (bank == ShaderBuffer::AlphaTest || bank == ShaderBuffer::Fog || bank == ShaderBuffer::Point || bank == ShaderBuffer::ClipPlanes) {
          const bool alpha = bank == ShaderBuffer::AlphaTest;
          const bool point = bank == ShaderBuffer::Point;
@@ -135,14 +145,14 @@ HRESULT upload_stage(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
                if (bytes != words.size() * sizeof(uint32_t)) return false;
                if (p.values.size() != words.size() || std::memcmp(p.values.data(), words.data(), bytes)) {
                   p.values.assign(words.begin(), words.end());
-                  p.dirty = true;
+                  p.current = 0;
                }
                return true;
             };
             const bool valid = clip ? update(dev->clip.words()) : point ? update(dev->points.words(stage == ShaderStage::Pixel, dev->slot.state->caps->maxPointSize)) :
                alpha ? update(dev->fragment.alpha_words()) : update(dev->fragment.fog_words());
             if (!valid) return E_INVALIDARG;
-            p.stateVersion = version; // CPU snapshot; p.dirty retains any failed GPU upload.
+            p.stateVersion = version; // CPU snapshot; p.current retains any failed GPU upload.
          }
          data = p.values.data();
       } else {
@@ -165,7 +175,7 @@ HRESULT upload_stage(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
             auto &dirty = dev->samplerBindingDirty[uint32_t(stage)];
             if (dirty & ~shader_sampler_mask(stage)) return E_INVALIDARG;
             // O(changed bindings), not a full per-draw scan. Once values are
-            // captured here, GPU upload failure is retained by p.dirty below.
+            // captured here, GPU upload failure is retained by p.current below.
             for (uint32_t mask = dirty; mask; mask &= mask - 1) {
                const uint32_t index = __builtin_ctz(mask);
                const auto *texture = dev->sampled[shader_sampler_base(stage) + index];
@@ -179,7 +189,7 @@ HRESULT upload_stage(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
                   typeValue = type;
                   projectionValue = projected;
                   nullValue = nullTexture;
-                  p.dirty = true;
+                  p.current = 0;
                }
             }
             dirty = 0;
@@ -201,25 +211,35 @@ HRESULT upload_stage(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
          if (FAILED(dev->error)) return dev->error;
          next->ready = true;
          p.gpu.swap(next); // Failure before this point preserves the old allocation.
-         p.dirty = true;
+         p.current = 0;
       }
-      if (p.dirty || (!fixedFloat && state.constants.dirty(stage, bank))) {
+      const uint32_t used = reflection->usedBytes[slot];
+      if (p.current < used) {
+         // Upload what the shader can read. Replacing the buffer once more for
+         // a later draw costs more than a longer copy, so add what later draws
+         // read when the previous values were uploaded, while that keeps paying.
+         if (p.changed) {
+            p.kept = p.needed > p.first ? p.needed : p.kept / 32 * 16;
+            p.first = p.needed = used;
+         }
+         const uint32_t copied = std::min(std::max(used, p.kept), bytes);
          D3D10DDI_MAPPED_SUBRESOURCE mapped{};
          dev->graphics.pfnDynamicConstantBufferMapDiscard(dev->handle(), {p.gpu->storage}, 0,
             D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
          if (FAILED(dev->error)) return dev->error;
+         p.current = 0; // Nothing survives in the new storage, even if this upload fails.
          if (!mapped.pData) {
             dev->graphics.pfnDynamicConstantBufferUnmap(dev->handle(), {p.gpu->storage}, 0);
             return E_OUTOFMEMORY;
          }
-         std::memcpy(mapped.pData, data, bytes);
+         std::memcpy(mapped.pData, data, copied);
          if (p.gpu->capacity > bytes) std::memset(static_cast<BYTE *>(mapped.pData) + bytes, 0, p.gpu->capacity - bytes);
          dev->graphics.pfnDynamicConstantBufferUnmap(dev->handle(), {p.gpu->storage}, 0);
          if (FAILED(dev->error)) return dev->error;
-         p.dirty = false;
-         if (fixedFloat) p.stateVersion = fixed->constantVersion;
-         else state.constants.uploaded(stage, bank); // Never clear a failed upload or the application's fixed-stage bank.
+         p.current = copied;
+         p.changed = false;
       }
+      p.needed = std::max(p.needed, used);
       buffers[slot] = {p.gpu->storage};
    }
    const auto bind = stage == ShaderStage::Vertex ? dev->graphics.pfnVsSetConstantBuffers : dev->graphics.pfnPsSetConstantBuffers;
@@ -436,7 +456,7 @@ HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_V
             float_bits(float(viewport.X) + x + .5f), float_bits(float(viewport.Y) + y + .5f), lastPrimitive, 0, 0, 0};
          if (p.values.size() != words.size() || std::memcmp(p.values.data(), words.data(), sizeof(words))) {
             p.values.assign(words.begin(), words.end());
-            p.dirty = true;
+            p.current = 0;
          }
          p.stateVersion = version;
       }
@@ -448,9 +468,9 @@ HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_V
          desc.pMipInfoList = &mip;desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
          dev->graphics.pfnCreateResource(h, &desc, {next->storage}, {});
          if (FAILED(dev->error)) return dev->error;
-         next->ready = true;p.gpu.swap(next);p.dirty = true;
+         next->ready = true;p.gpu.swap(next);p.current = 0;
       }
-      if (p.dirty) {
+      if (p.current < 32) {
          D3D10DDI_MAPPED_SUBRESOURCE mapped{};
          dev->graphics.pfnDynamicConstantBufferMapDiscard(h, {p.gpu->storage}, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
          if (FAILED(dev->error)) return dev->error;
@@ -460,7 +480,7 @@ HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_V
          std::memcpy(mapped.pData, p.values.data(), 32);
          dev->graphics.pfnDynamicConstantBufferUnmap(h, {p.gpu->storage}, 0);
          if (FAILED(dev->error)) return dev->error;
-         p.dirty = false;
+         p.current = 32;
       }
       const D3D10DDI_HRESOURCE buffer{p.gpu->storage};dev->graphics.pfnGsSetConstantBuffers(h, 0, 1, &buffer);
       dev->graphics.pfnGsSetShader(h, {state.activeLine->shader()});

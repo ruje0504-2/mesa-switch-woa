@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include "tgd3d_legacy9_shader.h"
+#include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace tgd3d::legacy9 {
 
@@ -34,10 +36,14 @@ public:
       }
       uint32_t *destination = b == 0 ? floats[s].data() : b == 1 ? ints[s].data() : bools[s].data();
       destination += first * components;
-      const size_t bytes = size_t(count) * components * 4;
-      if (!std::memcmp(destination, data, bytes)) return ConstantUpdate::Unchanged;
-      std::memcpy(destination, data, bytes);
-      dirtyMasks[s] |= 1u << b;
+      const uint32_t words = count * components;
+      if (!std::memcmp(destination, data, words * 4)) return ConstantUpdate::Unchanged;
+      // The GPU copy stays good in front of the first difference.
+      const auto *source = static_cast<const uint8_t *>(data);
+      uint32_t same = 0;
+      while (words - same > 4 && !std::memcmp(destination + same, source + same * 4, 16)) same += 4;
+      std::memcpy(destination + same, source + same * 4, (words - same) * 4);
+      changedFrom[s][b] = std::min(changedFrom[s][b], (first * components + same) * 4);
       return ConstantUpdate::Changed;
    }
 
@@ -55,18 +61,17 @@ public:
       default: return 0;
       }
    }
-   bool dirty(ShaderStage stage, ShaderBuffer bank) const {
-      return uint32_t(stage) < 2 && uint32_t(bank) < 3 && (dirtyMasks[uint32_t(stage)] & (1u << uint32_t(bank)));
-   }
-   void uploaded(ShaderStage stage, ShaderBuffer bank) {
-      if (uint32_t(stage) < 2 && uint32_t(bank) < 3) dirtyMasks[uint32_t(stage)] &= ~(1u << uint32_t(bank));
+   // The first byte of a bank changed since the previous call, or UINT32_MAX.
+   uint32_t take_changes(ShaderStage stage, ShaderBuffer bank) {
+      if (uint32_t(stage) >= 2 || uint32_t(bank) > uint32_t(ShaderBuffer::Bool)) return UINT32_MAX;
+      return std::exchange(changedFrom[uint32_t(stage)][uint32_t(bank)], UINT32_MAX);
    }
 
 private:
    std::array<std::array<uint32_t, 256 * 4>, 2> floats{};
    std::array<std::array<uint32_t, 16 * 4>, 2> ints{};
    std::array<std::array<uint32_t, 16>, 2> bools{};
-   std::array<uint32_t, 2> dirtyMasks{7, 7};
+   std::array<std::array<uint32_t, 3>, 2> changedFrom{};
 };
 
 } // namespace tgd3d::legacy9
