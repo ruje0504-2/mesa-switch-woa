@@ -459,10 +459,11 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
       return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
    }
 
-   /* The copies have to be addressable by nvk_cbuf::dynamic_idx.  Leave large
-    * arrays alone, it is not worth remembering all of them.
+   /* The copies have to be addressable by ubo_copy_index.  Leave large arrays
+    * alone, it is not worth remembering all of them.
     */
    STATIC_ASSERT(NVK_MAX_DYNAMIC_BUFFERS + NVK_MAX_CBUF_DESCRIPTORS <= UINT8_MAX);
+   STATIC_ASSERT(NVK_SET_BUFFERS_START + UINT8_MAX <= NVK_PUSH_BUFFERS_START);
    for (uint32_t b = 0; b < num_bindings; b++) {
       struct nvk_descriptor_set_binding_layout *binding = &layout->binding[b];
       if (binding->array_size == 0 ||

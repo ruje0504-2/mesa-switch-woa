@@ -95,7 +95,7 @@ random_shader(struct nvk_shader *shader)
          break;
       default:
          cbuf->type = NVK_CBUF_TYPE_UBO_DESC;
-         cbuf->dynamic_idx = 1 + pick(BUFFERS + 1);
+         cbuf->dynamic_idx = (pick(3) ? NVK_SET_BUFFERS_START : NVK_PUSH_BUFFERS_START) + pick(BUFFERS + 1);
          cbuf->desc_offset = pick(BUFFERS) * sizeof(union nvk_buffer_descriptor);
       }
    }
@@ -118,10 +118,16 @@ random_descriptors(struct nvk_descriptor_state *desc, struct nvk_descriptor_set 
       case 1:
          desc->sets[s].type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
          desc->sets[s].push = push;
+         desc->sets[s].buffers_start = NVK_PUSH_BUFFERS_START;
+         desc->sets[s].buffer_count = ARRAY_SIZE(push->buffers);
+         desc->sets[s].buffers = push->buffers;
          break;
       default:
          desc->sets[s].type = NVK_DESCRIPTOR_SET_TYPE_SET;
          desc->sets[s].set = sets[s];
+         desc->sets[s].buffers_start = NVK_SET_BUFFERS_START;
+         desc->sets[s].buffer_count = sets[s]->buffer_count;
+         desc->sets[s].buffers = sets[s]->dynamic_buffers;
       }
       for (unsigned b = 0; b < BUFFERS; b++)
          sets[s]->dynamic_buffers[b].addr = buffer();

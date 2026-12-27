@@ -1357,30 +1357,17 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
 
 #define NVK_VK_GRAPHICS_STAGE_BITS (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
 
-/* Marks the slots of the shaders in cbuf_groups which depend on any of the
- * sets.  Others may be bound already but not flushed yet.  They take over the
- * marks of slots which have the same buffer, and look at all others anyway.
+/** Tells the next draw that sets may resolve to other buffers
+ *
+ * Which slots that concerns depends on the shaders it uses.  They may not be
+ * bound yet.
  */
 static inline void
-nvk_cmd_dirty_cbufs_for_sets(struct nvk_cmd_buffer *cmd, uint32_t sets)
+nvk_descriptor_state_dirty_sets(struct nvk_descriptor_state *desc,
+                                uint32_t sets)
 {
-   struct nvk_graphics_state *gfx = &cmd->state.gfx;
-
-   for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
-      struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
-      if (group->shader == NULL)
-         continue;
-
-      uint16_t slots = 0;
-      u_foreach_bit(s, sets)
-         slots |= group->shader->set_cbuf_slots[s];
-
-      if (slots) {
-         group->dirty |= slots;
-         gfx->cbuf_groups_dirty |= BITFIELD_BIT(g);
-         gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
-      }
-   }
+   desc->sets_dirty |= sets;
+   desc->flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
 }
 
 void
@@ -1389,8 +1376,9 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
                                     uint32_t sets_start, uint32_t sets_end)
 {
    if (stages & NVK_VK_GRAPHICS_STAGE_BITS) {
-      nvk_cmd_dirty_cbufs_for_sets(cmd, BITFIELD_RANGE(sets_start,
-                                                       sets_end - sets_start));
+      nvk_descriptor_state_dirty_sets(&cmd->state.gfx.descriptors,
+                                      BITFIELD_RANGE(sets_start,
+                                                     sets_end - sets_start));
    }
 }
 
@@ -1410,7 +1398,8 @@ nvk_descriptor_state_set_dynamic_starts(struct nvk_descriptor_state *desc,
           sizeof(root->set_dynamic_buffer_start));
    desc->tracking.starts_known = true;
    desc->tracking.starts_stale = true;
-   desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+   if (desc->reads.dynamic_starts)
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
 }
 
 void
@@ -1468,145 +1457,169 @@ nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
    }
 
    const uint32_t stale = changed | (blocks & ~desc->tracking.push_known);
-   if (stale) {
-      desc->tracking.push_known |= stale;
-      desc->tracking.push_stale |= stale;
+   desc->tracking.push_known |= stale;
+   desc->tracking.push_stale |= stale;
+   if (stale & desc->reads.push)
       desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
-   }
 }
 
+/** Puts the dynamic buffers of a set into the root table
+ *
+ * Returns whether any is another one than for the last draw.
+ */
+static bool
+nvk_bind_dynamic_buffers(const struct nvk_physical_device *pdev,
+                         struct nvk_descriptor_state *desc,
+                         const struct nvk_descriptor_set *set,
+                         const struct nvk_descriptor_set_layout *layout,
+                         uint32_t start, const uint32_t *offsets)
+{
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
+   const uint64_t known = desc->tracking.dynamic_known;
+   const uint32_t count = layout->vk.dynamic_descriptor_count;
+   uint64_t changed = 0;
+
+   assert(start + count <= NVK_MAX_DYNAMIC_BUFFERS);
+   for (uint32_t j = 0; j < count; j++) {
+      union nvk_buffer_descriptor db = { };
+      if (set != NULL) {
+         db = set->dynamic_buffers[j];
+         const uint32_t offset = offsets[j];
+         if (BITSET_TEST(layout->dynamic_ubos, j) &&
+             nvk_use_bindless_cbuf(&pdev->info)) {
+            assert((offset & 0xf) == 0);
+            if (nvk_use_bindless_cbuf_2(&pdev->info)) {
+               db.cbuf2.base_addr_shift_6 += offset >> 6;
+            } else {
+               db.cbuf.base_addr_shift_4 += offset >> 4;
+            }
+         } else {
+            db.addr.base_addr += offset;
+         }
+      }
+
+      const uint32_t d = start + j;
+      uint32_t diff = 0;
+      for (uint32_t k = 0; k < 4; k++)
+         diff |= root->dynamic_buffers[k][d] ^ db.values[k];
+
+      if (diff || !(known & BITFIELD64_BIT(d))) {
+         for (uint32_t k = 0; k < 4; k++)
+            root->dynamic_buffers[k][d] = db.values[k];
+         changed |= BITFIELD64_BIT(d);
+      }
+   }
+
+   if (changed != 0) {
+      desc->tracking.dynamic_known |= changed;
+      desc->tracking.dynamic_stale |= changed;
+      desc->dynamic_dirty |= changed;
+      if (desc->reads.dynamic_buffers)
+         desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+   }
+
+   return (desc->dynamic_dirty & BITFIELD64_RANGE(start, count)) != 0;
+}
+
+/* Many applications do this for every draw, with sets they have just written.
+ * All that costs time here is what the next draw needs to know.
+ */
 static void
 nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
                          struct nvk_descriptor_state *desc,
                          VkPipelineLayout layout,
                          uint32_t first_set, uint32_t set_count,
                          const VkDescriptorSet *sets,
-                         uint32_t dynamic_offset_count,
+                         ASSERTED uint32_t dynamic_offset_count,
                          const uint32_t *dynamic_offsets)
 {
-   if (set_count == 0)
-      return;
-
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, layout);
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_root_descriptor_table *root =
       (struct nvk_root_descriptor_table *)desc->root;
 
-   /* From the Vulkan 1.3.275 spec:
-    *
-    *    "When binding a descriptor set (see Descriptor Set Binding) to
-    *    set number N...
-    *
-    *    If, additionally, the previously bound descriptor set for set
-    *    N was bound using a pipeline layout not compatible for set N,
-    *    then all bindings in sets numbered greater than N are
-    *    disturbed."
-    *
-    * This means that, if some earlier set gets bound in such a way that
-    * it changes set_dynamic_buffer_start[s], this binding is implicitly
-    * invalidated.
+   /* Sets whose address in the root table is another one, and sets which
+    * resolve to other buffers than before
     */
-   uint8_t dyn_buffer_end =
-      pipeline_layout->dynamic_descriptor_offset[first_set];
+   uint32_t addrs_changed = 0;
+   uint32_t buffers_changed = 0;
+   bool starts_changed = false;
 
-   /* Sets which resolve to other buffers than before */
-   uint32_t sets_changed = 0;
-   bool starts_changed = !desc->tracking.starts_known;
-
-   uint32_t next_dyn_offset = 0;
+   ASSERTED const uint32_t *const all_dynamic_offsets = dynamic_offsets;
    for (uint32_t i = 0; i < set_count; ++i) {
-      unsigned s = i + first_set;
+      const uint32_t s = i + first_set;
+      const uint32_t bit = BITFIELD_BIT(s);
+      struct nvk_descriptor_set_binding *binding = &desc->sets[s];
       VK_FROM_HANDLE(nvk_descriptor_set, set, sets[i]);
 
-      if (desc->sets[s].type != NVK_DESCRIPTOR_SET_TYPE_SET ||
-          desc->sets[s].set != set) {
-         struct nvk_buffer_address set_addr;
-         if (set != NULL) {
-            desc->sets[s].type = NVK_DESCRIPTOR_SET_TYPE_SET;
-            desc->sets[s].set = set;
-            set_addr = nvk_descriptor_set_addr(set);
-         } else {
-            desc->sets[s].type = NVK_DESCRIPTOR_SET_TYPE_NONE;
-            desc->sets[s].set = NULL;
-            set_addr = NVK_BUFFER_ADDRESS_NULL;
-         }
-         nvk_descriptor_state_set_addr(desc, s, set_addr);
-         sets_changed |= BITFIELD_BIT(s);
+      if (set == NULL) {
+         *binding = (struct nvk_descriptor_set_binding) {
+            .type = NVK_DESCRIPTOR_SET_TYPE_NONE,
+            .push = binding->push,
+         };
+         root->sets[s] = NVK_BUFFER_ADDRESS_NULL;
+         addrs_changed |= bit;
+      } else if (binding->type != NVK_DESCRIPTOR_SET_TYPE_SET ||
+                 binding->set != set) {
+         binding->type = NVK_DESCRIPTOR_SET_TYPE_SET;
+         binding->buffers_start = NVK_SET_BUFFERS_START;
+         binding->buffer_count = set->buffer_count;
+         binding->buffers = set->dynamic_buffers;
+         binding->set = set;
+         root->sets[s] = nvk_descriptor_set_addr(set);
+         addrs_changed |= bit;
       }
 
-      if (root->set_dynamic_buffer_start[s] != dyn_buffer_end) {
-         root->set_dynamic_buffer_start[s] = dyn_buffer_end;
+      /* From the Vulkan 1.3.275 spec:
+       *
+       *    "When binding a descriptor set (see Descriptor Set Binding) to
+       *    set number N...
+       *
+       *    If, additionally, the previously bound descriptor set for set
+       *    N was bound using a pipeline layout not compatible for set N,
+       *    then all bindings in sets numbered greater than N are
+       *    disturbed."
+       *
+       * This means that, if some earlier set gets bound in such a way that
+       * it changes set_dynamic_buffer_start[s], this binding is implicitly
+       * invalidated.
+       */
+      const uint32_t start = pipeline_layout->dynamic_descriptor_offset[s];
+      if (root->set_dynamic_buffer_start[s] != start) {
+         root->set_dynamic_buffer_start[s] = start;
          starts_changed = true;
-         sets_changed |= BITFIELD_BIT(s);
+         buffers_changed |= bit;
       }
 
-      if (pipeline_layout->set_layouts[s] != NULL) {
+      if (pipeline_layout->dynamic_descriptor_sets & bit) {
          const struct nvk_descriptor_set_layout *set_layout =
             vk_to_nvk_descriptor_set_layout(pipeline_layout->set_layouts[s]);
-         const uint32_t dyn_count = set_layout->vk.dynamic_descriptor_count;
-         uint64_t dyn_changed = 0;
-
-         if (dyn_count > 0) {
-            assert(dyn_buffer_end + dyn_count <= NVK_MAX_DYNAMIC_BUFFERS);
-            const uint64_t dyn_known = desc->tracking.dynamic_known;
-            for (uint32_t j = 0; j < dyn_count; j++) {
-               union nvk_buffer_descriptor db = { };
-               if (set != NULL) {
-                  db = set->dynamic_buffers[j];
-                  uint32_t offset = dynamic_offsets[next_dyn_offset + j];
-                  if (BITSET_TEST(set_layout->dynamic_ubos, j) &&
-                      nvk_use_bindless_cbuf(&pdev->info)) {
-                     assert((offset & 0xf) == 0);
-                     if (nvk_use_bindless_cbuf_2(&pdev->info)) {
-                        db.cbuf2.base_addr_shift_6 += offset >> 6;
-                     } else {
-                        db.cbuf.base_addr_shift_4 += offset >> 4;
-                     }
-                  } else {
-                     db.addr.base_addr += offset;
-                  }
-               }
-
-               const uint32_t d = dyn_buffer_end + j;
-               uint32_t diff = 0;
-               for (uint32_t k = 0; k < 4; k++)
-                  diff |= root->dynamic_buffers[k][d] ^ db.values[k];
-
-               if (diff || !(dyn_known & BITFIELD64_BIT(d))) {
-                  for (uint32_t k = 0; k < 4; k++)
-                     root->dynamic_buffers[k][d] = db.values[k];
-                  dyn_changed |= BITFIELD64_BIT(d);
-               }
-            }
-
-            if (set != NULL)
-               next_dyn_offset += dyn_count;
-         }
-
-         if (dyn_changed) {
-            desc->tracking.dynamic_known |= dyn_changed;
-            desc->tracking.dynamic_stale |= dyn_changed;
-            desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
-            sets_changed |= BITFIELD_BIT(s);
-         }
-
-         dyn_buffer_end += dyn_count;
-      } else {
-         assert(set == NULL);
+         const struct nvk_physical_device *pdev =
+            nvk_device_physical(nvk_cmd_buffer_device(cmd));
+         if (nvk_bind_dynamic_buffers(pdev, desc, set, set_layout, start,
+                                      dynamic_offsets))
+            buffers_changed |= bit;
+         if (set != NULL)
+            dynamic_offsets += set_layout->vk.dynamic_descriptor_count;
       }
    }
-   assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
-   assert(next_dyn_offset <= dynamic_offset_count);
+   assert(dynamic_offsets - all_dynamic_offsets <= dynamic_offset_count);
 
-   if (starts_changed) {
+   if (unlikely(starts_changed | !desc->tracking.starts_known)) {
       desc->tracking.starts_known = true;
       desc->tracking.starts_stale = true;
-      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+      if (desc->reads.dynamic_starts)
+         desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
    }
 
-   if (sets_changed && desc == &cmd->state.gfx.descriptors)
-      nvk_cmd_dirty_cbufs_for_sets(cmd, sets_changed);
+   desc->tracking.sets_known |= addrs_changed;
+   desc->tracking.sets_stale |= addrs_changed;
+   if (addrs_changed & desc->reads.sets)
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+
+   buffers_changed |= addrs_changed;
+   if (buffers_changed)
+      nvk_descriptor_state_dirty_sets(desc, buffers_changed);
 }
 
 /* The common runtime can turn older commands into newer ones, but that costs
@@ -1680,6 +1693,7 @@ nvk_set_descriptor_buffer_offsets(struct nvk_cmd_buffer *cmd,
 
       desc->sets[s].type = NVK_DESCRIPTOR_SET_TYPE_BUFFER;
       desc->sets[s].set = NULL;
+      desc->sets[s].buffer_count = 0;
 
       struct nvk_buffer_address set_addr;
       if (pipeline_layout->set_layouts[s] != NULL) {
@@ -1741,10 +1755,9 @@ nvk_bind_embedded_samplers(struct nvk_cmd_buffer *cmd,
     */
    desc->sets[info->set].type = NVK_DESCRIPTOR_SET_TYPE_BUFFER;
    desc->sets[info->set].set = NULL;
+   desc->sets[info->set].buffer_count = 0;
    nvk_descriptor_state_set_addr(desc, info->set, set_addr);
-
-   if (desc == &cmd->state.gfx.descriptors)
-      nvk_cmd_dirty_cbufs_for_sets(cmd, BITFIELD_BIT(info->set));
+   nvk_descriptor_state_dirty_sets(desc, BITFIELD_BIT(info->set));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1803,23 +1816,27 @@ nvk_cmd_push_descriptors(struct nvk_cmd_buffer *cmd,
                          uint32_t set)
 {
    assert(set < NVK_MAX_SETS);
-   if (unlikely(desc->sets[set].push == NULL)) {
-      desc->sets[set].push = vk_zalloc(&cmd->vk.pool->alloc,
-                                       sizeof(*desc->sets[set].push), 8,
-                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (unlikely(desc->sets[set].push == NULL)) {
+   struct nvk_descriptor_set_binding *binding = &desc->sets[set];
+
+   if (unlikely(binding->push == NULL)) {
+      binding->push = vk_zalloc(&cmd->vk.pool->alloc, sizeof(*binding->push),
+                                8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (unlikely(binding->push == NULL)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return NULL;
       }
    }
 
    /* Pushing descriptors replaces whatever sets are bound */
-   desc->sets[set].type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
-   desc->sets[set].set = NULL;
+   binding->type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
+   binding->set = NULL;
+   binding->buffers_start = NVK_PUSH_BUFFERS_START;
+   binding->buffer_count = ARRAY_SIZE(binding->push->buffers);
+   binding->buffers = binding->push->buffers;
    desc->push_dirty |= BITFIELD_BIT(set);
    desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
 
-   return desc->sets[set].push;
+   return binding->push;
 }
 
 static void
@@ -1902,9 +1919,7 @@ nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
       };
       nvk_descriptor_state_set_addr(desc, set_idx, set_addr);
       desc->push_dirty &= ~BITFIELD_BIT(set_idx);
-
-      if (desc == &cmd->state.gfx.descriptors)
-         nvk_cmd_dirty_cbufs_for_sets(cmd, BITFIELD_BIT(set_idx));
+      nvk_descriptor_state_dirty_sets(desc, BITFIELD_BIT(set_idx));
    }
 }
 
@@ -1920,6 +1935,49 @@ nvk_cmd_buffer_flush_printf_buffer(struct nvk_cmd_buffer *cmd,
    struct nvkmd_mem *bo = (struct nvkmd_mem *) dev->printf.bo;
    nvk_descriptor_state_set_root(cmd, desc, printf_buffer_addr,
                                  bo->va->addr);
+}
+
+/** The rest of nvk_cmd_buffer_get_cbuf_addr() */
+struct nvk_buffer_address
+nvk_cmd_buffer_get_other_cbuf_addr(const struct nvk_physical_device *pdev,
+                                   const struct nvk_descriptor_state *desc,
+                                   const struct nvk_shader *shader,
+                                   const struct nvk_cbuf *cbuf)
+{
+   switch (cbuf->type) {
+   case NVK_CBUF_TYPE_INVALID:
+      return NVK_BUFFER_ADDRESS_NULL;
+
+   case NVK_CBUF_TYPE_SHADER_DATA:
+      return (struct nvk_buffer_address) {
+         .base_addr = shader->data_addr,
+         .size = shader->data_size,
+      };
+
+   case NVK_CBUF_TYPE_UBO_DESC: {
+      assert(!nvk_cmd_buffer_cbuf_is_gpu_only(pdev, desc, cbuf));
+
+      const struct nvk_descriptor_set_binding *binding =
+         &desc->sets[cbuf->desc_set];
+      if (nvk_cls_eng3d(&pdev->info) >= TURING_A &&
+          binding->type == NVK_DESCRIPTOR_SET_TYPE_PUSH &&
+          cbuf->dynamic_idx == 0) {
+         assert(cbuf->desc_offset < NVK_PUSH_DESCRIPTOR_SET_SIZE);
+         union nvk_buffer_descriptor ubo_desc;
+         memcpy(&ubo_desc, &binding->push->data[cbuf->desc_offset],
+                sizeof(ubo_desc));
+         return nvk_ubo_descriptor_addr(pdev, ubo_desc);
+      }
+
+      /* Whatever is bound there does not match the shader's layout, so treat
+       * it like nothing.
+       */
+      return NVK_BUFFER_ADDRESS_NULL;
+   }
+
+   default:
+      UNREACHABLE("nvk_cmd_buffer_get_cbuf_addr() or its caller handles it");
+   }
 }
 
 uint64_t

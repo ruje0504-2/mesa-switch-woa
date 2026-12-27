@@ -72,6 +72,9 @@ struct vk_pipeline_layout {
     */
    uint32_t dynamic_descriptor_offset[MESA_VK_MAX_DESCRIPTOR_SETS];
 
+   /** Mask of the sets which have dynamic buffers */
+   uint32_t dynamic_descriptor_sets;
+
    /** Number of push constant ranges in this pipeline layout */
    uint32_t push_range_count;
 

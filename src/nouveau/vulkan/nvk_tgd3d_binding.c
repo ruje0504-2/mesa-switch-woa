@@ -64,15 +64,15 @@ nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
        */
       push_set->size_B = MAX2(push_set->size_B, offset_B + sizeof(desc));
 
-      /* See nvk_cmd_dirty_cbufs_for_sets() about shaders which are bound but
-       * not flushed yet.
+      /* Other shaders may be bound already but not flushed yet.  They take
+       * over the marks of slots which have the same buffer, and look at all
+       * others anyway.
        */
-      for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
-         const struct nvk_shader *shader = gfx->cbuf_groups[g].shader;
-         if (shader != NULL && shader->ubo_cbuf_slot[slot] != 0) {
-            gfx->cbuf_groups[g].dirty |=
-               BITFIELD_BIT(shader->ubo_cbuf_slot[slot]);
-            gfx->cbuf_groups_dirty |= BITFIELD_BIT(g);
+      u_foreach_bit(g, gfx->cbuf_groups_used) {
+         struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
+         const uint32_t c = group->shader->ubo_cbuf_slot[slot];
+         if (c != 0) {
+            group->dirty |= BITFIELD_BIT(c);
             gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
          }
       }
