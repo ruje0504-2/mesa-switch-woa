@@ -27,6 +27,7 @@ struct nvk_watch_pipeline {
 /* One device at a time.  created() may record into other command buffers. */
 void nvk_watch_pipelines(VkDevice device, void (*created)(void *data, const struct nvk_watch_pipeline *pipeline),
                          void *data);
+void nvk_unwatch_pipelines(VkDevice device);
 
 #ifdef __cplusplus
 }

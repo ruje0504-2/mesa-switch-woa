@@ -52,9 +52,12 @@ void main()
    x += several[pc.v[0] & 1u].c[3].x;
 #endif
 #ifdef SHARED
-   cells[i] = x;
+   // Each lane reads a cell written by its neighbour, including the last lane.
+   const uint lanes = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
+   const uint stride = uint(SHARED) / lanes;
+   cells[i * stride] = x;
    barrier();
-   x += cells[(i + 1u) % uint(SHARED)];
+   x += cells[((i + 1u) % lanes) * stride];
 #endif
 #ifdef SCRATCH
    uint big[SCRATCH];
@@ -64,7 +67,7 @@ void main()
       x += big[(x + j) % uint(SCRATCH)];
 #endif
 #ifdef MOVING
-   moving_data.v[i + 1024u] = x;
+   moving_data.v[i + 512u] = x; // second half of the 4 KiB descriptor
 #endif
 #ifdef DATA
    data.v[i] = x;

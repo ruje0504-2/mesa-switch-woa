@@ -391,8 +391,6 @@ static void
 op_dispatch_push(struct bench *b, unsigned i)
 {
    const float offset[4] = {i, 0, 0, 0};
-   if (!i)
-      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute[1]);
    b->vk->CmdPushConstants(b->cmd, b->s->compute_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(offset), offset);
    b->vk->CmdDispatch(b->cmd, 8, 8, 1);
 }
@@ -404,10 +402,14 @@ op_dispatch_pipeline(struct bench *b, unsigned i)
    b->vk->CmdDispatch(b->cmd, 8, 8, 1);
 }
 
+/* The first two 8 KiB slots are bound as shader outputs. */
+enum { INDIRECT_BASE = 2 * 8192, INDIRECT_STRIDE = 16, INDIRECT_COUNT = 256 };
+
 static void
 op_dispatch_indirect(struct bench *b, unsigned i)
 {
-   b->vk->CmdDispatchIndirect(b->cmd, b->s->storage.handle, (i & 255) * 16);
+   b->vk->CmdDispatchIndirect(b->cmd, b->s->storage.handle,
+                              INDIRECT_BASE + (i % INDIRECT_COUNT) * INDIRECT_STRIDE);
 }
 
 /* Transfers.  All of them are small, as the GPU does the work for each byte. */
@@ -595,7 +597,17 @@ begin_case(struct bench *b, const struct bench_case *c)
    if (c->kind == TRANSFER)
       return;
    if (c->kind == COMPUTE) {
-      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute[0]);
+      /* Set up inputs outside both the timed and the counted loop. */
+      if (c->op == op_dispatch_pipeline) {
+         const float zero[4] = {0};
+         b->vk->CmdPushConstants(b->cmd, b->s->compute_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(zero), zero);
+      } else if (c->op == op_dispatch_indirect) {
+         const VkDispatchIndirectCommand groups = {8, 8, 1};
+         NVK_HOST_CHECK(INDIRECT_BASE + INDIRECT_COUNT * INDIRECT_STRIDE <= b->s->storage.size);
+         for (unsigned i = 0; i < INDIRECT_COUNT; i++)
+            memcpy((uint8_t *)b->s->storage.map + INDIRECT_BASE + i * INDIRECT_STRIDE, &groups, sizeof(groups));
+      }
+      b->vk->CmdBindPipeline(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute[c->op == op_dispatch_push]);
       b->vk->CmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->s->compute_layout, 0, 1,
                                    &b->s->compute_sets[0], 0, NULL);
       return;

@@ -80,7 +80,7 @@ public:
 
    const std::vector<ComputeShader> &shaders() const { return shaders_; }
    const nvk_host_buffer &arguments() const { return arguments_; }
-   uint64_t direct = 0, indirect = 0, queries = 0;
+   uint64_t direct = 0, indirect = 0, queries = 0, availability_only = 0;
 
 private:
    enum { SETS = 6, QUERIES = 256 };

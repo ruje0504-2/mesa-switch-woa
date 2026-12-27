@@ -142,7 +142,7 @@ Dispatches::Dispatches(scene *s, const char *spirv_dir, std::mt19937 &rng) : s_(
       info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
       info.imageType = VK_IMAGE_TYPE_2D;
       info.format = VK_FORMAT_R32_UINT;
-      info.extent = {64, 64, 1};
+      info.extent = {72, 72, 1}; /* up to nine groups of eight in either dimension */
       info.mipLevels = info.arrayLayers = 1;
       info.samples = VK_SAMPLE_COUNT_1_BIT;
       info.usage = VK_IMAGE_USAGE_STORAGE_BIT;
@@ -197,7 +197,9 @@ Dispatches::uniform(BufferPart &part)
       part = {};
       return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
    }
-   const uint32_t offset = pick(SCENE_SETS) * SCENE_STEP, size = pick(2) ? PART : 16 + 16 * pick(63);
+   const uint32_t offset = pick(SCENE_SETS) * SCENE_STEP;
+   /* The parameter shader reads through c[2]. Keep the randomized bind sizes. */
+   const uint32_t size = pick(2) ? PART : std::max(48u, 16 + 16 * pick(63));
    part = {s_->constants.address + offset, (size + 255) & ~255u};
    return {s_->constants.handle, offset, size};
 }
@@ -291,7 +293,9 @@ void
 Dispatches::bind_set()
 {
    const Set &set = sets_[pick(SETS)];
-   const uint32_t offsets[2] = {pick(3) * 256, pick(3) * PART};
+   uint32_t offsets[2] = {pick(3) * 256, pick(3) * PART};
+   if (set.moving_null)
+      offsets[1] = 0; /* VK_WHOLE_SIZE cannot be shifted */
    vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set.handle, 2, offsets);
    now_.params = set.params;
    now_.data = set.data;
@@ -394,6 +398,8 @@ Dispatches::end_query()
    counting_ = false;
    if (invocations_.back() != UNKNOWN)
       queries++;
+   else
+      availability_only++;
 }
 
 std::string

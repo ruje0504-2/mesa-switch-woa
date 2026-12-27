@@ -771,6 +771,10 @@ Check::internal_draw_seen(const StreamDraw &d)
    }
    const auto name = [this](uint64_t va) { return known_address(va); };
    log("%s", internal_->inputs(*pipeline, model_, bindings_, name).c_str());
+   if (!internal_->error.empty()) {
+      error("%s", internal_->error.c_str());
+      return;
+   }
    /* Corners of rectangles: x, y, z and the layer */
    const uint32_t stride = NVVAL_GET(model_.reg3d(NVB197_SET_VERTEX_STREAM_A_FORMAT(0)), NVB197,
                                      SET_VERTEX_STREAM_A_FORMAT, STRIDE);
@@ -1898,10 +1902,12 @@ run_checks(int argc, char **argv)
    printf("render passes %" PRIu64 ", internal draws %" PRIu64 ", barriers %" PRIu64 ", command buffers %" PRIu64
           " and secondary ones %" PRIu64 "\n",
           check.passes, check.internal_draws, check.barriers, check.command_buffers, check.secondaries);
-   printf("dispatches %" PRIu64 " and indirect ones %" PRIu64 ", counted by %" PRIu64 " queries, transfers %" PRIu64
+   printf("direct dispatches %" PRIu64 ", indirect %" PRIu64 ", counted queries %" PRIu64 ", transfers %" PRIu64
           ", internal dispatches %" PRIu64 "\n",
           check.dispatches().direct, check.dispatches().indirect, check.dispatches().queries, check.transfers(),
           check.internal_dispatches);
+   printf("queries checked for availability only (include indirect dispatches): %" PRIu64 "\n",
+          check.dispatches().availability_only);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);

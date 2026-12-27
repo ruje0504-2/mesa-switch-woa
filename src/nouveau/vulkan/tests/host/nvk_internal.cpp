@@ -44,6 +44,7 @@ InternalPipelines::InternalPipelines(nvk_host &vk)
 
 InternalPipelines::~InternalPipelines()
 {
+   nvk_unwatch_pipelines(vk_.device);
    vk_.DestroyCommandPool(vk_.device, pool_, nullptr);
 }
 

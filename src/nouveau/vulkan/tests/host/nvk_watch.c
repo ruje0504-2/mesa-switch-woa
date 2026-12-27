@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_watch.h"
+#include "nvk_host.h"
 
 #include "nir.h"
 #include "nir_serialize.h"
@@ -20,6 +21,14 @@ static struct {
 } watch;
 
 static uint32_t
+binding_bit(uint32_t binding)
+{
+   /* Do not silently alias a binding that the capture mask cannot represent. */
+   NVK_HOST_CHECK(binding < 32);
+   return 1u << binding;
+}
+
+static uint32_t
 bindings_of(const nir_shader *nir)
 {
    uint32_t used = 0;
@@ -30,11 +39,11 @@ bindings_of(const nir_shader *nir)
                nir_deref_instr *deref = nir_instr_as_deref(instr);
                if (deref->deref_type == nir_deref_type_var && !nir_def_is_unused(&deref->def) &&
                    nir_deref_mode_is_one_of(deref, nir_var_uniform | nir_var_image))
-                  used |= 1u << deref->var->data.binding;
+                  used |= binding_bit(deref->var->data.binding);
             } else if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
                if (intrin->intrinsic == nir_intrinsic_vulkan_resource_index)
-                  used |= 1u << nir_intrinsic_binding(intrin);
+                  used |= binding_bit(nir_intrinsic_binding(intrin));
             }
          }
       }
@@ -106,10 +115,20 @@ nvk_watch_pipelines(VkDevice handle, void (*created)(void *data, const struct nv
                     void *data)
 {
    VK_FROM_HANDLE(vk_device, device, handle);
+   NVK_HOST_CHECK(!watch.created);
    watch.created = created;
    watch.data = data;
    watch.compute = device->dispatch_table.CreateComputePipelines;
    watch.graphics = device->dispatch_table.CreateGraphicsPipelines;
    device->dispatch_table.CreateComputePipelines = create_compute;
    device->dispatch_table.CreateGraphicsPipelines = create_graphics;
+}
+
+void
+nvk_unwatch_pipelines(VkDevice handle)
+{
+   VK_FROM_HANDLE(vk_device, device, handle);
+   device->dispatch_table.CreateComputePipelines = watch.compute;
+   device->dispatch_table.CreateGraphicsPipelines = watch.graphics;
+   memset(&watch, 0, sizeof(watch));
 }

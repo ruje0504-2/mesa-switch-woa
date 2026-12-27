@@ -323,7 +323,6 @@ Transfers::blit_image()
       return is_color(src) ? is_color(i) : i.format == src.format;
    });
    VkImageBlit r = {};
-   std::string what = "blit " + src.name + " to " + dst.name;
    const auto side = [&](const PassImage &image, VkImageSubresourceLayers &sub, VkOffset3D offsets[2]) {
       sub.aspectMask = image.aspects;
       sub.mipLevel = pick(image.levels);
@@ -336,8 +335,6 @@ Transfers::blit_image()
          std::swap(offsets[0].x, offsets[1].x);
       if (!pick(4))
          std::swap(offsets[0].y, offsets[1].y);
-      what += text(", level %u layer %u from %d %d %d to %d %d %d", sub.mipLevel, sub.baseArrayLayer, offsets[0].x,
-                   offsets[0].y, offsets[0].z, offsets[1].x, offsets[1].y, offsets[1].z);
    };
    side(src, r.srcSubresource, r.srcOffsets);
    side(dst, r.dstSubresource, r.dstOffsets);
@@ -348,6 +345,29 @@ Transfers::blit_image()
                                        dst.layers - r.dstSubresource.baseArrayLayer);
       r.srcSubresource.layerCount = r.dstSubresource.layerCount = 1 + pick(layers);
    }
+   const auto &from = r.srcSubresource;
+   const auto &to = r.dstSubresource;
+   if (&src == &dst && from.mipLevel == to.mipLevel &&
+       from.baseArrayLayer < to.baseArrayLayer + to.layerCount &&
+       to.baseArrayLayer < from.baseArrayLayer + from.layerCount) {
+      /* Never blit a subresource over itself. Keep the random flips. */
+      const int width = level_size(src.width, from.mipLevel);
+      NVK_HOST_CHECK(width >= 2);
+      const bool flip_src = r.srcOffsets[0].x > r.srcOffsets[1].x;
+      const bool flip_dst = r.dstOffsets[0].x > r.dstOffsets[1].x;
+      r.srcOffsets[flip_src].x = 0;
+      r.srcOffsets[!flip_src].x = width / 2;
+      r.dstOffsets[flip_dst].x = width / 2;
+      r.dstOffsets[!flip_dst].x = width;
+   }
+   /* Log the final offsets and layers actually passed to the driver. */
+   std::string what = "blit " + src.name + " to " + dst.name;
+   const auto describe = [&](const VkImageSubresourceLayers &sub, const VkOffset3D offsets[2]) {
+      what += text(", level %u layer %u from %d %d %d to %d %d %d", sub.mipLevel, sub.baseArrayLayer, offsets[0].x,
+                   offsets[0].y, offsets[0].z, offsets[1].x, offsets[1].y, offsets[1].z);
+   };
+   describe(from, r.srcOffsets);
+   describe(to, r.dstOffsets);
    const VkFilter filter = is_color(src) && pick(2) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
    vk_.CmdBlitImage(cmd_, src.handle, VK_IMAGE_LAYOUT_GENERAL, dst.handle, VK_IMAGE_LAYOUT_GENERAL, 1, &r, filter);
    draws = true;
