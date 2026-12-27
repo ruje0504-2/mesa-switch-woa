@@ -189,6 +189,11 @@ struct Scene {
    }
    void fixed_triangle(DWORD color){const Vertex v[]{{-1,-1,.5f,0,0,1,color,.25f,.75f},{-1,3,.5f,0,0,1,color,.25f,.75f},{3,-1,.5f,0,0,1,color,.25f,.75f}};check(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST,1,v,sizeof(Vertex)),"fixed DrawPrimitiveUP");}
    void shader_triangle(){const float v[][4]{{-1,-1,.5f,1},{-1,3,.5f,1},{3,-1,.5f,1}};check(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST,1,v,sizeof(v[0])),"shader DrawPrimitiveUP");}
+   // Menus and text: screen-space vertices that cover the whole target.
+   void transformed_triangle(DWORD color){
+      const struct{float x,y,z,rhw;DWORD color;} v[]{{-1,-1,.5f,1,color},{-1,float(4*height),.5f,1,color},{float(4*width),-1,.5f,1,color}};
+      check(device->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE),"transformed FVF");check(device->DrawPrimitiveUP(D3DPT_TRIANGLELIST,1,v,sizeof(v[0])),"transformed DrawPrimitiveUP");
+   }
    void save(const std::string &name,const std::vector<BYTE> &data){
       const std::wstring file=directory+L"\\"+std::wstring(name.begin(),name.end());Handle h(CreateFileW(file.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
       require(h.h!=INVALID_HANDLE_VALUE,"new image artifact");DWORD done=0;require(WriteFile(h.h,data.data(),DWORD(data.size()),&done,nullptr) && done==data.size(),"image artifact write");
@@ -294,6 +299,11 @@ struct Scene {
       fixed();DWORD passes=0;check(device->ValidateDevice(&passes),"ValidateDevice fixed");require(passes==1,"one fixed-function hardware pass");
       require(row("validation\t%s\tfixed\tpasses=%lu",api,passes),"fixed validation journal");
       paint("fixed-red",[&]{fixed_triangle(0xffff0000);});read("fixed-red",0xffff0000);
+      // The runtime may leave its generated vertex shader bound for these.
+      paint("transformed-over-fixed",[&]{fixed_triangle(0xffff0000);transformed_triangle(0xff00ff00);});read("transformed-over-fixed",0xff00ff00);
+      check(device->SetFVF(fvf),"fixed FVF after transformed vertices");
+      // Neither state changes these scenes; end with the API defaults.
+      for(DWORD on:{1u,0u}){state(D3DRS_RANGEFOGENABLE,on);state(D3DRS_CLIPPING,!on);}
       auto world=identity();world._41=.5f;check(device->SetTransform(D3DTS_WORLD,&world),"translated world");paint("world-shift",[&]{fixed_triangle(0xffff0000);});read("world-shift",0xffff0000,width/4);
       fixed();D3DMATERIAL9 material{};material.Diffuse={0,1,0,1};check(device->SetMaterial(&material),"SetMaterial");D3DLIGHT9 light{};light.Type=D3DLIGHT_DIRECTIONAL;light.Diffuse={1,1,1,1};light.Direction={0,0,-1};
       check(device->SetLight(0,&light),"SetLight");check(device->LightEnable(0,TRUE),"LightEnable");state(D3DRS_AMBIENT,0);state(D3DRS_COLORVERTEX,FALSE);state(D3DRS_LIGHTING,TRUE);
@@ -305,6 +315,10 @@ struct Scene {
       defaults();programs();passes=0;check(device->ValidateDevice(&passes),"ValidateDevice shader");require(passes==1,"one programmable hardware pass");
       require(row("validation\t%s\tshader\tpasses=%lu",api,passes),"shader validation journal");
       paint("shader-blue",[&]{shader_triangle();});read("shader-blue",0xff0000ff);
+      // The application shader stays bound, but transformed vertices bypass it.
+      stage(D3DTSS_COLORARG1,D3DTA_DIFFUSE);stage(D3DTSS_ALPHAARG1,D3DTA_DIFFUSE);
+      paint("transformed-over-shader",[&]{shader_triangle();check(device->SetPixelShader(nullptr),"fixed pixel stage");transformed_triangle(0xffff0000);});read("transformed-over-shader",0xffff0000);
+      check(device->SetVertexDeclaration(declaration.p),"shader declaration after transformed vertices");check(device->SetPixelShader(colorShader.p),"pixel shader after transformed vertices");
       check(device->CreateStateBlock(D3DSBT_ALL,block.put()),"CreateStateBlock");const float red[]{1,0,0,1};check(device->SetPixelShaderConstantF(0,red,1),"mutate shader constant");check(block->Apply(),"Apply state block");
       paint("stateblock-blue",[&]{shader_triangle();});read("stateblock-blue",0xff0000ff);
       const float plane[]{1,0,0,0};check(device->SetClipPlane(5,plane),"SetClipPlane5");state(D3DRS_CLIPPLANEENABLE,32);paint("clip-half",[&]{shader_triangle();});read("clip-half",0xff0000ff,width/2);
@@ -316,10 +330,10 @@ struct Scene {
          {Com<IDirect3DBaseTexture9> saved;check(device->GetTexture(0,saved.put()),"GetTexture after ResetEx");require(saved.p==static_cast<IDirect3DBaseTexture9 *>(texture.p),"ResetEx preserves texture binding");}
          paint("texture-after-reset",[&]{shader_triangle();});read("texture-after-reset",0xff00ff00);
          check(block->Apply(),"state block after ResetEx");viewport();paint("stateblock-after-reset",[&]{shader_triangle();});read("stateblock-after-reset",0xff0000ff);
-         check(ex->CheckDeviceState(window.hwnd),"CheckDeviceState");require(images==12,"complete Ex image matrix");
+         check(ex->CheckDeviceState(window.hwnd),"CheckDeviceState");require(images==14,"complete Ex image matrix");
       }else{
          release_resources();width=48;window.size(width,height);auto p=parameters();require(row("enter\t%s\tReset",api),"reset journal");check(device->Reset(&p),"Reset");fixed();paint("reset-fixed",[&]{fixed_triangle(0xffff0000);});read("reset-fixed",0xffff0000);
-         check(device->TestCooperativeLevel(),"TestCooperativeLevel");require(images==10,"complete classic image matrix");
+         check(device->TestCooperativeLevel(),"TestCooperativeLevel");require(images==12,"complete classic image matrix");
       }
    }
    void lockable_fullscreen(D3DDISPLAYMODEEX &desktop){
@@ -487,7 +501,7 @@ static void run(HMODULE dll,unsigned long long native,const wchar_t *directory,c
       }
       loaded_modules(scene.api,dll,umd,nvk);total+=scene.images;scene.close();
    }
-   require(total==65,"ordinary-runtime complete matrix");
+   require(total==73,"ordinary-runtime complete matrix");
    require(extraOK,"public XRGB scenarios completed");
    require(row("PASS\tordinary system D3D9/D3D9Ex\timages=%u\tno private DDI rendering",total),"completion journal");
 }

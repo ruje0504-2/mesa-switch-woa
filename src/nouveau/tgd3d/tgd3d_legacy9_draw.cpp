@@ -15,8 +15,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <new>
+#include <utility>
 
 namespace tgd3d::legacy9 {
 
@@ -639,18 +641,22 @@ static HRESULT fixed_state(D3DDDIRENDERSTATETYPE state, DWORD value)
    switch (state) {
    case D3DDDIRS_LINEPATTERN: case D3DDDIRS_SPECULARENABLE:
    case D3DDDIRS_ZVISIBLE: case D3DDDIRS_EDGEANTIALIAS: case D3DDDIRS_COLORKEYENABLE:
-   case D3DDDIRS_OLDALPHABLENDENABLE: case D3DDDIRS_ZBIAS: case D3DDDIRS_RANGEFOGENABLE:
+   case D3DDDIRS_OLDALPHABLENDENABLE: case D3DDDIRS_ZBIAS:
    case D3DDDIRS_COLORKEYBLENDENABLE: case D3DDDIRS_CLIPPLANEENABLE:
    case D3DDDIRS_ENABLEADAPTIVETESSELLATION: case D3DDDIRS_TWOSIDEDSTENCILMODE:
    case D3DDDIRS_SRGBWRITEENABLE:
       return value == 0 ? S_OK : D3DERR_NOTAVAILABLE;
    case D3DDDIRS_TEXTUREFACTOR:
       return value == UINT32_MAX ? S_OK : D3DERR_NOTAVAILABLE;
+   // FALSE promises that no primitive needs clipping. It does not ask for
+   // different output: the native clip volume leaves such primitives unchanged
+   // and stays enabled for both values. User planes have their own state.
    case D3DDDIRS_CLIPPING:
-      return value ? S_OK : D3DERR_NOTAVAILABLE;
+      return S_OK;
    // These values are only consumed by stages that the current caps exclude,
    // or by system vertex processing before POSITIONT vertices reach this DDI.
-   case D3DDDIRS_FOGVERTEXMODE:
+   // Range fog selects how that processing derives the per-vertex fog factor.
+   case D3DDDIRS_FOGVERTEXMODE: case D3DDDIRS_RANGEFOGENABLE:
    case D3DDDIRS_STENCILFAIL: case D3DDDIRS_STENCILZFAIL: case D3DDDIRS_STENCILPASS:
    case D3DDDIRS_STENCILFUNC: case D3DDDIRS_STENCILREF: case D3DDDIRS_STENCILMASK:
    case D3DDDIRS_STENCILWRITEMASK: case D3DDDIRS_CCW_STENCILFAIL: case D3DDDIRS_CCW_STENCILZFAIL:
@@ -1189,6 +1195,15 @@ static HRESULT upload_indices(LegacyDevice *dev, DrawState &s, const IndexSpan &
    return dev->error;
 }
 
+// The programmable stages this draw executes, not merely the API bindings.
+// D3DDECLUSAGE_POSITIONT disables vertex processing, including a vertex shader
+// that stays bound and takes effect again with the next untransformed declaration.
+static UINT active_shader_mask(const LegacyDevice *dev, const DrawState &s)
+{
+   const UINT bound = programmable_shader_mask(dev);
+   return s.decl && s.decl->positionT ? bound & ~1u : bound;
+}
+
 static FixedPixelKey fixed_pixel_key(LegacyDevice *dev, const DrawState &s, UINT shaderMask)
 {
    auto key = s.fixedPixel;
@@ -1211,7 +1226,7 @@ static HRESULT APIENTRY validate_device(HANDLE handle, D3DDDIARG_VALIDATETEXTURE
    auto *s = draw_state(dev);
    if (!s) return E_OUTOFMEMORY;
    try {
-      const UINT mask = programmable_shader_mask(dev);
+      const UINT mask = active_shader_mask(dev, *s);
       // Every accepted combiner is lowered to one pixel shader by the same
       // generator used for drawing. Validate without requiring a vertex buffer,
       // compiling a GPU shader, changing bindings or submitting work.
@@ -1278,15 +1293,22 @@ static bool valid_span(const BYTE *data, uint64_t bytes, uint64_t start, uint64_
    return start <= addressRoom && length - 1 <= addressRoom - start;
 }
 
-static HRESULT draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
-                    const IndexSpan *indices = nullptr, int64_t streamZeroOffset = 0)
+// The line of the return statement, because few codes cover many refusals.
+struct DrawResult {
+   HRESULT value;
+   UINT line;
+   DrawResult(HRESULT value, UINT line = __builtin_LINE()) : value(value), line(line) {}
+};
+
+static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
+                              const IndexSpan *indices, int64_t streamZeroOffset)
 {
    // Keep all stream lookups, snapshots and bindings under the caller's DDI scope.
    if (!primitives) return S_OK;
-   const UINT shaderMask = programmable_shader_mask(dev);
-   const bool nativeVertex = (shaderMask & 1) != 0;
    DrawState *s = dev->draw;
    if (!dev->targets[0] || dev->targets[0]->subLocked(dev->targetSubresources[0]) || !s || !s->decl) return D3DERR_INVALIDCALL;
+   const UINT shaderMask = active_shader_mask(dev, *s);
+   const bool nativeVertex = (shaderMask & 1) != 0;
    // Bindings may be changed one at a time; validate the assembled draw set.
    for (UINT i = 1; i < max_render_targets; ++i) {
       const auto *target = dev->targets[i];
@@ -1298,7 +1320,9 @@ static HRESULT draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitiv
        dev->depthTarget->height < dev->targets[0]->subHeight(dev->targetSubresources[0]) ||
        dev->depthTarget->samples != dev->targets[0]->samples)) return D3DERR_INVALIDCALL;
    if (s->indexedInstances && (!nativeVertex || !indices)) return D3DERR_NOTAVAILABLE;
-   if (s->decl->positionT == nativeVertex)
+   // Untransformed vertices need a vertex shader: the system converter supplies
+   // one for hardware fixed function, and software processing emits POSITIONT.
+   if (!s->decl->positionT && !nativeVertex)
       return D3DERR_NOTAVAILABLE;
    const bool line = primitive == D3DPT_LINELIST || primitive == D3DPT_LINESTRIP;
    // D3D9 ignores this state for multisample targets: their lines are aliased.
@@ -1343,7 +1367,8 @@ static HRESULT draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitiv
    }
    Shader *vertex, *pixel;
    NativeLayout *native = nullptr;
-   HRESULT hr = prepare_programmable_shaders(dev, &vertex, &pixel, shaderMask == 3 ? nullptr : s->fixedShaders, inclusiveLine);
+   HRESULT hr = prepare_programmable_shaders(dev, &vertex, &pixel, shaderMask == 3 ? nullptr : s->fixedShaders, inclusiveLine,
+                                             s->decl->positionT);
    if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, vertex, s->viewport, s->fixedVersions[0], inclusiveLine,
       primitive == D3DPT_LINESTRIP ? primitives - 1 : ~0u);
    if (SUCCEEDED(hr)) hr = programmable_layout(*s->decl, vertex, *s, &native);
@@ -1569,6 +1594,59 @@ static HRESULT draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitiv
       if (target) target->shadowCurrent = false;
    if (dev->depthTarget) dev->depthTarget->shadowCurrent = false;
    return dev->error;
+}
+
+// Tells a draw that never arrives from one that contributes nothing visible.
+static void trace_accepted_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, bool indexed)
+{
+   const auto &s = *dev->draw;
+   const auto &blend = s.blendParameters;
+   const auto &fragment = dev->fragment;
+   const auto &depth = s.depth.desc;
+   const auto &stage = s.fixedPixel.stages[0];
+   const auto *texture = dev->sampled[0];
+   struct Field { UINT value, digits; };
+   const auto pack = [](std::initializer_list<Field> fields) {
+      uint64_t word = 0;
+      for (const auto &field : fields)
+         word = word << (4 * field.digits) | (field.value & ((1u << (4 * field.digits)) - 1));
+      return word;
+   };
+   const uint64_t state = pack({{UINT(primitive), 1},
+      {UINT(indexed) | UINT(s.decl->positionT) << 1 | programmable_shader_mask(dev) << 2, 1},
+      {blend.enabled ? blend.source : 0, 2}, {blend.enabled ? blend.destination : 0, 2}, {blend.writeMask[0], 1},
+      {fragment.alphaEnabled ? fragment.alphaFunction : 0, 1}, {fragment.alphaEnabled ? fragment.alphaReference : 0, 2},
+      {depth.DepthEnable ? UINT(depth.DepthFunc) : 0, 1},
+      {UINT(depth.DepthEnable && depth.DepthWriteMask) | UINT(depth.StencilEnable != FALSE) << 1 |
+         UINT(s.raster.desc.ScissorEnable != FALSE) << 2 | UINT(fragment.fogEnabled) << 3, 1},
+      {UINT(s.raster.desc.CullMode), 1}, // Same numbers as D3DCULL.
+      {UINT(dev->targets[0]->texture != nullptr) | UINT(dev->clip.mask != 0) << 1 |
+         UINT(s.fixedPixel.stages[1].color[0] != D3DTOP_DISABLE) << 2, 1},
+      {stage.alpha[1], 1}, {stage.alpha[2], 1}});
+   const uint64_t source = pack({{stage.color[0], 2}, {stage.alpha[0], 2}, {stage.color[1], 1}, {stage.color[2], 1},
+      {texture ? UINT(texture->format) : 0, 2}, {texture ? texture->width : 0, 4}, {texture ? texture->height : 0, 4}});
+   if (const UINT total = dev->accepted.add(state, source, GetTickCount64()))
+      trace(TGD3D_TRACE_LEGACY9_DRAW, HRESULT(total), state, source);
+}
+
+static HRESULT draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
+                    const IndexSpan *indices = nullptr, int64_t streamZeroOffset = 0)
+{
+   const DrawResult result = submit_draw(dev, primitive, primitives, vertexBase, indices, streamZeroOffset);
+   if (FAILED(result.value)) dev->refusedLine = result.line;
+   else if (primitives && trace_enabled(TGD3D_TRACE_LEGACY9_DRAW)) trace_accepted_draw(dev, primitive, indices != nullptr);
+   return result.value;
+}
+
+void report_failure(HANDLE device, UINT slot, HRESULT result, uint64_t request)
+{
+   auto *dev = static_cast<LegacyDevice *>(device);
+   if (!dev) return;
+   const UINT line = std::exchange(dev->refusedLine, 0);
+   if (!trace_enabled(TGD3D_TRACE_LEGACY9_FAILURE)) return;
+   const uint64_t site = uint64_t(slot) << 48 | uint64_t(line) << 32;
+   if (const UINT total = dev->failures.add(site | uint32_t(result), request, GetTickCount64()))
+      trace(TGD3D_TRACE_LEGACY9_FAILURE, result, site | total, request);
 }
 
 static HRESULT APIENTRY draw_primitive(HANDLE handle, const D3DDDIARG_DRAWPRIMITIVE *args, const UINT *)

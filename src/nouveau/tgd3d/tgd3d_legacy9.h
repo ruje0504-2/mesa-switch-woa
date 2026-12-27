@@ -10,8 +10,11 @@
 #include "tgd3d_legacy9_formats.h"
 #include "tgd3d_legacy9_multisample.h"
 #include "tgd3d_legacy9_registry.h"
+#include "tgd3d_legacy9_diagnostics.h"
 #include <d3d9.h>
+#include <cstddef>
 #include <memory>
+#include <type_traits>
 #include <unordered_set>
 namespace tgd3d::legacy9 {
 
@@ -64,17 +67,61 @@ struct LegacyDevice {
    void bind_texture(UINT index, Surface *texture);
    DrawState *draw = nullptr;
    ShaderState *shaderState = nullptr;
+   DiagnosticLog failures, accepted; // Refused DDIs and accepted draws, only while traced.
+   UINT refusedLine = 0; // Where the current draw was refused, until reported.
    D3D10DDI_HDEVICE handle() { return {&slot}; }
    void begin() { error = slot.state->lost; }
 };
+
+// What a refused call asked for, where that tells its possible causes apart.
+inline uint64_t failed_request(const D3DDDIARG_RENDERSTATE *args)
+{
+   return args ? uint64_t(args->State) << 32 | args->Value : 0;
+}
+inline uint64_t failed_request(const D3DDDIARG_TEXTURESTAGESTATE *args)
+{
+   return args ? uint64_t(args->Stage) << 48 | uint64_t(args->State) << 32 | args->Value : 0;
+}
+inline uint64_t failed_request(UINT stage, HANDLE) { return stage; } // SetTexture
+inline uint64_t failed_request(const D3DDDIARG_LOCK *args)
+{
+   return args ? uint64_t(args->Flags.Value) << 32 | args->SubResourceIndex : 0;
+}
+template<typename Draw, typename... Rest>
+auto failed_request(const Draw *args, Rest...) -> decltype(uint64_t(args->PrimitiveType))
+{
+   return args ? uint64_t(args->PrimitiveType) : 0;
+}
 
 inline Device *legacy_scope_device(HANDLE h)
 {
    return h ? static_cast<LegacyDevice *>(h)->slot.state : nullptr;
 }
 
+inline uint64_t failed_request(...) { return 0; } // The table slot identifies the call.
+void report_failure(HANDLE device, UINT slot, HRESULT result, uint64_t request);
+
+// A runtime may drop a refused call without telling the application, so report
+// it here, inside the DDI scope. A successful call costs one comparison.
+template<typename Signature, Signature function, UINT slot> struct LegacyDdiEntry;
+template<typename Result, typename... Args, Result (APIENTRY *function)(HANDLE, Args...), UINT slot>
+struct LegacyDdiEntry<Result (APIENTRY *)(HANDLE, Args...), function, slot> {
+   static Result APIENTRY call(HANDLE device, Args... args) {
+      if constexpr (std::is_void_v<Result>) {
+         function(device, args...);
+      } else {
+         const Result result = function(device, args...);
+         if (FAILED(result)) report_failure(device, slot, result, failed_request(args...));
+         return result;
+      }
+   }
+};
+
 #define TGD3D_LEGACY9_ENTRY(table, member, function) \
-   (table)->member = TGD3D_WRAPPED_FN(table, member, function, ::tgd3d::legacy9::legacy_scope_device)
+   (table)->member = TGD3D_WRAPPED_FN(table, member, (::tgd3d::legacy9::LegacyDdiEntry<decltype((table)->member), \
+      static_cast<decltype((table)->member)>(function), \
+      offsetof(std::remove_pointer_t<decltype(table)>, member) / sizeof(void *)>::call), \
+      ::tgd3d::legacy9::legacy_scope_device)
 
 struct LegacyQuery {
    D3DDDIQUERYTYPE type;
@@ -197,8 +244,11 @@ struct FixedShader {
    UINT constantBytes = 0;
    uint64_t constantVersion = 0;
 };
+// transformed: this draw's declaration carries POSITIONT, so the generated
+// vertex stage replaces an application shader that stays bound.
 HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel,
-                                    const FixedShader *fixed = nullptr, bool linePerspective = false);
+                                    const FixedShader *fixed = nullptr, bool linePerspective = false,
+                                    bool transformed = false);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,
                             uint64_t version, bool inclusive, uint32_t lastPrimitive);
 void destroy_shader_state(LegacyDevice *dev);

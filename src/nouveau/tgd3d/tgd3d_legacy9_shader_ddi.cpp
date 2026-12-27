@@ -323,7 +323,8 @@ bool legacy_pixel_projection(const LegacyDevice *dev)
    return source->major() == 1 && source->minor() <= 3;
 }
 
-HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, const FixedShader *fixed, bool linePerspective)
+HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, const FixedShader *fixed,
+                                     bool linePerspective, bool transformed)
 {
    if (!dev || !vertex || !pixel) return E_INVALIDARG;
    dev->begin();
@@ -334,7 +335,7 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
          dev->shaderState = new ShaderState();
       }
       auto *state = dev->shaderState;
-      ShaderObject *objects[2]{state->bound[0], state->bound[1]};
+      ShaderObject *objects[2]{transformed ? nullptr : state->bound[0], state->bound[1]};
       const FixedShader *fixedStages[2]{};
       HRESULT hr;
       for (uint32_t stage = 0; stage < 2; ++stage) {

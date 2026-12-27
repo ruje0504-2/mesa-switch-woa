@@ -50,7 +50,7 @@ bool enabled(Provider &p, USHORT id, EVENT_DESCRIPTOR *descriptor)
    // resource-creation and per-frame informational traffic.
    if (id == TGD3D_TRACE_ERROR || id == TGD3D_TRACE_COMPLETION_QUERY ||
        id == TGD3D_TRACE_COMPLETION_DEVICE ||
-       (id >= TGD3D_TRACE_RESIDENCY_ERROR && id <= TGD3D_TRACE_SHADER_REJECT))
+       (id >= TGD3D_TRACE_RESIDENCY_ERROR && id <= TGD3D_TRACE_LEGACY9_FAILURE))
       descriptor->Level = 2;
    return EventEnabled(p.handle, descriptor);
 }
@@ -89,6 +89,12 @@ void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1
    data.process_start_time = p.process_start_time;
    std::wmemcpy(data.image, p.image, ARRAYSIZE(data.image));
    write(p, descriptor, &data, sizeof(data));
+}
+
+bool trace_enabled(tgd3d_trace_event event)
+{
+   EVENT_DESCRIPTOR descriptor;
+   return enabled(provider(), (USHORT)event, &descriptor);
 }
 
 void trace_message(const char *message)

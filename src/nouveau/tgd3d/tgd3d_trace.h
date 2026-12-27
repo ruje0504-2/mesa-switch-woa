@@ -94,6 +94,25 @@ enum tgd3d_trace_event {
                                            * returned-handle << 8 | VkShaderCodeTypeEXT; Shader address. */
    TGD3D_TRACE_SHADER_SOURCE = 54, /* Version 3: tgd3d_trace_shader_source followed by byte_count bytes. */
    TGD3D_TRACE_SHADER_REJECT = 55, /* Final HRESULT; stage << 32 | token count; Shader address. */
+   /* 56 and 57 are per-device records: each distinct one is written when first
+    * seen, then at most once a second with its running total. Bit 31 of the
+    * total marks the shared total of everything beyond 64 distinct records.
+    * Nothing is counted while the event is disabled. */
+   TGD3D_TRACE_LEGACY9_FAILURE = 56, /* D3D9 device DDI failure, HRESULT as returned (also WASSTILLDRAWING).
+                                      * arg0 D3DDDI_DEVICEFUNCS slot << 48 | tgd3d_legacy9_draw.cpp line << 32 |
+                                      * total; only refused draws have a line. arg1 request, otherwise zero:
+                                      * SetRenderState state << 32 | value, SetTextureStageState stage << 48 |
+                                      * state << 32 | value, SetTexture stage, Lock flags << 32 | subresource,
+                                      * draws D3DPRIMITIVETYPE. */
+   TGD3D_TRACE_LEGACY9_DRAW = 57, /* Accepted D3D9 draw. The result is the total, not an HRESULT. Hex digits
+                                   * from the top, in D3D9 values unless noted. arg0: 1 primitive type;
+                                   * 1 flags (1 indexed, 2 POSITIONT, 4 VS bound, 8 PS bound); 2 SRCBLEND
+                                   * (0 blending off); 2 DESTBLEND; 1 COLORWRITEENABLE; 1 ALPHAFUNC (0 test
+                                   * off); 2 ALPHAREF; 1 ZFUNC (0 test off); 1 flags (1 depth write,
+                                   * 2 stencil, 4 scissor, 8 fog); 1 CULLMODE; 1 flags (1 RT0 is a texture,
+                                   * 2 user clip planes, 4 stage 1 enabled); stage 0 ALPHAARG1, ALPHAARG2.
+                                   * arg1, stage 0: 2 COLOROP; 2 ALPHAOP; 1 COLORARG1; 1 COLORARG2; then the
+                                   * bound texture: 2 DXGI_FORMAT (0 none); 4 width; 4 height. */
 };
 
 enum tgd3d_mpo1_stage {
@@ -182,6 +201,7 @@ struct tgd3d_trace_shader_source {
 #ifdef __cplusplus
 namespace tgd3d {
 void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1);
+bool trace_enabled(tgd3d_trace_event event); /* For events whose arguments take work to collect. */
 void trace_message(const char *message);
 void trace_shader_source(HRESULT result, uint32_t format, uint32_t stage, uint64_t shader,
                          uint64_t variant_key, const void *bytes, size_t size);
