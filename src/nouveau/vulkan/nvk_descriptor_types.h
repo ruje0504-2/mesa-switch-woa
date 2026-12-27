@@ -120,13 +120,13 @@ union nvk_buffer_descriptor {
 static inline bool
 nvk_use_bindless_cbuf(const struct nv_device_info *info)
 {
-   return info->cls_eng3d >= 0xC597 /* TURING_A */;
+   return nvk_cls_eng3d(info) >= 0xC597 /* TURING_A */;
 }
 
 static inline bool
 nvk_use_bindless_cbuf_2(const struct nv_device_info *info)
 {
-   return info->cls_eng3d >= 0xCB97 /* HOPPER_A */;
+   return nvk_cls_eng3d(info) >= 0xCB97 /* HOPPER_A */;
 }
 
 static inline struct nvk_buffer_address

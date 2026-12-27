@@ -383,7 +383,7 @@ nvk_CmdResetQueryPool(VkCommandBuffer commandBuffer,
     * will see the query as unavailable if it happens before the query is
     * completed again.
     */
-   if (pdev->info.cls_eng3d >= HOPPER_A) {
+   if (nvk_cls_eng3d(&pdev->info) >= HOPPER_A) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 7);
       P_IMMD(p, NVC86F, WFI, 0);
       P_MTHD(p, NVC86F, MEM_OP_A);
@@ -617,7 +617,7 @@ nvk_cmd_clear_report_value(struct nvk_cmd_buffer *cmd,
          assert(!(stats_left & (sq->flag - 1)));
 
          if (sq->flag == VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
-            if (pdev->info.cls_compute >= AMPERE_COMPUTE_B) {
+            if (nvk_cls_compute(&pdev->info) >= AMPERE_COMPUTE_B) {
                P_IMMD_WORD(p, NVC7C0, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_CS_INVOCATIONS_HI), 0);
                P_IMMD_WORD(p, NVC7C0, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_CS_INVOCATIONS_LO), 0);
             }
@@ -763,7 +763,7 @@ nvk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
          assert(!(stats_left & (sq->flag - 1)));
 
          if (sq->flag == VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
-            if (pdev->info.cls_compute >= AMPERE_COMPUTE_B)
+            if (nvk_cls_compute(&pdev->info) >= AMPERE_COMPUTE_B)
                P_1INC(p, NVC7C0, CALL_MME_MACRO(NVK_MME_WRITE_CS_INVOCATIONS));
             else
                P_1INC(p, NVC597, CALL_MME_MACRO(NVK_MME_WRITE_CS_INVOCATIONS));

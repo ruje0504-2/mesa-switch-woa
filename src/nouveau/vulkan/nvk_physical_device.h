@@ -58,10 +58,46 @@ struct nvk_physical_device {
    uint8_t queue_family_count;
 };
 
+/* The Windows driver only gets adapters with these classes.  With constants
+ * the compiler can leave out checks and the code for other GPUs, which matters
+ * for commands which are recorded thousands of times per frame.  See
+ * nvk_create_physical_device_from_nvkmd() for the check.
+ */
+#if NVK_WDDM_STREAM
+#define NVK_FIXED_CLS_ENG3D 0xB197 /* MAXWELL_B */
+#define NVK_FIXED_CLS_COMPUTE 0xB1C0 /* MAXWELL_COMPUTE_B */
+#endif
+
+/** 3D class for code which records commands or writes descriptors
+ *
+ * MME builders take the class they are asked for.
+ */
+static inline uint16_t
+nvk_cls_eng3d(const struct nv_device_info *info)
+{
+#ifdef NVK_FIXED_CLS_ENG3D
+   assert(info->cls_eng3d == NVK_FIXED_CLS_ENG3D);
+   return NVK_FIXED_CLS_ENG3D;
+#else
+   return info->cls_eng3d;
+#endif
+}
+
+static inline uint16_t
+nvk_cls_compute(const struct nv_device_info *info)
+{
+#ifdef NVK_FIXED_CLS_COMPUTE
+   assert(info->cls_compute == NVK_FIXED_CLS_COMPUTE);
+   return NVK_FIXED_CLS_COMPUTE;
+#else
+   return info->cls_compute;
+#endif
+}
+
 static inline uint32_t
 nvk_min_cbuf_alignment(const struct nv_device_info *info)
 {
-   return info->cls_eng3d >= 0xC597 /* TURING_A */ ? 64 : 256;
+   return nvk_cls_eng3d(info) >= 0xC597 /* TURING_A */ ? 64 : 256;
 }
 
 VK_DEFINE_HANDLE_CASTS(nvk_physical_device,

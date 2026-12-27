@@ -586,7 +586,7 @@ nvk_cmd_buffer_alloc_qmd(struct nvk_cmd_buffer *cmd,
    /* On Maxwell B and later, we have INVALIDATE_SKED_CACHES so we can just
     * allocate from wherever we want (the upload stream in this case).
     */
-   if (pdev->info.cls_compute >= MAXWELL_COMPUTE_B)
+   if (nvk_cls_compute(&pdev->info) >= MAXWELL_COMPUTE_B)
       return nvk_cmd_buffer_upload_alloc(cmd, size, alignment, addr, ptr);
 
    /* The GPU compute scheduler (SKED) has a cache.  Maxwell B added the
@@ -1076,7 +1076,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 8);
       uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
 
-      if (pdev->info.cls_eng3d >= HOPPER_A) {
+      if (nvk_cls_eng3d(&pdev->info) >= HOPPER_A) {
          __push_immd(p, last_subchannel, NVC86F_WFI, 0);
          __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
          P_NVC86F_MEM_OP_A(p, {});
@@ -1092,7 +1092,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
        * by the GM20B WDDM command-stream validator; unified SoC DRAM relies on
        * the host WFI and engine cache invalidations emitted around this block.
        */
-      if (pdev->info.cls_eng3d >= MAXWELL_B) {
+      if (nvk_cls_eng3d(&pdev->info) >= MAXWELL_B) {
          __push_mthd(p, last_subchannel, NVC86F_MEM_OP_D);
          P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
       } else {
@@ -1174,7 +1174,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 
 #ifdef HAVE_SWITCH_PLATFORM
    if ((barriers & NVK_BARRIER_INVALIDATE_MME_DATA) &&
-       pdev->info.cls_eng3d < HOPPER_A) {
+       nvk_cls_eng3d(&pdev->info) < HOPPER_A) {
       nvk_cmd_buffer_switch_defer_mme_sync(cmd);
       barriers &= ~NVK_BARRIER_INVALIDATE_MME_DATA;
    }
@@ -1186,7 +1186,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 32);
 
    if (barriers & NVK_BARRIER_INVALIDATE_TEX_DATA) {
-      if (pdev->info.cls_eng3d >= MAXWELL_A) {
+      if (nvk_cls_eng3d(&pdev->info) >= MAXWELL_A) {
          if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NVA097) {
             P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
                .lines = LINES_ALL,
@@ -1235,7 +1235,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 
    if (barriers & NVK_BARRIER_HOST_WFI_FLUSH_SYSMEM) {
       uint32_t last_subchannel = nvk_cmd_buffer_last_subchannel(cmd);
-      if (pdev->info.cls_eng3d >= HOPPER_A) {
+      if (nvk_cls_eng3d(&pdev->info) >= HOPPER_A) {
          __push_immd(p, last_subchannel, NVC86F_WFI, 0);
          __push_mthd(p, last_subchannel, NVC86F_MEM_OP_A);
          P_NVC86F_MEM_OP_A(p, {});
@@ -1248,7 +1248,7 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
    }
 
    if (barriers & (NVK_BARRIER_INVALIDATE_MME_DATA)) {
-      if (pdev->info.cls_eng3d >= HOPPER_A) {
+      if (nvk_cls_eng3d(&pdev->info) >= HOPPER_A) {
          /* take from the open kernel watchdog handling, might be overkill */
          P_IMMD(p, NVC86F, WFI, 0);
          P_MTHD(p, NVC86F, MEM_OP_A);
@@ -1260,13 +1260,13 @@ nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
       } else {
          nvk_push_legacy_host_wfi(p, SUBC_NV9097);
 
-         if (pdev->info.cls_eng3d >= TURING_A)
+         if (nvk_cls_eng3d(&pdev->info) >= TURING_A)
             P_IMMD(p, NVC597, MME_DMA_SYSMEMBAR, 0);
       }
    }
 
    if ((barriers & NVK_BARRIER_INVALIDATE_QMD_DATA) &&
-       pdev->info.cls_compute >= MAXWELL_COMPUTE_B)
+       nvk_cls_compute(&pdev->info) >= MAXWELL_COMPUTE_B)
       P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
 }
 

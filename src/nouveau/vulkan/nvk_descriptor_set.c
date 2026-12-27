@@ -217,7 +217,7 @@ get_storage_image_view_desc(const struct nvk_physical_device *pdev,
                             const VkDescriptorImageInfo *const info)
 {
    struct nvk_storage_image_descriptor desc = { };
-   assert(pdev->info.cls_eng3d >= MAXWELL_A);
+   assert(nvk_cls_eng3d(&pdev->info) >= MAXWELL_A);
 
    if (info && info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(nvk_image_view, view, info->imageView);
@@ -240,7 +240,7 @@ get_kepler_storage_image_view_desc(const struct nvk_physical_device *pdev,
                                    const VkDescriptorImageInfo *const info)
 {
    struct nvk_kepler_storage_image_descriptor desc = { };
-   assert(pdev->info.cls_eng3d <= MAXWELL_A);
+   assert(nvk_cls_eng3d(&pdev->info) <= MAXWELL_A);
 
    if (info && info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(nvk_image_view, view, info->imageView);
@@ -261,7 +261,7 @@ write_storage_image_view_desc(struct nvk_descriptor_writer *w,
                               const VkDescriptorImageInfo *const info,
                               uint32_t binding, uint32_t elem)
 {
-   if (w->pdev->info.cls_eng3d >= MAXWELL_A) {
+   if (nvk_cls_eng3d(&w->pdev->info) >= MAXWELL_A) {
       struct nvk_storage_image_descriptor desc =
          get_storage_image_view_desc(w->pdev, info);
       write_desc(w, binding, elem, &desc, sizeof(desc));
@@ -408,7 +408,7 @@ write_buffer_view_desc(struct nvk_descriptor_writer *w,
       if (view != NULL)
          desc = view->edb_desc;
       write_desc(w, binding, elem, &desc, sizeof(desc));
-   } else if (w->pdev->info.cls_eng3d >= MAXWELL_A ||
+   } else if (nvk_cls_eng3d(&w->pdev->info) >= MAXWELL_A ||
               descType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
       struct nvk_buffer_view_descriptor desc =
          get_buffer_view_desc(bufferView);
@@ -1837,7 +1837,7 @@ nvk_GetDescriptorEXT(VkDevice _device,
    }
 
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-      if (pdev->info.cls_eng3d >= MAXWELL_A) {
+      if (nvk_cls_eng3d(&pdev->info) >= MAXWELL_A) {
          struct nvk_storage_image_descriptor desc =
             get_storage_image_view_desc(pdev, pDescriptorInfo->data.pStorageImage);
          assert(sizeof(desc) <= dataSize);
