@@ -380,6 +380,17 @@ VkDeviceAddress vk_meta_buffer_address(struct vk_device *device,
                                        VkBuffer buffer, uint64_t offset,
                                        uint64_t range);
 
+/* Both the byte offset in the shader and the byte count in its arguments
+ * have 32 bits. Limit the number of groups before multiplying. Some devices
+ * allow enough groups for a single dispatch to span more than 4 GiB.
+ */
+static inline uint32_t
+vk_meta_buffer_max_dispatch_size(uint32_t max_groups, uint32_t bytes_per_group)
+{
+   assert(max_groups > 0 && bytes_per_group > 0);
+   return MIN2(max_groups, UINT32_MAX / bytes_per_group) * bytes_per_group;
+}
+
 /** Push constants of the shaders which vk_meta_copy_buffer() dispatches
  *
  * They have no descriptors.  Each invocation copies the next chunk as long as

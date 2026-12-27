@@ -2,6 +2,7 @@
  *
  * Usage: nvk-stream-check <libvulkan_nouveau.so> <spirv-dir> <log> [seeds]
  *                         [draws] [bind:N|constant:N|state:N]
+ *        nvk-stream-check <driver> <spirv-dir> <log> --transfer-queries
  *
  * Records randomized but reproducible Vulkan workloads with the production
  * driver, sends every submission through the KMD's admission code and then
@@ -231,6 +232,7 @@ public:
    }
 
    bool has_private() const { return s_.modes > SCENE_UBO_DIRECT; }
+   void transfer_queries();
    void run(unsigned seed, unsigned ops, bool use_private);
    void open_log(const std::string &path)
    {
@@ -1870,6 +1872,63 @@ Check::submit(const VkCommandBuffer *cmds, unsigned count)
    }
 }
 
+/* One cold and one cached copy/fill. The primary counts the application's
+ * non-empty compute dispatch in each secondary, never the two internal ones.
+ */
+void
+Check::transfer_queries()
+{
+   VkCommandBuffer primary = nvk_host_command_buffer(&vk_, s_.commands);
+   nvk_host_begin(&vk_, primary);
+   const auto &src = transfers_->buffer(0);
+   const auto &dst = transfers_->buffer(1);
+   constexpr uint32_t pattern = 0xbabecafe;
+   memset(src.map, 0x3c, 32);
+   memset(dst.map, 0, 64);
+   rng_.seed(1);
+   for (unsigned i = 0; i < 2; i++) {
+      dispatches_->begin(primary);
+      dispatches_->begin_query();
+
+      VkCommandBuffer inner = secondary();
+      VkCommandBufferInheritanceInfo inheritance = {};
+      inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+      inheritance.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+      VkCommandBufferBeginInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      info.pInheritanceInfo = &inheritance;
+      NVK_HOST_VK(vk_.BeginCommandBuffer(inner, &info));
+      const VkBufferCopy region = {16 * i, 32 * i, 16};
+      vk_.CmdCopyBuffer(inner, src.handle, dst.handle, 1, &region);
+      vk_.CmdFillBuffer(inner, dst.handle, 32 * i + 16, 16, pattern);
+      dispatches_->begin(inner);
+      expected_dispatches_.push_back({dispatches_->dispatch(true), {}});
+      NVK_HOST_VK(vk_.EndCommandBuffer(inner));
+      vk_.CmdExecuteCommands(primary, 1, &inner);
+      dispatches_->begin(primary);
+      dispatches_->end_query();
+   }
+   NVK_HOST_VK(vk_.EndCommandBuffer(primary));
+   submission_goes_on_ = false;
+   nvk_host_submit(&vk_, primary);
+   NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
+   if (!failed()) {
+      const std::string wrong = dispatches_->check_queries();
+      if (!wrong.empty())
+         error("inherited compute statistics: %s", wrong.c_str());
+      if (next_dispatch_ != 2 || internal_dispatches != 4)
+         error("expected two application and four transfer dispatches");
+      for (unsigned i = 0; i < 16; ++i) {
+         const uint32_t expected = i & 4 ? pattern : 0x3c3c3c3c;
+         if (static_cast<const uint32_t *>(dst.map)[i] != expected)
+            error("transfer result differs at word %u", i);
+      }
+   }
+   vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &primary);
+   vk_.FreeCommandBuffers(vk_.device, s_.commands, secondaries_.size(), secondaries_.data());
+   secondaries_.clear();
+}
+
 void
 Check::run(unsigned seed, unsigned ops, bool use_private)
 {
@@ -1952,6 +2011,15 @@ run_checks(int argc, char **argv)
       return 2;
    }
    Check check(argv[1], argv[2], argv[3], fault);
+   if (argc == 5 && !strcmp(argv[4], "--transfer-queries")) {
+      check.transfer_queries();
+      if (check.failed()) {
+         printf("FAIL: %s\n", check.message().c_str());
+         return 1;
+      }
+      printf("PASS: inherited compute statistics with cold and cached transfers\n");
+      return 0;
+   }
    for (unsigned seed = 1; seed <= seeds && !check.failed(); seed++)
       check.run(seed, draws, false);
    const auto report = [&](const char *what) {

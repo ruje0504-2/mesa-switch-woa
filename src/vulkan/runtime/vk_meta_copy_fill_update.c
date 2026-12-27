@@ -2418,8 +2418,9 @@ copy_buffer_region(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
    const uint32_t optimal_wg_size =
       vk_meta_buffer_access_wg_size(meta, key.chunk_size);
    const uint32_t per_wg_copy_size = optimal_wg_size * key.chunk_size;
-   uint32_t max_per_dispatch_size =
-      pdev->properties.maxComputeWorkGroupCount[0] * per_wg_copy_size;
+   const uint32_t max_per_dispatch_size =
+      vk_meta_buffer_max_dispatch_size(pdev->properties.maxComputeWorkGroupCount[0],
+                                       per_wg_copy_size);
 
    assert(optimal_wg_size <= pdev->properties.maxComputeWorkGroupSize[0]);
 
@@ -2590,8 +2591,9 @@ vk_meta_fill_buffer(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
 
    const uint32_t optimal_wg_size = vk_meta_buffer_access_wg_size(meta, 4);
    const uint32_t per_wg_copy_size = optimal_wg_size * 4;
-   uint32_t max_per_dispatch_size =
-      pdev->properties.maxComputeWorkGroupCount[0] * per_wg_copy_size;
+   const uint32_t max_per_dispatch_size =
+      vk_meta_buffer_max_dispatch_size(pdev->properties.maxComputeWorkGroupCount[0],
+                                       per_wg_copy_size);
 
    while (size > 0) {
       struct vk_meta_fill_buffer_info args = {

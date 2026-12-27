@@ -74,7 +74,7 @@ public:
    /* This command buffer knows nothing yet. */
    void begin(VkCommandBuffer cmd);
    void change();
-   ExpectedDispatch dispatch();
+   ExpectedDispatch dispatch(bool require_nonzero_direct = false);
    /* Has the dispatches between these calls counted. */
    void begin_query();
    void end_query();

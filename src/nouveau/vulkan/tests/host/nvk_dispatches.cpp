@@ -471,7 +471,7 @@ Dispatches::check_queries() const
 }
 
 ExpectedDispatch
-Dispatches::dispatch()
+Dispatches::dispatch(bool require_nonzero_direct)
 {
    if (!now_.shader)
       bind_shader(shaders_[pick(shaders_.size())]);
@@ -490,9 +490,9 @@ Dispatches::dispatch()
    d.state = now_;
    for (uint32_t &n : d.groups)
       n = pick(3) ? 1 + pick(9) : 1;
-   if (!pick(40))
+   if (!require_nonzero_direct && !pick(40))
       d.groups[pick(3)] = 0;
-   if (next_arguments_ < ARGUMENTS && !pick(4)) {
+   if (!require_nonzero_direct && next_arguments_ < ARGUMENTS && !pick(4)) {
       d.indirect = true;
       if (counting_)
          invocations_.back() = UNKNOWN;

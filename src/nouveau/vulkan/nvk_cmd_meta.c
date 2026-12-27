@@ -89,6 +89,7 @@ struct nvk_meta_save_compute {
    struct nvk_shader *shader;
    VkShaderStageFlags pipeline_shader_stages;
    bool active_compute_invocations_query;
+   VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
    struct nvk_compute_root root;
    struct nvk_descriptor_set_binding desc0;
    uint32_t push_dirty;
@@ -269,6 +270,7 @@ nvk_meta_begin_compute(struct nvk_cmd_buffer *cmd,
    save->pipeline_shader_stages = cmd->vk.pipeline_shader_stages;
    save->active_compute_invocations_query =
       cs->active_compute_invocations_query;
+   save->inherited_pipeline_statistics = cmd->state.inherited_pipeline_statistics;
    save->root = cs->root;
 
    save->push_dirty = desc->push_dirty;
@@ -283,6 +285,11 @@ nvk_meta_begin_compute(struct nvk_cmd_buffer *cmd,
    /* Meta dispatches don't count and get root tables of their own */
    cs->shader = NULL;
    cs->active_compute_invocations_query = false;
+   /* Secondary command buffers can inherit the primary's query even if
+    * they never began a query of their own. Only count application work.
+    */
+   cmd->state.inherited_pipeline_statistics &=
+      ~VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
    cs->root = (struct nvk_compute_root) { 0 };
 
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
@@ -311,6 +318,7 @@ nvk_meta_end_compute(struct nvk_cmd_buffer *cmd,
    desc->push_dirty = save->push_dirty;
 
    cs->root = save->root;
+   cmd->state.inherited_pipeline_statistics = save->inherited_pipeline_statistics;
    cs->active_compute_invocations_query =
       save->active_compute_invocations_query;
    cmd->vk.pipeline_shader_stages = save->pipeline_shader_stages;
@@ -671,7 +679,9 @@ nvk_cmd_copy_buffer_region_meta(struct nvk_cmd_buffer *cmd,
    /* The shader has 32 bits for offsets */
    const uint32_t wg_size_B =
       dev->meta.buffer_access.optimal_wg_size[chunk] << chunk;
-   const uint32_t max_size_B = ROUND_DOWN_TO(UINT32_MAX, wg_size_B);
+   const uint32_t max_size_B =
+      vk_meta_buffer_max_dispatch_size(dev->vk.physical->properties.maxComputeWorkGroupCount[0],
+                                       wg_size_B);
 
    while (size > 0) {
       const struct vk_meta_copy_buffer_info push = {
@@ -737,7 +747,9 @@ nvk_cmd_fill_buffer_meta(struct nvk_cmd_buffer *cmd,
 
    const uint32_t wg_size_B = 4 *
       dev->meta.buffer_access.optimal_wg_size[VK_META_BUFFER_4_BYTE_CHUNK];
-   const uint32_t max_size_B = ROUND_DOWN_TO(UINT32_MAX, wg_size_B);
+   const uint32_t max_size_B =
+      vk_meta_buffer_max_dispatch_size(dev->vk.physical->properties.maxComputeWorkGroupCount[0],
+                                       wg_size_B);
 
    while (size > 0) {
       const struct vk_meta_fill_buffer_info push = {

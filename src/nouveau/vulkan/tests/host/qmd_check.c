@@ -18,6 +18,7 @@
 #include "nvkmd/windows/submit_abi.h"
 
 #include "vk_alloc.h"
+#include "vk_meta.h"
 
 #include "cl90c0.h"
 #include "clb197.h"
@@ -182,7 +183,7 @@ check_dynamic_starts(struct nvk_device *dev)
       const uint8_t starts[NVK_MAX_SETS] = { [2] = first[i] };
       nvk_descriptor_state_set_dynamic_starts(desc, starts);
       nvk_CmdDispatch(nvk_cmd_buffer_to_handle(&cmd), 1, 1, 1);
-      tables[i] = cmd.state.cs.root_map;
+      tables[i] = cmd.state.cs.root.map;
       ok = cmd.vk.record_result == VK_SUCCESS && tables[i] != NULL;
       if (i && first[i] == first[i - 1])
          ok &= tables[i] == tables[i - 1];
@@ -198,10 +199,56 @@ check_dynamic_starts(struct nvk_device *dev)
    return ok;
 }
 
+/* Exercise the 64-bit transfer arithmetic without allocating large buffers.
+ * The high address bits must not hide a size or address alignment constraint.
+ */
+static bool
+check_transfer_sizes(void)
+{
+   const uint64_t high = UINT64_C(1) << 32;
+   for (unsigned a = 0; a < 16; a++) {
+      for (unsigned b = 0; b < 16; b++) {
+         for (unsigned n = 0; n < 16; n++) {
+            unsigned chunk = 16;
+            while ((a % chunk) || (b % chunk) || (n % chunk))
+               chunk /= 2;
+            if (1u << vk_meta_copy_buffer_chunk_size_id(high + a, 2 * high + b,
+                                                        high + n) != chunk)
+               return false;
+         }
+      }
+   }
+
+   for (unsigned chunk = 1; chunk <= 16; chunk *= 2) {
+      const uint32_t wg = 128 * chunk;
+      const uint32_t max = vk_meta_buffer_max_dispatch_size(INT32_MAX, wg);
+      if (max != high - wg ||
+          vk_meta_buffer_max_dispatch_size(high / wg, wg) != max ||
+          vk_meta_buffer_max_dispatch_size(65535, wg) != 65535 * wg)
+         return false;
+
+      for (int i = -1; i <= 1; i++) {
+         const uint64_t total = high + (int64_t)i * chunk;
+         const uint32_t tail = total - max;
+         if ((uint64_t)max + tail != total || !tail || tail > max ||
+             DIV_ROUND_UP(max, wg) != max / wg ||
+             DIV_ROUND_UP(tail, wg) != (i > 0 ? 2 : 1))
+            return false;
+      }
+   }
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
    const unsigned shaders = argc > 1 ? strtoul(argv[1], NULL, 10) : 20000;
+
+   if (!check_transfer_sizes()) {
+      printf("FAIL: copy alignment or transfer size limit\n");
+      return 1;
+   }
+   printf("PASS: transfer alignment and dispatch sizes near 4 GiB\n");
 
    static struct nvk_physical_device pdev;
    pdev.info.cls_eng3d = MAXWELL_B;
