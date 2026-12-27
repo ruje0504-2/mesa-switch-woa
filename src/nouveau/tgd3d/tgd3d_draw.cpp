@@ -232,7 +232,7 @@ static void prepare_reads(Device *dev)
                image_use(dev, res->storage, false);
                barrier_for_read(dev, res->storage.writeSerial);
             } else if (res->kind == ResKind::Buffer) {
-               res->sliceLastUse = dev->recordingSeq();
+               buffer_use(dev, res);
             }
          }
       }
@@ -532,7 +532,7 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
          if (res && res->slice && offset < res->size && bytes) {
             buffer.address = res->slice.address() + offset;
             buffer.size = uint32_t(std::min(bytes, res->size - offset));
-            res->sliceLastUse = dev->recordingSeq();
+            buffer_use(dev, res);
          }
       }
    }
@@ -555,7 +555,7 @@ static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
       /* Every draw extends lifetime, even when its descriptor is reused. */
       for (uint32_t mask = stage.shader->cbMask; mask; mask &= mask - 1)
          if (Resource *res = stage.cb[__builtin_ctz(mask)])
-            res->sliceLastUse = dev->recordingSeq();
+            buffer_use(dev, res);
    }
    if (!dirty)
       return true;
@@ -582,7 +582,6 @@ static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
          if (res && res->slice && offset < res->size && bytes) {
             info = {res->slice.buffer(), res->slice.offset + offset,
                     std::min(bytes, res->size - offset)};
-            res->sliceLastUse = dev->recordingSeq();
          } else {
             info = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};   /* reads zero */
          }
@@ -1073,7 +1072,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          buffer = res->slice.buffer();
          offset = res->slice.offset + vb.offset;
          size = res->size - vb.offset;
-         res->sliceLastUse = dev->recordingSeq();
+         buffer_use(dev, res);
       }
       if (bound.buffers[i] == buffer && bound.offsets[i] == offset && bound.sizes[i] == size &&
           bound.strides[i] == vb.stride)
@@ -1297,7 +1296,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
          dev->emittedIBType = type;
          ++dev->frame.indexBinds;
       }
-      res->sliceLastUse = dev->recordingSeq();
+      buffer_use(dev, res);
       dev->dirty &= ~DIRTY_INDEX_BUFFER;
    }
    for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
@@ -1306,7 +1305,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       if (v->res->kind == ResKind::Image) {
          image_use(dev, v->res->storage, true);
       } else {
-         v->res->sliceLastUse = v->res->sliceLastWrite = dev->recordingSeq();
+         buffer_use(dev, v->res, true);
          buffer_written(dev);
       }
    }
@@ -1344,7 +1343,8 @@ static void record_draw(Device *dev, bool indexed, DrawCommand draw)
    draw(cmd);
    dev->vk.CmdEndTransformFeedbackEXT(cmd, 0, 1, &counter, &target->soCounter.offset);
    target->soVertexStride = gs->so->stride;
-   target->soCounterLastUse = target->sliceLastUse = target->sliceLastWrite = dev->recordingSeq();
+   target->soCounterLastUse = dev->recordingSeq();
+   buffer_use(dev, target, true);
    buffer_written(dev);
 }
 
@@ -1396,7 +1396,7 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
     * buffer writes before indirect reads; retirement follows the same real
     * completion sequence as vertex/index buffers, including after renaming. */
    record_draw(dev, indexed, [&](VkCommandBuffer cmd) {
-      args->sliceLastUse = dev->recordingSeq();
+      buffer_use(dev, args);
       if (indexed)
          dev->vk.CmdDrawIndexedIndirect(cmd, args->slice.buffer(), args->slice.offset + offset, 1, bytes);
       else
@@ -1425,7 +1425,8 @@ static void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice)
    Resource *source = vb.buffer;
    if (!source || !source->soCounter || !source->soVertexStride) return;
    record_draw(dev, false, [&](VkCommandBuffer cmd) {
-      source->sliceLastUse = source->soCounterLastUse = dev->recordingSeq();
+      source->soCounterLastUse = dev->recordingSeq();
+      buffer_use(dev, source);
       dev->vk.CmdDrawIndirectByteCountEXT(cmd, 1, 0, source->soCounter.buffer(), source->soCounter.offset,
                                           vb.offset, source->soVertexStride);
    });

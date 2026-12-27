@@ -45,7 +45,7 @@ struct Contract { const char *name; void (*run)(); };
 static const Contract contracts[] = {
    C(clear_view_dimensions_contract), C(legacy_depth_rect_clear_contract), C(legacy9_blend_ddi_contracts),
    C(legacy9_shader_contracts), C(legacy9_shader_ddi_contracts), C(submission_record_contract), C(recycle_failure_contract),
-   C(residency_scan_contract), C(ambiguous_submit_idle_contract), C(final_quiesce_contract), C(recording_and_frame_boundaries),
+   C(residency_use_contract), C(ambiguous_submit_idle_contract), C(final_quiesce_contract), C(recording_and_frame_boundaries),
    C(submission_contract), C(nonblocking_map), C(incomplete_fence_keeps_resources), C(amortized_processing_contract),
    C(retirement_oom_contract), C(completion_failure_propagates), C(removed_fence_never_completes), C(displayable_write_batches),
    C(shared_ownership_contract), C(ddi11_contracts), C(overlap_contracts), C(clear_view_contract), C(device_error_contract),

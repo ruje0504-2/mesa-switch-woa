@@ -66,6 +66,14 @@ assert not re.search(r"(?<!un)reserve_deferred\(", runtime_cpp)
 rt_lifetime = slice_between(runtime_cpp, "bool runtime_requires_resource_lifetime(", "bool runtime_is_offered(")
 rt_park = slice_between(runtime_cpp, "void park_image(Device *dev, ImageStorage &storage)\n{", "void seal_runtime_owners(")
 
+# Uses by the recording keep storage alive and bring evicted allocations back.
+# Only these two functions do both, so nothing else may record a use.
+uses = [(path.name, line.strip()) for path in sorted(root.glob("tgd3d*.*")) if path.suffix in (".cpp", ".h")
+        for line in path.read_text().splitlines()
+        if re.search(r"\b(lastUse|sliceLastUse|sliceLastWrite) = [^=].*recordingSeq\(\)", line)]
+assert uses == [("tgd3d.h", "res->sliceLastUse = dev->recordingSeq();"),
+                ("tgd3d_cmd.cpp", "storage.lastUse = dev->recordingSeq();")], uses
+
 source = r'''
 #include <algorithm>
 #include <atomic>
@@ -736,8 +744,8 @@ static bool cleanup_idle(Device *) { return g_cleanup_idle; }
 static HRESULT runtime_shared_tiled_create(Device *, Resource *, const VkImageCreateInfo &, const VkMemoryRequirements &, RuntimeResource **out) { *out = new RuntimeResource(); return S_OK; }
 static void end_rendering(Device *) {}
 static void flush_pending_clears(Device *, const View *) {}
-struct ResidencyScan { uint64_t scanned = 0, used = 0, makeResidentTicks = 0; };
-static HRESULT prepare_resource_residency(Device *, ResidencyScan *) { return S_OK; }
+struct ResidencyRestore { uint64_t allocations = 0, ticks = 0; };
+static HRESULT prepare_resource_residency(Device *, ResidencyRestore *) { return S_OK; }
 static HRESULT gate_runtime(Device *dev) { return dev->forceGateFail ? DXGI_ERROR_DEVICE_REMOVED : S_OK; }
 static void retire_shader_programs(Device *, uint64_t) {}
 static VkResult reset_descriptor_pool_noop(VkDevice, VkDescriptorPool, uint32_t) { return VK_SUCCESS; }

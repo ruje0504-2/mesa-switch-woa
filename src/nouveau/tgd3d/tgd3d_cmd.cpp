@@ -373,6 +373,8 @@ void image_use(Device *dev, ImageStorage &storage, bool write)
       }
    }
    storage.lastUse = dev->recordingSeq();
+   if (dev->residencyChanged)
+      runtime_use(dev, storage.runtime);
    if (storage.externalShared && storage.acquireSeq != dev->recordingSeq()) {
       end_rendering(dev);
       VkCommandBuffer cmd = ensure_cmd(dev);
@@ -794,10 +796,10 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       /* Restore evicted backing before either queue can execute this batch.
        * Paging completion is independent of, and cannot advance, the render fence. */
       const bool timing = trace_timing_enabled();
-      ResidencyScan scan;
-      const uint64_t scanBegin = timing ? qpc_now() : 0;
-      const HRESULT residency = prepare_resource_residency(dev, timing ? &scan : nullptr);
-      const uint64_t scanEnd = timing ? qpc_now() : 0;
+      ResidencyRestore restore;
+      const uint64_t restoreBegin = timing ? qpc_now() : 0;
+      const HRESULT residency = prepare_resource_residency(dev, timing ? &restore : nullptr);
+      const uint64_t restoreEnd = timing ? qpc_now() : 0;
       if (FAILED(residency)) {
          TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
          return dev->lost;
@@ -900,9 +902,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       VkResult result = dev->vk.QueueSubmit2(dev->queue, 1, &submit, VK_NULL_HANDLE);
       trace(TGD3D_TRACE_SUBMIT_PHASE, result == VK_SUCCESS ? S_OK : E_FAIL, 2, value);
       if (timing) {
-         const uint64_t qpc[4] = {scanBegin, scanEnd, 0, 0};
-         const uint64_t counts[6] = {scan.scanned, scan.used, (uintptr_t)dev, (uint32_t)result,
-                                     scan.makeResidentTicks, 0};
+         const uint64_t qpc[4] = {restoreBegin, restoreEnd, 0, 0};
+         const uint64_t counts[6] = {restore.allocations, restore.allocations, (uintptr_t)dev, (uint32_t)result,
+                                     restore.ticks, 0};
          trace_timing(TGD3D_TIMING_RESIDENCY_SCAN, result == VK_SUCCESS ? S_OK : E_FAIL,
                       value, 0, qpc, counts);
       }

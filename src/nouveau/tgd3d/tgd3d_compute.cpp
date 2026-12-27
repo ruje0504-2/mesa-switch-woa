@@ -81,7 +81,7 @@ void APIENTRY ClearUavUint11(D3D10DDI_HDEVICE h, D3D11DDI_HUNORDEREDACCESSVIEW h
    }
    if (VkCommandBuffer cmd = cmd_begin(dev)) {
       dev->vk.CmdFillBuffer(cmd, r->slice.buffer(), r->slice.offset + v->bufferOffset, v->bufferRange, values[0]);
-      r->sliceLastUse = r->sliceLastWrite = dev->recordingSeq();
+      buffer_use(dev, r, true);
       buffer_written(dev);
    }
 }
@@ -100,7 +100,7 @@ void APIENTRY CopyStructureCount11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dstHan
    if (!cmd) return;
    VkBufferCopy region{src->counter.offset, dst->slice.offset + offset, 4};
    dev->vk.CmdCopyBuffer(cmd, src->counter.buffer(), dst->slice.buffer(), 1, &region);
-   dst->sliceLastUse = dst->sliceLastWrite = dev->recordingSeq();
+   buffer_use(dev, dst, true);
    buffer_written(dev);
 }
 
@@ -124,7 +124,7 @@ static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBindi
       if (res && res->slice && offset < res->size && stage.cbBytes[b.slot]) {
          data.buffer = {res->slice.buffer(), res->slice.offset + offset,
                         std::min(stage.cbBytes[b.slot], res->size - offset)};
-         res->sliceLastUse = dev->recordingSeq();
+         buffer_use(dev, res);
       }
       w.pBufferInfo = &data.buffer;
    } else if (b.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
@@ -144,8 +144,7 @@ static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBindi
          if (view) {
             data.texel = view_get_buffer(view);
             if (!data.texel) return false;
-            view->res->sliceLastUse = dev->recordingSeq();
-            if (writable) view->res->sliceLastWrite = dev->recordingSeq();
+            buffer_use(dev, view->res, writable);
          }
          w.pTexelBufferView = &data.texel;
       } else {
@@ -286,7 +285,7 @@ void APIENTRY DispatchIndirect11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, 
       dev->vk.CmdDispatchIndirect(cmd, args->slice.buffer(), args->slice.offset + offset);
       buffer_written(dev); // Also marks work after the argument capture barrier.
       if (!capture) query_pass_end(dev, cmd);
-      args->sliceLastUse = dev->recordingSeq();
+      buffer_use(dev, args);
    }
 }
 } // namespace tgd3d

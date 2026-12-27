@@ -609,24 +609,22 @@ static void recycle_failure_contract()
    std::puts("PASS: fence-gated resets, atomic publication to reuse caches and exactly-once pool disposal");
 }
 
-static void residency_scan_contract()
+static void residency_use_contract()
 {
-   Device dev;
-   dev.submitted = 8;
-   Resource image, buffer, staging, idle;
-   image.kind = ResKind::Image; image.storage.lastUse = 9;
-   buffer.sliceLastUse = 8; buffer.sliceLastWrite = 9;
-   staging.kind = ResKind::Staging; staging.sliceLastUse = 7;
-   idle.sliceLastWrite = 8;
-   dev.resources = &image; image.next = &buffer; buffer.next = &staging; staging.next = &idle;
-   ResidencyScan scan;
-   CHECK(prepare_resource_residency(&dev, &scan) == S_OK && scan.scanned == 4 && scan.used == 2);
+   // Storage of the driver itself is always resident; its uses are only counted.
+   Device dev; Chunk chunk;
+   dev.submitted = 8; dev.residencyChanged = true;
+   Resource image, buffer, staging, empty;
+   image.kind = ResKind::Image; image.storage.layoutReady = true;
+   staging.kind = ResKind::Staging; buffer.slice = staging.slice = {&chunk, 0, 64};
+   image_use(&dev, image.storage, false);
+   buffer_use(&dev, &buffer, true); buffer_use(&dev, &staging); buffer_use(&dev, &empty);
+   CHECK(image.storage.lastUse == 9 && buffer.sliceLastUse == 9 && buffer.sliceLastWrite == 9);
+   CHECK(staging.sliceLastUse == 9 && !staging.sliceLastWrite && empty.sliceLastUse == 9 && !dev.usedAbsent);
+   ResidencyRestore restore = {1, 1};
+   CHECK(prepare_resource_residency(&dev, &restore) == S_OK && !restore.allocations && !restore.ticks);
    CHECK(prepare_resource_residency(&dev) == S_OK);
-   dev.submitted = 9; scan = {};
-   CHECK(prepare_resource_residency(&dev, &scan) == S_OK && scan.scanned == 4 && !scan.used);
-   dev.resources = nullptr; scan = {};
-   CHECK(prepare_resource_residency(&dev, &scan) == S_OK && !scan.scanned && !scan.used);
-   std::puts("PASS: residency scan counts visited DDI resources and current-sequence uses");
+   std::puts("PASS: uses of the driver's own storage extend its lifetime and need no residency");
 }
 
 static void ambiguous_submit_idle_contract()
@@ -4965,7 +4963,7 @@ int main(int argc, char **argv)
    frame_pacing_contracts();
    submission_record_contract();
    recycle_failure_contract();
-   residency_scan_contract();
+   residency_use_contract();
    ambiguous_submit_idle_contract();
    final_quiesce_contract();
    recording_and_frame_boundaries();

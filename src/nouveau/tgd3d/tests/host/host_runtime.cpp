@@ -10,6 +10,7 @@
 #include "host_support.h"
 
 #include <unordered_set>
+#include <utility>
 
 namespace host { RuntimeCounters runtime_counters; }
 using host::runtime_counters;
@@ -21,7 +22,8 @@ struct RuntimeResource {
    Device *dev = nullptr;
    D3D10DDI_HRTRESOURCE runtime = {};
    uint64_t size = 0;
-   bool resident = false, offered = false;
+   bool resident = false, offered = false, used = false;
+   RuntimeResource *nextUsed = nullptr;
 };
 static std::unordered_set<const RuntimeResource *> alive;
 
@@ -49,7 +51,7 @@ HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource, uint6
 HRESULT runtime_destroy(RuntimeResource *p)
 {
    ++runtime_counters.destroyed;
-   HOST_CHECK(alive.erase(p));
+   HOST_CHECK(alive.erase(p) && !p->used);
    delete p;
    return S_OK;
 }
@@ -70,11 +72,31 @@ HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining)
    if (remaining) *remaining = 0;
    if (!p || !p->resident || p->offered) return S_OK;
    p->resident = false;
+   p->dev->residencyChanged = true;
    *bytes = p->size;
    return S_OK;
 }
-HRESULT runtime_offer(Device *, RuntimeResource *const *list, UINT count, D3DDDI_OFFER_PRIORITY)
+void runtime_use(Device *dev, RuntimeResource *p)
 {
+   if (!p || p->used || (p->resident && !p->offered)) return;
+   p->used = true;
+   p->nextUsed = dev->usedAbsent;
+   dev->usedAbsent = p;
+}
+HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore)
+{
+   if (restore) *restore = {};
+   while (RuntimeResource *p = dev->usedAbsent) {
+      if (HRESULT hr = runtime_make_resident(dev, p); FAILED(hr)) return hr;
+      if (restore) ++restore->allocations;
+      dev->usedAbsent = std::exchange(p->nextUsed, nullptr);
+      p->used = false;
+   }
+   return S_OK;
+}
+HRESULT runtime_offer(Device *dev, RuntimeResource *const *list, UINT count, D3DDDI_OFFER_PRIORITY)
+{
+   dev->residencyChanged |= count != 0;
    for (UINT i = 0; i < count; i++) { list[i]->offered = true; list[i]->resident = false; }
    return S_OK;
 }
