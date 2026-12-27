@@ -131,6 +131,66 @@ nvk_descriptor_stride_align_for_type(const struct nvk_physical_device *pdev,
    assert(*stride <= NVK_MAX_DESCRIPTOR_SIZE);
 }
 
+uint32_t
+nvk_descriptor_set_align_B(const struct nvk_physical_device *pdev)
+{
+   const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
+   return MAX2(min_cbuf_alignment, pdev->info.nc_atom_size_B);
+}
+
+static enum nvk_descriptor_kind
+nvk_binding_descriptor_kind(const struct nvk_physical_device *pdev,
+                            const struct nvk_descriptor_set_binding_layout *binding)
+{
+   switch (binding->type) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      if (nvk_use_bindless_cbuf(&pdev->info))
+         return NVK_DESCRIPTOR_KIND_OTHER;
+      return binding->ubo_copy_index > 0 ? NVK_DESCRIPTOR_KIND_COPIED_UBO :
+                                           NVK_DESCRIPTOR_KIND_UBO;
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      return NVK_DESCRIPTOR_KIND_SSBO;
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      if (nvk_use_bindless_cbuf(&pdev->info))
+         return NVK_DESCRIPTOR_KIND_OTHER;
+      return NVK_DESCRIPTOR_KIND_DYNAMIC_UBO;
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      return NVK_DESCRIPTOR_KIND_DYNAMIC_SSBO;
+
+   /* The API structures don't have the immutable samplers. */
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      if (binding->immutable_samplers != NULL)
+         return NVK_DESCRIPTOR_KIND_OTHER;
+      return NVK_DESCRIPTOR_KIND_TEXTURE;
+
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+      if (binding->immutable_samplers != NULL)
+         return NVK_DESCRIPTOR_KIND_OTHER;
+      return NVK_DESCRIPTOR_KIND_SAMPLER;
+
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return NVK_DESCRIPTOR_KIND_IMAGE;
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      if (pdev->info.cls_eng3d < MAXWELL_A)
+         return NVK_DESCRIPTOR_KIND_OTHER;
+      return NVK_DESCRIPTOR_KIND_STORAGE_IMAGE;
+
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      if (pdev->info.cls_eng3d < MAXWELL_A || nvk_use_edb_buffer_views(pdev))
+         return NVK_DESCRIPTOR_KIND_OTHER;
+      return NVK_DESCRIPTOR_KIND_BUFFER_VIEW;
+
+   default:
+      return NVK_DESCRIPTOR_KIND_OTHER;
+   }
+}
+
 /** Whether sets keep a copy of a uniform buffer binding in cached memory
  *
  * Before Turing a uniform buffer is only fast when it is bound as a cbuf, and
@@ -414,6 +474,22 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
          1 + dynamic_buffer_count + layout->ubo_copy_count;
       layout->ubo_copy_count += binding->array_size;
    }
+   layout->buffer_count = dynamic_buffer_count + layout->ubo_copy_count;
+
+   for (uint32_t b = 0; b < num_bindings; b++) {
+      struct nvk_descriptor_set_binding_layout *binding = &layout->binding[b];
+      binding->kind = nvk_binding_descriptor_kind(pdev, binding);
+      binding->first_buffer =
+         binding->ubo_copy_index > 0 ? binding->ubo_copy_index - 1 :
+                                       binding->dynamic_buffer_index;
+   }
+
+   layout->set_size_B = align(layout->non_variable_descriptor_buffer_size,
+                              nvk_descriptor_set_align_B(pdev));
+   if (num_bindings > 0 &&
+       (layout->binding[num_bindings - 1].flags &
+        VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
+      layout->variable_stride = layout->binding[num_bindings - 1].stride;
 
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
@@ -449,6 +525,19 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
 #undef BLAKE3_UPDATE_VALUE
 
    _mesa_blake3_final(&blake3_ctx, layout->vk.blake3);
+
+   /* Shaders don't care about immutable samplers, but updates do. */
+   blake3_hash update_hash;
+   _mesa_blake3_init(&blake3_ctx);
+   _mesa_blake3_update(&blake3_ctx, layout->vk.blake3,
+                       sizeof(layout->vk.blake3));
+   for (uint32_t b = 0; b < num_bindings; b++) {
+      _mesa_blake3_update(&blake3_ctx, &layout->binding[b].kind,
+                          sizeof(layout->binding[b].kind));
+   }
+   _mesa_blake3_final(&blake3_ctx, update_hash);
+   memcpy(&layout->update_id, update_hash, sizeof(layout->update_id));
+   layout->update_id |= 1;
 
     if (pCreateInfo->flags &
         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) {

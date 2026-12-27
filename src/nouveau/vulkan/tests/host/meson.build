@@ -166,3 +166,21 @@ nvk_qmd_check = executable(
   link_args : ld_args_gc_sections,
   build_by_default : not with_platform_windows,
 )
+
+# Vulkan entrypoints are weak, so this takes all of the driver.
+nvk_descriptor_check = executable(
+  'nvk-descriptor-check',
+  ['descriptor_check.c', 'nvk_host.c', with_platform_windows ? files('kmt_model.c') : []],
+  include_directories : [inc_include, inc_src, include_directories('../..')],
+  dependencies : [
+    declare_dependency(dependencies : nvk_deps).partial_dependency(compile_args : true, includes : true),
+    dep_dl,
+  ],
+  link_whole : libnvk,
+  link_args : [
+    '-Wl,--wrap=nvkmd_mem_sync_to_gpu',
+    with_platform_windows ? '-Wl,--wrap=tg_gpu_kmt_scan_system' : [],
+    ld_args_gc_sections,
+  ],
+  build_by_default : not with_platform_windows,
+)

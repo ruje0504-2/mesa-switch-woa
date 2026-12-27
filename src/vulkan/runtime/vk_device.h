@@ -194,6 +194,9 @@ struct vk_device {
    /* For VK_EXT_private_data */
    uint32_t private_data_next_index;
 
+   /* Set for good as soon as any object gets a name */
+   bool has_object_names;
+
    struct list_head queues;
 
    struct {
@@ -326,6 +329,18 @@ struct vk_device {
 
 VK_DEFINE_HANDLE_CASTS(vk_device, base, VkDevice,
                        VK_OBJECT_TYPE_DEVICE);
+
+/** Whether objects of a device may own private data or a name
+ *
+ * If they don't, vk_object_base_finish() has nothing to do.  Drivers with
+ * large numbers of small objects can skip it.
+ */
+static inline bool
+vk_device_objects_have_extras(const struct vk_device *device)
+{
+   return p_atomic_read(&device->private_data_next_index) > 0 ||
+          p_atomic_read(&device->has_object_names);
+}
 
 /** Initialize a vk_device
  *

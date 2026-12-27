@@ -195,6 +195,7 @@ struct nvk_host {
    const char *extensions[32]; /* which devices are created with */
    uint32_t extension_count;
    bool has_format_modifiers; /* VK_EXT_image_drm_format_modifier */
+   const VkAllocationCallbacks *allocator; /* of the next device, or NULL */
 
 #ifdef NVK_TGD3D_BINDING_VERSION
    /* owner is NULL if the driver did not accept the query */
@@ -217,6 +218,9 @@ void nvk_host_close(struct nvk_host *host);
 /* The parts of these, for tests in which a device cannot be created or gets
  * lost. There is one device at a time. */
 void nvk_host_open_instance(struct nvk_host *host, const char *library);
+/* The same for a driver which is part of the program */
+void nvk_host_init_instance(struct nvk_host *host, PFN_vkGetInstanceProcAddr driver,
+                            uint32_t extension_count, const char *const *extensions);
 VkResult nvk_host_create_device(struct nvk_host *host, const void *pNext);
 void nvk_host_destroy_device(struct nvk_host *host);
 void nvk_host_close_instance(struct nvk_host *host);

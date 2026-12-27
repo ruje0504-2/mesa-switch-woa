@@ -376,6 +376,7 @@ vk_common_SetDebugUtilsObjectNameEXT(
                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!object->object_name)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
+      p_atomic_set(&device->has_object_names, true);
    }
 
    return VK_SUCCESS;

@@ -66,13 +66,22 @@ has_extension(const VkExtensionProperties *props, uint32_t count, const char *na
 void
 nvk_host_open_instance(struct nvk_host *host, const char *library)
 {
-   memset(host, 0, sizeof(*host));
-   host->library = open_library(library);
-   if (!host->library)
+   void *handle = open_library(library);
+   if (!handle)
       abort();
-   host->GetInstanceProcAddr =
-      (PFN_vkGetInstanceProcAddr)library_symbol(host->library, "vk_icdGetInstanceProcAddr");
-   NVK_HOST_CHECK(host->GetInstanceProcAddr);
+   PFN_vkGetInstanceProcAddr driver =
+      (PFN_vkGetInstanceProcAddr)library_symbol(handle, "vk_icdGetInstanceProcAddr");
+   NVK_HOST_CHECK(driver);
+   nvk_host_init_instance(host, driver, 0, NULL);
+   host->library = handle;
+}
+
+void
+nvk_host_init_instance(struct nvk_host *host, PFN_vkGetInstanceProcAddr driver,
+                       uint32_t extension_count, const char *const *extensions)
+{
+   memset(host, 0, sizeof(*host));
+   host->GetInstanceProcAddr = driver;
    host->CreateInstance =
       (PFN_vkCreateInstance)host->GetInstanceProcAddr(NULL, "vkCreateInstance");
    NVK_HOST_CHECK(host->CreateInstance);
@@ -91,6 +100,8 @@ nvk_host_open_instance(struct nvk_host *host, const char *library)
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pNext = &embedded,
       .pApplicationInfo = &app,
+      .enabledExtensionCount = extension_count,
+      .ppEnabledExtensionNames = extensions,
    }, NULL, &host->instance));
 
 #define X(name) \
@@ -280,7 +291,7 @@ nvk_host_create_device(struct nvk_host *host, const void *pNext)
       .pQueueCreateInfos = &queue,
       .enabledExtensionCount = host->extension_count,
       .ppEnabledExtensionNames = host->extensions,
-   }, NULL, &host->device);
+   }, host->allocator, &host->device);
    if (result != VK_SUCCESS) {
       host->device = VK_NULL_HANDLE;
       return result;
@@ -298,7 +309,7 @@ nvk_host_create_device(struct nvk_host *host, const void *pNext)
 void
 nvk_host_destroy_device(struct nvk_host *host)
 {
-   host->DestroyDevice(host->device, NULL);
+   host->DestroyDevice(host->device, host->allocator);
    host->device = VK_NULL_HANDLE;
 }
 
@@ -306,7 +317,8 @@ void
 nvk_host_close_instance(struct nvk_host *host)
 {
    host->DestroyInstance(host->instance, NULL);
-   close_library(host->library);
+   if (host->library)
+      close_library(host->library);
 }
 
 void

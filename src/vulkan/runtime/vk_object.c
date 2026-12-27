@@ -357,6 +357,7 @@ vk_object_base_name(struct vk_object_base *obj)
                                   "%s(0x%"PRIx64")",
                                   vk_ObjectType_to_ObjectName(obj->type),
                                   (uint64_t)(uintptr_t)obj);
+   p_atomic_set(&obj->device->has_object_names, true);
 
    return obj->object_name;
 }

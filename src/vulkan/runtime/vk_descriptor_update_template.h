@@ -84,9 +84,26 @@ struct vk_descriptor_update_template {
     */
    uint32_t ref_cnt;
 
+   /** Whatever the driver wants to know about the template
+    *
+    * This has the size given to vk_descriptor_update_template_create() and
+    * goes away with the template.  It starts out as zeros.
+    */
+   void *driver_data;
+
    /** Entries of the template */
    struct vk_descriptor_template_entry entries[0];
 };
+
+/** For drivers which want to keep something in the template
+ *
+ * Others can use vk_common_CreateDescriptorUpdateTemplate().
+ */
+VkResult
+vk_descriptor_update_template_create(struct vk_device *device,
+                                     const VkDescriptorUpdateTemplateCreateInfo *create_info,
+                                     size_t driver_data_size,
+                                     struct vk_descriptor_update_template **template_out);
 
 static inline struct vk_descriptor_update_template *
 vk_descriptor_update_template_ref(struct vk_descriptor_update_template *templ)
