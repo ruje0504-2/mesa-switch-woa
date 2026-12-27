@@ -14,7 +14,7 @@ also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/ga
 
 ### Switch Lite (HDH-001): selected daily GPU baseline
 
-The [selected profile](tegra-x1-wddm/docs/graphics-baseline.json) combines the .165 KMD from 375d0837, tgd3d from 6d35815e and NVK from cb4221dc. Commit 418afb73 records their local integration. The owner selected the exact desktop package on boot 161645. [Permanent approval](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-readback.json) covers all ten component hashes. The previous .165 package remains available for recovery.
+The [selected profile](tegra-x1-wddm/docs/graphics-baseline.json) combines the .165 KMD from 375d0837, tgd3d from 6d35815e and NVK from cb4221dc. Commit 418afb73 records their local integration. The owner selected the exact desktop package on boot 161645. [Permanent approval](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-readback.json) covers all ten component hashes. The previous .165 package remains available for recovery. On the [planned restart](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-restart.json), boot 161746, the GPU returned Code 0 and both desktop processes loaded the selected components. No one-use or pending grant remained.
 
 ARM64, ARM64EC and x64 clients completed FL11_0 pixel readback. The x86 private DLL exports and ICD handshake succeeded. System D3D11 creation returned 0x887a0004 for x86 FL11_0 and ARM64 FL11_1. The owner stopped further workload testing. Desktop selection leaves the DWM PID change, lost EMC telemetry, PAL4 audio and all 82 tracked faults open. Use software rendering for WebGL.
 
