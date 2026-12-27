@@ -26,8 +26,9 @@ MustBlock {Assert-SwitchPromotion $missing $e.Data $e.Sha256 $e.Data.components 
 'PASS exact owner closeout; changed qualification, code, components, scope and fault history rejected'
 
 # These desktop selections retain the previous accepted profile and the open incident.
-foreach ($version in 162,163,164,165) {
-    $d=Join-Path $PSScriptRoot "../../../docs/owner-baseline-$version-20261227"
+foreach ($profileId in '162','163','164','165','165-6d35815e','165-bec0efe0') {
+    $version=$profileId.Split('-')[0]
+    $d=Join-Path $PSScriptRoot "../../../docs/owner-baseline-$profileId-20261227"
     $path=Join-Path $d 'qualification.json'
     $e=Read-SwitchEvidence $path
     $ledger=Read-SwitchPolicyJson (Join-Path $d 'selection-faults.json')
@@ -59,6 +60,33 @@ foreach ($version in 162,163,164,165) {
     $receipt=Read-SwitchPolicyJson (Join-Path $d 'accepted-device-baseline.json')
     $readback=Read-SwitchPolicyJson (Join-Path $d 'permanent-readback.json')
     $approval=Read-SwitchPolicyJson (Join-Path $d 'permanent-grant.json')
+    if ($profileId -like '165-*') {
+        # The two later profiles recorded the deployment and grant as JSON lines.
+        $deviceHash=(Get-FileHash -LiteralPath (Join-Path $d 'accepted-device-baseline.json')).Hash
+        if ($approval.receipt -ine $deviceHash -or
+            $approval.previous_receipt -cne $e.Data.predecessor_device_sha256 -or
+            !$readback.all_receipts_match -or !$readback.old_profile_matches -or
+            $readback.ledger_sha256 -ine (Get-FileHash -LiteralPath (Join-Path $d 'selection-faults.json')).Hash) {
+            throw "Desktop receipt chain differs for $profileId"
+        }
+        $approval=[pscustomobject]@{
+            deployment=($approval.output[1] | ConvertFrom-Json)
+            grant=($approval.output[2] | ConvertFrom-Json)
+        }
+        foreach ($name in 'dwm','explorer') {
+            $processes=@($readback.modules | Where-Object name -ceq $name)
+            if ($processes.Count -ne 1 -or !$processes[0].responding) {
+                throw "Missing desktop process $name for $profileId"
+            }
+            foreach ($dll in 'TegraGpuD3DVk.dll','libvulkan_nouveau.dll','tg_nvk_arm64.dll') {
+                $loaded=@($processes[0].modules | Where-Object {
+                    $_.path -ieq ($receipt.directory+'\app\'+$dll) -and
+                    $_.name -ieq $dll -and $_.sha256 -ceq $receipt.components.$dll
+                })
+                if ($loaded.Count -ne 1) {throw "Unexpected $name module $dll for $profileId"}
+            }
+        }
+    }
     if ($receipt.qualification_sha256 -cne $e.Sha256 -or
         $receipt.source_commit -cne $e.Data.source_commit -or
         $receipt.directory -cne $e.Data.directory -or
@@ -72,12 +100,12 @@ foreach ($version in 162,163,164,165) {
         $readback.grant.ApprovalPolicy -cne $readback.policy -or
         $readback.grant.ApprovedImages -cne $approval.grant.Images -or
         !(Test-SwitchSameProfile $previous.components $readback.recovery.components)) {
-        throw "Permanent selection or rollback receipt differs for .$version"
+        throw "Permanent selection or rollback receipt differs for .$profileId"
     }
     foreach ($profile in $readback.package, $receipt.components, $readback.accepted.components) {
         if (!(Test-SwitchSameProfile $e.Data.components $profile)) {
-            throw "Permanent component identity differs for .$version"
+            throw "Permanent component identity differs for .$profileId"
         }
     }
-    "PASS .$version desktop, evidence, permanent selection, rollback and retained Widgets fault"
+    "PASS .$profileId desktop, evidence, permanent selection, rollback and retained Widgets fault"
 }

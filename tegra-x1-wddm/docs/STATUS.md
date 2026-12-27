@@ -1,6 +1,9 @@
 ## Current hardware status
 
-The [Switch Lite desktop baseline](graphics-baseline.json) uses KMD .165 at `375d0837`, tgd3d at `9aaa2ca0` and NVK at `b2272ede`. The [permanent grant](owner-baseline-165-20261227/permanent-readback.json) on boot 161371 survived a [Windows restart](owner-baseline-165-20261227/permanent-restart.json) on boot 161460. The GPU reported Code 0. Restore .164 only after the adapter has stopped.
+The [Switch Lite desktop baseline](graphics-baseline.json) pairs KMD .165 from `375d0837` with tgd3d and NVK from `bec0efe0`.
+The [readback on boot 161930](owner-baseline-165-bec0efe0-20261227/permanent-readback.json) confirmed all ten component hashes, GPU Code 0 and the loaded desktop modules. No restart followed this approval. The [previous .165 desktop](owner-baseline-165-bec0efe0-20261227/previous-device-baseline.json) remains the recovery profile.
+
+The initial .165 package used tgd3d `9aaa2ca0` and NVK `b2272ede`. Its [permanent grant](owner-baseline-165-20261227/permanent-readback.json) on boot 161371 survived a [Windows restart](owner-baseline-165-20261227/permanent-restart.json) on boot 161460. The following video results apply to that package.
 
 **1080p H.264 playback remains open.** The [hardware test](owner-baseline-165-20261227/nvdec-1080p.json) returned 240/240 frames, averaging 13.50 fps through D3D11VA and 18.14 fps in the direct KMT diagnostic including readback. The 30 fps browser test switched back to software on both paths. The desktop selection leaves sustained playback and live streaming unqualified.
 
