@@ -62,6 +62,7 @@ inline void InitializeCriticalSection(CRITICAL_SECTION *) {}
 inline void DeleteCriticalSection(CRITICAL_SECTION *) {}
 inline void EnterCriticalSection(CRITICAL_SECTION *lock) { lock->lock(); }
 inline void LeaveCriticalSection(CRITICAL_SECTION *lock) { lock->unlock(); }
+inline void *NtCurrentTeb() { static thread_local char teb; return &teb; }
 struct SRWLOCK { void *owner; };
 #define SRWLOCK_INIT {}
 struct CONDITION_VARIABLE { void *owner; };

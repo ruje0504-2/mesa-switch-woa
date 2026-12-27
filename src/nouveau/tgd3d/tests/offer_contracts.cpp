@@ -269,7 +269,7 @@ static void trim_contracts()
    CHECK(dxgi.pfnTrimResidencySet(&trim) == S_OK && s.evictions == 1 && !s.renderWaits);
    CHECK(dxgi.pfnTrimResidencySet(&trim) == S_OK && s.evictions == 1); // balanced reference
    CHECK(!s.allocations.at(runtime_allocation(resource_runtime(res[0]))).resident);
-   CHECK(cmd_begin(&dev)); res[0]->sliceLastUse = dev.recordingSeq();
+   CHECK(cmd_begin(&dev)); buffer_use(&dev, res[0]);
    const UINT paging = s.pagingWaits;
    CHECK(flush(&dev, false) == S_OK && dev.submitted == 3 && s.render == 1 &&
          s.residents == 4 && s.pagingWaits > paging && !s.renderWaits && !s.deallocations);
@@ -286,7 +286,7 @@ static void trim_contracts()
    s.evictResult = S_OK;
    CHECK(dxgi.pfnTrimResidencySet(&trim) == S_OK && s.evictions == 3);
    // Destroy-before-submit restores the old backing, then retires it only after GPU completion.
-   CHECK(cmd_begin(&dev)); res[1]->sliceLastUse = dev.recordingSeq();
+   CHECK(cmd_begin(&dev)); buffer_use(&dev, res[1]);
    table.pfnDestroyResource({&dev}, {res[1]});
    CHECK(s.residents == 6 && !s.deallocations && dev.resources->next == res[0]);
    CHECK(flush(&dev, false) == S_OK && dev.submitted == 4 && s.render == 3);
@@ -300,6 +300,109 @@ static void trim_contracts()
    CHECK(dev.freePools.empty() && dev.freeCommands.empty());
    cmd_destroy(&dev); runtime_device_destroy(&dev);
    std::puts("PASS: periodic/budget Trim evicts only completed idle backing, preserves scanout and in-flight memory, restores paging before GPU use, balances retry references and handles destroy-before-submit (CPU control)");
+}
+
+/* A submission makes exactly those evicted allocations resident again which it
+ * uses, however many others are evicted or resident. */
+static void residency_use_contracts()
+{
+   for (unsigned failure = 0; failure < 3; ++failure) {
+      Adapter adapter; Device dev; init(&dev, &adapter); dev.resourceSliceReusePolicy = 1;
+      D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+      DXGI1_4_DDI_BASE_FUNCTIONS dxgi = {}; dxgi_fill_presentation14(&dxgi);
+      constexpr UINT count = 7, image = count - 1;
+      alignas(Resource) BYTE storage[count][sizeof(Resource)];
+      Resource *res[count];
+      D3D10DDI_MIPINFO mip = {256,1,1,256,1,1};
+      D3D11DDIARG_CREATERESOURCE desc = {};
+      desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+      desc.Usage = D3D10_DDI_USAGE_DYNAMIC; desc.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER;
+      desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+      for (UINT i = 0; i < count; ++i) {
+         res[i] = reinterpret_cast<Resource *>(storage[i]);
+         if (i == image) {
+            mip = {65,17,1,65,17,1}; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.Usage = D3D10_DDI_USAGE_DEFAULT;
+            desc.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+         }
+         table.pfnCreateResource({&dev}, &desc, {res[i]}, {h<HANDLE>(i+1)});
+      }
+      CHECK(!s.errors && s.residents == count);
+      auto resident = [&](const Resource *r) { return s.allocations.at(runtime_allocation(resource_runtime(r))).resident; };
+      auto submit = [&](UINT restored) {
+         const UINT attempts = s.residencyAttempts;
+         CHECK(flush(&dev, false) == S_OK && s.residencyAttempts == attempts + restored && !dev.usedAbsent);
+         s.render = dev.submitted;
+      };
+      // Uses are not looked at before anything was evicted or offered.
+      CHECK(cmd_begin(&dev));
+      for (UINT i = 0; i < image; ++i) buffer_use(&dev, res[i], i & 1);
+      image_use(&dev, res[image]->storage, false);
+      CHECK(!dev.residencyChanged && !dev.usedAbsent);
+      submit(0);
+      for (UINT i = 0; i < image; ++i) CHECK(res[i]->sliceLastUse == 1 && res[i]->sliceLastWrite == (i & 1));
+      auto evict = [&](UINT expected) {
+         DXGI_DDI_ARG_TRIMRESIDENCYSET trim = {};
+         trim.hDevice = (DXGI_DDI_HDEVICE)&dev; trim.TrimFlags.TrimToBudget = 1; trim.NumBytesToTrim = UINT64_MAX;
+         const UINT before = s.evictions;
+         CHECK(dxgi.pfnTrimResidencySet(&trim) == S_OK && s.evictions == before + expected);
+      };
+      evict(count); CHECK(dev.residencyChanged);
+      // A copy uses two of them, no matter how often.
+      table.pfnResourceCopy({&dev}, {res[0]}, {res[1]});
+      table.pfnResourceCopy({&dev}, {res[0]}, {res[1]});
+      evict(0); // nothing evicts what the recording uses
+      submit(2);
+      for (UINT i = 0; i < count; ++i) CHECK(resident(res[i]) == (i < 2));
+      // Resident ones are not listed, an evicted one is, and only once.
+      CHECK(cmd_begin(&dev));
+      buffer_use(&dev, res[0]); CHECK(!dev.usedAbsent);
+      buffer_use(&dev, res[2]); CHECK(dev.usedAbsent == resource_runtime(res[2]));
+      image_use(&dev, res[image]->storage, true);
+      buffer_use(&dev, res[2], true); buffer_use(&dev, res[1]);
+      CHECK(!resident(res[2]) && !resident(res[image]));
+      ResidencyRestore restore = {99, 99};
+      const UINT attempts = s.residencyAttempts, paging = s.pagingWaits;
+      CHECK(prepare_resource_residency(&dev, &restore) == S_OK && restore.allocations == 2);
+      CHECK(s.residencyAttempts == attempts + 2 && s.pagingWaits > paging && !dev.usedAbsent);
+      CHECK(prepare_resource_residency(&dev, &restore) == S_OK && !restore.allocations && !restore.ticks);
+      submit(0);
+      CHECK(resident(res[2]) && resident(res[image]) && !resident(res[3]));
+      // Storage which is replaced after its use is restored too.
+      CHECK(cmd_begin(&dev)); buffer_use(&dev, res[3]);
+      RuntimeResource *old = resource_runtime(res[3]);
+      const D3DKMT_HANDLE backing = runtime_allocation(old);
+      D3D10DDI_MAPPED_SUBRESOURCE mapped = {};
+      table.pfnDynamicIABufferMapDiscard({&dev}, {res[3]}, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+      table.pfnDynamicIABufferUnmap({&dev}, {res[3]}, 0);
+      CHECK(mapped.pData && resource_runtime(res[3]) != old && s.allocations.at(backing).resident);
+      submit(0);
+      retire(&dev); CHECK(!s.allocations.count(backing) && !s.errors && !s.renderWaits);
+      if (failure == 1) {
+         // Backing which cannot be restored removes the device instead of being used without it.
+         CHECK(cmd_begin(&dev)); buffer_use(&dev, res[4]); buffer_use(&dev, res[5]);
+         s.failPaging = true; s.order.clear();
+         CHECK(FAILED(flush(&dev, false)) && FAILED(dev.lost) && s.order.empty() && dev.usedAbsent);
+      } else if (failure == 2) {
+         // So does a use of offered backing, which needs a reclaim.
+         DXGI_DDI_HRESOURCE offered[] = {(DXGI_DDI_HRESOURCE)res[0]};
+         DXGI_DDI_ARG_OFFERRESOURCES offer = {(DXGI_DDI_HDEVICE)&dev, offered, 1, D3DDDI_OFFER_PRIORITY_NORMAL};
+         CHECK(dxgi.pfnOfferResources(&offer) == S_OK && cmd_begin(&dev) && !dev.usedAbsent);
+         buffer_use(&dev, res[1]); CHECK(!dev.usedAbsent);
+         buffer_use(&dev, res[0]); CHECK(dev.usedAbsent == resource_runtime(res[0]));
+         s.order.clear();
+         CHECK(FAILED(flush(&dev, false)) && FAILED(dev.lost) && s.order.empty());
+      }
+      // The list never names an allocation which is gone.
+      for (auto *r : res) {
+         table.pfnDestroyResource({&dev}, {r});
+         if (dev.usedAbsent) CHECK(s.allocations.count(runtime_allocation(dev.usedAbsent)));
+      }
+      dev.lost = S_OK; dev.submitted = s.render; retire(&dev, true);
+      CHECK(!dev.usedAbsent && !dev.resources && s.allocations.empty() && s.memory.empty() && !s.renderWaits);
+      cmd_destroy(&dev); runtime_device_destroy(&dev);
+   }
+   std::puts("PASS: a submission restores exactly the evicted allocations it uses, including replaced ones, and fails on offered or unrestorable backing (CPU control)");
 }
 
 /* A buffer whose contents are replaced while the GPU may use them moves from
@@ -764,7 +867,7 @@ void offer_contracts()
    const UINT firstConstant[] = {0, 0, 0}, numConstants[] = {16, 16, 16};
    table.pfnVsSetConstantBuffers({&dev}, 0, 3, constants, firstConstant, numConstants);
    CHECK(a->cbSlots[STAGE_VS] == 5 && b->cbSlots[STAGE_VS] == 2);
-   CHECK(cmd_begin(&dev)); a->sliceLastUse = image->storage.lastUse = dev.recordingSeq();
+   CHECK(cmd_begin(&dev)); buffer_use(&dev, a); image_use(&dev, image->storage, false);
    DXGI_DDI_HRESOURCE resources[] = {(DXGI_DDI_HRESOURCE)a, (DXGI_DDI_HRESOURCE)image, (DXGI_DDI_HRESOURCE)a};
    DXGI_DDI_ARG_OFFERRESOURCES offer = {(DXGI_DDI_HDEVICE)&dev, resources, 3, D3DDDI_OFFER_PRIORITY_NORMAL};
    s.order.clear(); const unsigned waits = s.pagingWaits;
@@ -816,6 +919,7 @@ void offer_contracts()
    CHECK(dev.chunks.empty()); cmd_destroy(&dev); runtime_device_destroy(&dev);
    std::puts("PASS: runtime-owned private image/buffer backing, optimal PTE kind, distinct buffers, GPU-gated Offer, deduplication, paging-retry Reclaim, stale CPU remapping and real render retirement (CPU control)");
    trim_contracts();
+   residency_use_contracts();
    budget_failure_contracts();
    buffer_rename_contracts();
    for (UINT inFlight : {8u, 200u}) buffer_pool_contents_contract(inFlight);

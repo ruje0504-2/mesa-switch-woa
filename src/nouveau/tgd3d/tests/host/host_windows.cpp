@@ -168,6 +168,7 @@ static thread_local DWORD last_error;
 DWORD GetLastError() { return last_error; }
 void SetLastError(DWORD e) { last_error = e; }
 HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(intptr_t(-1)); }
+BOOL TerminateProcess(HANDLE, UINT code) { _exit(code); }
 
 DWORD GetEnvironmentVariableW(LPCWSTR name, WCHAR *out, DWORD size)
 {
@@ -285,6 +286,7 @@ UINT GetSystemDirectoryW(WCHAR *, UINT) { return 0; }
 int CompareStringOrdinal(LPCWSTR a, int, LPCWSTR b, int, BOOL) { return wcscasecmp(a, b) ? 1 : CSTR_EQUAL; }
 
 void Sleep(DWORD ms) { usleep(ms * 1000); }
+BOOL SwitchToThread() { sched_yield(); return TRUE; }
 
 int MultiByteToWideChar(UINT, DWORD, LPCSTR in, int n, WCHAR *out, int size)
 {

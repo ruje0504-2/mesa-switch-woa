@@ -4,9 +4,11 @@
  *
  * Usage: nvk-record-bench <libvulkan_nouveau.so> <spirv-dir> [case-substring]
  *
- * Each line reports user-mode instructions and nanoseconds per operation.
- * Instruction counts are stable on a busy machine and are the number to
- * compare; the time is the fastest of several passes and is only indicative.
+ * Each line reports user-mode instructions, cycles and nanoseconds per
+ * operation. Instruction counts are stable on a busy machine and are the first
+ * number to compare, but they hide what a single instruction can do, like
+ * clearing an array. The cycles show that; they are the best of several passes
+ * and vary by some percent. The time is only indicative.
  * Nothing is executed by a GPU, so this says nothing about frame rate.
  */
 #include "nvk_scene.h"
@@ -18,26 +20,26 @@
 #include <time.h>
 #include <unistd.h>
 
-static int instruction_fd = -1;
+static int instruction_fd = -1, cycle_fd = -1;
 
-static void
-counter_open(void)
+static int
+counter_open(uint64_t event)
 {
    struct perf_event_attr attr = {
       .type = PERF_TYPE_HARDWARE,
       .size = sizeof(attr),
-      .config = PERF_COUNT_HW_INSTRUCTIONS,
+      .config = event,
       .exclude_kernel = 1,
       .exclude_hv = 1,
    };
-   instruction_fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+   return syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
 }
 
 static uint64_t
-counter_read(void)
+counter_read(int fd)
 {
    uint64_t value = 0;
-   if (instruction_fd >= 0 && read(instruction_fd, &value, sizeof(value)) != sizeof(value))
+   if (fd >= 0 && read(fd, &value, sizeof(value)) != sizeof(value))
       value = 0;
    return value;
 }
@@ -421,7 +423,8 @@ main(int argc, char **argv)
    struct scene scene;
    nvk_host_open(&host, argv[1], NULL);
    scene_create(&scene, &host, argv[2]);
-   counter_open();
+   instruction_fd = counter_open(PERF_COUNT_HW_INSTRUCTIONS);
+   cycle_fd = counter_open(PERF_COUNT_HW_CPU_CYCLES);
    struct bench b = {.vk = &host, .s = &scene};
    b.cmd = nvk_host_command_buffer(&host, scene.commands);
    NVK_HOST_VK(host.CreateDescriptorPool(host.device, &(VkDescriptorPoolCreateInfo) {
@@ -437,29 +440,33 @@ main(int argc, char **argv)
          continue;
       b.mode = c->mode;
       const unsigned ops = c->kind == SUBMIT ? 64 : 2048;
-      uint64_t best_ns = UINT64_MAX, best_instructions = UINT64_MAX;
+      uint64_t best_ns = UINT64_MAX, best_cycles = UINT64_MAX, best_instructions = UINT64_MAX;
       for (unsigned pass = 0; pass < passes + 1; pass++) {
-         uint64_t t0, t1, i0, i1;
+         uint64_t t0, t1, c0, c1, i0, i1;
          NVK_HOST_VK(host.ResetDescriptorPool(host.device, b.pool, 0));
          if (c->kind == SUBMIT) {
             t0 = now_ns();
-            i0 = counter_read();
+            c0 = counter_read(cycle_fd);
+            i0 = counter_read(instruction_fd);
             for (unsigned i = 0; i < ops; i++) {
                begin_case(&b, c);
                end_case(&b, c);
                nvk_host_submit(&host, b.cmd);
             }
-            i1 = counter_read();
+            i1 = counter_read(instruction_fd);
+            c1 = counter_read(cycle_fd);
             t1 = now_ns();
          } else {
             begin_case(&b, c);
             for (unsigned i = 0; i < 64; i++)
                c->op(&b, i);
             t0 = now_ns();
-            i0 = counter_read();
+            c0 = counter_read(cycle_fd);
+            i0 = counter_read(instruction_fd);
             for (unsigned i = 0; i < ops; i++)
                c->op(&b, i);
-            i1 = counter_read();
+            i1 = counter_read(instruction_fd);
+            c1 = counter_read(cycle_fd);
             t1 = now_ns();
             end_case(&b, c);
          }
@@ -467,11 +474,13 @@ main(int argc, char **argv)
             continue; /* first pass warms allocations */
          if (t1 - t0 < best_ns)
             best_ns = t1 - t0;
+         if (c1 - c0 < best_cycles)
+            best_cycles = c1 - c0;
          if (i1 - i0 < best_instructions)
             best_instructions = i1 - i0;
       }
-      printf("%-20s instructions/op %9.1f   ns/op %9.1f\n", c->name,
-             (double)best_instructions / ops, (double)best_ns / ops);
+      printf("%-20s instructions/op %9.1f   cycles/op %9.1f   ns/op %8.1f\n", c->name,
+             (double)best_instructions / ops, (double)best_cycles / ops, (double)best_ns / ops);
       fflush(stdout);
    }
 

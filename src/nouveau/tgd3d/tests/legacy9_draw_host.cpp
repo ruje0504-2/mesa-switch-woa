@@ -102,15 +102,17 @@ static struct Tracing {
 
 /* Substitutes for the translation units that are not under test ------------ */
 namespace tgd3d {
-void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1)
+std::atomic<uint32_t> trace_listening{1};
+void trace_event(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1)
 {
    tracing.events.push_back({UINT(event), result, arg0, arg1});
 }
-bool trace_enabled(tgd3d_trace_event) { return tracing.enabled; }
+bool trace_event_enabled(tgd3d_trace_event) { return tracing.enabled; }
 Device::Device() : DeviceSlot{this} {}
 void Device::setError(HRESULT, const char *, int) {}
 uint64_t Device::completed() { return 0; }
-AmortizedToken amortized_prepare(Device *) { return {}; }
+void ddi_lock_poll(unsigned) { std::abort(); } /* one thread only */
+AmortizedToken amortized_begin(Device *) { return {}; }
 void amortized_finish(Device *, AmortizedToken) {}
 void end_rendering(Device *) {}
 VkFormat vertex_vk_format(DXGI_FORMAT) { return VK_FORMAT_R32G32B32A32_SFLOAT; }

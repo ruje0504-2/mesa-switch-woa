@@ -1686,7 +1686,8 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       }
       dev->vk.CmdCopyBuffer(cmd, overlap ? scratch.buffer() : src->slice.buffer(), dst->slice.buffer(), 1, &region);
       buffer_written(dev);
-      src->sliceLastUse = dst->sliceLastUse = dst->sliceLastWrite = dev->recordingSeq();
+      buffer_use(dev, src);
+      buffer_use(dev, dst, true);
       if (overlap) slice_release(dev, scratch, dev->recordingSeq());
       dev->stats.copyBytes += end - begin;
       return true;
@@ -1822,7 +1823,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       barrier_for_read(dev, src->storage.writeSerial);
    } else {
       barrier_for_read(dev, dev->writeSerial);
-      src->sliceLastUse = dev->recordingSeq();
+      buffer_use(dev, src);
    }
    if (dst->kind == ResKind::Image)
       image_use(dev, dst->storage, true);
@@ -1849,7 +1850,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       region.imageExtent = extent;
       dev->vk.CmdCopyImageToBuffer(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL,
                                    dst->slice.buffer(), 1, &region);
-      dst->sliceLastUse = dst->sliceLastWrite = dev->recordingSeq();
+      buffer_use(dev, dst, true);
       buffer_written(dev);
       dev->stats.copyBytes += bytes;
    } else {

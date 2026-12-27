@@ -38,6 +38,8 @@ struct NativeLayout {
    uint32_t packedStreams = 0;
    std::array<UINT, max_vertex_streams> divisors{};
    uint64_t rateVersion = 0;
+   // Buffers to bind, up to the last one in use.
+   UINT bindings() const { return bindingMask ? 32u - __builtin_clz(bindingMask) : 0u; }
 };
 
 struct Declaration {
@@ -1171,7 +1173,7 @@ static HRESULT bind_vertex_buffers(LegacyDevice *dev, NativeLayout &layout, D3D1
    const auto h = dev->handle();
    dev->graphics.pfnIaSetInputLayout(h, {&layout.layout});
    if (layout.bindingMask)
-      dev->graphics.pfnIaSetVertexBuffers(h, 0, 32u - __builtin_clz(layout.bindingMask), vertices, strides, starts);
+      dev->graphics.pfnIaSetVertexBuffers(h, 0, layout.bindings(), vertices, strides, starts);
    return dev->error;
 }
 
@@ -1533,15 +1535,16 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    const auto *extents = &native->extent;
 
    struct Source {
-      const BYTE *data = nullptr;
-      UINT offset = 0, records = 0; // Where data lies in a resident buffer.
-      int64_t origin = 0;           // Where its vertex zero would lie.
-      bool resident = false, instance = false;
-      UINT uploadBytes = 0, ringBytes = 0;
-   } sources[max_vertex_streams];
+      const BYTE *data;
+      UINT offset, records; // Where data lies in a resident buffer.
+      int64_t origin;       // Where its vertex zero would lie.
+      bool resident, instance;
+      UINT uploadBytes, ringBytes;
+   } sources[max_vertex_streams]; // Of the streams in use; clearing all of them costs as much as the rest of a draw.
    for (uint32_t mask = streamMask; mask; mask &= mask - 1) {
       const UINT slot = __builtin_ctz(mask), extent = (*extents)[slot];
       auto &stream = s->streams[slot]; auto &source = sources[slot];
+      source = {};
       source.instance = (s->instanceMask & (1u << slot)) != 0;
       source.records = source.instance ? (s->instances - 1) / s->divisors[slot] + 1 : count;
       if (stream.stride && stream.stride < extent) return D3DERR_INVALIDCALL;
@@ -1687,8 +1690,12 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    // Cursor zero persists until the first successful map, including after a failed DISCARD.
    bool discardRing = !s->ringCursor || totalRingBytes > vertex_ring_bytes - s->ringCursor;
    auto &table = dev->graphics; const auto h = dev->handle();
-   D3D10DDI_HRESOURCE vertices[max_vertex_streams]{};
-   UINT strides[max_vertex_streams]{}, starts[max_vertex_streams]{};
+   D3D10DDI_HRESOURCE vertices[max_vertex_streams];
+   UINT strides[max_vertex_streams], starts[max_vertex_streams];
+   for (UINT i = 0; i < native->bindings(); ++i) {
+      vertices[i] = {};
+      strides[i] = starts[i] = 0;
+   }
    for (uint32_t mask = streamMask; mask; mask &= mask - 1) {
       const UINT slot = __builtin_ctz(mask);
       auto &stream = s->streams[slot]; const auto &source = sources[slot];

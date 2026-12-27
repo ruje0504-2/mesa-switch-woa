@@ -22,6 +22,7 @@
 #include "nouveau/vulkan/nvkmd/windows/shared_resource_abi.h"
 #include "vulkan/util/vk_wsi_win32_runtime.h"
 
+#include <atomic>
 #include <list>
 #include <memory>
 #include <new>
@@ -576,20 +577,128 @@ struct SubmittedCommands {
    std::vector<VkDescriptorPool> pools;
 };
 
+/* Waits a moment for the thread inside a DeviceDdiMutex, for the polls-th time. */
+void ddi_lock_poll(unsigned polls);
+
 /* Trim notifications can enter from a runtime worker even for a device
  * created with SINGLETHREADED. Keep its cache/resource walk in the same
  * ownership domain as recording. Recursive entry is needed by the DDI11
- * shims, which call the existing DDI10 table on the calling thread. */
+ * shims, which call the existing DDI10 table on the calling thread.
+ *
+ * Every call into the driver takes this lock, and nearly all of them come from
+ * the same thread. After some entries in a row the section therefore grants
+ * that thread a cheaper way in: it raises a flag, `inside`, which nobody else
+ * writes. Another thread takes the section, makes the grant invalid and waits
+ * for the flag to fall. The one writes `inside` and then reads `valid`, the
+ * other writes `valid` and then reads `inside`, all sequentially consistent:
+ * they cannot miss each other. A grant belongs to one thread for good, and only
+ * that thread makes it valid again, while it holds the section. (A new thread
+ * may get the TEB of one which has ended; the system orders the two.) */
 struct DeviceDdiMutex {
    CRITICAL_SECTION section;
-   unsigned depth = 0;
+   unsigned depth = 0; /* entries of the thread inside */
    unsigned amortizedThread = 0;
    bool amortizedPending = false;
    bool inAmortized = false;
+
+   struct Grant {
+      std::atomic<void *> thread{nullptr};
+      std::atomic<bool> valid{false}, inside{false};
+   };
+   enum : unsigned { FIRST_GRANT_ENTRIES = 64, LAST_GRANT_ENTRIES = 4096 };
+   std::atomic<Grant *> current{nullptr}; /* the valid one, if any */
+   Grant *entered = nullptr;              /* by which the thread inside came in, not by the section */
+   /* Entries in a row by the last thread which took the section, and how many
+    * it takes for a grant: twice as many after each one withdrawn. */
+   void *lastThread = nullptr;
+   unsigned entries = 0, entriesForGrant = FIRST_GRANT_ENTRIES;
+   bool closing = false;
+   Grant grants[32]; /* threads beyond that always take the section */
+
    DeviceDdiMutex() { InitializeCriticalSection(&section); }
    ~DeviceDdiMutex() { DeleteCriticalSection(&section); }
    DeviceDdiMutex(const DeviceDdiMutex &) = delete;
    DeviceDdiMutex &operator=(const DeviceDdiMutex &) = delete;
+
+   void enter()
+   {
+      Grant *own = current.load(std::memory_order_relaxed);
+      if (own && own->thread.load(std::memory_order_relaxed) == NtCurrentTeb()) {
+         if (own->inside.load(std::memory_order_relaxed)) {
+            ++depth;
+            return;
+         }
+         own->inside.store(true, std::memory_order_seq_cst);
+         if (own->valid.load(std::memory_order_seq_cst)) {
+            entered = own;
+            depth = 1;
+            return;
+         }
+         own->inside.store(false, std::memory_order_release);
+      }
+      enter_section();
+   }
+
+   void leave()
+   {
+      const bool last = --depth == 0;
+      if (Grant *own = entered) {
+         if (last) {
+            entered = nullptr;
+            own->inside.store(false, std::memory_order_release);
+         }
+         return;
+      }
+      if (last)
+         count_entry();
+      LeaveCriticalSection(&section);
+   }
+
+   /* Holds the section itself, which waiting on a condition variable needs,
+    * and has everyone else take it too from now on. */
+   void enter_to_close()
+   {
+      enter_section();
+      closing = true;
+   }
+
+private:
+   void enter_section()
+   {
+      EnterCriticalSection(&section);
+      /* Null for a nested entry: only withdrawn ones get here. */
+      if (Grant *other = current.load(std::memory_order_relaxed)) {
+         other->valid.store(false, std::memory_order_seq_cst);
+         for (unsigned polls = 0; other->inside.load(std::memory_order_seq_cst); ++polls)
+            ddi_lock_poll(polls);
+         current.store(nullptr, std::memory_order_relaxed);
+         lastThread = nullptr;
+         if (entriesForGrant < LAST_GRANT_ENTRIES)
+            entriesForGrant *= 2;
+      }
+      ++depth;
+   }
+
+   void count_entry()
+   {
+      void *const self = NtCurrentTeb();
+      if (lastThread != self) {
+         lastThread = self;
+         entries = 0;
+      }
+      if (++entries < entriesForGrant || closing)
+         return;
+      entries = 0;
+      for (Grant &grant : grants) {
+         void *const thread = grant.thread.load(std::memory_order_relaxed);
+         if (thread && thread != self)
+            continue;
+         grant.thread.store(self, std::memory_order_relaxed);
+         grant.valid.store(true, std::memory_order_relaxed);
+         current.store(&grant, std::memory_order_relaxed);
+         break;
+      }
+   }
 };
 
 struct FrameCounters {
@@ -710,6 +819,11 @@ struct Device : DeviceSlot {
    const volatile UINT64 *runtimeFenceValue = nullptr;
    D3DKMT_HANDLE pagingQueue = 0, pagingFence = 0;
    const volatile UINT64 *pagingFenceValue = nullptr;
+   /* Set with the first runtime allocation evicted or offered: from then on
+    * every use looks whether its allocation is one of those, see buffer_use()
+    * and image_use(). `usedAbsent` lists the ones the recording uses. */
+   bool residencyChanged = false;
+   RuntimeResource *usedAbsent = nullptr;
 
    /* Host-visible storage */
    std::vector<Chunk *> chunks;
@@ -808,17 +922,13 @@ static inline Device *DD(DXGI_DDI_HDEVICE h) { return reinterpret_cast<DeviceSlo
 
 struct DeviceDdiScope {
    Device *dev;
-   explicit DeviceDdiScope(Device *value) : dev(value) {
-      if (dev) {
-         EnterCriticalSection(&dev->ddiMutex.section);
-         ++dev->ddiMutex.depth;
-      }
+   explicit DeviceDdiScope(Device *value, bool closing = false) : dev(value) {
+      if (!dev) return;
+      if (closing) dev->ddiMutex.enter_to_close();
+      else dev->ddiMutex.enter();
    }
    ~DeviceDdiScope() {
-      if (dev) {
-         --dev->ddiMutex.depth;
-         LeaveCriticalSection(&dev->ddiMutex.section);
-      }
+      if (dev) dev->ddiMutex.leave();
    }
    DeviceDdiScope(const DeviceDdiScope &) = delete;
    DeviceDdiScope &operator=(const DeviceDdiScope &) = delete;
@@ -829,8 +939,13 @@ struct AmortizedToken {
    D3D10DDI_HRTCORELAYER coreLayer = {};
 };
 
-AmortizedToken amortized_prepare(Device *dev);
+AmortizedToken amortized_begin(Device *dev);
 void amortized_finish(Device *dev, AmortizedToken token);
+/* For the end of each call into the driver; only submissions ask for it. */
+inline AmortizedToken amortized_prepare(Device *dev)
+{
+   return __builtin_expect(dev && dev->ddiMutex.amortizedPending, 0) ? amortized_begin(dev) : AmortizedToken{};
+}
 
 inline Device *ddi_scope_device(D3D10DDI_HDEVICE h)
 {
@@ -937,8 +1052,6 @@ void release_device(DeviceSlot *slot);
 void release_device(DeviceSlot *slot, void (*releaseChildren)(void *), void *owner);
 HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER, D3D10DDIARG_CREATEDEVICE *);
 void mark_amortized_processing(Device *dev);
-AmortizedToken amortized_prepare(Device *dev);
-void amortized_finish(Device *dev, AmortizedToken token);
 
 /* tgd3d_cmd.cpp: command recording, submission and the queue fence */
 VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write = nullptr);
@@ -1009,6 +1122,7 @@ void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCIL
 void resource_unbind(Device *dev, Resource *res);
 RuntimeResource *resource_runtime(const Resource *res);
 bool resource_is_offered(const Resource *res);
+void buffer_use(Device *dev, Resource *res, bool write = false);
 HRESULT image_create(Device *dev, Resource *res);
 void storage_destroy(Device *dev, ImageStorage &storage, bool immediate);
 
@@ -1089,12 +1203,6 @@ void dxgi_fill_residency12(DXGI1_2_DDI_BASE_FUNCTIONS *table);
 HRESULT APIENTRY TrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *args);
 HRESULT trim_memory(Device *dev);
 uint64_t resource_last_use(const Resource *res);
-struct ResidencyScan {
-   uint64_t scanned = 0;
-   uint64_t used = 0;
-   uint64_t makeResidentTicks = 0;
-};
-HRESULT prepare_resource_residency(Device *dev, ResidencyScan *scan = nullptr);
 bool direct_flip_compatible(Device *dev, const Resource *source, const Resource *target);
 HRESULT rotated_blit(Device *dev, const DXGI_DDI_ARG_BLT *args, const RECT *source = nullptr);
 HRESULT blit_bgra_targets(Device *dev, Resource *dst, UINT dstSub, const RECT &target,
@@ -1122,6 +1230,15 @@ bool runtime_requires_resource_lifetime(const RuntimeResource *resource);
 bool runtime_is_offered(const RuntimeResource *resource);
 HRESULT runtime_make_resident(Device *dev, RuntimeResource *resource);
 HRESULT runtime_evict(RuntimeResource *resource, uint64_t *bytes, uint64_t *remaining_budget = nullptr);
+/* The recording uses the allocation, which was evicted or offered before if it
+ * is absent now. prepare_resource_residency() restores all of those before the
+ * recording is submitted; it fails for one which is still offered. */
+void runtime_use(Device *dev, RuntimeResource *resource);
+struct ResidencyRestore {
+   uint64_t allocations = 0;
+   uint64_t ticks = 0;
+};
+HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore = nullptr);
 HRESULT trim_residency_for_allocation(Device *dev, RuntimeResource *exclude,
                                      uint64_t requested, uint64_t *released);
 HRESULT runtime_offer(Device *dev, RuntimeResource *const *resources, UINT count,
@@ -1160,6 +1277,18 @@ HRESULT runtime_bind_image(Device *dev, RuntimeResource *resource, VkImage image
                            VkDeviceMemory *memory, uint32_t *written_allocation = nullptr);
 HRESULT runtime_bind_buffer(Device *dev, RuntimeResource *resource, VkBuffer buffer,
                             VkDeviceMemory *memory);
+
+/* The recording uses the storage which the buffer or staging texture has now.
+ * Every such use goes through here, and through image_use() for images: both
+ * the lifetime of the storage and its residency depend on it. */
+inline void buffer_use(Device *dev, Resource *res, bool write)
+{
+   res->sliceLastUse = dev->recordingSeq();
+   if (write)
+      res->sliceLastWrite = res->sliceLastUse;
+   if (dev->residencyChanged)
+      runtime_use(dev, resource_runtime(res));
+}
 
 }
 

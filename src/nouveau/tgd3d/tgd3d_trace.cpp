@@ -12,7 +12,17 @@ static_assert(sizeof(tgd3d_trace_shader_source) == 120, "ETW shader source heade
 
 namespace tgd3d {
 
+std::atomic<uint32_t> trace_listening{1};
+
 namespace {
+
+/* Runs inside EventRegister already if a session waits for the provider. With
+ * several sessions only the last one to leave disables it. The control codes
+ * are EVENT_CONTROL_CODE_DISABLE_PROVIDER, _ENABLE_PROVIDER, _CAPTURE_STATE. */
+void NTAPI session_changed(const GUID *, ULONG control, UCHAR, ULONGLONG, ULONGLONG, EVENT_FILTER_DESCRIPTOR *, void *)
+{
+   if (control <= 1) trace_listening.store(control, std::memory_order_relaxed);
+}
 
 struct Provider {
    REGHANDLE handle = 0;
@@ -33,7 +43,8 @@ struct Provider {
       QueryPerformanceFrequency(&f);
       frequency = (uint64_t)f.QuadPart;
       static const GUID guid = TGD3D_TRACE_GUID_INIT;
-      EventRegister(&guid, nullptr, nullptr, &handle);
+      trace_listening.store(0, std::memory_order_relaxed);
+      EventRegister(&guid, session_changed, nullptr, &handle);
    }
    ~Provider() { EventUnregister(handle); }
 };
@@ -78,7 +89,7 @@ uint64_t qpc_nanoseconds(uint64_t ticks)
    return (uint64_t)((double)ticks * 1000000000.0 / provider().frequency);
 }
 
-void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1)
+void trace_event(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1)
 {
    auto &p = provider();
    EVENT_DESCRIPTOR descriptor;
@@ -93,7 +104,7 @@ void trace(tgd3d_trace_event event, HRESULT result, uint64_t arg0, uint64_t arg1
    write(p, descriptor, &data, sizeof(data));
 }
 
-bool trace_enabled(tgd3d_trace_event event)
+bool trace_event_enabled(tgd3d_trace_event event)
 {
    EVENT_DESCRIPTOR descriptor;
    return enabled(provider(), (USHORT)event, &descriptor);
@@ -160,14 +171,8 @@ void trace_error(HRESULT result, const char *file, unsigned line)
    write(p, descriptor, &data, sizeof(data));
 }
 
-bool trace_timing_enabled()
-{
-   EVENT_DESCRIPTOR descriptor;
-   return enabled(provider(), TGD3D_TRACE_TIMING, &descriptor);
-}
-
-void trace_timing(tgd3d_timing_kind kind, HRESULT result, uint64_t sequence, uint64_t completed,
-                  const uint64_t qpc[4], const uint64_t value[6])
+void trace_timing_event(tgd3d_timing_kind kind, HRESULT result, uint64_t sequence, uint64_t completed,
+                        const uint64_t qpc[4], const uint64_t value[6])
 {
    auto &p = provider();
    EVENT_DESCRIPTOR descriptor;

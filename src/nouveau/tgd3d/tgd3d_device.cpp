@@ -156,6 +156,25 @@ static bool device_teardown(Device *dev)
    return true;
 }
 
+/* Tells whether ExitProcess() has ended all other threads. Looked up when this
+ * DLL is loaded, because a thread which waits for the device lock must not need
+ * the loader: whoever holds its lock may be waiting for the same device. */
+static const auto process_exiting = reinterpret_cast<BOOLEAN (NTAPI *)()>(reinterpret_cast<void *>(
+   GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
+
+void ddi_lock_poll(unsigned polls)
+{
+   if (polls < 64) {
+      SwitchToThread();
+      return;
+   }
+   Sleep(1); /* that thread may have a lower priority */
+   /* A thread which was ended inside never comes out. The system ends a process
+    * that enters a critical section held by such a thread; so does this. */
+   if (process_exiting && process_exiting())
+      TerminateProcess(GetCurrentProcess(), 0xC000004Bu); /* STATUS_THREAD_IS_TERMINATING */
+}
+
 void mark_amortized_processing(Device *dev)
 {
    if (dev && SUCCEEDED(dev->lost) && !dev->destroying &&
@@ -163,10 +182,10 @@ void mark_amortized_processing(Device *dev)
       dev->ddiMutex.amortizedPending = true;
 }
 
-AmortizedToken amortized_prepare(Device *dev)
+AmortizedToken amortized_begin(Device *dev)
 {
    AmortizedToken token{};
-   if (!dev || dev->ddiMutex.depth != 1)
+   if (dev->ddiMutex.depth != 1)
       return token;
    const bool run = dev->ddiMutex.amortizedPending && !dev->ddiMutex.inAmortized &&
       !dev->destroying && SUCCEEDED(dev->lost) && dev->performAmortizedProcessing;
@@ -184,12 +203,13 @@ AmortizedToken amortized_prepare(Device *dev)
 void amortized_finish(Device *dev, AmortizedToken token)
 {
    token.callback(token.coreLayer);
-   EnterCriticalSection(&dev->ddiMutex.section);
+   dev->ddiMutex.enter();
    dev->ddiMutex.inAmortized = false;
    dev->ddiMutex.amortizedPending = false;
    dev->ddiMutex.amortizedThread = 0;
+   /* A waiting release_device() has closed the lock: this holds the section then. */
    WakeAllConditionVariable(&dev->amortizedCv);
-   LeaveCriticalSection(&dev->ddiMutex.section);
+   dev->ddiMutex.leave();
    if (InterlockedDecrement(&dev->ddiRefs) == 0)
       delete dev;
 }
@@ -199,7 +219,7 @@ void release_device(DeviceSlot *slot, void (*releaseChildren)(void *), void *own
    Device *dev = slot->state;
    bool destroyed;
    {
-      DeviceDdiScope scope(dev);
+      DeviceDdiScope scope(dev, true);
       dev->destroying = true;
       dev->ddiMutex.amortizedPending = false;
       while (dev->ddiMutex.inAmortized &&
