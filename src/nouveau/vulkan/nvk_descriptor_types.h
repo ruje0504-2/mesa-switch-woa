@@ -133,18 +133,18 @@ static inline struct nvk_buffer_address
 nvk_ubo_descriptor_addr(const struct nvk_physical_device *pdev,
                         union nvk_buffer_descriptor desc)
 {
-   if (nvk_use_bindless_cbuf_2(&pdev->info)) {
+   if (!nvk_use_bindless_cbuf(&pdev->info)) {
+      return desc.addr;
+   } else if (nvk_use_bindless_cbuf_2(&pdev->info)) {
       return (struct nvk_buffer_address) {
          .base_addr = desc.cbuf2.base_addr_shift_6 << 6,
          .size = desc.cbuf2.size_shift_4 << 4,
       };
-   } else if (nvk_use_bindless_cbuf(&pdev->info)) {
+   } else {
       return (struct nvk_buffer_address) {
          .base_addr = desc.cbuf.base_addr_shift_4 << 4,
          .size = desc.cbuf.size_shift_4 << 4,
       };
-   } else {
-      return desc.addr;
    }
 }
 

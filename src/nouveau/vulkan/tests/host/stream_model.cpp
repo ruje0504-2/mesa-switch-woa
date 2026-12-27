@@ -1,0 +1,597 @@
+/* SPDX-License-Identifier: MIT */
+#include "stream_model.h"
+
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#define _Static_assert static_assert
+extern "C" {
+#include "drf.h"
+#include "clb06f.h"
+#include "clb197.h"
+#include "clb1c0.h"
+#include "clb0b5.h"
+#include "mme_sim.h"
+#include "tegra-x1-wddm/core/command_stream.h"
+#include "tegra-x1-wddm/core/submission.h"
+#include "nouveau/vulkan/nvkmd/windows/exec_transport.h"
+
+const char *P_PARSE_NVB197_MTHD(uint16_t idx);
+}
+
+enum { METHODS = 0x1000, MME_RAM = 0x1000, MME_SLOTS = 0x80 };
+
+struct StreamModel::Mme {
+   uint32_t ram[MME_RAM] = {};
+   uint32_t start[MME_SLOTS] = {};
+   uint32_t ram_pointer = 0, start_pointer = 0;
+};
+
+struct StreamModel::Validator {
+   tg_gpu_program_state programs = {};
+   std::vector<uint32_t> snapshot;
+};
+
+const char *
+stream_method_name(uint32_t method)
+{
+   return P_PARSE_NVB197_MTHD(method);
+}
+
+bool
+stream_is_state(uint32_t m)
+{
+   if (m < 0x100 || m >= NVB197_SET_MME_SHADOW_SCRATCH(0))
+      return false;
+   for (unsigned g = 0; g < 5; g++) {
+      if (m >= NVB197_BIND_GROUP_RESERVED_A(g) && m <= NVB197_BIND_GROUP_CONSTANT_BUFFER(g))
+         return false;
+   }
+   if (m >= NVB197_SET_CONSTANT_BUFFER_SELECTOR_A && m <= NVB197_LOAD_CONSTANT_BUFFER(15))
+      return false;
+   if (m >= NVB197_SET_REPORT_SEMAPHORE_A && m <= NVB197_SET_REPORT_SEMAPHORE_D)
+      return false;
+   if (m >= NVB197_LINE_LENGTH_IN && m <= NVB197_LOAD_INLINE_DATA)
+      return false;
+   switch (m) {
+   case NVB197_WAIT_FOR_IDLE:
+   case NVB197_LOAD_MME_INSTRUCTION_RAM_POINTER:
+   case NVB197_LOAD_MME_INSTRUCTION_RAM:
+   case NVB197_LOAD_MME_START_ADDRESS_RAM_POINTER:
+   case NVB197_LOAD_MME_START_ADDRESS_RAM:
+   case NVB197_INVALIDATE_SHADER_CACHES:
+   case NVB197_INVALIDATE_SHADER_CACHES_NO_WFI:
+   case NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI:
+   case NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI:
+   case NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI:
+   case NVB197_BEGIN: case NVB197_END:
+   case NVB197_SET_VERTEX_ARRAY_START: case NVB197_DRAW_VERTEX_ARRAY:
+   case NVB197_SET_INDEX_BUFFER_F: case NVB197_DRAW_INDEX_BUFFER:
+   case NVB197_CLEAR_SURFACE: case NVB197_PIPE_NOP:
+      return false;
+   default:
+      return true;
+   }
+}
+
+bool
+stream_is_address(uint32_t m)
+{
+   if (m >= NVB197_SET_COLOR_TARGET_A(0) && m < NVB197_SET_COLOR_TARGET_A(8))
+      return (m - NVB197_SET_COLOR_TARGET_A(0)) % 64 == 0;
+   if (m >= NVB197_SET_VERTEX_STREAM_A_FORMAT(0) && m < NVB197_SET_VERTEX_STREAM_A_FORMAT(32))
+      return (m - NVB197_SET_VERTEX_STREAM_A_FORMAT(0)) % 16 == 4;
+   if (m >= NVB197_SET_VERTEX_STREAM_LIMIT_A_A(0) && m < NVB197_SET_VERTEX_STREAM_LIMIT_A_A(32))
+      return (m - NVB197_SET_VERTEX_STREAM_LIMIT_A_A(0)) % 8 == 0;
+   switch (m) {
+   case NVB197_SET_ZT_A: case NVB197_SET_INDEX_BUFFER_A: case NVB197_SET_INDEX_BUFFER_C:
+   case NVB197_SET_PROGRAM_REGION_A: case NVB197_SET_TEX_HEADER_POOL_A:
+   case NVB197_SET_TEX_SAMPLER_POOL_A: case NVB197_SET_SHADER_LOCAL_MEMORY_A:
+   case NVB197_SET_VERTEX_STREAM_SUBSTITUTE_A: case NVB197_SET_RENDER_ENABLE_A:
+   case NVB197_SET_ZCULL_STORAGE_A: case NVB197_SET_ZCULL_STORAGE_C:
+      return true;
+   default:
+      return false;
+   }
+}
+
+StreamModel::StreamModel()
+   : mme_(new Mme), validator_(new Validator)
+{
+   for (auto &s : state_)
+      s.assign(METHODS, 0);
+}
+
+StreamModel::~StreamModel() = default;
+
+void
+StreamModel::fail(const std::string &message)
+{
+   if (error.empty())
+      error = message;
+}
+
+namespace {
+struct MacroRun {
+   const uint32_t *params;
+   uint32_t count, next;
+   bool starved;
+   std::function<void(uint32_t, uint32_t)> method;
+   std::function<uint32_t(uint32_t)> state;
+};
+}
+
+void
+StreamModel::call_macro(uint32_t slot, const uint32_t *params, uint32_t count)
+{
+   if (slot >= MME_SLOTS) {
+      fail("macro slot out of range");
+      return;
+   }
+   counters.macros++;
+   MacroRun run{params, count, 0, false,
+                [this](uint32_t addr, uint32_t value) { method3d(addr, value); },
+                [this](uint32_t addr) { return state_[0][addr / 4]; }};
+   static const mme_sim_state_ops ops = {
+      /* load */ [](void *data) -> uint32_t {
+         auto *r = static_cast<MacroRun *>(data);
+         if (r->next == r->count) {
+            r->starved = true;
+            return 0;
+         }
+         return r->params[r->next++];
+      },
+      /* state */ [](void *data, uint16_t addr) -> uint32_t {
+         return static_cast<MacroRun *>(data)->state(addr);
+      },
+      /* mthd */ [](void *data, uint16_t addr, uint32_t value) {
+         static_cast<MacroRun *>(data)->method(addr, value);
+      },
+      /* barrier */ [](void *) {},
+      /* map_dram */ [](void *, uint32_t) -> uint32_t * { return nullptr; },
+   };
+   nv_device_info info = {};
+   info.cls_eng3d = MAXWELL_B;
+   const uint32_t start = mme_->start[slot];
+   mme_sim_core(&info, (MME_RAM - start) * 4, &mme_->ram[start], &ops, &run);
+   if (run.starved)
+      fail("macro " + std::to_string(slot) + " read past its parameters");
+}
+
+void
+StreamModel::finish_draw()
+{
+   if (!in_draw_)
+      return;
+   in_draw_ = false;
+   counters.draws++;
+   if (on_draw)
+      on_draw(pending_);
+   events.clear();
+}
+
+bool
+StreamFault::parse(const char *text)
+{
+   static const char *const names[KINDS] = {nullptr, "bind:", "constant:", "state:"};
+   for (int k = BIND; k < KINDS; k++) {
+      const size_t length = strlen(names[k]);
+      if (!strncmp(text, names[k], length)) {
+         kind = Kind(k);
+         index = strtoull(text + length, nullptr, 0);
+         return true;
+      }
+   }
+   return false;
+}
+
+bool
+StreamModel::lost(StreamFault::Kind kind)
+{
+   const uint64_t n = fault_points[kind]++;
+   return fault.kind == kind && fault.index == n;
+}
+
+void
+StreamModel::method3d(uint32_t m, uint32_t v)
+{
+   const bool state = m >= 0x100 && m < NVB197_SET_MME_SHADOW_SCRATCH(0) &&
+                      !(m >= NVB197_LOAD_CONSTANT_BUFFER_OFFSET && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) &&
+                      !(m >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && m <= NVB197_BIND_GROUP_CONSTANT_BUFFER(4));
+   if (state && state_[0][m / 4] != v && lost(StreamFault::STATE))
+      return;
+   state_[0][m / 4] = v;
+
+   const auto event = [&](const char *what) {
+      char text[96];
+      snprintf(text, sizeof(text), "%s %x", what, v);
+      events.emplace_back(text);
+      if (on_barrier)
+         on_barrier(m, v);
+   };
+
+   if (m >= NVB197_LOAD_CONSTANT_BUFFER(0) && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) {
+      if (lost(StreamFault::CONSTANT)) {
+         load_offset_ += 4;
+         return;
+      }
+      uint32_t *cpu = static_cast<uint32_t *>(
+         selector_.address && load_offset_ + 4 <= selector_.size ?
+            nvk_stream_map(selector_.address + load_offset_, 4) : nullptr);
+      if (cpu)
+         *cpu = v;
+      else
+         fail("inline constant outside the selected buffer");
+      load_offset_ += 4;
+      counters.inline_constant_words++;
+      return;
+   }
+   for (unsigned g = 0; g < 5; g++) {
+      if (m == NVB197_BIND_GROUP_CONSTANT_BUFFER(g)) {
+         if (lost(StreamFault::BIND))
+            return;
+         const uint32_t slot = NVVAL_GET(v, NVB197, BIND_GROUP_CONSTANT_BUFFER, SHADER_SLOT);
+         const bool valid = NVVAL_GET(v, NVB197, BIND_GROUP_CONSTANT_BUFFER, VALID);
+         if (slot >= 18) {
+            fail("constant-buffer slot out of range");
+            return;
+         }
+         cbufs_[g][slot] = valid ? selector_ : StreamCbuf{};
+         cbufs_[g][slot].valid = valid;
+         counters.cbuf_binds++;
+         return;
+      }
+   }
+
+   switch (m) {
+   case NVB197_LOAD_MME_INSTRUCTION_RAM_POINTER: mme_->ram_pointer = v; break;
+   case NVB197_LOAD_MME_INSTRUCTION_RAM:
+      if (mme_->ram_pointer < MME_RAM)
+         mme_->ram[mme_->ram_pointer++] = v;
+      else
+         fail("macro RAM overflow");
+      break;
+   case NVB197_LOAD_MME_START_ADDRESS_RAM_POINTER: mme_->start_pointer = v; break;
+   case NVB197_LOAD_MME_START_ADDRESS_RAM:
+      if (mme_->start_pointer < MME_SLOTS)
+         mme_->start[mme_->start_pointer++] = v;
+      else
+         fail("macro start RAM overflow");
+      break;
+   case NVB197_SET_CONSTANT_BUFFER_SELECTOR_A:
+   case NVB197_SET_CONSTANT_BUFFER_SELECTOR_B:
+   case NVB197_SET_CONSTANT_BUFFER_SELECTOR_C:
+      selector_.size = NVVAL_GET(reg3d(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A), NVB197,
+                                 SET_CONSTANT_BUFFER_SELECTOR_A, SIZE);
+      selector_.address = address3d(NVB197_SET_CONSTANT_BUFFER_SELECTOR_B);
+      break;
+   case NVB197_LOAD_CONSTANT_BUFFER_OFFSET: load_offset_ = v; break;
+   case NVB197_BEGIN:
+      if (!in_draw_)
+         pending_ = StreamDraw{};
+      pending_.instances++;
+      pending_.topology = reg3d(NVB197_SET_PRIMITIVE_TOPOLOGY);
+      in_draw_ = true;
+      break;
+   case NVB197_DRAW_INDEX_BUFFER:
+      pending_.indexed = true;
+      pending_.first = reg3d(NVB197_SET_INDEX_BUFFER_F);
+      pending_.count = v;
+      break;
+   case NVB197_DRAW_VERTEX_ARRAY:
+      pending_.first = reg3d(NVB197_SET_VERTEX_ARRAY_START);
+      pending_.count = v;
+      break;
+   case NVB197_CLEAR_SURFACE:
+      counters.clears++;
+      if (on_clear)
+         on_clear(v);
+      break;
+   case NVB197_WAIT_FOR_IDLE: event("WAIT_FOR_IDLE"); break;
+   case NVB197_INVALIDATE_SHADER_CACHES: event("INVALIDATE_SHADER_CACHES"); break;
+   case NVB197_INVALIDATE_SHADER_CACHES_NO_WFI: event("INVALIDATE_SHADER_CACHES_NO_WFI"); break;
+   case NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI: event("INVALIDATE_SAMPLER_CACHE_NO_WFI"); break;
+   case NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: event("INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI"); break;
+   case NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: event("INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI"); break;
+   case NVB197_INVALIDATE_SAMPLER_CACHE: event("INVALIDATE_SAMPLER_CACHE"); break;
+   case NVB197_INVALIDATE_TEXTURE_HEADER_CACHE: event("INVALIDATE_TEXTURE_HEADER_CACHE"); break;
+   case NVB197_INVALIDATE_TEXTURE_DATA_CACHE: event("INVALIDATE_TEXTURE_DATA_CACHE"); break;
+   case NVB197_SET_REPORT_SEMAPHORE_D: event("REPORT_SEMAPHORE"); break;
+   default:
+      break;
+   }
+}
+
+void
+StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
+{
+   if (m < 0x100) {
+      if (m == NVB06F_WFI) {
+         finish_draw();
+         events.emplace_back(v == NVB06F_WFI_SCOPE_ALL ? "HOST_WFI all" : "HOST_WFI current");
+         if (on_barrier)
+            on_barrier(m, v);
+      }
+      return;
+   }
+   if (subc == 0) {
+      method3d(m, v);
+      return;
+   }
+   state_[subc][m / 4] = v;
+   if (subc == 4 && m == NVB0B5_LAUNCH_DMA) {
+      finish_draw();
+      copy(v);
+   }
+   if (subc == 1) {
+      if (m == NVB1C0_INVALIDATE_SHADER_CACHES || m == NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI ||
+          m == NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE || m == NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI ||
+          m == NVB1C0_WAIT_FOR_IDLE) {
+         finish_draw();
+         char text[64];
+         snprintf(text, sizeof(text), "COMPUTE %04x %x", m, v);
+         events.emplace_back(text);
+         if (on_barrier)
+            on_barrier(m, v);
+      }
+      if (m == NVB1C0_SEND_SIGNALING_PCAS_B) {
+         finish_draw();
+         counters.dispatches++;
+         /* Windows carries the QMD inline; the KMD relocates it. */
+         const uint64_t qmd = (uint64_t)regcs(NVB1C0_SEND_PCAS_A) << 8;
+         const uint32_t *cpu = qmd_.empty() ? static_cast<const uint32_t *>(nvk_stream_map(qmd, 256)) : qmd_.data();
+         if (!cpu)
+            fail("dispatch without a mapped QMD");
+         else if (on_dispatch)
+            on_dispatch(cpu);
+         qmd_.clear();
+         events.clear();
+      }
+   }
+}
+
+void
+StreamModel::copy(uint32_t launch)
+{
+   const auto reg = [this](uint32_t m) { return state_[4][m / 4]; };
+   const auto pair = [&reg](uint32_t m) { return (uint64_t)(reg(m) & 0xff) << 32 | reg(m + 4); };
+   StreamCopy c;
+   c.src = pair(NVB0B5_OFFSET_IN_UPPER);
+   c.dst = pair(NVB0B5_OFFSET_OUT_UPPER);
+   c.src_linear = NVVAL_GET(launch, NVB0B5, LAUNCH_DMA, SRC_MEMORY_LAYOUT) ==
+                  NVB0B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH;
+   c.dst_linear = NVVAL_GET(launch, NVB0B5, LAUNCH_DMA, DST_MEMORY_LAYOUT) ==
+                  NVB0B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH;
+   c.src_pitch = reg(NVB0B5_PITCH_IN);
+   c.dst_pitch = reg(NVB0B5_PITCH_OUT);
+   const bool multi = NVVAL_GET(launch, NVB0B5, LAUNCH_DMA, MULTI_LINE_ENABLE);
+   c.lines = multi ? reg(NVB0B5_LINE_COUNT) : 1;
+   const bool remap = NVVAL_GET(launch, NVB0B5, LAUNCH_DMA, REMAP_ENABLE);
+   const uint32_t components = reg(NVB0B5_SET_REMAP_COMPONENTS);
+   const uint32_t size = remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, COMPONENT_SIZE) + 1 : 1;
+   c.src_line_bytes = reg(NVB0B5_LINE_LENGTH_IN) * size *
+      (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS) + 1 : 1);
+   c.dst_line_bytes = reg(NVB0B5_LINE_LENGTH_IN) * size *
+      (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS) + 1 : 1);
+   counters.copies++;
+   if (on_copy)
+      on_copy(c);
+   if (!c.dst_linear)
+      return;
+   for (uint32_t line = 0; line < c.lines; line++) {
+      void *dst = nvk_stream_map(c.dst + (uint64_t)line * c.dst_pitch, c.dst_line_bytes);
+      if (!dst) {
+         fail("copy to an unmapped address");
+         return;
+      }
+      if (remap && NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, DST_X) ==
+                      NVB0B5_SET_REMAP_COMPONENTS_DST_X_CONST_A && c.dst_line_bytes % 4 == 0) {
+         for (uint32_t i = 0; i < c.dst_line_bytes / 4; i++)
+            static_cast<uint32_t *>(dst)[i] = reg(NVB0B5_SET_REMAP_CONST_A);
+         continue;
+      }
+      /* Reading an image back: nothing sensible to store. */
+      if (!c.src_linear || c.src_line_bytes != c.dst_line_bytes)
+         continue;
+      const void *src = nvk_stream_map(c.src + (uint64_t)line * c.src_pitch, c.src_line_bytes);
+      if (!src) {
+         fail("copy from an unmapped address");
+         return;
+      }
+      memmove(dst, src, c.dst_line_bytes);
+   }
+}
+
+/* Walks one push.  A method whose data runs into the following pushes (an
+ * indirect draw) consumes them; `consumed` counts those extra pushes. */
+bool
+StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push *next,
+                     uint32_t left, uint32_t *consumed)
+{
+   *consumed = 0;
+   for (size_t n = 0; n < count;) {
+      const uint32_t header = words[n++];
+      if (!header)
+         continue;
+      const uint32_t op = NVVAL_GET(header, NVB06F, DMA_INCR, OPCODE);
+      const uint32_t subc = NVVAL_GET(header, NVB06F, DMA_INCR, SUBCHANNEL);
+      const uint32_t addr = NVVAL_GET(header, NVB06F, DMA_INCR, ADDRESS) * 4;
+      const uint32_t length = NVVAL_GET(header, NVB06F, DMA_INCR, COUNT);
+      counters.packets++;
+      const bool macro = subc == 0 && addr >= NVB197_CALL_MME_MACRO(0);
+      if (op == NVB06F_DMA_IMMD_OPCODE_VALUE) {
+         if (macro) {
+            finish_draw();
+            call_macro((addr - NVB197_CALL_MME_MACRO(0)) / 8, &length, 1);
+            finish_draw();
+         } else {
+            method(subc, addr, length);
+         }
+         continue;
+      }
+      if (op != NVB06F_DMA_INCR_OPCODE_VALUE && op != NVB06F_DMA_NONINCR_OPCODE_VALUE &&
+          op != NVB06F_DMA_ONEINCR_OPCODE_VALUE) {
+         char text[96];
+         snprintf(text, sizeof(text), "unknown packet header %08x", header);
+         fail(text);
+         return false;
+      }
+      std::vector<uint32_t> joined;
+      const uint32_t *data = words + n;
+      if (length > count - n) {
+         joined.assign(words + n, words + count);
+         n = count;
+         while (joined.size() < length && *consumed < left) {
+            const nvk_stream_push &p = next[(*consumed)++];
+            if (!p.words) {
+               fail("indirect data is not mapped");
+               return false;
+            }
+            joined.insert(joined.end(), p.words, p.words + p.bytes / 4);
+         }
+         if (joined.size() != length) {
+            fail("packet runs past the submission");
+            return false;
+         }
+         data = joined.data();
+      } else {
+         n += length;
+      }
+      if (macro) {
+         finish_draw();
+         call_macro((addr - NVB197_CALL_MME_MACRO(0)) / 8, data, length);
+         finish_draw();
+         continue;
+      }
+      if (subc == 1 && addr == NVB1C0_NO_OPERATION && length == TG_GPU_QMD_RECORD_WORDS) {
+         qmd_.assign(data, data + TG_GPU_QMD_WORDS);
+         continue;
+      }
+      uint32_t m = addr;
+      for (uint32_t i = 0; i < length; i++) {
+         method(subc, m, data[i]);
+         if (op == NVB06F_DMA_INCR_OPCODE_VALUE || (op == NVB06F_DMA_ONEINCR_OPCODE_VALUE && !i))
+            m += 4;
+      }
+      if (!error.empty())
+         return false;
+   }
+   return true;
+}
+
+struct UnmappedRange {
+   uint64_t base, end;
+};
+
+static bool
+range_mapped(void *data, uint64_t base, uint64_t end, enum tg_gpu_pitch_access)
+{
+   if (nvk_stream_mapped(base, end))
+      return true;
+   *static_cast<UnmappedRange *>(data) = {base, end};
+   return false;
+}
+
+/* Everything up to the longest packet boundary the KMD accepts is fine, so
+ * what follows it is at fault. */
+static size_t
+first_bad_packet(const nvk_stream_push &push, const std::function<bool(size_t)> &accepted)
+{
+   const size_t total = push.bytes / 4;
+   size_t good = 0;
+   for (size_t n = 0; n < total;) {
+      const bool immediate = NVVAL_GET(push.words[n], NVB06F, DMA_INCR, OPCODE) == NVB06F_DMA_IMMD_OPCODE_VALUE;
+      n += 1 + (immediate || !push.words[n] ? 0 : NVVAL_GET(push.words[n], NVB06F, DMA_INCR, COUNT));
+      if (n <= total && accepted(n))
+         good = n;
+   }
+   return good;
+}
+
+void
+StreamModel::fail_at(const char *what, const nvk_stream_push &push, uint32_t index, uint32_t count, size_t at)
+{
+   const size_t total = push.bytes / 4;
+   const uint32_t header = at < total ? push.words[at] : 0;
+   char text[256];
+   snprintf(text, sizeof(text), "%s: push %u of %u, word %zu/%zu, header %08x (subchannel %u, %s)", what, index,
+            count, at, total, header, (unsigned)NVVAL_GET(header, NVB06F, DMA_INCR, SUBCHANNEL),
+            stream_method_name(NVVAL_GET(header, NVB06F, DMA_INCR, ADDRESS) * 4));
+   fail(text);
+}
+
+bool
+StreamModel::exec(const nvk_stream_push *pushes, uint32_t count)
+{
+   counters.submissions++;
+   counters.pushes += count;
+
+   std::vector<tg_win_exec_slice> slices(count);
+   for (uint32_t i = 0; i < count; i++) {
+      if (!pushes[i].words) {
+         fail("push is not mapped");
+         return false;
+      }
+      counters.words += pushes[i].bytes / 4;
+      slices[i].addr = pushes[i].va;
+      slices[i].size_B = pushes[i].bytes;
+      slices[i].no_prefetch = pushes[i].no_prefetch;
+      slices[i].incomplete = !pushes[i].no_prefetch && i + 1 < count && pushes[i + 1].no_prefetch;
+   }
+
+   /* The Windows transport turns each step below into one or more kernel
+    * submissions; the KMD copies and checks them exactly like this. */
+   for (uint32_t i = 0; validate && i < count;) {
+      const tg_win_exec_packet step = tg_win_exec_plan_step(slices.data(), i, count, pushes[i].words);
+      if (step.status != TG_WIN_EXEC_LINEAR && step.status != TG_WIN_EXEC_INDIRECT) {
+         fail(std::string("Windows transport: ") + tg_win_exec_status_str(step.status));
+         return false;
+      }
+      std::vector<uint32_t> &copy = validator_->snapshot;
+      copy.assign(pushes[i].words, pushes[i].words + pushes[i].bytes / 4);
+      if (step.indirect.suffix_offset)
+         copy.insert(copy.end(), pushes[i + 2].words, pushes[i + 2].words + pushes[i + 2].bytes / 4);
+      copy.reserve(copy.size() + 64); /* room for the QMD alignment move */
+      const tg_gpu_command_va va = {TG_GPU_VA_LIMIT, TG_GPU_VA_LIMIT - (1u << 20), TG_GPU_VA_LIMIT};
+      tg_gpu_command_info info = {};
+      const size_t bytes = copy.size() * 4;
+      const bool indirect = step.status == TG_WIN_EXEC_INDIRECT;
+      const bool admitted = indirect ?
+         tg_gpu_prepare_indirect_command_stream(copy.data(), bytes, &step.indirect, &va, &info) :
+         tg_gpu_prepare_command_stream(copy.data(), bytes, &va, &info);
+      if (!admitted) {
+         const size_t at = first_bad_packet(pushes[i], [&](size_t n) {
+            tg_gpu_command_info scratch;
+            return tg_gpu_inspect_command_stream(pushes[i].words, n * 4, &va, &scratch);
+         });
+         fail_at("KMD rejected", pushes[i], i, count, at);
+         return false;
+      }
+      UnmappedRange missing = {};
+      if (!tg_gpu_check_stream_mappings(copy.data(), bytes, indirect ? &step.indirect : nullptr,
+                                        &validator_->programs, range_mapped, &missing)) {
+         const size_t at = first_bad_packet(pushes[i], [&](size_t n) {
+            tg_gpu_program_state programs = validator_->programs;
+            return tg_gpu_check_stream_mappings(copy.data(), n * 4, nullptr, &programs, range_mapped, &missing);
+         });
+         char text[96];
+         snprintf(text, sizeof(text), "KMD mapping check (%" PRIx64 "..%" PRIx64 ") failed", missing.base,
+                  missing.end);
+         fail_at(text, pushes[i], i, count, at);
+         return false;
+      }
+      counters.validated_bytes += bytes;
+      i += step.consumed;
+   }
+
+   for (uint32_t i = 0; i < count; i++) {
+      uint32_t consumed = 0;
+      if (!packets(pushes[i].words, pushes[i].bytes / 4, pushes + i + 1, count - i - 1, &consumed))
+         return false;
+      finish_draw();
+      i += consumed;
+   }
+   return error.empty();
+}

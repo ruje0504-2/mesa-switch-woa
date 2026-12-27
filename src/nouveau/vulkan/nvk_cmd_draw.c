@@ -170,7 +170,7 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
       .engine_id = 0,
    });
 
-   if (!nvk_push_mme_programs(p, &pdev->info, !DETECT_OS_WINDOWS))
+   if (!nvk_push_mme_programs(p, &pdev->info, !NVK_WDDM_STREAM))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    if (pdev->info.cls_eng3d >= TURING_A && pdev->info.cls_eng3d < BLACKWELL_A)
@@ -198,7 +198,7 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     * occasionally fail.
     */
    /* Horizon does not expose the private-register MME path. */
-#if !defined(HAVE_SWITCH_PLATFORM) && !defined(_WIN32)
+#if !defined(HAVE_SWITCH_PLATFORM) && !NVK_WDDM_STREAM
    if (pdev->info.cls_eng3d >= MAXWELL_B) {
       unsigned reg = get_sm_disp_ctrl_reg(&pdev->info);
       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_PRIV_REG));
@@ -254,7 +254,7 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     *
     * This clears bit 14 of gr_gpcs_tpcs_sms_hww_warp_esr_report_mask
     */
-#if !defined(HAVE_SWITCH_PLATFORM) && !defined(_WIN32)
+#if !defined(HAVE_SWITCH_PLATFORM) && !NVK_WDDM_STREAM
    if (pdev->info.cls_eng3d >= MAXWELL_B) {
       unsigned reg = get_sms_hww_warp_esp_report_mask_reg(&pdev->info);
       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_PRIV_REG));
@@ -769,6 +769,8 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
 }
 
+static void nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd);
+
 static void
 nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
                             struct nvk_descriptor_state *desc,
@@ -807,12 +809,117 @@ nvk_cmd_flush_gfx_root_desc(struct nvk_cmd_buffer *cmd,
    } else {
       const uint32_t len_dw = end_dw - start_dw;
 
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2 + len_dw);
+      struct nv_push push = nvk_cmd_buffer_push_begin(cmd, 2 + len_dw);
+      struct nv_push *p = &push;
       P_1INC(p, NV9097, LOAD_CONSTANT_BUFFER_OFFSET);
       P_NV9097_LOAD_CONSTANT_BUFFER_OFFSET(p, start_dw * 4);
 
       P_INLINE_ARRAY(p, &root_dw[start_dw], len_dw);
+      nvk_cmd_buffer_push_commit(cmd, p);
    }
+}
+
+void
+nvk_cmd_flush_gfx_root(struct nvk_cmd_buffer *cmd,
+                       const struct nvk_root_reads *reads)
+{
+   struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   struct nvk_root_tracking *tracking = &desc->tracking;
+   const struct nvk_root_descriptor_table *root = NULL;
+
+   unsigned sets = tracking->sets_stale;
+   unsigned push = tracking->push_stale;
+   uint64_t dynamic = tracking->dynamic_stale;
+   bool starts = tracking->starts_stale;
+   if (reads != NULL) {
+      sets &= reads->sets;
+      push &= reads->push;
+      dynamic = reads->dynamic_buffers ? dynamic : 0;
+      starts = starts && reads->dynamic_starts;
+   }
+
+   tracking->sets_stale &= ~sets;
+   tracking->push_stale &= ~push;
+   tracking->dynamic_stale &= ~dynamic;
+   tracking->starts_stale = tracking->starts_stale && !starts;
+
+   /* Whatever remains is not read by the bound shaders.  Binding others sets
+    * the flag again.
+    */
+   desc->flush &= ~NVK_DESCRIPTOR_FLUSH_ROOT;
+
+   while (sets) {
+      int first, count;
+      u_bit_scan_consecutive_range(&sets, &first, &count);
+      nvk_cmd_flush_gfx_root_desc(cmd, desc, nvk_root_descriptor_offset(sets) +
+                                             first * sizeof(root->sets[0]),
+                                  count * sizeof(root->sets[0]));
+   }
+
+   if (starts) {
+      nvk_cmd_flush_gfx_root_desc(cmd, desc,
+         nvk_root_descriptor_offset(set_dynamic_buffer_start),
+         sizeof(root->set_dynamic_buffer_start));
+   }
+
+   if (dynamic) {
+      const uint32_t first = ffsll(dynamic) - 1;
+      const uint32_t count = util_last_bit64(dynamic) - first;
+      for (uint32_t k = 0; k < 4; k++) {
+         nvk_cmd_flush_gfx_root_desc(cmd, desc,
+            nvk_root_descriptor_offset(dynamic_buffers) +
+            (k * NVK_MAX_DYNAMIC_BUFFERS + first) * sizeof(uint32_t),
+            count * sizeof(uint32_t));
+      }
+   }
+
+   while (push) {
+      int first, count;
+      u_bit_scan_consecutive_range(&push, &first, &count);
+      nvk_cmd_flush_gfx_root_desc(cmd, desc, nvk_root_descriptor_offset(push) +
+                                             first * NVK_ROOT_PUSH_BLOCK_SIZE,
+                                  count * NVK_ROOT_PUSH_BLOCK_SIZE);
+   }
+}
+
+static void
+nvk_descriptor_state_check_flush(struct nvk_descriptor_state *desc)
+{
+   const struct nvk_root_tracking *tracking = &desc->tracking;
+
+   if (tracking->sets_stale || tracking->push_stale ||
+       tracking->dynamic_stale || tracking->starts_stale)
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+   if (desc->push_dirty)
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
+}
+
+void
+nvk_cmd_graphics_state_clobbered(struct nvk_cmd_buffer *cmd, bool shaders)
+{
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+   struct nvk_root_tracking *tracking = &gfx->descriptors.tracking;
+
+   tracking->sets_stale = tracking->sets_known;
+   tracking->push_stale = tracking->push_known;
+   tracking->dynamic_stale = tracking->dynamic_known;
+   tracking->starts_stale = tracking->starts_known;
+   nvk_descriptor_state_check_flush(&gfx->descriptors);
+
+   for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
+      gfx->cbuf_groups[g] = (struct nvk_cbuf_group) { 0 };
+   }
+
+   /* Tokens may bind these */
+   gfx->vertex_fetch.bindings_known = 0;
+   gfx->vertex_fetch.buffers_known = 0;
+   gfx->vertex_fetch.ib_known = false;
+
+   /* Rebuilds cbuf_groups even if the programs themselves are still bound */
+   if (shaders)
+      gfx->shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
+   else
+      nvk_cmd_update_cbuf_groups(cmd);
 }
 
 void
@@ -843,8 +950,7 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
    }
 
    cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
-   cmd->state.gfx.descriptors.dynamic_buffers_valid = 0;
-   cmd->state.gfx.descriptors.dynamic_starts_valid = false;
+   cmd->state.gfx.descriptors.tracking = (struct nvk_root_tracking) { 0 };
 
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
        (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
@@ -2375,6 +2481,54 @@ const struct nvk_mme_test_case nvk_mme_set_tess_params_tests[] = {{
 },
 {}};
 
+/* Matches the cbuf groups and what we know about them to the bound shaders */
+static void
+nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
+{
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+
+   const struct nvk_shader *mesh_shader = gfx->shaders[MESA_SHADER_MESH];
+   const bool has_task_shader =
+      mesh_shader != NULL && mesh_shader->info.mesh.has_task_shader;
+
+   const struct nvk_shader *shaders[ARRAY_SIZE(gfx->cbuf_groups)] = { NULL, };
+   struct nvk_root_reads reads = { 0 };
+   uint32_t memory_sets = 0;
+   for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
+      const struct nvk_shader *shader = gfx->shaders[stage];
+      if (shader == NULL)
+         continue;
+
+      shaders[nvk_cbuf_binding_for_stage(stage, has_task_shader)] = shader;
+
+      const struct nvk_root_reads *stage_reads = &shader->cbuf_map.root_reads;
+      reads.sets |= stage_reads->sets;
+      reads.push |= stage_reads->push;
+      reads.dynamic_starts |= stage_reads->dynamic_starts;
+      reads.dynamic_buffers |= stage_reads->dynamic_buffers;
+      memory_sets |= shader->cbuf_memory_sets;
+   }
+   gfx->root_reads = reads;
+   gfx->cbuf_memory_sets = memory_sets;
+
+   for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
+      struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
+      if (group->shader == shaders[g])
+         continue;
+
+      /* Slot assignments differ between shaders so look at all of them */
+      group->shader = shaders[g];
+      group->dirty = shaders[g] != NULL ? shaders[g]->cbuf_slots : 0;
+      if (group->dirty) {
+         gfx->cbuf_groups_dirty |= BITFIELD_BIT(g);
+         gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
+      }
+   }
+
+   /* The new shaders may read words which the old ones didn't */
+   nvk_descriptor_state_check_flush(&gfx->descriptors);
+}
+
 void
 nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
 {
@@ -2409,26 +2563,6 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
          if (stage == MESA_SHADER_MESH && shader->info.mesh.has_gs_sph)
             types_dirty &= ~BITFIELD_BIT(NV9097_SET_PIPELINE_SHADER_TYPE_GEOMETRY);
 
-         const struct nvk_cbuf_map *cbuf_map = &shader->cbuf_map;
-         struct nvk_cbuf_group *cbuf_group =
-            &cmd->state.gfx.cbuf_groups[nvk_cbuf_binding_for_stage(
-               stage, has_task_shader)];
-         for (uint32_t i = 0; i < cbuf_map->cbuf_count; i++) {
-            if (memcmp(&cbuf_group->cbufs[i], &cbuf_map->cbufs[i],
-                       sizeof(cbuf_group->cbufs[i])) != 0 ||
-                (cbuf_map->cbufs[i].type == NVK_CBUF_TYPE_SHADER_DATA &&
-                 cbuf_group->shader != shader)) {
-               cbuf_group->cbufs[i] = cbuf_map->cbufs[i];
-               cbuf_group->dirty |= BITFIELD_BIT(i);
-               const enum nvk_cbuf_type type = cbuf_map->cbufs[i].type;
-               cbuf_group->descriptor_slots &= ~BITFIELD_BIT(i);
-               cbuf_group->dynamic_ubo_slots &= ~BITFIELD_BIT(i);
-               if (type == NVK_CBUF_TYPE_DESC_SET || type == NVK_CBUF_TYPE_UBO_DESC)
-                  cbuf_group->descriptor_slots |= BITFIELD_BIT(i);
-               else if (type == NVK_CBUF_TYPE_DYNAMIC_UBO)
-                  cbuf_group->dynamic_ubo_slots |= BITFIELD_BIT(i);
-            }
-         }
       }
 
       if (stage == MESA_SHADER_MESH) {
@@ -2475,15 +2609,7 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
       nv_push_raw(p, &last_vtgm->push_dw[dw_start], dw_count);
    }
 
-   for (uint32_t g = 0; g < ARRAY_SIZE(cmd->state.gfx.cbuf_groups); g++)
-      cmd->state.gfx.cbuf_groups[g].shader = NULL;
-   for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
-      const struct nvk_shader *shader = cmd->state.gfx.shaders[stage];
-      if (shader != NULL) {
-         const uint32_t g = nvk_cbuf_binding_for_stage(stage, has_task_shader);
-         cmd->state.gfx.cbuf_groups[g].shader = shader;
-      }
-   }
+   nvk_cmd_update_cbuf_groups(cmd);
    cmd->state.gfx.shaders_dirty = 0;
 }
 
@@ -2541,83 +2667,135 @@ nvk_mme_set_vb_stride(struct mme_builder *b)
    }
 }
 
+static inline void
+nvk_push_vertex_attribute(struct nvk_vertex_fetch *vf, struct nv_push *p,
+                          uint32_t *next, uint32_t a, uint32_t value)
+{
+   const uint32_t bit = BITFIELD_BIT(a);
+   if ((vf->attributes_known & bit) && vf->attributes[a] == value)
+      return;
+
+   vf->attributes_known |= bit;
+   vf->attributes[a] = value;
+
+   /* Neighbours share a method header */
+   if (a != *next)
+      P_MTHD(p, NV9097, SET_VERTEX_ATTRIBUTE_A(a));
+   P_INLINE_DATA(p, value);
+   *next = a + 1;
+}
+
 static void
-nvk_flush_vi_state(struct nvk_cmd_buffer *cmd)
+nvk_flush_vertex_attributes(struct nvk_cmd_buffer *cmd,
+                            const struct vk_vertex_input_state *vi)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   struct nvk_vertex_fetch *vf = &cmd->state.gfx.vertex_fetch;
+
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 64);
+   uint32_t next = UINT32_MAX;
+
+   uint32_t active = 0;
+   u_foreach_bit(a, vi->attributes_valid) {
+      const struct vk_vertex_attribute_state *att = &vi->attributes[a];
+      const struct nvk_va_format *fmt = nvk_get_va_format(pdev, att->format);
+
+      uint32_t value;
+      V_NV9097_SET_VERTEX_ATTRIBUTE_A(value, {
+         .stream                 = att->binding,
+         .source                 = SOURCE_ACTIVE,
+         .offset                 = att->offset,
+         .component_bit_widths   = fmt->bit_widths,
+         .numerical_type         = fmt->type,
+         .swap_r_and_b           = fmt->swap_rb,
+      });
+      active |= BITFIELD_BIT(a);
+      nvk_push_vertex_attribute(vf, p, &next, a, value);
+
+      if (fmt->bit_widths_high != NVK_VA_BIT_WIDTH_NONE) {
+         /* 64-bit vec3 and vec4 formats consume two attributes */
+         assert(a + 1 < 32);
+         assert(!(vi->attributes_valid & BITFIELD_BIT(a + 1)));
+
+         /* There are no BGRA 64-bit formats */
+         assert(!fmt->swap_rb);
+
+         V_NV9097_SET_VERTEX_ATTRIBUTE_A(value, {
+            .stream                 = att->binding,
+            .source                 = SOURCE_ACTIVE,
+            .offset                 = att->offset + 16,
+            .component_bit_widths   = fmt->bit_widths_high,
+            .numerical_type         = fmt->type,
+         });
+         active |= BITFIELD_BIT(a + 1);
+         nvk_push_vertex_attribute(vf, p, &next, a + 1, value);
+      }
+   }
+
+   uint32_t inactive;
+   V_NV9097_SET_VERTEX_ATTRIBUTE_A(inactive, {
+      .source                 = SOURCE_INACTIVE,
+      /* Using RGBA32 gives us (0, 0, 0, 0) for inactive attributes. */
+      .component_bit_widths   = COMPONENT_BIT_WIDTHS_R32_G32_B32_A32,
+      .numerical_type         = NUMERICAL_TYPE_NUM_FLOAT,
+   });
+
+   /* Attributes which aren't known to be inactive already */
+   const uint32_t stale =
+      (vf->attributes_active | ~vf->attributes_known) & ~active;
+   u_foreach_bit(a, stale)
+      nvk_push_vertex_attribute(vf, p, &next, a, inactive);
+
+   assert(vf->attributes_known == UINT32_MAX);
+   vf->attributes_active = active;
+}
+
+static void
+nvk_flush_vi_state(struct nvk_cmd_buffer *cmd)
+{
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+   struct nvk_vertex_fetch *vf = &cmd->state.gfx.vertex_fetch;
+   const struct vk_vertex_input_state *vi = dyn->vi;
 
-   struct nv_push *p = nvk_cmd_buffer_push(cmd, 258);
+   if (!vf->enables_known || vf->enables != vi->bindings_valid) {
+      vf->enables_known = true;
+      vf->enables = vi->bindings_valid;
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID)) {
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
       P_1INC(p, NVB197, CALL_MME_MACRO(NVK_MME_SET_VB_ENABLES));
-      P_INLINE_DATA(p, dyn->vi->bindings_valid);
+      P_INLINE_DATA(p, vi->bindings_valid);
    }
 
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI) ||
-       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID)) {
-      P_MTHD(p, NV9097, SET_VERTEX_ATTRIBUTE_A(0));
-      for (uint32_t a = 0; a < 32; a++) {
-         if (dyn->vi->attributes_valid & BITFIELD_BIT(a)) {
-            const struct vk_vertex_attribute_state *att =
-               &dyn->vi->attributes[a];
-            const struct nvk_va_format *fmt =
-               nvk_get_va_format(pdev, att->format);
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID))
+      nvk_flush_vertex_attributes(cmd, vi);
 
-            P_NV9097_SET_VERTEX_ATTRIBUTE_A(p, a, {
-               .stream                 = att->binding,
-               .source                 = SOURCE_ACTIVE,
-               .offset                 = att->offset,
-               .component_bit_widths   = fmt->bit_widths,
-               .numerical_type         = fmt->type,
-               .swap_r_and_b           = fmt->swap_rb,
-            });
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 5 * 32);
+   u_foreach_bit(b, vi->bindings_valid) {
+      const uint32_t bit = BITFIELD_BIT(b);
+      const bool known = vf->bindings_known & bit;
+      const uint32_t instanced =
+         vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE ? bit : 0;
+      const uint32_t divisor = vi->bindings[b].divisor;
+      const uint32_t stride = dyn->vi_binding_strides[b];
+      assert(stride < (1 << 12));
 
-            if (fmt->bit_widths_high != NVK_VA_BIT_WIDTH_NONE) {
-               /* 64-bit vec3 and vec4 formats consume two attributes */
-               a++;
-               assert(a < 32);
-               assert(!(dyn->vi->attributes_valid & BITFIELD_BIT(a)));
-
-               /* There are no BGRA 64-bit formats */
-               assert(!fmt->swap_rb);
-
-               P_NV9097_SET_VERTEX_ATTRIBUTE_A(p, a, {
-                  .stream                 = att->binding,
-                  .source                 = SOURCE_ACTIVE,
-                  .offset                 = att->offset + 16,
-                  .component_bit_widths   = fmt->bit_widths_high,
-                  .numerical_type         = fmt->type,
-               });
-            }
-         } else {
-            P_NV9097_SET_VERTEX_ATTRIBUTE_A(p, a, {
-               .source                 = SOURCE_INACTIVE,
-               /* Using RGBA32 gives us (0, 0, 0, 0) for inactive attributes. */
-               .component_bit_widths   = COMPONENT_BIT_WIDTHS_R32_G32_B32_A32,
-               .numerical_type         = NUMERICAL_TYPE_NUM_FLOAT,
-            });
-         }
+      if (!known || (vf->instanced & bit) != instanced) {
+         vf->instanced = (vf->instanced & ~bit) | instanced;
+         P_IMMD(p, NV9097, SET_VERTEX_STREAM_INSTANCE_A(b), instanced != 0);
       }
-
-      u_foreach_bit(b, dyn->vi->bindings_valid) {
-         const bool instanced = dyn->vi->bindings[b].input_rate ==
-                                VK_VERTEX_INPUT_RATE_INSTANCE;
-         P_IMMD(p, NV9097, SET_VERTEX_STREAM_INSTANCE_A(b), instanced);
-         P_IMMD(p, NV9097, SET_VERTEX_STREAM_A_FREQUENCY(b),
-            dyn->vi->bindings[b].divisor);
+      if (!known || vf->divisors[b] != divisor) {
+         vf->divisors[b] = divisor;
+         P_IMMD(p, NV9097, SET_VERTEX_STREAM_A_FREQUENCY(b), divisor);
       }
-   }
-
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID) ||
-       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES)) {
-      u_foreach_bit(b, dyn->vi->bindings_valid) {
-         assert(dyn->vi_binding_strides[b] < (1 << 12));
+      if (!known || vf->strides[b] != stride) {
+         vf->strides[b] = stride;
          P_1INC(p, NVB197, CALL_MME_MACRO(NVK_MME_SET_VB_STRIDE));
-         P_INLINE_DATA(p, nvk_mme_vb_stride(b, dyn->vi_binding_strides[b]));
+         P_INLINE_DATA(p, nvk_mme_vb_stride(b, stride));
       }
+      vf->bindings_known |= bit;
    }
 }
 
@@ -3265,7 +3443,7 @@ nvk_flush_rs_state(struct nvk_cmd_buffer *cmd)
 
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE)) {
-      if (DETECT_OS_WINDOWS || nvk_cmd_buffer_3d_cls(cmd) < MAXWELL_B) {
+      if (NVK_WDDM_STREAM || nvk_cmd_buffer_3d_cls(cmd) < MAXWELL_B) {
          assert(dyn->rs.conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
       } else if (dyn->rs.conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {
          P_IMMD(p, NVB197, SET_CONSERVATIVE_RASTER, ENABLE_FALSE);
@@ -4359,25 +4537,47 @@ nvk_flush_cb_state(struct nvk_cmd_buffer *cmd)
    }
 }
 
+#define NVK_DYNAMIC_STATES(first, last)                                       \
+   BITFIELD64_RANGE(MESA_VK_DYNAMIC_##first,                                  \
+                    MESA_VK_DYNAMIC_##last - MESA_VK_DYNAMIC_##first + 1)
+
 void
 nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
 {
    struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   if (!vk_dynamic_graphics_state_any_dirty(dyn))
-      return;
+   /* Nothing we look at is in the last word */
+   STATIC_ASSERT(MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP < 2 * BITSET_WORDBITS);
+   const uint64_t dirty = dyn->dirty[0] | ((uint64_t)dyn->dirty[1] << 32);
 
-   nvk_flush_vi_state(cmd);
-   nvk_flush_ia_state(cmd);
-   nvk_flush_ts_state(cmd);
-   nvk_flush_vp_state(cmd);
-   nvk_flush_dr_state(cmd);
-   nvk_flush_rs_state(cmd);
-   nvk_flush_fsr_state(cmd);
-   nvk_flush_ms_state(cmd);
-   nvk_flush_ds_state(cmd);
-   nvk_flush_cb_state(cmd);
+   /* Most draws which change anything only change one or two groups */
+   if (dirty & NVK_DYNAMIC_STATES(VI, VI_BINDING_STRIDES))
+      nvk_flush_vi_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(IA_PRIMITIVE_TOPOLOGY,
+                                  IA_PRIMITIVE_RESTART_INDEX))
+      nvk_flush_ia_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(TS_PATCH_CONTROL_POINTS, TS_DOMAIN_ORIGIN))
+      nvk_flush_ts_state(cmd);
+   if (dirty & (NVK_DYNAMIC_STATES(VP_VIEWPORT_COUNT, VP_DEPTH_CLAMP_RANGE) |
+                NVK_DYNAMIC_STATES(FSR, FSR)))
+      nvk_flush_vp_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(DR_RECTANGLES, DR_ENABLE))
+      nvk_flush_dr_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(RS_RASTERIZER_DISCARD_ENABLE,
+                                  RS_LINE_STIPPLE))
+      nvk_flush_rs_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(FSR, FSR))
+      nvk_flush_fsr_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(MS_RASTERIZATION_SAMPLES,
+                                  MS_SAMPLE_LOCATIONS))
+      nvk_flush_ms_state(cmd);
+   if (dirty & NVK_DYNAMIC_STATES(DS_DEPTH_TEST_ENABLE, DS_STENCIL_REFERENCE))
+      nvk_flush_ds_state(cmd);
+   if (dirty & (NVK_DYNAMIC_STATES(CB_LOGIC_OP_ENABLE, CB_BLEND_CONSTANTS) |
+                NVK_DYNAMIC_STATES(RP_ATTACHMENTS, RP_ATTACHMENTS) |
+                NVK_DYNAMIC_STATES(COLOR_ATTACHMENT_MAP, COLOR_ATTACHMENT_MAP)))
+      nvk_flush_cb_state(cmd);
 
    vk_dynamic_graphics_state_clear_dirty(dyn);
 }
@@ -4469,111 +4669,114 @@ nvk_mme_bind_cbuf_desc(struct mme_builder *b)
    mme_emit(b, cb);
 }
 
+/* Binds a cbuf whose descriptor only the GPU can read */
+static void
+nvk_cmd_bind_cbuf_desc(struct nvk_cmd_buffer *cmd, uint32_t group,
+                       uint32_t slot, uint64_t desc_addr)
+{
+   if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+
+      P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_CBUF_DESC));
+      P_INLINE_DATA(p, group | (slot << 4));
+      P_INLINE_DATA(p, desc_addr >> 32);
+      P_INLINE_DATA(p, desc_addr);
+   } else {
+#ifdef HAVE_SWITCH_PLATFORM
+      nvk_cmd_buffer_switch_mme_consumer(cmd);
+#endif
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+
+      P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_CBUF_DESC));
+      P_INLINE_DATA(p, group | (slot << 4));
+
+      nv_push_update_count(p, 3);
+      nvk_cmd_buffer_push_indirect(cmd, desc_addr, 12);
+   }
+}
+
 void
 nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-   const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
-   struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
-
-   const struct nvk_shader *cbuf_shaders[5] = { NULL, };
-   if (dev->ubo_delta_enabled) {
-      for (uint32_t g = 0; g < ARRAY_SIZE(cbuf_shaders); g++)
-         cbuf_shaders[g] = cmd->state.gfx.cbuf_groups[g].shader;
-   } else {
-      const struct nvk_shader *mesh_shader =
-         cmd->state.gfx.shaders[MESA_SHADER_MESH];
-      const bool has_task_shader =
-         mesh_shader != NULL && mesh_shader->info.mesh.has_task_shader;
-
-      /* Find cbuf maps for the 5 cbuf groups */
-      for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
-         const struct nvk_shader *shader = cmd->state.gfx.shaders[stage];
-         if (shader == NULL)
-            continue;
-
-         uint32_t group = nvk_cbuf_binding_for_stage(stage, has_task_shader);
-         assert(group < ARRAY_SIZE(cbuf_shaders));
-         cbuf_shaders[group] = shader;
-      }
-   }
+   ASSERTED const uint32_t min_cbuf_alignment =
+      nvk_min_cbuf_alignment(&pdev->info);
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+   struct nvk_descriptor_state *desc = &gfx->descriptors;
 
    bool restore_cb0_at_end = false;
-   for (uint32_t g = 0; g < ARRAY_SIZE(cbuf_shaders); g++) {
-      if (cbuf_shaders[g] == NULL)
+   u_foreach_bit(g, gfx->cbuf_groups_dirty) {
+      struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
+      const struct nvk_shader *shader = group->shader;
+      if (shader == NULL)
          continue;
 
-      const struct nvk_shader *shader = cbuf_shaders[g];
-      const struct nvk_cbuf_map *cbuf_map = &shader->cbuf_map;
-      struct nvk_cbuf_group *group = &cmd->state.gfx.cbuf_groups[g];
+      /* This never includes the root table, which stays bound */
+      const uint32_t dirty = group->dirty;
+      assert(!(dirty & ~shader->cbuf_slots));
+      group->dirty = 0;
 
-      /* We only bother to re-bind cbufs that are in use */
-      const uint32_t rebind =
-         group->dirty & BITFIELD_MASK(cbuf_map->cbuf_count);
-      if (!rebind)
-         continue;
+      uint32_t gpu_only = 0;
+      struct nv_push push =
+         nvk_cmd_buffer_push_begin(cmd, 7 * ARRAY_SIZE(group->bound));
+      struct nv_push *p = &push;
 
-      u_foreach_bit(c, rebind) {
-         const struct nvk_cbuf *cbuf = &group->cbufs[c];
+      u_foreach_bit(c, dirty) {
+         struct nvk_buffer_address ba;
+         if (unlikely(!nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader,
+                                                    &shader->cbuf_map.cbufs[c],
+                                                    &ba))) {
+            gpu_only |= BITFIELD_BIT(c);
+            continue;
+         }
 
-         /* We bind these at the very end */
-         if (cbuf->type == NVK_CBUF_TYPE_ROOT_DESC)
+         assert(ba.base_addr % min_cbuf_alignment == 0);
+         assert(ba.size % min_cbuf_alignment == 0);
+         const uint32_t size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
+         const uint64_t addr = size > 0 ? ba.base_addr : 0;
+         const uint64_t size_tag = (uint64_t)size + 1;
+
+         if (group->bound[c].addr == addr &&
+             group->bound[c].size_tag == size_tag)
             continue;
 
-         struct nvk_buffer_address ba;
-         if (nvk_cmd_buffer_get_cbuf_addr(cmd, desc, shader, cbuf, &ba)) {
-            assert(ba.base_addr % min_cbuf_alignment == 0);
-            ba.size = align(ba.size, min_cbuf_alignment);
-            ba.size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
+         group->bound[c].addr = addr;
+         group->bound[c].size_tag = size_tag;
 
-            /* Keep the selector restored at every Windows push boundary. */
-            const bool restore_here = DETECT_OS_WINDOWS && ba.size > 0;
-            restore_cb0_at_end |= !DETECT_OS_WINDOWS;
-            struct nv_push *p = nvk_cmd_buffer_push(cmd, restore_here ? 8 : 6);
+         if (size > 0) {
+            P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
+            P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, size);
+            P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, addr >> 32);
+            P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, addr);
+         }
 
-            if (ba.size > 0) {
-               P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
-               P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, ba.size);
-               P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, ba.base_addr >> 32);
-               P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, ba.base_addr);
-            }
+         P_IMMD_WORD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
+            .valid = size > 0,
+            .shader_slot = c,
+         });
 
-            P_IMMD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
-               .valid = ba.size > 0,
-               .shader_slot = c,
-            });
-            if (restore_here)
-               nvk_push_select_cb0(p);
-         } else {
-            restore_cb0_at_end = true;
-            uint64_t desc_addr =
-               nvk_cmd_buffer_get_cbuf_descriptor_addr(cmd, desc, cbuf);
+         /* On Windows, every push boundary has to find cb0 selected. */
+         if (NVK_WDDM_STREAM && size > 0)
+            nvk_push_select_cb0(p);
+         else
+            restore_cb0_at_end |= !NVK_WDDM_STREAM;
+      }
+      nvk_cmd_buffer_push_commit(cmd, p);
 
-            if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
-               struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
-
-               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_CBUF_DESC));
-               P_INLINE_DATA(p, g | (c << 4));
-               P_INLINE_DATA(p, desc_addr >> 32);
-               P_INLINE_DATA(p, desc_addr);
-            } else {
-#ifdef HAVE_SWITCH_PLATFORM
-               nvk_cmd_buffer_switch_mme_consumer(cmd);
-#endif
-               struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
-
-               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_CBUF_DESC));
-               P_INLINE_DATA(p, g | (c << 4));
-
-               nv_push_update_count(p, 3);
-               nvk_cmd_buffer_push_indirect(cmd, desc_addr, 12);
-            }
+      /* Only the GPU will know what these bind */
+      if (unlikely(gpu_only)) {
+         restore_cb0_at_end = true;
+         u_foreach_bit(c, gpu_only) {
+            const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
+            group->bound[c].size_tag = 0;
+            nvk_cmd_bind_cbuf_desc(cmd, g, c,
+               nvk_cmd_buffer_get_cbuf_descriptor_addr(cmd, desc, cbuf));
          }
       }
-
-      group->dirty &= ~rebind;
    }
+   gfx->cbuf_groups_dirty = 0;
+   desc->flush &= ~NVK_DESCRIPTOR_FLUSH_CBUFS;
 
    /* We bind all root descriptors last so that CONSTANT_BUFFER_SELECTOR is
     * always left pointing at the root descriptor table.  This way draw
@@ -4587,25 +4790,47 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
 }
 
 static void
-nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+nvk_cmd_flush_dirty_gfx_state(struct nvk_cmd_buffer *cmd)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-   if (dev->interlock_memory) {
-      struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
-      uint64_t addr;
-      nvk_descriptor_state_get_root(desc, interlock_buffer_addr, &addr);
-      if (addr != dev->interlock_memory->va->addr) {
-         nvk_descriptor_state_set_root(cmd, desc, interlock_buffer_addr,
-                                       dev->interlock_memory->va->addr);
-      }
-   }
-   nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
-   nvk_cmd_flush_gfx_dynamic_state(cmd);
-   nvk_cmd_flush_gfx_shaders(cmd);
-   nvk_cmd_flush_gfx_cbufs(cmd);
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+   struct nvk_descriptor_state *desc = &gfx->descriptors;
 
-   if (NAK_CAN_PRINTF)
-      nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
+   if (vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state))
+      nvk_cmd_flush_gfx_dynamic_state(cmd);
+
+   if (gfx->shaders_dirty) {
+      /* The interlock buffer exists before any shader which needs it */
+      if (dev->interlock_memory) {
+         const uint64_t addr = dev->interlock_memory->va->addr;
+         if (nvk_descriptor_state_root(desc)->interlock_buffer_addr != addr) {
+            nvk_descriptor_state_set_root(cmd, desc, interlock_buffer_addr,
+                                          addr);
+         }
+      }
+      if (NAK_CAN_PRINTF)
+         nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+
+      nvk_cmd_flush_gfx_shaders(cmd);
+   }
+
+   if (desc->flush & NVK_DESCRIPTOR_FLUSH_PUSH_SETS) {
+      desc->flush &= ~NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
+      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, gfx->root_reads.sets |
+                                                       gfx->cbuf_memory_sets);
+   }
+   if (desc->flush & NVK_DESCRIPTOR_FLUSH_ROOT)
+      nvk_cmd_flush_gfx_root(cmd, &gfx->root_reads);
+   if (desc->flush & NVK_DESCRIPTOR_FLUSH_CBUFS)
+      nvk_cmd_flush_gfx_cbufs(cmd);
+}
+
+static inline void
+nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+{
+   if ((cmd->state.gfx.shaders_dirty | cmd->state.gfx.descriptors.flush) ||
+       vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state))
+      nvk_cmd_flush_dirty_gfx_state(cmd);
 }
 
 void
@@ -4696,7 +4921,7 @@ nvk_push_vertex_binding(struct nvk_cmd_buffer *cmd, VkDeviceAddressRangeKHR rang
    /* GM20B uses the scratch address for empty bindings. Keep its setup in
     * the same push on Windows so the KMD can validate the fallback.
     */
-   const bool zero_addr = DETECT_OS_WINDOWS && (!range.address || !range.size) &&
+   const bool zero_addr = NVK_WDDM_STREAM && (!range.address || !range.size) &&
                          nvk_cmd_buffer_3d_cls(cmd) < TURING_A;
    struct nv_push *p = nvk_cmd_buffer_push(cmd, zero_addr ? 8 : 5);
    if (zero_addr)
@@ -4709,7 +4934,16 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
                            const VkBindIndexBuffer3InfoKHR* pInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   struct nvk_vertex_fetch *vf = &cmd->state.gfx.vertex_fetch;
    const VkDeviceAddressRangeKHR addr_range = pInfo->addressRange;
+
+   if (vf->ib_known && vf->ib.address == addr_range.address &&
+       vf->ib.size == addr_range.size && vf->ib_type == pInfo->indexType)
+      return;
+
+   vf->ib_known = true;
+   vf->ib = addr_range;
+   vf->ib_type = pInfo->indexType;
 
    struct nv_push *p = nvk_push_vertex_binding(cmd, addr_range);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_IB));
@@ -4831,6 +5065,15 @@ nvk_cmd_bind_vertex_buffer(struct nvk_cmd_buffer *cmd, uint32_t vb_idx,
    /* Used for meta save/restore */
    if (vb_idx == 0)
       cmd->state.gfx.vb0 = addr_range;
+
+   struct nvk_vertex_fetch *vf = &cmd->state.gfx.vertex_fetch;
+   if ((vf->buffers_known & BITFIELD_BIT(vb_idx)) &&
+       vf->buffers[vb_idx].address == addr_range.address &&
+       vf->buffers[vb_idx].size == addr_range.size)
+      return;
+
+   vf->buffers_known |= BITFIELD_BIT(vb_idx);
+   vf->buffers[vb_idx] = addr_range;
 
    struct nv_push *p = nvk_push_vertex_binding(cmd, addr_range);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_VB));
@@ -5427,7 +5670,7 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
          }
 
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
          nvk_push_legacy_host_wfi(p, SUBC_NV9097);
 #endif
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT));
@@ -5542,7 +5785,7 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
          }
 
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
          nvk_push_legacy_host_wfi(p, SUBC_NV9097);
 #endif
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT));
@@ -5786,7 +6029,7 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
       P_IMMD(p, NV9097, SET_DRAW_AUTO_START, counterOffset);
       P_IMMD(p, NV9097, SET_DRAW_AUTO_STRIDE, vertexStride);
 
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
       nvk_push_legacy_host_wfi(p, SUBC_NV9097);
 #endif
       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_XFB_DRAW_INDIRECT));
@@ -6141,7 +6384,7 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
          nvk_cmd_buffer_switch_mme_consumer(cmd);
 #endif
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
          nvk_push_legacy_host_wfi(p, SUBC_NV9097);
 #endif
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_XFB_COUNTER_LOAD));

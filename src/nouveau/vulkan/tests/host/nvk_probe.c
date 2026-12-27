@@ -1,0 +1,159 @@
+/* SPDX-License-Identifier: MIT */
+#include "nvk_probe.h"
+
+#include "nvk_buffer.h"
+#include "nvk_cmd_buffer.h"
+#include "nvk_descriptor_set_layout.h"
+#include "nvk_image.h"
+#include "nvk_shader.h"
+
+static struct nvk_probe_shader
+probe(const struct nvk_shader *shader)
+{
+   const bool compute = shader->info.stage == MESA_SHADER_COMPUTE;
+   return (struct nvk_probe_shader) {
+      .shader = shader,
+      .group = compute ? 0 : nvk_cbuf_binding_for_stage(shader->info.stage, false),
+      .program = shader->hdr_addr,
+      .bindings = shader->cbuf_map.cbuf_count,
+   };
+}
+
+struct nvk_probe_shader
+nvk_probe_shader_object(VkShaderEXT handle)
+{
+   VK_FROM_HANDLE(nvk_shader, shader, handle);
+   return probe(shader);
+}
+
+struct nvk_probe_shader
+nvk_probe_bound_shader(VkCommandBuffer handle, VkShaderStageFlagBits stage)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, handle);
+   return probe(stage == VK_SHADER_STAGE_COMPUTE_BIT ? cmd->state.cs.shader :
+                cmd->state.gfx.shaders[vk_to_mesa_shader_stage(stage)]);
+}
+
+const char *
+nvk_probe_shader_asm(const struct nvk_probe_shader *shader)
+{
+   return ((const struct nvk_shader *)shader->shader)->asm_str;
+}
+
+bool
+nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset, uint32_t bytes)
+{
+#ifdef NVK_ROOT_PUSH_BLOCK_SIZE
+   const struct nvk_root_reads *reads = &((const struct nvk_shader *)shader->shader)->cbuf_map.root_reads;
+   for (uint32_t b = offset; b < offset + bytes; b += 4) {
+      const struct nvk_root_descriptor_table *root = NULL;
+      const uint32_t sets = nvk_root_descriptor_offset(sets), push = nvk_root_descriptor_offset(push);
+      const uint32_t starts = nvk_root_descriptor_offset(set_dynamic_buffer_start);
+      const uint32_t dynamic = nvk_root_descriptor_offset(dynamic_buffers);
+      if (b >= sets && b < sets + sizeof(root->sets) &&
+          !(reads->sets & (1u << (b - sets) / sizeof(root->sets[0]))))
+         return false;
+      if (b >= starts && b < starts + sizeof(root->set_dynamic_buffer_start) && !reads->dynamic_starts)
+         return false;
+      if (b >= dynamic && b < dynamic + sizeof(root->dynamic_buffers) && !reads->dynamic_buffers)
+         return false;
+      if (b >= push && b < push + sizeof(root->push) &&
+          !(reads->push & (1u << (b - push) / NVK_ROOT_PUSH_BLOCK_SIZE)))
+         return false;
+   }
+#endif
+   return true;
+}
+
+uint32_t
+nvk_probe_binding_offset(VkDescriptorSetLayout handle, uint32_t binding, uint32_t index)
+{
+   VK_FROM_HANDLE(nvk_descriptor_set_layout, layout, handle);
+   assert(binding < layout->binding_count);
+   return layout->binding[binding].offset + index * layout->binding[binding].stride;
+}
+
+int
+nvk_probe_binding_dynamic(VkDescriptorSetLayout handle, uint32_t binding, uint32_t index)
+{
+   VK_FROM_HANDLE(nvk_descriptor_set_layout, layout, handle);
+   assert(binding < layout->binding_count);
+   return vk_descriptor_type_is_dynamic(layout->binding[binding].type) ?
+      layout->binding[binding].dynamic_buffer_index + index : -1;
+}
+
+static int
+find(const struct nvk_shader *shader, enum nvk_cbuf_type type, uint32_t set,
+     uint32_t desc_offset, int dynamic_index)
+{
+   for (uint32_t i = 0; i < shader->cbuf_map.cbuf_count; i++) {
+      const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[i];
+      if (cbuf->type != type || cbuf->desc_set != set)
+         continue;
+      if (type == NVK_CBUF_TYPE_UBO_DESC && cbuf->desc_offset != desc_offset)
+         continue;
+      if (type == NVK_CBUF_TYPE_DYNAMIC_UBO && cbuf->dynamic_idx != dynamic_index)
+         continue;
+      return i;
+   }
+   return -1;
+}
+
+int
+nvk_probe_ubo_slot(const struct nvk_probe_shader *probe, uint32_t set,
+                   uint32_t desc_offset, int dynamic_index)
+{
+   return find(probe->shader, dynamic_index >= 0 ? NVK_CBUF_TYPE_DYNAMIC_UBO : NVK_CBUF_TYPE_UBO_DESC,
+               set, desc_offset, dynamic_index);
+}
+
+int
+nvk_probe_set_slot(const struct nvk_probe_shader *probe, uint32_t set)
+{
+   return find(probe->shader, NVK_CBUF_TYPE_DESC_SET, set, 0, 0);
+}
+
+uint64_t
+nvk_probe_buffer_address(VkBuffer handle)
+{
+   VK_FROM_HANDLE(nvk_buffer, buffer, handle);
+   return vk_buffer_address(&buffer->vk, 0);
+}
+
+uint64_t
+nvk_probe_image_address(VkImage handle)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   return nvk_image_base_address(image, 0);
+}
+
+uint32_t
+nvk_probe_root_set(uint32_t set)
+{
+   return nvk_root_descriptor_offset(sets) + set * sizeof(struct nvk_buffer_address);
+}
+
+uint32_t
+nvk_probe_root_dynamic_start(uint32_t set)
+{
+   return nvk_root_descriptor_offset(set_dynamic_buffer_start) + set;
+}
+
+uint32_t
+nvk_probe_root_dynamic_buffer(uint32_t component, uint32_t index)
+{
+   return nvk_root_descriptor_offset(dynamic_buffers) +
+          (component * NVK_MAX_DYNAMIC_BUFFERS + index) * sizeof(uint32_t);
+}
+
+uint32_t
+nvk_probe_root_push(void)
+{
+   return nvk_root_descriptor_offset(push);
+}
+
+uint32_t
+nvk_probe_root_size(void)
+{
+   return sizeof(struct nvk_root_descriptor_table);
+}

@@ -258,34 +258,28 @@ write_storage_image_view_desc(struct nvk_descriptor_writer *w,
    }
 }
 
-static union nvk_buffer_descriptor
-ubo_desc(const struct nvk_physical_device *pdev,
-         VkDeviceAddressRangeKHR addr_range)
+/** Finds where a set remembers a uniform buffer descriptor, or NULL */
+static inline union nvk_buffer_descriptor *
+get_ubo_copy(struct nvk_descriptor_set *set, uint32_t binding, uint32_t elem)
 {
-   const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
+   const struct nvk_descriptor_set_layout *layout = set->layout;
+   const struct nvk_descriptor_set_binding_layout *binding_layout =
+      &layout->binding[binding];
 
-   assert(addr_range.address % min_cbuf_alignment == 0);
-   assert(addr_range.size <= NVK_MAX_CBUF_SIZE);
-
-   addr_range.address = ROUND_DOWN_TO(addr_range.address, min_cbuf_alignment);
-   addr_range.size = align(addr_range.size, min_cbuf_alignment);
-
-   if (nvk_use_bindless_cbuf_2(&pdev->info)) {
-      return (union nvk_buffer_descriptor) { .cbuf2 = {
-         .base_addr_shift_6 = addr_range.address >> 6,
-         .size_shift_4 = addr_range.size >> 4,
-      }};
-   } else if (nvk_use_bindless_cbuf(&pdev->info)) {
-      return (union nvk_buffer_descriptor) { .cbuf = {
-         .base_addr_shift_4 = addr_range.address >> 4,
-         .size_shift_4 = addr_range.size >> 4,
-      }};
-   } else {
-      return (union nvk_buffer_descriptor) { .addr = {
-         .base_addr = addr_range.address,
-         .size = addr_range.size,
-      }};
+   /* Updates may run over into the bindings which follow */
+   while (unlikely(elem >= binding_layout->array_size)) {
+      elem -= binding_layout->array_size;
+      binding_layout++;
+      if (binding_layout >= &layout->binding[layout->binding_count])
+         return NULL;
    }
+
+   if (binding_layout->ubo_copy_index == 0)
+      return NULL;
+
+   const uint32_t index = binding_layout->ubo_copy_index - 1 + elem;
+   assert(index < set->buffer_count);
+   return &set->dynamic_buffers[index];
 }
 
 static void
@@ -297,8 +291,15 @@ write_ubo_desc(struct nvk_descriptor_writer *w,
    const VkDeviceAddressRangeKHR addr_range =
       vk_device_address_range(&buffer->vk, info->offset, info->range);
 
-   const union nvk_buffer_descriptor desc = ubo_desc(w->pdev, addr_range);
+   const union nvk_buffer_descriptor desc =
+      nvk_ubo_descriptor(w->pdev, addr_range);
    write_desc(w, binding, elem, &desc, sizeof(desc));
+
+   if (w->layout->ubo_copy_count > 0) {
+      union nvk_buffer_descriptor *copy = get_ubo_copy(w->set, binding, elem);
+      if (copy != NULL)
+         *copy = desc;
+   }
 }
 
 static void
@@ -313,7 +314,7 @@ write_dynamic_ubo_desc(struct nvk_descriptor_writer *w,
    const struct nvk_descriptor_set_binding_layout *binding_layout =
       &w->layout->binding[binding];
    w->set->dynamic_buffers[binding_layout->dynamic_buffer_index + elem] =
-      ubo_desc(w->pdev, addr_range);
+      nvk_ubo_descriptor(w->pdev, addr_range);
 }
 
 static union nvk_buffer_descriptor
@@ -505,8 +506,6 @@ nvk_UpdateDescriptorSets(VkDevice device,
       default:
          break;
       }
-
-      nvk_descriptor_writer_finish(&w);
    }
 
    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
@@ -535,6 +534,15 @@ nvk_UpdateDescriptorSets(VkDevice device,
             write_desc(&w, copy->dstBinding,
                        copy->dstArrayElement + j,
                        src_map, copy_size);
+
+            if (dst->layout->ubo_copy_count > 0) {
+               union nvk_buffer_descriptor *ubo =
+                  get_ubo_copy(dst, copy->dstBinding, copy->dstArrayElement + j);
+               if (ubo != NULL) {
+                  assert(copy_size == sizeof(*ubo));
+                  memcpy(ubo, src_map, sizeof(*ubo));
+               }
+            }
          }
       }
 
@@ -632,6 +640,7 @@ nvk_descriptor_set_destroy(struct nvk_device *dev,
                            struct nvk_descriptor_pool *pool,
                            struct nvk_descriptor_set *set)
 {
+   assert(!pool->linear);
    list_del(&set->link);
    if (set->size_B > 0)
       nvk_descriptor_pool_free(pool, set->mem_offset_B, set->size_B);
@@ -640,15 +649,85 @@ nvk_descriptor_set_destroy(struct nvk_device *dev,
    vk_object_free(&dev->vk, NULL, set);
 }
 
+static uint32_t
+nvk_descriptor_set_host_size_B(uint32_t buffer_count)
+{
+   const uint32_t size_B = sizeof(struct nvk_descriptor_set) +
+                           buffer_count * sizeof(union nvk_buffer_descriptor);
+   return align(size_B, alignof(struct nvk_descriptor_pool_block));
+}
+
+/** Drops all sets from the given position on */
+static void
+nvk_descriptor_pool_rewind(struct nvk_descriptor_pool *pool,
+                           struct nvk_descriptor_pool_block *block,
+                           uint32_t block_used_B, uint64_t linear_used_B)
+{
+   assert(pool->linear);
+
+   struct nvk_descriptor_pool_block *iter =
+      block != NULL ? block : pool->first_block;
+   uint32_t offset_B = block != NULL ? block_used_B : 0;
+   for (; iter != NULL; iter = iter->next, offset_B = 0) {
+      const uint32_t end_B = iter->used_B;
+      iter->used_B = offset_B;
+      while (offset_B < end_B) {
+         struct nvk_descriptor_set *set = (void *)&iter->data[offset_B];
+         offset_B += nvk_descriptor_set_host_size_B(set->buffer_count);
+         vk_object_base_finish(&set->base);
+      }
+
+      /* Blocks which come after the current one are empty */
+      if (iter == pool->block)
+         break;
+   }
+
+   pool->block = block != NULL ? block : pool->first_block;
+   pool->linear_used_B = linear_used_B;
+}
+
+static void
+nvk_descriptor_pool_unref_layouts(struct nvk_device *dev,
+                                  struct nvk_descriptor_pool *pool)
+{
+   util_dynarray_foreach(&pool->layouts, struct nvk_descriptor_set_layout *,
+                         layout)
+      vk_descriptor_set_layout_unref(&dev->vk, &(*layout)->vk);
+   util_dynarray_clear(&pool->layouts);
+}
+
+static void
+nvk_descriptor_pool_reset(struct nvk_device *dev,
+                          struct nvk_descriptor_pool *pool)
+{
+   if (pool->linear) {
+      nvk_descriptor_pool_rewind(pool, NULL, 0, 0);
+      nvk_descriptor_pool_unref_layouts(dev, pool);
+   } else {
+      list_for_each_entry_safe(struct nvk_descriptor_set, set,
+                               &pool->sets, link)
+         nvk_descriptor_set_destroy(dev, pool, set);
+   }
+}
+
 static void
 nvk_destroy_descriptor_pool(struct nvk_device *dev,
                             const VkAllocationCallbacks *pAllocator,
                             struct nvk_descriptor_pool *pool)
 {
-   list_for_each_entry_safe(struct nvk_descriptor_set, set, &pool->sets, link)
-      nvk_descriptor_set_destroy(dev, pool, set);
+   nvk_descriptor_pool_reset(dev, pool);
 
-   util_vma_heap_finish(&pool->heap);
+   if (pool->linear) {
+      struct nvk_descriptor_pool_block *block = pool->first_block;
+      while (block != NULL) {
+         struct nvk_descriptor_pool_block *next = block->next;
+         vk_free(&dev->vk.alloc, block);
+         block = next;
+      }
+      util_dynarray_fini(&pool->layouts);
+   } else {
+      util_vma_heap_finish(&pool->heap);
+   }
 
    if (pool->mem != NULL)
       nvkmd_mem_unref(pool->mem);
@@ -684,7 +763,15 @@ nvk_CreateDescriptorPool(VkDevice _device,
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   list_inithead(&pool->sets);
+   /* This also makes the pool valid for the error paths below */
+   pool->linear = !(pCreateInfo->flags &
+                    VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+   if (pool->linear) {
+      util_dynarray_init(&pool->layouts, NULL);
+   } else {
+      list_inithead(&pool->sets);
+      util_vma_heap_init(&pool->heap, 0, 0);
+   }
 
    const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
       vk_find_struct_const(pCreateInfo->pNext,
@@ -757,9 +844,10 @@ nvk_CreateDescriptorPool(VkDevice _device,
          mem_size = pool->mem->size_B;
       }
 
-      util_vma_heap_init(&pool->heap, HEAP_START, mem_size);
-   } else {
-      util_vma_heap_init(&pool->heap, 0, 0);
+      if (!pool->linear) {
+         util_vma_heap_finish(&pool->heap);
+         util_vma_heap_init(&pool->heap, HEAP_START, mem_size);
+      }
    }
 
    pool->mem_size_B = mem_size;
@@ -775,6 +863,16 @@ nvk_descriptor_pool_alloc(struct nvk_descriptor_pool *pool,
 {
    assert(size_B > 0);
    assert(size_B % align_B == 0);
+
+   if (pool->linear) {
+      assert(pool->linear_used_B % align_B == 0);
+      if (size_B > pool->mem_size_B - pool->linear_used_B)
+         return VK_ERROR_OUT_OF_POOL_MEMORY;
+
+      *offset_B_out = pool->linear_used_B;
+      pool->linear_used_B += size_B;
+      return VK_SUCCESS;
+   }
 
    if (size_B > pool->heap.free_size)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -794,9 +892,79 @@ static void
 nvk_descriptor_pool_free(struct nvk_descriptor_pool *pool,
                          uint64_t offset_B, uint64_t size_B)
 {
+   assert(!pool->linear);
    assert(size_B > 0);
    assert(offset_B + size_B <= pool->mem_size_B);
    util_vma_heap_free(&pool->heap, HEAP_START + offset_B, size_B);
+}
+
+/** Allocates a zeroed set, linear pools only */
+static struct nvk_descriptor_set *
+nvk_descriptor_pool_alloc_set(struct nvk_device *dev,
+                              struct nvk_descriptor_pool *pool,
+                              uint32_t buffer_count)
+{
+   const uint32_t size_B = nvk_descriptor_set_host_size_B(buffer_count);
+
+   struct nvk_descriptor_pool_block *block = pool->block;
+   while (block == NULL || size_B > block->size_B - block->used_B) {
+      struct nvk_descriptor_pool_block *next =
+         block != NULL ? block->next : pool->first_block;
+      if (next == NULL) {
+         const uint32_t block_size_B =
+            MAX2(size_B, 64 * 1024 - sizeof(struct nvk_descriptor_pool_block));
+         next = vk_alloc(&dev->vk.alloc, sizeof(*next) + block_size_B,
+                         alignof(struct nvk_descriptor_pool_block),
+                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (next == NULL)
+            return NULL;
+
+         next->next = NULL;
+         next->size_B = block_size_B;
+         next->used_B = 0;
+         if (block != NULL)
+            block->next = next;
+         else
+            pool->first_block = next;
+      }
+      assert(next->used_B == 0);
+      pool->block = block = next;
+   }
+
+   struct nvk_descriptor_set *set = (void *)&block->data[block->used_B];
+   memset(set, 0, size_B);
+   vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set->buffer_count = buffer_count;
+   block->used_B += size_B;
+
+   return set;
+}
+
+/** Keeps a layout alive as long as the sets of a linear pool */
+static bool
+nvk_descriptor_pool_ref_layout(struct nvk_descriptor_pool *pool,
+                               struct nvk_descriptor_set_layout *layout)
+{
+   /* Clients rarely use more than a few at a time.  If we miss one, it just
+    * gets referenced again.
+    */
+   struct nvk_descriptor_set_layout **layouts = pool->layouts.data;
+   const uint32_t count =
+      util_dynarray_num_elements(&pool->layouts,
+                                 struct nvk_descriptor_set_layout *);
+   for (uint32_t i = 0; i < MIN2(count, 8); i++) {
+      if (layouts[count - 1 - i] == layout)
+         return true;
+   }
+
+   struct nvk_descriptor_set_layout **ref =
+      util_dynarray_grow(&pool->layouts, struct nvk_descriptor_set_layout *, 1);
+   if (ref == NULL)
+      return false;
+
+   vk_descriptor_set_layout_ref(&layout->vk);
+   *ref = layout;
+   return true;
 }
 
 static VkResult
@@ -810,13 +978,21 @@ nvk_descriptor_set_create(struct nvk_device *dev,
    struct nvk_descriptor_set *set;
    VkResult result;
 
-   uint32_t mem_size = sizeof(struct nvk_descriptor_set) +
-      layout->vk.dynamic_descriptor_count * sizeof(struct nvk_buffer_address);
+   const uint32_t buffer_count =
+      layout->vk.dynamic_descriptor_count + layout->ubo_copy_count;
 
-   set = vk_object_zalloc(&dev->vk, NULL, mem_size,
-                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
-   if (!set)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (pool->linear) {
+      set = nvk_descriptor_pool_alloc_set(dev, pool, buffer_count);
+      if (!set || !nvk_descriptor_pool_ref_layout(pool, layout))
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   } else {
+      set = vk_object_zalloc(&dev->vk, NULL,
+                             nvk_descriptor_set_host_size_B(buffer_count),
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (!set)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      set->buffer_count = buffer_count;
+   }
 
    set->pool = pool;
    set->size_B = layout->non_variable_descriptor_buffer_size;
@@ -835,7 +1011,9 @@ nvk_descriptor_set_create(struct nvk_device *dev,
       result = nvk_descriptor_pool_alloc(pool, set->size_B, align_B,
                                          &set->mem_offset_B);
       if (result != VK_SUCCESS) {
-         vk_object_free(&dev->vk, NULL, set);
+         /* Linear pools are rewound by the caller */
+         if (!pool->linear)
+            vk_object_free(&dev->vk, NULL, set);
          return result;
       }
 
@@ -846,7 +1024,11 @@ nvk_descriptor_set_create(struct nvk_device *dev,
       }
    }
 
-   vk_descriptor_set_layout_ref(&layout->vk);
+   if (pool->mem != NULL)
+      set->addr = pool->mem->va->addr + set->mem_offset_B;
+
+   if (!pool->linear)
+      vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
 
    struct nvk_descriptor_writer w;
@@ -872,7 +1054,8 @@ nvk_descriptor_set_create(struct nvk_device *dev,
    }
    nvk_descriptor_writer_finish(&w);
 
-   list_addtail(&set->link, &pool->sets);
+   if (!pool->linear)
+      list_addtail(&set->link, &pool->sets);
    *out_set = set;
 
    return VK_SUCCESS;
@@ -890,6 +1073,11 @@ nvk_AllocateDescriptorSets(VkDevice device,
    uint32_t i;
 
    struct nvk_descriptor_set *set = NULL;
+
+   /* Where to rewind a linear pool to if we fail half way through */
+   struct nvk_descriptor_pool_block *block = pool->block;
+   const uint32_t block_used_B = block != NULL ? block->used_B : 0;
+   const uint64_t linear_used_B = pool->linear_used_B;
 
    const VkDescriptorSetVariableDescriptorCountAllocateInfo *var_desc_count =
       vk_find_struct_const(pAllocateInfo->pNext,
@@ -915,7 +1103,12 @@ nvk_AllocateDescriptorSets(VkDevice device,
    }
 
    if (result != VK_SUCCESS) {
-      nvk_FreeDescriptorSets(device, pAllocateInfo->descriptorPool, i, pDescriptorSets);
+      if (pool->linear) {
+         nvk_descriptor_pool_rewind(pool, block, block_used_B, linear_used_B);
+      } else {
+         nvk_FreeDescriptorSets(device, pAllocateInfo->descriptorPool, i,
+                                pDescriptorSets);
+      }
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
@@ -931,6 +1124,10 @@ nvk_FreeDescriptorSets(VkDevice device,
 {
    VK_FROM_HANDLE(nvk_device, dev, device);
    VK_FROM_HANDLE(nvk_descriptor_pool, pool, descriptorPool);
+
+   /* Not allowed, but harmless: they go away with the next reset. */
+   if (pool->linear)
+      return VK_SUCCESS;
 
    for (uint32_t i = 0; i < descriptorSetCount; i++) {
       VK_FROM_HANDLE(nvk_descriptor_set, set, pDescriptorSets[i]);
@@ -963,8 +1160,7 @@ nvk_ResetDescriptorPool(VkDevice device,
    VK_FROM_HANDLE(nvk_device, dev, device);
    VK_FROM_HANDLE(nvk_descriptor_pool, pool, descriptorPool);
 
-   list_for_each_entry_safe(struct nvk_descriptor_set, set, &pool->sets, link)
-      nvk_descriptor_set_destroy(dev, pool, set);
+   nvk_descriptor_pool_reset(dev, pool);
 
    return VK_SUCCESS;
 }
@@ -1237,7 +1433,7 @@ nvk_GetDescriptorEXT(VkDevice _device,
             .size = pDescriptorInfo->data.pUniformBuffer->range,
          };
       }
-      union nvk_buffer_descriptor desc = ubo_desc(pdev, addr_range);
+      union nvk_buffer_descriptor desc = nvk_ubo_descriptor(pdev, addr_range);
       assert(sizeof(desc) <= dataSize);
       memcpy(pDescriptor, &desc, sizeof(desc));
       break;

@@ -211,7 +211,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    nvk_init_dri_options(instance);
 
    instance->allow_embedded_gm20b = false;
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
    const struct nvk_embedded_instance_info *embedded =
       vk_find_struct_const(pCreateInfo->pNext, NVK_EMBEDDED_INSTANCE_INFO_MESA);
    instance->allow_embedded_gm20b = embedded && embedded->allow_experimental_device;

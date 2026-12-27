@@ -1,0 +1,142 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * A functional model of the GM20B front end, sufficient to answer "what would
+ * this draw have seen?" for streams produced by the real driver:
+ *
+ *  - method state of the 3D and compute classes, including MME macros, which
+ *    run from the instruction RAM the stream itself uploaded;
+ *  - constant-buffer bindings, inline constant updates (applied to the real
+ *    backing memory), index/vertex/target/program addresses;
+ *  - cache invalidations and waits as an ordered event list.
+ *
+ * It does not execute shaders or produce pixels.  Before a stream reaches the
+ * model it can be passed through the unmodified KMD validator.
+ */
+#ifndef NVK_STREAM_MODEL_H
+#define NVK_STREAM_MODEL_H
+
+#include "stream_shim.h"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct StreamCbuf {
+   bool valid = false;
+   uint64_t address = 0;
+   uint32_t size = 0;
+};
+
+struct StreamDraw {
+   bool indexed = false;
+   uint32_t first = 0, count = 0;
+   uint32_t instances = 0; /* BEGIN/END pairs folded into one record */
+   uint32_t topology = 0;
+};
+
+/* One launch of the copy engine. A side which is not linear is a block-linear
+ * surface, given by its first byte; its contents are not modelled. */
+struct StreamCopy {
+   uint64_t src = 0, dst = 0;
+   bool src_linear = false, dst_linear = false;
+   uint32_t src_pitch = 0, dst_pitch = 0;
+   uint32_t src_line_bytes = 0, dst_line_bytes = 0, lines = 0;
+};
+
+struct StreamCounters {
+   uint64_t submissions = 0, pushes = 0, words = 0;
+   uint64_t packets = 0, macros = 0;
+   uint64_t draws = 0, dispatches = 0, clears = 0, copies = 0;
+   uint64_t cbuf_binds = 0, inline_constant_words = 0;
+   uint64_t validated_bytes = 0;
+};
+
+/* Makes the model lose one write, to test the checks built on top of it. */
+struct StreamFault {
+   enum Kind {
+      NONE,
+      BIND,       /* constant-buffer binding */
+      CONSTANT,   /* inline constant */
+      STATE,      /* 3D-class method which changes a value */
+      KINDS,
+   } kind = NONE;
+   uint64_t index = 0;
+
+   /* "bind:N", "constant:N" or "state:N" */
+   bool parse(const char *text);
+};
+
+class StreamModel {
+public:
+   StreamModel();
+   ~StreamModel();
+
+   /* Feeds one EXEC. Returns false with `error` set on the first problem. */
+   bool exec(const nvk_stream_push *pushes, uint32_t count);
+
+   /* Method state; `method` is a byte address as in the class headers. */
+   uint32_t reg3d(uint32_t method) const { return state_[0][method / 4]; }
+   uint32_t regcs(uint32_t method) const { return state_[1][method / 4]; }
+   const StreamCbuf &cbuf(unsigned group, unsigned slot) const { return cbufs_[group][slot]; }
+   uint64_t address3d(uint32_t method_hi) const
+   {
+      return (uint64_t)reg3d(method_hi) << 32 | reg3d(method_hi + 4);
+   }
+
+   /* Called after the last instance of each draw, with state still current. */
+   std::function<void(const StreamDraw &)> on_draw;
+   std::function<void(const uint32_t *qmd)> on_dispatch;
+   std::function<void(uint32_t value)> on_clear;
+   /* Before the copy takes effect in memory. */
+   std::function<void(const StreamCopy &)> on_copy;
+
+   /* Barrier-like methods since the previous draw or dispatch, and as they
+    * happen. */
+   std::vector<std::string> events;
+   std::function<void(uint32_t method, uint32_t value)> on_barrier;
+
+   /* Run every submission through the KMD's own admission code first. */
+   bool validate = true;
+   StreamCounters counters;
+   std::string error;
+
+   StreamFault fault;
+   uint64_t fault_points[StreamFault::KINDS] = {}; /* writes of each kind so far */
+
+private:
+   struct Mme;
+   struct Validator;
+   void method(unsigned subc, uint32_t method, uint32_t value);
+   void method3d(uint32_t method, uint32_t value);
+   void call_macro(uint32_t slot, const uint32_t *params, uint32_t count);
+   void copy(uint32_t launch);
+   bool packets(const uint32_t *words, size_t count, const nvk_stream_push *next, uint32_t left,
+                uint32_t *consumed);
+   bool lost(StreamFault::Kind kind);
+   void finish_draw();
+   void fail(const std::string &message);
+   void fail_at(const char *what, const nvk_stream_push &push, uint32_t index, uint32_t count, size_t at);
+
+   std::vector<uint32_t> state_[8];
+   StreamCbuf cbufs_[5][18];
+   StreamCbuf selector_;
+   uint32_t load_offset_ = 0;
+   std::vector<uint32_t> qmd_;
+   StreamDraw pending_;
+   bool in_draw_ = false;
+   std::unique_ptr<Mme> mme_;
+   std::unique_ptr<Validator> validator_;
+};
+
+/* Readable name of a 3D-class method for diffs. */
+const char *stream_method_name(uint32_t method);
+/* Does the method hold state which a draw or clear depends on? Bindings,
+ * triggers and inline data do not count. */
+bool stream_is_state(uint32_t method);
+/* Is it the upper half of an address? The lower half follows it. */
+bool stream_is_address(uint32_t method);
+
+#endif

@@ -518,6 +518,13 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
          NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
       }
    }
+
+   /* Fold the offsets built by descriptor lowering and drop descriptor loads
+    * whose uses all went to cbufs so that we only find what is really read.
+    */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nvk_nir_gather_root_reads(nir, pdev, &cbuf_map_out->root_reads);
 }
 
 #ifndef NDEBUG
@@ -1137,6 +1144,35 @@ nvk_shader_fill_push(struct nvk_device *dev,
 static const struct vk_shader_ops nvk_shader_ops;
 
 static void
+nvk_shader_init_cbuf_slots(struct nvk_shader *shader)
+{
+   for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
+      const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
+      switch (cbuf->type) {
+      case NVK_CBUF_TYPE_ROOT_DESC:
+         continue;
+      case NVK_CBUF_TYPE_DESC_SET:
+         shader->cbuf_memory_sets |= BITFIELD_BIT(cbuf->desc_set);
+         FALLTHROUGH;
+      case NVK_CBUF_TYPE_DYNAMIC_UBO:
+      case NVK_CBUF_TYPE_UBO_DESC: {
+         shader->set_cbuf_slots[cbuf->desc_set] |= BITFIELD_BIT(c);
+
+         const uint32_t ubo =
+            cbuf->desc_offset / sizeof(union nvk_buffer_descriptor);
+         if (cbuf->type == NVK_CBUF_TYPE_UBO_DESC && cbuf->desc_set == 0 &&
+             ubo < ARRAY_SIZE(shader->ubo_cbuf_slot))
+            shader->ubo_cbuf_slot[ubo] = c;
+         break;
+      }
+      default:
+         break;
+      }
+      shader->cbuf_slots |= BITFIELD_BIT(c);
+   }
+}
+
+static void
 nvk_shader_destroy(struct vk_device *vk_dev,
                    struct vk_shader *vk_shader,
                    const VkAllocationCallbacks* pAllocator)
@@ -1189,6 +1225,7 @@ nvk_compile_shader(struct nvk_device *dev,
    nvk_lower_nir(dev, nir, info->flags, info->robustness,
                  info->set_layout_count, info->set_layouts,
                  &shader->cbuf_map);
+   nvk_shader_init_cbuf_slots(shader);
 
    struct nak_fs_key fs_key_tmp, *fs_key = NULL;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -1356,6 +1393,7 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
 
    shader->info = info;
    shader->cbuf_map = cbuf_map;
+   nvk_shader_init_cbuf_slots(shader);
    shader->sample_shading_enable = sample_shading_enable;
    shader->min_sample_shading = min_sample_shading;
    shader->code_size = code_size;

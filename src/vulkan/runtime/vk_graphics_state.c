@@ -2444,7 +2444,7 @@ vk_cmd_set_rasterization_state(struct vk_command_buffer *cmd,
    SET_DYN_BOOL(dst, RS_DEPTH_BIAS_FACTORS, rs.depth_bias.exact, src->depth_bias.exact);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(NVK_WDDM_STREAM)
 VkBool32 VKAPI_CALL
 vk_cmd_set_tgd3d_depth_stencil_state(VkDevice owner, VkCommandBuffer command,
                                     uint32_t size, const void *packet)

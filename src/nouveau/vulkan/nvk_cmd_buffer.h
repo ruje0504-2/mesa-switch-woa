@@ -10,9 +10,11 @@
 #include "nv_push.h"
 #include "nvk_cmd_pool.h"
 #include "nvk_descriptor_set.h"
+#include "nvk_descriptor_types.h"
 #include "nvk_image.h"
 #include "nvk_shader.h"
 
+#include "util/compiler.h"
 #include "util/u_dynarray.h"
 
 #include "vk_command_buffer.h"
@@ -115,8 +117,44 @@ struct nvk_descriptor_set_binding {
    struct nvk_push_descriptor_set *push;
 };
 
+/** What the next draw has to do about descriptors */
+enum nvk_descriptor_flush {
+   /** Some root table words below may be needed on the GPU */
+   NVK_DESCRIPTOR_FLUSH_ROOT = BITFIELD_BIT(0),
+   /** nvk_graphics_state::cbuf_groups has dirty slots */
+   NVK_DESCRIPTOR_FLUSH_CBUFS = BITFIELD_BIT(1),
+   /** Descriptors were pushed */
+   NVK_DESCRIPTOR_FLUSH_PUSH_SETS = BITFIELD_BIT(2),
+};
+
+/** Root table words which describe descriptor sets and push constants
+ *
+ * The CPU copy in nvk_descriptor_state::root is always current.  The compute
+ * path uploads all of it for each dispatch.  Graphics shares one table with
+ * the whole queue, updated by inline methods between draws, so we only send
+ * words which are both stale on the GPU and read by a bound shader:
+ *
+ *  - "known" means that this command buffer has set the word.  Before that
+ *    the GPU holds whatever an earlier command buffer left behind.
+ *  - "stale" means that the GPU copy of a known word may differ.
+ */
+struct nvk_root_tracking {
+   uint64_t dynamic_known;
+   uint64_t dynamic_stale;
+   uint32_t sets_known;
+   uint32_t sets_stale;
+   uint16_t push_known;
+   uint16_t push_stale;
+   bool starts_known;
+   bool starts_stale;
+};
+
 struct nvk_descriptor_state {
    alignas(16) char root[sizeof(struct nvk_root_descriptor_table)];
+   /** Writes root table words immediately; NULL for compute.
+    *
+    * Used for state which is not covered by nvk_root_tracking.
+    */
    void (*flush_root)(struct nvk_cmd_buffer *cmd,
                       struct nvk_descriptor_state *desc,
                       size_t offset, size_t size);
@@ -124,9 +162,9 @@ struct nvk_descriptor_state {
    struct nvk_descriptor_set_binding sets[NVK_MAX_SETS];
    uint32_t push_dirty;
 
-   /* Values already published to this command buffer's graphics root table. */
-   uint64_t dynamic_buffers_valid;
-   bool dynamic_starts_valid;
+   /** Mask of enum nvk_descriptor_flush */
+   uint32_t flush;
+   struct nvk_root_tracking tracking;
 };
 
 #define nvk_descriptor_state_get_root(desc, member, dst) do { \
@@ -174,6 +212,38 @@ struct nvk_descriptor_state {
    } \
 } while (0)
 
+static inline const struct nvk_root_descriptor_table *
+nvk_descriptor_state_root(const struct nvk_descriptor_state *desc)
+{
+   return (const struct nvk_root_descriptor_table *)desc->root;
+}
+
+static inline void
+nvk_descriptor_state_set_addr(struct nvk_descriptor_state *desc, uint32_t s,
+                              struct nvk_buffer_address addr)
+{
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
+   const uint32_t bit = BITFIELD_BIT(s);
+
+   if ((desc->tracking.sets_known & bit) &&
+       root->sets[s].base_addr == addr.base_addr &&
+       root->sets[s].size == addr.size)
+      return;
+
+   root->sets[s] = addr;
+   desc->tracking.sets_known |= bit;
+   desc->tracking.sets_stale |= bit;
+   desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+}
+
+void nvk_descriptor_state_set_dynamic_starts(struct nvk_descriptor_state *desc,
+                                             const uint8_t starts[NVK_MAX_SETS]);
+
+void nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
+                                   uint32_t offset, uint32_t size,
+                                   const void *data);
+
 struct nvk_attachment {
    VkRenderingAttachmentFlagBitsKHR flags;
 
@@ -215,13 +285,51 @@ struct nvk_graphics_state {
    VkShaderStageFlags shaders_dirty;
    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
 
+   /* Union of what the shaders in cbuf_groups read */
+   struct nvk_root_reads root_reads;
+   uint32_t cbuf_memory_sets;
+
+   /* Groups with dirty slots.  Together with NVK_DESCRIPTOR_FLUSH_CBUFS. */
+   uint8_t cbuf_groups_dirty;
+
+   /** Hardware constant buffer slots of a shader stage
+    *
+    * A dirty slot is resolved again for the next draw and only emitted if it
+    * no longer matches what this command buffer last bound there.
+    */
    struct nvk_cbuf_group {
-      uint16_t dirty;
-      uint16_t descriptor_slots;
-      uint16_t dynamic_ubo_slots;
       const struct nvk_shader *shader;
-      struct nvk_cbuf cbufs[16];
+      uint32_t dirty;
+      struct {
+         uint64_t addr;
+         uint64_t size_tag; /* Size plus one, 0 if we don't know */
+      } bound[16];
    } cbuf_groups[5];
+
+   /** Vertex fetch state which this command buffer has put into hardware
+    *
+    * Applications describe all of it every time while little changes from one
+    * vertex layout or buffer to the next.  Only entries with their known bit
+    * set are valid.
+    */
+   struct nvk_vertex_fetch {
+      uint32_t attributes_known;
+      /* Known attributes which don't have the value for unused ones */
+      uint32_t attributes_active;
+      uint32_t bindings_known;
+      uint32_t buffers_known;
+      bool enables_known;
+      bool ib_known;
+
+      uint32_t enables;
+      uint32_t instanced;
+      uint32_t ib_type;
+      VkDeviceAddressRangeKHR ib;
+      uint32_t attributes[MESA_VK_MAX_VERTEX_ATTRIBUTES];
+      uint32_t divisors[MESA_VK_MAX_VERTEX_BINDINGS];
+      uint16_t strides[MESA_VK_MAX_VERTEX_BINDINGS];
+      VkDeviceAddressRangeKHR buffers[MESA_VK_MAX_VERTEX_BINDINGS];
+   } vertex_fetch;
 
    /* Used for meta save/restore */
    VkDeviceAddressRangeKHR vb0;
@@ -330,6 +438,31 @@ nvk_cmd_buffer_push(struct nvk_cmd_buffer *cmd, uint32_t dw_count)
    cmd->push.limit = cmd->push.end + dw_count;
    
    return &cmd->push;
+}
+
+/** Starts a run of methods which is built through a local nv_push
+ *
+ * The words we write may alias cmd->push as far as the compiler can tell, so
+ * emitting through nvk_cmd_buffer_push() reloads and stores the writer state
+ * and rewrites the method header for every dword.  A local copy lives in
+ * registers and all of that folds into plain stores.  Nothing else may touch
+ * cmd->push until nvk_cmd_buffer_push_commit().
+ */
+static inline struct nv_push
+nvk_cmd_buffer_push_begin(struct nvk_cmd_buffer *cmd, uint32_t dw_count)
+{
+   return *nvk_cmd_buffer_push(cmd, dw_count);
+}
+
+static inline void
+nvk_cmd_buffer_push_commit(struct nvk_cmd_buffer *cmd,
+                           const struct nv_push *p)
+{
+   assert(p->start == cmd->push.start && p->limit == cmd->push.limit);
+   assert(p->end >= cmd->push.end && p->end <= p->limit);
+   cmd->push.end = p->end;
+   cmd->push.last_hdr = p->last_hdr;
+   cmd->push.last_hdr_dw = p->last_hdr_dw;
 }
 
 void
@@ -446,20 +579,25 @@ void nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 void nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
                                       const VkDependencyInfo *dep);
 
+/** Makes a set a push descriptor set which is about to be written
+ *
+ * Returns NULL and records the error if there is no memory.  The caller marks
+ * the cbufs which depend on it dirty.
+ */
+struct nvk_push_descriptor_set *
+nvk_cmd_push_descriptors(struct nvk_cmd_buffer *cmd,
+                         struct nvk_descriptor_state *desc,
+                         uint32_t set);
+
 void
 nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
-                                      struct nvk_descriptor_state *desc);
+                                      struct nvk_descriptor_state *desc,
+                                      uint32_t memory_sets);
 
 void
 nvk_cmd_buffer_flush_printf_buffer(struct nvk_cmd_buffer *cmd,
                                    struct nvk_descriptor_state *desc);
 
-bool
-nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
-                             const struct nvk_descriptor_state *desc,
-                             const struct nvk_shader *shader,
-                             const struct nvk_cbuf *cbuf,
-                             struct nvk_buffer_address *addr_out);
 uint64_t
 nvk_cmd_buffer_get_cbuf_descriptor_addr(struct nvk_cmd_buffer *cmd,
                                         const struct nvk_descriptor_state *desc,
@@ -475,6 +613,21 @@ VkResult nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
 void nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd);
+
+/** Sends stale root table words to the GPU
+ *
+ * If reads is non-NULL, only those which match it.
+ */
+void nvk_cmd_flush_gfx_root(struct nvk_cmd_buffer *cmd,
+                            const struct nvk_root_reads *reads);
+
+/** Forgets what we know about bindings after commands we did not record
+ *
+ * Generated commands write push constants and vertex, index and constant
+ * buffer bindings without going through nvk_cmd_state.
+ */
+void nvk_cmd_graphics_state_clobbered(struct nvk_cmd_buffer *cmd,
+                                      bool shaders);
 
 void nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
                              struct nvk_shader *shader,
@@ -511,5 +664,99 @@ void nvk_linear_render_copy(struct nvk_cmd_buffer *cmd,
                             const struct nvk_image_view *iview,
                             VkRect2D copy_rect,
                             bool copy_to_tiled_shadow);
+
+/** Finds the buffer behind a cbuf slot on the CPU
+ *
+ * Returns false if the address is only in descriptor memory which the CPU
+ * may not look at.
+ */
+static inline bool
+nvk_cmd_buffer_get_cbuf_addr(const struct nvk_physical_device *pdev,
+                             const struct nvk_descriptor_state *desc,
+                             const struct nvk_shader *shader,
+                             const struct nvk_cbuf *cbuf,
+                             struct nvk_buffer_address *addr_out)
+{
+   const struct nvk_root_descriptor_table *root =
+      nvk_descriptor_state_root(desc);
+
+   switch (cbuf->type) {
+   case NVK_CBUF_TYPE_INVALID:
+      *addr_out = (struct nvk_buffer_address) { .size = 0 };
+      return true;
+
+   case NVK_CBUF_TYPE_ROOT_DESC:
+      UNREACHABLE("The caller should handle root descriptors");
+      return false;
+
+   case NVK_CBUF_TYPE_SHADER_DATA:
+      *addr_out = (struct nvk_buffer_address) {
+         .base_addr = shader->data_addr,
+         .size = shader->data_size,
+      };
+      return true;
+
+   case NVK_CBUF_TYPE_DESC_SET:
+      *addr_out = root->sets[cbuf->desc_set];
+      addr_out->size = align(addr_out->size,
+                             nvk_min_cbuf_alignment(&pdev->info));
+      return true;
+
+   case NVK_CBUF_TYPE_DYNAMIC_UBO: {
+      const uint8_t dyn_idx =
+         root->set_dynamic_buffer_start[cbuf->desc_set] + cbuf->dynamic_idx;
+      assert(dyn_idx < NVK_MAX_DYNAMIC_BUFFERS);
+      union nvk_buffer_descriptor ubo_desc;
+      for (int i = 0; i < 4; i++)
+         ubo_desc.values[i] = root->dynamic_buffers[i][dyn_idx];
+      *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
+      return true;
+   }
+
+   case NVK_CBUF_TYPE_UBO_DESC: {
+      const struct nvk_descriptor_set_binding *binding =
+         &desc->sets[cbuf->desc_set];
+      union nvk_buffer_descriptor ubo_desc = { };
+
+      switch (binding->type) {
+      case NVK_DESCRIPTOR_SET_TYPE_NONE:
+         break;
+
+      case NVK_DESCRIPTOR_SET_TYPE_PUSH:
+         assert(cbuf->desc_offset < NVK_PUSH_DESCRIPTOR_SET_SIZE);
+         if (binding->push != NULL) {
+            memcpy(&ubo_desc, &binding->push->data[cbuf->desc_offset],
+                   sizeof(ubo_desc));
+         }
+         break;
+
+      case NVK_DESCRIPTOR_SET_TYPE_SET:
+         if (likely(cbuf->dynamic_idx > 0)) {
+            /* Only an incompatible set does not have it */
+            if (likely(cbuf->dynamic_idx <= binding->set->buffer_count))
+               ubo_desc = binding->set->dynamic_buffers[cbuf->dynamic_idx - 1];
+            break;
+         }
+         FALLTHROUGH;
+
+      default:
+         /* Only the GPU can read this descriptor.  Before Turing, shaders
+          * never rely on that, see ubo_desc_is_cpu_visible().  Whatever is
+          * bound there does not match the shader's layout, so treat it like
+          * nothing.  The WDDM transport would reject the GPU's way.
+          */
+         if (pdev->info.cls_eng3d >= TURING_A)
+            return false;
+         break;
+      }
+
+      *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
+      return true;
+   }
+
+   default:
+      UNREACHABLE("Invalid cbuf type");
+   }
+}
 
 #endif

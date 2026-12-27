@@ -79,6 +79,7 @@ struct nvk_meta_save_gfx {
    struct nvk_push_descriptor_set push_desc0;
    uint8_t set_dynamic_buffer_start[NVK_MAX_SETS];
    uint8_t push[NVK_MAX_PUSH_SIZE];
+   uint16_t push_known;
 };
 
 struct nvk_meta_save_compute {
@@ -140,6 +141,7 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
                                        save->set_dynamic_buffer_start);
    nvk_descriptor_state_get_root_array(desc, push, 0, NVK_MAX_PUSH_SIZE,
                                        save->push);
+   save->push_known = desc->tracking.push_known;
 }
 
 static void
@@ -157,7 +159,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
       desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_SET;
       desc->sets[0].set = save->desc0.set;
       struct nvk_buffer_address addr = nvk_descriptor_set_addr(save->desc0.set);
-      nvk_descriptor_state_set_root(cmd, desc, sets[0], addr);
+      nvk_descriptor_state_set_addr(desc, 0, addr);
       break;
    }
 
@@ -166,12 +168,13 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
       desc->sets[0].set = NULL;
       *desc->sets[0].push = save->push_desc0;
       desc->push_dirty |= BITFIELD_BIT(0);
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
       break;
 
    case NVK_DESCRIPTOR_SET_TYPE_BUFFER:
       desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_BUFFER;
       desc->sets[0].set = NULL;
-      nvk_descriptor_state_set_root(cmd, desc, sets[0], save->desc0_set_addr);
+      nvk_descriptor_state_set_addr(desc, 0, save->desc0_set_addr);
       break;
 
    default:
@@ -182,9 +185,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
    /* Restore set_dynaic_buffer_start because meta binding set 0 can disturb
     * all dynamic buffers starts for all sets.
     */
-   nvk_descriptor_state_set_root_array(cmd, desc, set_dynamic_buffer_start,
-                                       0, NVK_MAX_SETS,
-                                       save->set_dynamic_buffer_start);
+   nvk_descriptor_state_set_dynamic_starts(desc, save->set_dynamic_buffer_start);
 
    /* Restore the dynamic state */
    assert(save->dynamic.vi == &cmd->state.gfx._dynamic_vi);
@@ -212,8 +213,12 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
 
    nvk_cmd_bind_vertex_buffer(cmd, 0, save->vb0);
 
-   nvk_descriptor_state_set_root_array(cmd, desc, push, 0, sizeof(save->push),
-                                       save->push);
+   /* Blocks the application never pushed have no value to restore */
+   u_foreach_bit(b, save->push_known) {
+      const uint32_t offset = b * NVK_ROOT_PUSH_BLOCK_SIZE;
+      nvk_descriptor_state_set_push(desc, offset, NVK_ROOT_PUSH_BLOCK_SIZE,
+                                    &save->push[offset]);
+   }
 
    /* Replay the previous state from shadow RAM */
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);

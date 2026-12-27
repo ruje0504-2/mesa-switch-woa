@@ -13,6 +13,7 @@
 #include "nak.h"
 #include "nir_defines.h"
 
+#include "vk_internal_exts.h"
 #include "vk_shader.h"
 
 struct nak_shader_bin;
@@ -76,6 +77,10 @@ PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
 struct nvk_cbuf {
    enum nvk_cbuf_type type;
    uint8_t desc_set;
+   /* NVK_CBUF_TYPE_DYNAMIC_UBO: Index among the set's dynamic buffers
+    * NVK_CBUF_TYPE_UBO_DESC: One plus the index in
+    * nvk_descriptor_set::dynamic_buffers, 0 if sets don't have a copy
+    */
    uint8_t dynamic_idx;
    uint8_t _pad;
    uint32_t desc_offset;
@@ -83,9 +88,31 @@ struct nvk_cbuf {
 PRAGMA_DIAGNOSTIC_POP
 static_assert(sizeof(struct nvk_cbuf) == 8, "This struct has no holes");
 
+/** Granularity at which push constants are tracked and uploaded */
+#define NVK_ROOT_PUSH_BLOCK_SIZE 16
+
+/** Descriptor state a shader reads from the root table in cbuf 0
+ *
+ * Anything which is not listed here lives in the CPU copy of the root table
+ * only and never has to be sent to the GPU for this shader.  Draw parameters
+ * and other words written by macros are not tracked.
+ */
+struct nvk_root_reads {
+   /** nvk_root_descriptor_table::sets, one bit per set */
+   uint32_t sets;
+   /** nvk_root_descriptor_table::push, one bit per NVK_ROOT_PUSH_BLOCK_SIZE */
+   uint16_t push;
+   /** nvk_root_descriptor_table::set_dynamic_buffer_start */
+   uint8_t dynamic_starts;
+   /** nvk_root_descriptor_table::dynamic_buffers */
+   uint8_t dynamic_buffers;
+};
+static_assert(sizeof(struct nvk_root_reads) == 8, "This struct has no holes");
+
 struct nvk_cbuf_map {
    uint32_t cbuf_count;
    struct nvk_cbuf cbufs[16];
+   struct nvk_root_reads root_reads;
 };
 
 uint16_t
@@ -97,6 +124,16 @@ struct nvk_shader {
 
    struct nak_shader_info info;
    struct nvk_cbuf_map cbuf_map;
+
+   /* Derived from cbuf_map, see nvk_shader_init_cbuf_slots() */
+   uint16_t cbuf_slots;                    /* everything but the root table */
+   uint16_t set_cbuf_slots[NVK_MAX_SETS];  /* slots which depend on a set */
+   uint32_t cbuf_memory_sets;              /* sets bound as a cbuf themselves */
+
+   /* Slot for each uniform buffer of set 0 which is found through its
+    * descriptor, 0 if there is none.  For nvk_tgd3d_set_constant_buffers().
+    */
+   uint8_t ubo_cbuf_slot[NVK_TGD3D_MAX_CONSTANT_BUFFERS];
 
    /* Only relevant for fragment shaders */
    bool sample_shading_enable;
@@ -158,6 +195,11 @@ nvk_nir_lower_descriptors(nir_shader *nir,
                           uint32_t set_layout_count,
                           struct vk_descriptor_set_layout * const *set_layouts,
                           struct nvk_cbuf_map *cbuf_map_out);
+
+void
+nvk_nir_gather_root_reads(nir_shader *nir,
+                          const struct nvk_physical_device *pdev,
+                          struct nvk_root_reads *reads);
 
 bool nvk_nir_lower_mesh_shader(nir_shader *nir, VkShaderCreateFlagsEXT shader_flags);
 bool nvk_nir_lower_task_shader(nir_shader *nir);

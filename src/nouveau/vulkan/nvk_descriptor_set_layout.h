@@ -38,6 +38,12 @@ struct nvk_descriptor_set_binding_layout {
    /* Index into the dynamic buffer binding array */
    uint8_t dynamic_buffer_index;
 
+   /* One plus the index in nvk_descriptor_set::dynamic_buffers where copies
+    * of this binding's uniform buffer descriptors start, or 0 if the CPU can
+    * only write them.
+    */
+   uint8_t ubo_copy_index;
+
    /* Immutable samplers (or NULL if no immutable samplers) */
    struct nvk_sampler **immutable_samplers;
 };
@@ -56,6 +62,16 @@ struct nvk_descriptor_set_layout {
 
    /* Which dynamic buffers are UBOs */
    BITSET_DECLARE(dynamic_ubos, NVK_MAX_DYNAMIC_BUFFERS);
+
+   /* Entries in nvk_descriptor_set::dynamic_buffers which hold copies of
+    * uniform buffer descriptors.  They follow the dynamic buffers.
+    */
+   uint32_t ubo_copy_count;
+
+   /* The descriptors live in nvk_root_descriptor_table::dynamic_buffers as an
+    * array of 32-bit handles, see struct nvk_tgd3d_handle_set_info.
+    */
+   bool root_handles;
 
    /* Number of bindings in this descriptor set */
    uint32_t binding_count;

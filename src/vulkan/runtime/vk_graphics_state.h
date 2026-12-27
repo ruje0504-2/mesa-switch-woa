@@ -1306,7 +1306,7 @@ void
 vk_cmd_set_rasterization_state(struct vk_command_buffer *cmd,
                               const struct vk_rasterization_state *src);
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(NVK_WDDM_STREAM)
 VkBool32 VKAPI_CALL vk_cmd_set_tgd3d_depth_stencil_state(
    VkDevice owner, VkCommandBuffer command, uint32_t size, const void *packet);
 VkBool32 VKAPI_CALL vk_cmd_set_tgd3d_single_blend_state(
