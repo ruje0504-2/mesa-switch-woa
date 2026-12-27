@@ -2,6 +2,14 @@
 
 ## Switch Lite 当前日用基线（2026-12-27）
 
+采用 [KMD 0.1.0.164 和 tgd3d](graphics-baseline.json)，源码为 `9aaa2ca0`，NVK 保留 `b2272ede`。启动 `161085` 的 11 个设备均为 Code 0，DWM 与资源管理器加载的 6 个模块匹配。[永久许可读回](owner-baseline-164-20261227/permanent-readback.json)与 10 项组件一致，一次性许可已用完。保留 .163 作为回退版本。尚未验证后续冷启动、游戏和性能。
+
+**开放问题：WebGL 硬件加速可能引起卡死或崩溃。建议使用软件渲染。** [机主在 .163 上反馈](games-163-20261227/webgl-hardware-path.json)软件路径正常。升级 .164 时没有重跑硬件 WebGL，停止码和根因仍未确认。无法可靠使用软件渲染时，建议关闭 WebGL。网页视频硬解可单独启用。小组件的 `0x133` 照片和《魔兽争霸 3》的 147 次抢占记录分别保留。
+
+[运行中更换驱动曾导致黑屏和 PnP 480 超时](games-163-20261227/pnp-query-remove-160704.json)。更换前先关闭显卡启动许可，重启后确认驱动服务已停止。回退时保留最新[故障记录](open-faults.json)。
+
+## Switch Lite 历史基线 .163（2026-12-27）
+
 采用 [KMD 0.1.0.163 和 tgd3d](graphics-baseline.json)，源码为 `8c9ed60e`，NVK 保留 `b2272ede`。启动 `160457` 的 11 个设备均为 Code 0，DWM 与资源管理器加载的 6 个模块匹配。[永久许可读回](owner-baseline-163-20261227/permanent-readback.json)与 10 项组件一致，一次性许可已清除。[后续启动 160532](owner-baseline-163-20261227/subsequent-boot-160532.json) 仍为 Code 0 且永久许可有效。用户报告《魔兽争霸 3》异常，系统记录了意外关机，正常冷启动尚未验证。[.162 的批准记录](owner-baseline-162-20261227/accepted-device-baseline.json)保留用于回退。
 
 [本次验收范围](owner-baseline-163-20261227/qualification.json)限于桌面启动和组件身份。此前小组件的 `0x133` 仍在[故障表](open-faults.json)中。WebGL 和《魔兽争霸 3》的停止码未确认，桌面验收不涵盖上述工作负载。

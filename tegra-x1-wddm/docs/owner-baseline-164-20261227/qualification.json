@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "change_kind": "presentation",
+  "source_commit": "9aaa2ca062db364651e154a2fe326d2658200f55",
+  "base_commit": "8c9ed60e820336858d57ee27971c866b2f132fc4",
+  "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-9aaa2ca0-164",
+  "components": {
+    "tegragpurender.sys": "34effda51c7741c7b2266da94ce5b470a322ca643dba39865fc24b956cb0eb10",
+    "TegraGpuD3DVk.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
+    "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+    "tg_d3d_arm64.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
+    "tg_d3d_x64.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
+    "tg_nvk_arm64.dll": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847",
+    "tg_nvk_x64.dll": "eaf5ce44ea5e312f0d42fa595ba7a5802f1dacffd8e64fba3a98d5e276f09934",
+    "private-x86/TegraGpuD3DVk.dll": "b9afbc6554214957035158ca58652b1af92b982138ce44cde84e683cc71551e6",
+    "private-x86/libvulkan_nouveau.dll": "5bf82fea4defc247787f8c25692bf218892fa41ca181a6f2e9c3d8026b981190",
+    "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+  },
+  "changed_paths": [
+    "NEXT_QUEUE.md",
+    "README.md",
+    "src/nouveau/tgd3d/tests/legacy9_draw_host.cpp",
+    "src/nouveau/tgd3d/tests/legacy9_host_sdk.h",
+    "src/nouveau/tgd3d/tests/legacy9_shader_ddi_contracts.cpp",
+    "src/nouveau/tgd3d/tests/native/legacy9_runtime_scenes.h",
+    "src/nouveau/tgd3d/tests/test-device-ddi-serialization.py",
+    "src/nouveau/tgd3d/tests/test-legacy9-draw-host.py",
+    "src/nouveau/tgd3d/tgd3d_legacy9.h",
+    "src/nouveau/tgd3d/tgd3d_legacy9_diagnostics.h",
+    "src/nouveau/tgd3d/tgd3d_legacy9_draw.cpp",
+    "src/nouveau/tgd3d/tgd3d_legacy9_shader_ddi.cpp",
+    "src/nouveau/tgd3d/tgd3d_trace.cpp",
+    "src/nouveau/tgd3d/tgd3d_trace.h",
+    "tegra-x1-wddm/docs/.gitattributes",
+    "tegra-x1-wddm/docs/STATUS.md",
+    "tegra-x1-wddm/docs/TGD3D_COLD_BOOT_HANDOFF_20261113.md",
+    "tegra-x1-wddm/docs/games-163-20261227/client-observations.json",
+    "tegra-x1-wddm/docs/games-163-20261227/unexpected-restart-160457.json",
+    "tegra-x1-wddm/docs/games-163-20261227/unexpected-restart-160532.json",
+    "tegra-x1-wddm/docs/graphics-baseline.json",
+    "tegra-x1-wddm/docs/open-faults.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/accepted-device-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/activation.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/arm64x-build-proof.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/incident-159857.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/owner-acceptance.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/permanent-grant.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/permanent-readback.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/previous-device-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/previous-repository-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/qualification.json",
+    "tegra-x1-wddm/docs/owner-baseline-162-20261227/selection-faults.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/accepted-device-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/activation.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/arm64x-build-proof.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/device-graphics-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/device-graphics-policy-manifest.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/incident-159857.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/owner-acceptance.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/permanent-grant.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/permanent-readback.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/previous-device-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/previous-repository-baseline.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/qualification.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/selection-faults.json",
+    "tegra-x1-wddm/docs/owner-baseline-163-20261227/subsequent-boot-160532.json",
+    "tegra-x1-wddm/tools/tgd3d-default/Baseline-Promotion.ps1",
+    "tegra-x1-wddm/tools/tgd3d-default/Native-Boot.ps1",
+    "tegra-x1-wddm/tools/tgd3d-default/tests/Test-OwnerCloseoutSelection.ps1"
+  ],
+  "trial": {
+    "one_time": true,
+    "boot_record": 161085,
+    "gpu_code": 0,
+    "power": "Online",
+    "loaded": {
+      "tegragpurender.sys": "34effda51c7741c7b2266da94ce5b470a322ca643dba39865fc24b956cb0eb10",
+      "TegraGpuD3DVk.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
+      "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+      "tg_nvk_arm64.dll": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847"
+    },
+    "arm64x_implementation": {
+      "sha256": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
+      "native_machine": "0xa64e",
+      "ec_machine": "0xa641",
+      "native_exports": {
+        "OpenAdapter": 113644,
+        "OpenAdapter10": 108704,
+        "OpenAdapter10_2": 108892
+      },
+      "ec_exports": {
+        "OpenAdapter": 4698128,
+        "OpenAdapter10": 4698144,
+        "OpenAdapter10_2": 4698160
+      },
+      "forwarders": false,
+      "evidence_file": "arm64x-build-proof.json",
+      "evidence_sha256": "c53c825055eed72e98589ee3ced22391f386c3648b0dd68e74f59c0ff8d644fe"
+    }
+  },
+  "system_log": {
+    "complete": true,
+    "first_record": 161067,
+    "last_record": 161157,
+    "boot_records": [
+      161085
+    ],
+    "abnormal_events": [],
+    "restarts": [
+      {
+        "kind": "controlled",
+        "explained": true,
+        "cause": "After a closed-grant boot with .163 and a switch while stopped, one planned Windows restart to load the signed .164 trial on AC. Desktop evidence records the subsequent live power state.",
+        "boot_record": 161085,
+        "system_records": [
+          161068,
+          161085
+        ],
+        "evidence_file": "activation.json",
+        "evidence_sha256": "b8d735a0c56eac23d570f85e7157785f08882cbb1e43b8198a0ac75400ee9a08"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "activation-code0-desktop-module-and-acl-readback",
+      "passed": true,
+      "before_boot": 161085,
+      "after_boot": 161085,
+      "loaded_components": {
+        "tegragpurender.sys": "34effda51c7741c7b2266da94ce5b470a322ca643dba39865fc24b956cb0eb10",
+        "TegraGpuD3DVk.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
+        "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+        "tg_nvk_arm64.dll": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847"
+      },
+      "scope": "Controlled boot, driver identity, access rules and desktop availability only.",
+      "evidence_file": "activation.json",
+      "evidence_sha256": "b8d735a0c56eac23d570f85e7157785f08882cbb1e43b8198a0ac75400ee9a08"
+    }
+  ],
+  "acceptance": {
+    "mode": "owner-manual",
+    "selection_scope": "owner-confirmed-desktop-164",
+    "automatic_functional_qualification": false,
+    "remaining_workload_suites": "Outside desktop selection. No functional qualification reported.",
+    "evidence_file": "owner-acceptance.json",
+    "evidence_sha256": "5f8c6f98224746490c1ac3e9c7662b12816e04197c66b5158046b4ce8542cce3"
+  },
+  "build_sources": {
+    "kmd": "9aaa2ca062db364651e154a2fe326d2658200f55",
+    "tgd3d": "9aaa2ca062db364651e154a2fe326d2658200f55",
+    "nvk": "b2272ede882f46a7b159e89312625585b78f8788"
+  },
+  "predecessor_repository_sha256": "bf4fb6997c6c7d294338fa68ebd1a2841c804178a478963afaeef84efc020e63",
+  "predecessor_device_sha256": "46def6121712f0f30485b57c62dcc89c1717300eaa08ee3c7cb2314cd3bb90a3",
+  "previous_incident": "GM20B-162-WIDGETS-DPC-159857"
+}

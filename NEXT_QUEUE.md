@@ -2,13 +2,11 @@
 
 ## Current GPU baseline · 2026-12-27
 
-Use [KMD .163 and tgd3d at `8c9ed60e`](tegra-x1-wddm/docs/graphics-baseline.json)
-for new comparisons on Switch Lite. The [permanent grant](tegra-x1-wddm/docs/owner-baseline-163-20261227/permanent-grant.json)
-was verified on the same boot as the desktop trial. Keep .162 available for rollback.
-Boot 160532 retained the grant after an unexpected shutdown. Investigate the
-Warcraft III loading failure and PAL4 rendering on native tgd3d. WebGL and
-the earlier workload with 147 preemptions remain unresolved. The earlier Widgets watchdog
-stays open. See the [desktop evidence](tegra-x1-wddm/docs/owner-baseline-163-20261227/qualification.json).
+Use [.164 and tgd3d at `9aaa2ca0`](tegra-x1-wddm/docs/graphics-baseline.json) for future comparisons.
+[Desktop boot 161085](tegra-x1-wddm/docs/owner-baseline-164-20261227/qualification.json) and the permanent grant were verified.
+Retain .163 for rollback. Close the grant and reboot before replacing a running driver.
+Hardware WebGL hangs and crashes remain open. **Use software rendering for WebGL.**
+The Widgets watchdog, Warcraft III loading failure and PAL4 rendering still need separate validation.
 
 ## Earlier platform and GPU decisions · 2026-12-04
 

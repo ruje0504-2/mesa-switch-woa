@@ -1,6 +1,8 @@
 ## Current hardware status
 
-The [Switch Lite GPU baseline](graphics-baseline.json) is .163 at `8c9ed60e`. The [permanent boot grant](owner-baseline-163-20261227/permanent-readback.json) was verified on desktop boot 160457. The grant persisted on [boot 160532](owner-baseline-163-20261227/subsequent-boot-160532.json) after an unexpected restart. [Hardware status and baseline hashes](../../README.md#hardware-status)
+The [Switch Lite GPU baseline](graphics-baseline.json) is .164 at `9aaa2ca0` with NVK from `b2272ede`. The [permanent boot grant](owner-baseline-164-20261227/permanent-readback.json) was verified on desktop boot 161085. Restore .163 only after the adapter has stopped.
+
+**Hardware-accelerated WebGL hangs and crashes remain open. Use software rendering.** The [failure report](games-163-20261227/webgl-hardware-path.json) is from .163. Hardware WebGL was not retested during .164 activation. The stop code remains unknown. Video decoding is independent.
 
 ## Switch Lite graphics baseline recorded on 2026-11-20
 

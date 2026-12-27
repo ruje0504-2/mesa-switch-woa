@@ -23,7 +23,8 @@ $permit159=Join-Path $env:windir 'System32\drivers\TgGpuBootTest159.bin'
 $permit161=Join-Path $env:windir 'System32\drivers\TgGpuBootTest161.bin'
 $permit162=Join-Path $env:windir 'System32\drivers\TgGpuBootTest162.bin'
 $permit163=Join-Path $env:windir 'System32\drivers\TgGpuBootTest163.bin'
-$allPermits=@($permit,$permit159,$permit161,$permit162,$permit163)
+$permit164=Join-Path $env:windir 'System32\drivers\TgGpuBootTest164.bin'
+$allPermits=@($permit,$permit159,$permit161,$permit162,$permit163,$permit164)
 function Close-NativeGrants {
     $svc.DeleteSubKey('AllowNativeBoot',$false)
     $svc.DeleteSubKey('AllowDesktopStart',$false)
@@ -65,7 +66,35 @@ try {
         $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($class)
         try{$slots=@($key.GetValue('UserModeDriverName'));$icd=$key.GetValue('VulkanDriverName');$wowPresent=$key.GetValueNames() -contains 'UserModeDriverNameWow';$wowSlots=@();$wowKind='';if($wowPresent){$wowSlots=@($key.GetValue('UserModeDriverNameWow'));$wowKind=[string]$key.GetValueKind('UserModeDriverNameWow')}}finally{$key.Close()}
         $installedVersion=(Get-ItemProperty ('HKLM:\'+$class)).DriverVersion
-        if($m.kmd_version -eq '0.1.0.163'){
+        if($m.kmd_version -eq '0.1.0.164'){
+            # Accept only this signed, installed desktop with its exact owner evidence.
+            if(!$policy -or $installedVersion -ne '0.1.0.164' -or
+               $Directory -cne 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-9aaa2ca0-164' -or
+               $m.source_commit -cne '9aaa2ca062db364651e154a2fe326d2658200f55' -or
+               (Get-FileHash "$Directory\trial-components.json").Hash -ne 'b3e78fd5bcc9d886ea680e1d52b805af3521483b0e4dd07f8cd688d56f10addb' -or
+               (Get-FileHash "$Directory\icd-registration.json").Hash -ne '900e8cad48553494453235ca422ae5cec4facc735cb298b5590b058884cbb03e' -or
+               (Get-FileHash "$env:windir\System32\drivers\tegragpurender.sys").Hash -ne '34effda51c7741c7b2266da94ce5b470a322ca643dba39865fc24b956cb0eb10'){
+                throw 'Version or selected .164 package differs'
+            }
+            foreach($entry in @('kmd','app','private_x86')){
+                $part=@{kmd='package';app='app';private_x86='private-x86'}[$entry]
+                foreach($f in $m.$entry.PSObject.Properties){
+                    if((Get-FileHash -LiteralPath "$Directory\$part\$($f.Name)").Hash -ne $f.Value.Sha256){throw "Trial component differs: $($f.Name)"}
+                    if($entry -eq 'kmd' -and $f.Name -like '*.bin' -and
+                        (Get-FileHash -LiteralPath "$env:windir\System32\drivers\TegraGpu\$($f.Name)").Hash -ne $f.Value.Sha256){throw 'Trial firmware mismatch'}
+                }
+            }
+            if($Mode -eq 'Accept'){
+                $selected=Read-SwitchPolicyJson (Get-SwitchPolicyFile $policy 'graphics-baseline.json')
+                if($selected.directory -cne $Directory -or $selected.source_commit -cne $m.source_commit -or
+                   $selected.qualification_sha256 -cne 'c673032e969a52151c6821f7a7d743b4d7ac91fe00ef62837be5695af4c89259' -or
+                   [string]::IsNullOrWhiteSpace($Qualification) -or
+                   (Get-FileHash -LiteralPath $Qualification).Hash -ne $selected.qualification_sha256){
+                    throw 'Selected .164 owner qualification required'
+                }
+            }
+            $permit=$permit164
+        }elseif($m.kmd_version -eq '0.1.0.163'){
             # Accept only this signed, installed desktop with its exact owner evidence.
             if(!$policy -or $installedVersion -ne '0.1.0.163' -or
                $Directory -cne 'C:\ProgramData\SwitchWOA\GpuUpdate\woa-8c9ed60e-163' -or
