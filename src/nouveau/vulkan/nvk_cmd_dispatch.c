@@ -13,6 +13,7 @@
 
 #include "cl906f.h"
 #include "cla0b5.h"
+#include "cla0c0qmd.h"
 #include "cla1c0.h"
 #include "clc0c0.h"
 #include "clc5c0.h"
@@ -29,10 +30,13 @@
 #include "nv_push_clc7c0.h"
 #include "nv_push_clc86f.h"
 
+/* The Windows KMD takes the QMD out of the command stream.  It gives it a place
+ * with the alignment it needs and patches the address into SEND_PCAS_A.
+ */
 #if NVK_WDDM_STREAM
-#define NVK_CAPTURE_DIRECT_QMD true
+#define NVK_INLINE_QMD true
 #else
-#define NVK_CAPTURE_DIRECT_QMD false
+#define NVK_INLINE_QMD false
 #endif
 
 VkResult
@@ -149,62 +153,51 @@ nvk_compute_local_size(struct nvk_cmd_buffer *cmd)
           shader->info.cs.local_size[2];
 }
 
-static void
-nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
-                        uint32_t base_workgroup[3],
-                        uint32_t global_size[3])
+#define QMD_DW(field) \
+   DRF_LW_IDX((uint32_t *)NULL, NVA0C0_QMDV00_06_##field)
+#define QMD_VAL(field, val) \
+   DRF_LW_VAL((uint32_t *)NULL, NVA0C0_QMDV00_06_##field, val)
+/* The first of two for each constant buffer */
+#define QMD_CBUF_DW(c) (QMD_DW(CONSTANT_BUFFER_ADDR_LOWER(0)) + 2 * (c))
+
+static_assert(QMD_DW(CTA_RASTER_HEIGHT) == QMD_DW(CTA_RASTER_DEPTH),
+              "They are written together");
+static_assert(QMD_DW(CONSTANT_BUFFER_VALID(0)) ==
+              QMD_DW(CONSTANT_BUFFER_VALID(7)),
+              "They are written together");
+static_assert(QMD_CBUF_DW(7) == QMD_DW(CONSTANT_BUFFER_ADDR_LOWER(7)) &&
+              QMD_CBUF_DW(7) + 1 == QMD_DW(CONSTANT_BUFFER_ADDR_UPPER(7)) &&
+              QMD_CBUF_DW(7) + 1 == QMD_DW(CONSTANT_BUFFER_SIZE(7)),
+              "Two words for each constant buffer");
+
+/* Fills in all of a QMD.
+ *
+ * Nearly everything depends on the shader alone.  Where possible, that part
+ * comes out of nvk_shader::qmd and only the rest is computed here.
+ */
+void
+nvk_fill_qmd(const struct nvk_physical_device *pdev,
+             const struct nvk_shader *shader,
+             const struct nvk_descriptor_state *desc,
+             const struct nvk_buffer_address *root,
+             const uint32_t global_size[3],
+             uint32_t *qmd, uint32_t qmd_size_B)
 {
-   struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
-   const struct nvk_shader *shader = cmd->state.cs.shader;
-
-   nvk_cmd_buffer_flush_push_descriptors(cmd, desc,
-                                         shader->cbuf_map.root_reads.sets |
-                                         shader->cbuf_memory_sets);
-
-   nvk_descriptor_state_set_root_array(cmd, desc, cs.base_group,
-                                       0, 3, base_workgroup);
-   nvk_descriptor_state_set_root_array(cmd, desc, cs.group_count,
-                                       0, 3, global_size);
-
-   if (NAK_CAN_PRINTF)
-      nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
-}
-
-static VkResult
-nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
-                   const struct nvk_shader *shader,
-                   const struct nvk_descriptor_state *desc,
-                   const void *root,
-                   size_t root_size,
-                   uint32_t global_size[3],
-                   uint64_t *qmd_addr_out,
-                   uint64_t *root_desc_addr_out,
-                   uint32_t *inline_qmd)
-{
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
-   const uint32_t qmd_size_B = nak_qmd_size_B(&pdev->info);
-   VkResult result;
+   const bool prepared = shader->qmd != NULL;
 
-   /* pre Pascal the constant buffer sizes need to be 0x100 aligned. As we
-    * simply allocated a buffer and upload data to it, make sure its size is
-    * 0x100 aligned.
-    */
-   assert(root_size % min_cbuf_alignment == 0);
-
-   void *root_desc_map;
-   uint64_t root_desc_addr;
-   result = nvk_cmd_buffer_upload_alloc(cmd, root_size, min_cbuf_alignment,
-                                        &root_desc_addr, &root_desc_map);
-   if (unlikely(result != VK_SUCCESS))
-      return result;
-
-   memcpy(root_desc_map, root, root_size);
-
-   uint64_t qmd_addr = 0;
-   if (shader != NULL) {
-      struct nak_qmd_info qmd_info = {
+   struct nak_qmd_info info;
+   uint32_t valid = 0;
+   if (prepared) {
+      assert(qmd_size_B == TG_GPU_QMD_WORDS * sizeof(*qmd));
+      memcpy(qmd, shader->qmd, TG_GPU_QMD_WORDS * sizeof(*qmd));
+      qmd[QMD_DW(CTA_RASTER_WIDTH)] = global_size[0];
+      qmd[QMD_DW(CTA_RASTER_HEIGHT)] =
+         QMD_VAL(CTA_RASTER_HEIGHT, global_size[1]) |
+         QMD_VAL(CTA_RASTER_DEPTH, global_size[2]);
+      valid = shader->qmd[QMD_DW(CONSTANT_BUFFER_VALID(0))];
+   } else {
+      info = (struct nak_qmd_info) {
          .addr = shader->hdr_addr,
          .smem_size = shader->info.cs.smem_size,
          .global_size = {
@@ -213,73 +206,273 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
             global_size[2],
          },
       };
+   }
 
-      assert(shader->cbuf_map.cbuf_count <= ARRAY_SIZE(qmd_info.cbufs));
-      for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
-         const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
+   assert(shader->cbuf_map.cbuf_count <= ARRAY_SIZE(info.cbufs));
+   for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
+      const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
 
-         struct nvk_buffer_address ba = NVK_BUFFER_ADDRESS_NULL;
-         if (cbuf->type == NVK_CBUF_TYPE_ROOT_DESC) {
-            ba = (struct nvk_buffer_address) {
-               .base_addr = root_desc_addr,
-               .size = root_size,
-            };
-         } else {
-            ASSERTED bool direct_descriptor =
-               nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf, &ba);
-            assert(direct_descriptor);
-         }
-
-         if (ba.size > 0) {
-            assert(ba.base_addr % min_cbuf_alignment == 0);
-            ba.size = align(ba.size, min_cbuf_alignment);
-            ba.size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
-
-            qmd_info.cbufs[qmd_info.num_cbufs++] = (struct nak_qmd_cbuf) {
-               .index = c,
-               .addr = ba.base_addr,
-               .size = ba.size,
-            };
-         }
+      struct nvk_buffer_address ba = NVK_BUFFER_ADDRESS_NULL;
+      if (cbuf->type == NVK_CBUF_TYPE_ROOT_DESC) {
+         ba = *root;
+      } else if (prepared && cbuf->type == NVK_CBUF_TYPE_SHADER_DATA) {
+         continue;
+      } else {
+         ASSERTED bool direct_descriptor =
+            nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf, &ba);
+         assert(direct_descriptor);
       }
 
-      uint32_t qmd[NAK_MAX_QMD_DWORDS];
-      assert(qmd_size_B <= sizeof(qmd));
-      assert(!inline_qmd || qmd_size_B == TG_GPU_QMD_WORDS * sizeof(uint32_t));
-      nak_fill_qmd(&pdev->info, &shader->info, &qmd_info,
-                   inline_qmd ? inline_qmd : qmd, qmd_size_B);
-      if (!inline_qmd) {
-         void *qmd_map;
-         result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, 0x100,
-                                           &qmd_addr, &qmd_map);
-         if (unlikely(result != VK_SUCCESS))
-            return result;
-         memcpy(qmd_map, qmd, qmd_size_B);
+      if (ba.size == 0)
+         continue;
+
+      /* Before Pascal the size of a constant buffer needs to be aligned as
+       * well.
+       */
+      assert(ba.base_addr % min_cbuf_alignment == 0);
+      ba.size = align(ba.size, min_cbuf_alignment);
+      ba.size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
+
+      if (prepared) {
+         valid |= QMD_VAL(CONSTANT_BUFFER_VALID(0), 1) << c;
+         qmd[QMD_CBUF_DW(c)] = ba.base_addr;
+         qmd[QMD_CBUF_DW(c) + 1] =
+            QMD_VAL(CONSTANT_BUFFER_ADDR_UPPER(0), ba.base_addr >> 32) |
+            QMD_VAL(CONSTANT_BUFFER_SIZE(0), ba.size);
+      } else {
+         info.cbufs[info.num_cbufs++] = (struct nak_qmd_cbuf) {
+            .index = c,
+            .addr = ba.base_addr,
+            .size = ba.size,
+         };
       }
    }
 
-   *qmd_addr_out = qmd_addr;
-   if (root_desc_addr_out != NULL)
-      *root_desc_addr_out = root_desc_addr;
+   if (prepared)
+      qmd[QMD_DW(CONSTANT_BUFFER_VALID(0))] = valid;
+   else
+      nak_fill_qmd(&pdev->info, &shader->info, &info, qmd, qmd_size_B);
+}
+
+static VkResult
+nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
+                   const struct nvk_shader *shader,
+                   const struct nvk_descriptor_state *desc,
+                   const struct nvk_buffer_address *root,
+                   const uint32_t global_size[3],
+                   uint64_t *qmd_addr_out)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   const uint32_t qmd_size_B = nak_qmd_size_B(&pdev->info);
+
+   void *qmd_map;
+   VkResult result = nvk_cmd_buffer_alloc_qmd(cmd, qmd_size_B, NAK_QMD_ALIGN_B,
+                                              qmd_addr_out, &qmd_map);
+   if (unlikely(result != VK_SUCCESS))
+      return result;
+
+   uint32_t qmd[NAK_MAX_QMD_DWORDS];
+   assert(qmd_size_B <= sizeof(qmd));
+   nvk_fill_qmd(pdev, shader, desc, root, global_size, qmd, qmd_size_B);
+   memcpy(qmd_map, qmd, qmd_size_B);
 
    return VK_SUCCESS;
 }
 
+static VkResult
+nvk_cmd_alloc_root(struct nvk_cmd_buffer *cmd, uint32_t size,
+                   uint64_t *addr, void **map)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
+
+   /* Before Pascal the size of a constant buffer needs to be aligned as well.
+    * The buffer has to exist up to there.
+    */
+   STATIC_ASSERT(sizeof(struct nvk_root_descriptor_table) % 0x100 == 0);
+   assert(size % min_cbuf_alignment == 0);
+
+   return nvk_cmd_buffer_upload_alloc(cmd, size, min_cbuf_alignment, addr, map);
+}
+
+/* Uploads a complete root table, which somebody else is going to change, and a
+ * QMD with it.
+ */
 VkResult
 nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                      const struct nvk_cmd_state *state,
-                     uint32_t global_size[3],
+                     const uint32_t global_size[3],
                      uint64_t *qmd_addr_out,
-                     uint64_t *root_desc_addr_out,
-                     uint32_t *inline_qmd)
+                     uint64_t *root_desc_addr_out)
 {
    const struct nvk_descriptor_state *desc = &state->cs.descriptors;
-   STATIC_ASSERT((sizeof(desc->root) & 0xff) == 0);
+   struct nvk_buffer_address root = { .size = sizeof(desc->root) };
 
-   return nvk_cmd_upload_qmd(cmd, state->cs.shader, desc,
-                             desc->root, sizeof(desc->root),
-                             global_size,
-                             qmd_addr_out, root_desc_addr_out, inline_qmd);
+   void *root_map;
+   VkResult result = nvk_cmd_alloc_root(cmd, sizeof(desc->root),
+                                        &root.base_addr, &root_map);
+   if (unlikely(result != VK_SUCCESS))
+      return result;
+
+   memcpy(root_map, desc->root, sizeof(desc->root));
+   *root_desc_addr_out = root.base_addr;
+
+   *qmd_addr_out = 0;
+   if (state->cs.shader == NULL)
+      return VK_SUCCESS;
+
+   return nvk_cmd_upload_qmd(cmd, state->cs.shader, desc, &root, global_size,
+                             qmd_addr_out);
+}
+
+static void
+nvk_write_root_parts(struct nvk_root_descriptor_table *dst,
+                     const struct nvk_root_descriptor_table *src,
+                     const struct nvk_root_reads *parts)
+{
+   if (parts->base_group) {
+      memcpy(dst->cs.base_group, src->cs.base_group,
+             sizeof(dst->cs.base_group));
+   }
+   if (parts->group_count) {
+      memcpy(dst->cs.group_count, src->cs.group_count,
+             sizeof(dst->cs.group_count));
+   }
+
+   u_foreach_bit(s, parts->sets)
+      dst->sets[s] = src->sets[s];
+
+   u_foreach_bit(b, parts->push) {
+      const uint32_t offset = b * NVK_ROOT_PUSH_BLOCK_SIZE;
+      memcpy(&dst->push[offset], &src->push[offset], NVK_ROOT_PUSH_BLOCK_SIZE);
+   }
+
+   if (parts->dynamic_starts) {
+      memcpy(dst->set_dynamic_buffer_start, src->set_dynamic_buffer_start,
+             sizeof(dst->set_dynamic_buffer_start));
+   }
+
+   /* Shaders may index these, so also write what has never been bound */
+   if (parts->dynamic_buffers) {
+      memcpy(dst->dynamic_buffers, src->dynamic_buffers,
+             sizeof(dst->dynamic_buffers));
+   }
+
+   if (parts->other) {
+      const uint32_t draw = sizeof(src->cs);
+      const uint32_t rest = nvk_root_descriptor_offset(printf_buffer_addr);
+      memcpy((char *)dst + draw, (const char *)src + draw,
+             nvk_root_descriptor_offset(sets) - draw);
+      memcpy((char *)dst + rest, (const char *)src + rest,
+             nvk_root_descriptor_offset(dynamic_buffers) - rest);
+   }
+}
+
+/* Sees to it that the shader finds what it reads at nvk_compute_state::root_addr */
+static VkResult
+nvk_cmd_flush_compute_root(struct nvk_cmd_buffer *cmd, bool fresh)
+{
+   struct nvk_compute_state *cs = &cmd->state.cs;
+   struct nvk_descriptor_state *desc = &cs->descriptors;
+   const struct nvk_root_reads *reads = &cs->shader->cbuf_map.root_reads;
+
+   if (desc->flush & NVK_DESCRIPTOR_FLUSH_ROOT) {
+      struct nvk_root_tracking *tracking = &desc->tracking;
+      cs->root_current.sets &= ~tracking->sets_stale;
+      cs->root_current.push &= ~tracking->push_stale;
+      if (tracking->starts_stale)
+         cs->root_current.dynamic_starts = false;
+      if (tracking->dynamic_stale)
+         cs->root_current.dynamic_buffers = false;
+
+      tracking->sets_stale = 0;
+      tracking->push_stale = 0;
+      tracking->starts_stale = false;
+      tracking->dynamic_stale = 0;
+      desc->flush &= ~NVK_DESCRIPTOR_FLUSH_ROOT;
+   }
+
+   struct nvk_root_reads missing = {
+      .bits = reads->bits & ~cs->root_current.bits,
+   };
+   if (missing.bits == 0 && cs->root_addr != 0 && !fresh)
+      return VK_SUCCESS;
+
+   /* What has been written already may be in use */
+   if ((missing.bits & cs->root_written.bits) || cs->root_addr == 0 || fresh) {
+      uint64_t addr;
+      void *map;
+      VkResult result = nvk_cmd_alloc_root(cmd, sizeof(desc->root),
+                                           &addr, &map);
+      if (unlikely(result != VK_SUCCESS))
+         return result;
+
+      cs->root_addr = addr;
+      cs->root_map = map;
+      cs->root_written.bits = 0;
+      cs->root_current.bits = 0;
+      missing = *reads;
+   }
+
+   nvk_write_root_parts(cs->root_map, nvk_descriptor_state_root(desc),
+                        &missing);
+   cs->root_written.bits |= missing.bits;
+   cs->root_current.bits |= missing.bits;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
+                        const uint32_t base_workgroup[3],
+                        const uint32_t global_size[3],
+                        bool indirect)
+{
+   struct nvk_compute_state *cs = &cmd->state.cs;
+   struct nvk_descriptor_state *desc = &cs->descriptors;
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
+   const struct nvk_shader *shader = cs->shader;
+   const struct nvk_root_reads *reads = &shader->cbuf_map.root_reads;
+
+   const uint32_t memory_sets = reads->sets | shader->cbuf_memory_sets;
+   if (desc->push_dirty & memory_sets)
+      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, memory_sets);
+
+   if (NAK_CAN_PRINTF)
+      nvk_cmd_buffer_flush_printf_buffer(cmd, desc);
+
+   if (reads->base_group &&
+       memcmp(root->cs.base_group, base_workgroup,
+              sizeof(root->cs.base_group)) != 0) {
+      memcpy(root->cs.base_group, base_workgroup,
+             sizeof(root->cs.base_group));
+      cs->root_current.base_group = false;
+   }
+   if (reads->group_count &&
+       memcmp(root->cs.group_count, global_size,
+              sizeof(root->cs.group_count)) != 0) {
+      memcpy(root->cs.group_count, global_size,
+             sizeof(root->cs.group_count));
+      cs->root_current.group_count = false;
+   }
+
+   /* If the GPU is going to write the group count, no other dispatch may have
+    * got it from the same table.  It might still be running, or run again when
+    * the command buffer is submitted once more.  And the constant buffer cache
+    * may have what was there before.
+    */
+   VkResult result =
+      nvk_cmd_flush_compute_root(cmd, indirect && reads->group_count);
+   if (unlikely(result != VK_SUCCESS))
+      return result;
+
+   if (indirect && reads->group_count)
+      cs->root_current.group_count = false;
+
+   return VK_SUCCESS;
 }
 
 static void
@@ -310,31 +503,31 @@ nvk_mme_add_cs_invocations(struct mme_builder *b)
    nvk_build_mme_add_cs_invocations(b, count);
 }
 
-static void
-nvk_push_direct_dispatch(struct nvk_cmd_buffer *cmd, uint64_t qmd_addr,
-                         const uint32_t *inline_qmd, bool internal)
+/* Reserves space for a QMD in the command stream */
+static uint32_t *
+nvk_push_inline_qmd(struct nv_push *p)
 {
-   uint32_t words = internal ? 8 : 4;
-   if (inline_qmd)
-      words += 1 + TG_GPU_QMD_RECORD_WORDS;
-   struct nv_push *p = nvk_cmd_buffer_push(cmd, words);
+   P_0INC(p, NVA0C0, NO_OPERATION);
+   nv_push_update_count(p, TG_GPU_QMD_RECORD_WORDS);
 
-   /* Internal shaders bypass conditional rendering. */
-   if (internal)
-      P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);
+   uint32_t *qmd = p->end;
+   p->end += TG_GPU_QMD_RECORD_WORDS;
+   assert(p->end <= p->limit);
 
-   if (inline_qmd) {
-      /* Windows KMD aligns the QMD in this payload and patches PCAS_A. */
-      P_0INC(p, NVA0C0, NO_OPERATION);
-      P_INLINE_ARRAY(p, inline_qmd, TG_GPU_QMD_WORDS);
-      for (unsigned i = TG_GPU_QMD_WORDS; i < TG_GPU_QMD_RECORD_WORDS; i++)
-         P_INLINE_DATA(p, 0);
-   }
+   /* Room to move it to an aligned address */
+   memset(&qmd[TG_GPU_QMD_WORDS], 0,
+          (TG_GPU_QMD_RECORD_WORDS - TG_GPU_QMD_WORDS) * sizeof(*qmd));
 
+   return qmd;
+}
+
+static void
+nvk_push_launch(struct nv_push *p, uint16_t cls_compute, uint64_t qmd_addr)
+{
    P_MTHD(p, NVA0C0, SEND_PCAS_A);
    P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
 
-   if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {
+   if (cls_compute <= TURING_COMPUTE_A) {
       P_IMMD(p, NVA0C0, SEND_SIGNALING_PCAS_B, {
             .invalidate = INVALIDATE_TRUE,
             .schedule = SCHEDULE_TRUE
@@ -343,9 +536,100 @@ nvk_push_direct_dispatch(struct nvk_cmd_buffer *cmd, uint64_t qmd_addr,
       P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
              PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
    }
+}
+
+static void
+nvk_push_direct_dispatch(struct nvk_cmd_buffer *cmd,
+                         const struct nvk_shader *shader,
+                         const struct nvk_descriptor_state *desc,
+                         const struct nvk_buffer_address *root,
+                         const uint32_t global_size[3],
+                         bool internal)
+{
+   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+   uint64_t qmd_addr = 0;
+   if (!NVK_INLINE_QMD) {
+      VkResult result = nvk_cmd_upload_qmd(cmd, shader, desc, root,
+                                           global_size, &qmd_addr);
+      if (unlikely(result != VK_SUCCESS)) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+   }
+
+   struct nv_push *p =
+      nvk_cmd_buffer_push(cmd, (internal ? 8 : 4) +
+                               (NVK_INLINE_QMD ? 1 + TG_GPU_QMD_RECORD_WORDS : 0));
+
+   /* Internal shaders bypass conditional rendering. */
+   if (internal)
+      P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);
+
+   if (NVK_INLINE_QMD) {
+      nvk_fill_qmd(pdev, shader, desc, root, global_size,
+                   nvk_push_inline_qmd(p),
+                   TG_GPU_QMD_WORDS * sizeof(uint32_t));
+   }
+
+   nvk_push_launch(p, pdev->info.cls_compute, qmd_addr);
 
    if (internal)
       P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
+}
+
+static ALWAYS_INLINE void
+nvk_cmd_dispatch(struct nvk_cmd_buffer *cmd,
+                 const uint32_t base_workgroup[3],
+                 const uint32_t global_size[3])
+{
+   struct nvk_compute_state *cs = &cmd->state.cs;
+
+   VkResult result = nvk_flush_compute_state(cmd, base_workgroup, global_size,
+                                             false);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   /* Only emit this if we have a compute shader invocations query */
+   if (cs->active_compute_invocations_query ||
+       cmd->state.inherited_pipeline_statistics &
+          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
+      const uint32_t local_size = nvk_compute_local_size(cmd);
+      const uint64_t cs_invocations =
+         (uint64_t)local_size * (uint64_t)global_size[0] *
+         (uint64_t)global_size[1] * (uint64_t)global_size[2];
+
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
+      if (nvk_cmd_buffer_compute_cls(cmd) >= AMPERE_COMPUTE_B)
+         P_1INC(p, NVC7C0, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
+      else
+         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
+      P_INLINE_DATA(p, cs_invocations >> 32);
+      P_INLINE_DATA(p, cs_invocations);
+   }
+
+   const struct nvk_buffer_address root = {
+      .base_addr = cs->root_addr,
+      .size = sizeof(cs->descriptors.root),
+   };
+   nvk_push_direct_dispatch(cmd, cs->shader, &cs->descriptors, &root,
+                            global_size, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdDispatch(VkCommandBuffer commandBuffer,
+                uint32_t groupCountX,
+                uint32_t groupCountY,
+                uint32_t groupCountZ)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
+   const uint32_t base_workgroup[3] = { 0, 0, 0 };
+   const uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
+   nvk_cmd_dispatch(cmd, base_workgroup, global_size);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -359,76 +643,53 @@ nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
-   uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
-   uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
-   nvk_flush_compute_state(cmd, base_workgroup, global_size);
+   const uint32_t base_workgroup[3] = { baseGroupX, baseGroupY, baseGroupZ };
+   const uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
+   nvk_cmd_dispatch(cmd, base_workgroup, global_size);
+}
 
-   uint32_t qmd[TG_GPU_QMD_WORDS] = {0};
-   uint32_t *inline_qmd = NVK_CAPTURE_DIRECT_QMD ? qmd : NULL;
-   uint64_t qmd_addr = 0;
-   VkResult result = nvk_cmd_flush_cs_qmd(cmd, &cmd->state, global_size,
-                                          &qmd_addr, NULL, inline_qmd);
-   if (result != VK_SUCCESS) {
+static bool
+nvk_cmd_ensure_shader_slm(struct nvk_cmd_buffer *cmd,
+                          const struct nvk_shader *shader)
+{
+   if (!(shader->info.slm_size | shader->info.crs_size))
+      return true;
+
+   VkResult result = nvk_device_ensure_slm(nvk_cmd_buffer_device(cmd),
+                                           shader->info.slm_size,
+                                           shader->info.crs_size);
+   if (unlikely(result != VK_SUCCESS)) {
       vk_command_buffer_set_error(&cmd->vk, result);
-      return;
+      return false;
    }
 
-   /* Only emit this if we have a compute shader invocations query */
-   if (cmd->state.cs.active_compute_invocations_query ||
-       cmd->state.inherited_pipeline_statistics &
-          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) {
-      const uint32_t local_size = nvk_compute_local_size(cmd);
-      const uint64_t cs_invocations =
-         (uint64_t)local_size * (uint64_t)groupCountX *
-         (uint64_t)groupCountY * (uint64_t)groupCountZ;
-
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
-      if (nvk_cmd_buffer_compute_cls(cmd) >= AMPERE_COMPUTE_B)
-         P_1INC(p, NVC7C0, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
-      else
-         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_ADD_CS_INVOCATIONS));
-      P_INLINE_DATA(p, cs_invocations >> 32);
-      P_INLINE_DATA(p, cs_invocations);
-   }
-
-   nvk_push_direct_dispatch(cmd, qmd_addr, inline_qmd, false);
+   return true;
 }
 
 void
 nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
                            struct nvk_shader *shader,
-                           const void *root,
+                           const void *root_data,
                            size_t root_size,
                            uint32_t groupCountX,
                            uint32_t groupCountY,
                            uint32_t groupCountZ)
 {
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   if (!nvk_cmd_ensure_shader_slm(cmd, shader))
+      return;
 
-   uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };
-
-   uint32_t qmd[TG_GPU_QMD_WORDS] = {0};
-   uint32_t *inline_qmd = NVK_CAPTURE_DIRECT_QMD ? qmd : NULL;
-   uint64_t qmd_addr;
-   VkResult result = nvk_cmd_upload_qmd(cmd, shader, NULL,
-                                        root, root_size,
-                                        group_count,
-                                        &qmd_addr, NULL, inline_qmd);
-   if (result != VK_SUCCESS) {
+   struct nvk_buffer_address root = { .size = root_size };
+   void *root_map;
+   VkResult result = nvk_cmd_alloc_root(cmd, root_size, &root.base_addr,
+                                        &root_map);
+   if (unlikely(result != VK_SUCCESS)) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+   memcpy(root_map, root_data, root_size);
 
-   if (shader != NULL) {
-      result = nvk_device_ensure_slm(dev, shader->info.slm_size,
-                                        shader->info.crs_size);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
-      }
-   }
-
-   nvk_push_direct_dispatch(cmd, qmd_addr, inline_qmd, true);
+   const uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
+   nvk_push_direct_dispatch(cmd, shader, NULL, &root, global_size, true);
 }
 
 void
@@ -439,25 +700,46 @@ nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
                         uint32_t groupCountY,
                         uint32_t groupCountZ)
 {
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+   const struct nvk_root_reads *reads = &shader->cbuf_map.root_reads;
+   const uint32_t global_size[3] = { groupCountX, groupCountY, groupCountZ };
 
-   struct nvk_root_descriptor_table root = {
-      .cs.group_count = {
-         groupCountX,
-         groupCountY,
-         groupCountZ,
-      },
-   };
-   assert(push_size <= sizeof(root.push));
-   memcpy(root.push, push_data, push_size);
+   if (!nvk_cmd_ensure_shader_slm(cmd, shader))
+      return;
+
+   struct nvk_root_descriptor_table *root;
+   struct nvk_buffer_address root_ba = { .size = sizeof(*root) };
+   void *root_map;
+   VkResult result = nvk_cmd_alloc_root(cmd, sizeof(*root),
+                                        &root_ba.base_addr, &root_map);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   root = root_map;
+
+   /* These shaders have no descriptors.  Like for others, words which nobody
+    * set are zero.
+    */
+   assert(reads->sets == 0 && !reads->dynamic_starts && !reads->dynamic_buffers);
+
+   if (reads->base_group)
+      memset(root->cs.base_group, 0, sizeof(root->cs.base_group));
+   if (reads->group_count)
+      memcpy(root->cs.group_count, global_size, sizeof(root->cs.group_count));
+
+   assert(push_size <= sizeof(root->push));
+   memcpy(root->push, push_data, push_size);
+   const uint32_t push_end = util_last_bit(reads->push) * NVK_ROOT_PUSH_BLOCK_SIZE;
+   if (push_end > push_size)
+      memset(&root->push[push_size], 0, push_end - push_size);
 
    if (NAK_CAN_PRINTF) {
+      struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
       struct nvkmd_mem *bo = (struct nvkmd_mem *)dev->printf.bo;
-      root.printf_buffer_addr = bo->va->addr;
+      root->printf_buffer_addr = bo->va->addr;
    }
 
-   nvk_cmd_dispatch_with_root(cmd, shader, &root, sizeof(root),
-                              groupCountX, groupCountY, groupCountZ);
+   nvk_push_direct_dispatch(cmd, shader, NULL, &root_ba, global_size, true);
 }
 
 static void
@@ -604,6 +886,37 @@ nvk_mme_dispatch_indirect(struct mme_builder *b)
    }
 }
 
+/* Where the macro for indirect dispatches writes the group count.  The caller
+ * has brought the root table up to date.
+ */
+static VkResult
+nvk_cmd_group_count_root_addr(struct nvk_cmd_buffer *cmd, uint64_t *addr)
+{
+   struct nvk_compute_state *cs = &cmd->state.cs;
+
+   if (cs->shader->cbuf_map.root_reads.group_count) {
+      *addr = cs->root_addr;
+      return VK_SUCCESS;
+   }
+
+   /* Other dispatches may use this root table, which has to stay as it is */
+   if (cs->group_count_sink_addr == 0) {
+      const uint32_t size =
+         align(nvk_root_descriptor_offset(cs.group_count) +
+               sizeof(cs->root_map->cs.group_count), 0x100);
+      void *map;
+      VkResult result = nvk_cmd_alloc_root(cmd, size,
+                                           &cs->group_count_sink_addr, &map);
+      if (unlikely(result != VK_SUCCESS)) {
+         cs->group_count_sink_addr = 0;
+         return result;
+      }
+   }
+   *addr = cs->group_count_sink_addr;
+
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
                             const VkDispatchIndirect2InfoKHR* pInfo)
@@ -611,25 +924,41 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   struct nvk_compute_state *cs = &cmd->state.cs;
 
    uint64_t dispatch_addr = pInfo->addressRange.address;
 
    /* We set these through the MME */
-   uint32_t base_workgroup[3] = { 0, 0, 0 };
-   uint32_t global_size[3] = { 0, 0, 0 };
-   nvk_flush_compute_state(cmd, base_workgroup, global_size);
-
-   uint32_t qmd[TG_GPU_QMD_WORDS] = {0};
-   uint32_t *inline_qmd =
-      (NVK_CAPTURE_DIRECT_QMD &&
-       nvk_cmd_buffer_compute_cls(cmd) < TURING_COMPUTE_A) ? qmd : NULL;
-   uint64_t qmd_addr = 0, root_desc_addr = 0;
-   VkResult result = nvk_cmd_flush_cs_qmd(cmd, &cmd->state, global_size,
-                                          &qmd_addr, &root_desc_addr,
-                                          inline_qmd);
-   if (result != VK_SUCCESS) {
+   const uint32_t base_workgroup[3] = { 0, 0, 0 };
+   const uint32_t global_size[3] = { 0, 0, 0 };
+   VkResult result = nvk_flush_compute_state(cmd, base_workgroup, global_size,
+                                             true);
+   if (unlikely(result != VK_SUCCESS)) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
+   }
+
+   uint64_t root_desc_addr;
+   result = nvk_cmd_group_count_root_addr(cmd, &root_desc_addr);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   const struct nvk_buffer_address root = {
+      .base_addr = cs->root_addr,
+      .size = sizeof(cs->descriptors.root),
+   };
+   const bool inline_qmd =
+      NVK_INLINE_QMD && nvk_cmd_buffer_compute_cls(cmd) < TURING_COMPUTE_A;
+   uint64_t qmd_addr = 0;
+   if (!inline_qmd) {
+      result = nvk_cmd_upload_qmd(cmd, cs->shader, &cs->descriptors, &root,
+                                  global_size, &qmd_addr);
+      if (unlikely(result != VK_SUCCESS)) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
    }
 
    struct nv_push *p;
@@ -659,8 +988,9 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
       P_INLINE_DATA(p, qmd_addr);
       P_INLINE_DATA(p, nvk_compute_local_size(cmd));
    } else {
+      /* The KMD wants everything after the indirect data in one piece */
       const uint32_t reserve_dw =
-         16 + (inline_qmd ? TG_GPU_QMD_RECORD_WORDS : 0);
+         16 + (inline_qmd ? 1 + TG_GPU_QMD_RECORD_WORDS : 0);
       p = nvk_cmd_buffer_push(cmd, reserve_dw);
       /* Stall the command streamer */
       if (pdev->info.cls_compute >= HOPPER_COMPUTE_A) {
@@ -685,21 +1015,12 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
       P_INLINE_DATA(p, nvk_compute_local_size(cmd));
       if (inline_qmd) {
          nvk_push_legacy_host_wfi(p, SUBC_NV9097);
-         nvk_push_direct_dispatch(cmd, qmd_addr, inline_qmd, false);
+         nvk_push_direct_dispatch(cmd, cs->shader, &cs->descriptors, &root,
+                                  global_size, false);
          nvk_cmd_buffer_end_indirect(cmd);
          return;
       }
    }
 
-   P_MTHD(p, NVA0C0, SEND_PCAS_A);
-   P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
-   if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {
-      P_IMMD(p, NVA0C0, SEND_SIGNALING_PCAS_B, {
-            .invalidate = INVALIDATE_TRUE,
-            .schedule = SCHEDULE_TRUE
-      });
-   } else {
-      P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
-             PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
-   }
+   nvk_push_launch(p, nvk_cmd_buffer_compute_cls(cmd), qmd_addr);
 }

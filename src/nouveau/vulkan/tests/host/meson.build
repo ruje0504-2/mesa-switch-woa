@@ -69,14 +69,17 @@ foreach s : [
   ['dispatch_count.comp', 'dispatch.comp',
    ['-DLOCAL_X=8', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DPUSH_FIRST', '-DCOUNT', '-DDATA']],
   ['dispatch_group.comp', 'dispatch.comp',
-   ['-DLOCAL_X=4', '-DLOCAL_Y=4', '-DLOCAL_Z=2', '-DPUSH_LAST', '-DGROUP', '-DMOVING', '-DSHARED=256']],
+   ['-DLOCAL_X=4', '-DLOCAL_Y=4', '-DLOCAL_Z=2', '-DPUSH_LAST', '-DGROUP', '-DMOVING', '-DSHARED=256',
+    '-DTABLE=90001']],
   ['dispatch_index.comp', 'dispatch.comp',
    ['-DLOCAL_X=16', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DPUSH_ANY', '-DPARAMS', '-DDATA', '-DSCRATCH=64']],
   ['dispatch_pushed.comp', 'dispatch.comp', ['-DLOCAL_X=8', '-DLOCAL_Y=8', '-DLOCAL_Z=1', '-DPUSHED']],
   ['dispatch_several.comp', 'dispatch.comp',
    ['-DLOCAL_X=1', '-DLOCAL_Y=1', '-DLOCAL_Z=1', '-DSEVERAL', '-DPARAMS', '-DPUSH_FIRST', '-DPUSH_LAST', '-DDATA']],
   ['dispatch_plain.comp', 'dispatch.comp',
-   ['-DLOCAL_X=32', '-DLOCAL_Y=2', '-DLOCAL_Z=1', '-DPARAMS', '-DDATA']],
+   ['-DLOCAL_X=32', '-DLOCAL_Y=2', '-DLOCAL_Z=1', '-DPARAMS', '-DDATA', '-DTABLE=70001']],
+  ['dispatch_crowd.comp', 'dispatch.comp',
+   ['-DLOCAL_X=4', '-DLOCAL_Y=3', '-DLOCAL_Z=1', '-DCROWD', '-DPUSHED', '-DDATA']],
 ]
   nvk_host_spirv += custom_target(
     s[0] + '.spv',
@@ -147,6 +150,17 @@ nvk_static_state_check = executable(
   include_directories : [inc_include, inc_src, include_directories('../..')],
   dependencies : nvk_deps,
   link_with : libnvk,
+  link_args : ld_args_gc_sections,
+  build_by_default : not with_platform_windows,
+)
+
+nvk_qmd_check = executable(
+  'nvk-qmd-check',
+  'qmd_check.c',
+  include_directories : [inc_include, inc_src, include_directories('../..')],
+  dependencies : [nvk_deps, with_platform_windows ? cc.find_library('gdi32') : []],
+  link_with : libnvk,
+  objects : with_platform_windows ? files(nvk_kmt_object) : [],
   link_args : ld_args_gc_sections,
   build_by_default : not with_platform_windows,
 )

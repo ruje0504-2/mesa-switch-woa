@@ -100,34 +100,35 @@ nvk_cbufs_match(const struct nvk_cbuf *a, const struct nvk_cbuf *b)
 /** Granularity at which push constants are tracked and uploaded */
 #define NVK_ROOT_PUSH_BLOCK_SIZE 16
 
-/** Descriptor state a shader reads from the root table in cbuf 0
+/** Parts of the root table in cbuf 0, for instance those a shader reads
  *
- * Anything which is not listed here lives in the CPU copy of the root table
- * only and never has to be sent to the GPU for this shader.  Draw parameters
- * and other words written by macros are not tracked.
+ * Whatever a graphics shader reads but is not listed here is sent by whoever
+ * changes it: draw parameters and other words written by macros.
  */
 struct nvk_root_reads {
-   /** nvk_root_descriptor_table::sets, one bit per set */
-   uint32_t sets;
-   /** nvk_root_descriptor_table::push, one bit per NVK_ROOT_PUSH_BLOCK_SIZE */
-   uint16_t push;
-   /** nvk_root_descriptor_table::set_dynamic_buffer_start */
-   uint8_t dynamic_starts;
-   /** nvk_root_descriptor_table::dynamic_buffers */
-   uint8_t dynamic_buffers;
+   union {
+      struct {
+         /** nvk_root_descriptor_table::sets, one bit per set */
+         uint32_t sets;
+         /** nvk_root_descriptor_table::push, one bit per
+          * NVK_ROOT_PUSH_BLOCK_SIZE
+          */
+         uint16_t push;
+         /** nvk_root_descriptor_table::set_dynamic_buffer_start */
+         uint16_t dynamic_starts : 1;
+         /** nvk_root_descriptor_table::dynamic_buffers */
+         uint16_t dynamic_buffers : 1;
+         /** nvk_root_descriptor_table::cs, only for compute shaders */
+         uint16_t base_group : 1;
+         uint16_t group_count : 1;
+         /** Everything else, only for compute shaders */
+         uint16_t other : 1;
+         uint16_t _pad : 11;
+      };
+      uint64_t bits;
+   };
 };
 static_assert(sizeof(struct nvk_root_reads) == 8, "This struct has no holes");
-
-static inline void
-nvk_root_reads_add(struct nvk_root_reads *reads,
-                   const struct nvk_root_reads *others)
-{
-   uint64_t a, b;
-   memcpy(&a, reads, sizeof(a));
-   memcpy(&b, others, sizeof(b));
-   a |= b;
-   memcpy(reads, &a, sizeof(a));
-}
 
 struct nvk_cbuf_map {
    uint32_t cbuf_count;
@@ -196,6 +197,12 @@ struct nvk_shader {
    uint16_t vtgm_push_dw_count;
    uint32_t *push_dw;
 
+   /* Compute shaders before Pascal: what each of their QMDs contains.  Only the
+    * size of the dispatch and constant buffers other than the shader's own
+    * are missing, see nvk_fill_qmd().
+    */
+   uint32_t *qmd;
+
    /* Nearly all shaders of a stage need the same setup and only differ in
     * their program and its number of registers.  setup_id identifies what
     * else push_dw contains, and vtgm_setup_id what follows after
@@ -234,6 +241,11 @@ void
 nvk_nir_gather_root_reads(nir_shader *nir,
                           const struct nvk_physical_device *pdev,
                           struct nvk_root_reads *reads);
+
+/** Fills nvk_shader::qmd once the shader has its place in memory */
+VkResult
+nvk_shader_init_qmd(struct nvk_device *dev, struct nvk_shader *shader,
+                    const VkAllocationCallbacks *pAllocator);
 
 bool nvk_nir_lower_mesh_shader(nir_shader *nir, VkShaderCreateFlagsEXT shader_flags);
 bool nvk_nir_lower_task_shader(nir_shader *nir);

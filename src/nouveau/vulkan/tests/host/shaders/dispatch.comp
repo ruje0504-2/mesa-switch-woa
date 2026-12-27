@@ -9,6 +9,7 @@ layout(set = 0, binding = 0, std140) uniform Params { uvec4 c[16]; } params;
 layout(set = 0, binding = 1, std430) buffer Data { uint v[]; } data;
 layout(set = 0, binding = 2, std140) uniform Moving { uvec4 c[16]; } moving;
 layout(set = 0, binding = 3, std430) buffer MovingData { uint v[]; } moving_data;
+layout(set = 0, binding = 4, std140) uniform Crowd { uvec4 c[16]; } crowd[7];
 layout(set = 1, binding = 0, r32ui) uniform uimage2D image;
 layout(set = 1, binding = 1, std140) uniform Pushed { uvec4 c[16]; } pushed;
 layout(set = 1, binding = 2, std430) buffer PushedData { uint v[]; } pushed_data;
@@ -16,6 +17,13 @@ layout(set = 2, binding = 0, std140) uniform Several { uvec4 c[16]; } several[2]
 
 #ifdef SHARED
 shared uint cells[SHARED];
+#endif
+#ifdef TABLE /* constant data, which the driver puts into a buffer */
+const uint t = TABLE;
+const uvec4 table[8] = uvec4[8](uvec4(t, 13771, 221093, 39301), uvec4(t, 561037, 60289, 749011),
+                                uvec4(t, 983063, 81707, 7710029), uvec4(t, 52901, 4430029, 307009),
+                                uvec4(19139, t, 2770009, 35311), uvec4(503003, t, 66701, 713021),
+                                uvec4(94109, t, 859003, 73121), uvec4(5870017, t, 41903, 379009));
 #endif
 
 void main()
@@ -51,6 +59,10 @@ void main()
 #ifdef SEVERAL
    x += several[pc.v[0] & 1u].c[3].x;
 #endif
+#ifdef CROWD /* These get all constant buffer slots, so that none is left for the descriptor sets. */
+#define USE(n) (crowd[n].c[1].x ^ crowd[n].c[4].y ^ crowd[n].c[7].z ^ crowd[n].c[10].w)
+   x += USE(0) + USE(1) + USE(2) + USE(3) + USE(4) + USE(5) + USE(6);
+#endif
 #ifdef SHARED
    // Each lane reads a cell written by its neighbour, including the last lane.
    const uint lanes = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
@@ -65,6 +77,9 @@ void main()
       big[j] = x ^ (j * i);
    for (uint j = 0u; j < 9u; j++)
       x += big[(x + j) % uint(SCRATCH)];
+#endif
+#ifdef TABLE
+   x += table[x & 7u][i & 3u];
 #endif
 #ifdef MOVING
    moving_data.v[i + 512u] = x; // second half of the 4 KiB descriptor

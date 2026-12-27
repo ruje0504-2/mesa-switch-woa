@@ -33,6 +33,7 @@
 #include "nvk_transfers.h"
 #include "stream_bindings.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstring>
@@ -391,7 +392,8 @@ private:
    unsigned views_seen_ = 0;         /* of the expected draw */
    std::vector<std::pair<ExpectedDispatch, BarrierNeeds>> expected_dispatches_;
    size_t next_dispatch_ = 0;
-   std::vector<Range> running_;      /* root tables of dispatches nobody has waited for */
+   /* Root tables which dispatches may still read, or the constant buffer cache may still have */
+   std::vector<Range> running_, cached_;
    std::unique_ptr<InternalPipelines> internal_;
    std::unique_ptr<Passes> passes_;
    std::unique_ptr<Programs> programs_;
@@ -730,8 +732,12 @@ Check::barrier_seen(uint32_t m, uint32_t v)
    seen_.any |= seen;
    if ((seen | seen_.after_wait) & NEED_WAIT)
       seen_.after_wait |= seen;
-   if (seen & NEED_WAIT)
+   if (seen & NEED_WAIT) {
+      cached_.insert(cached_.end(), running_.begin(), running_.end());
       running_.clear();
+   }
+   if (seen & NEED_CONSTANTS)
+      cached_.clear();
 }
 
 void
@@ -822,6 +828,14 @@ Check::dispatch_seen(const uint32_t *qmd)
       for (unsigned i = 0; i < 8; i++)
          push[i] = bindings_.root_word(NVK_PROBE_COMPUTE_GROUP, nvk_probe_root_push() + 4 * i);
       std::string wrong = !internal_->error.empty() ? internal_->error : bindings_.error;
+      const nvk_probe_shader &probe = pipeline->shaders[0].probe;
+      for (unsigned i = 0; i < 3 && wrong.empty(); i++) {
+         const uint32_t base = nvk_probe_root_base_group() + 4 * i, count = nvk_probe_root_group_count() + 4 * i;
+         if (nvk_probe_root_read_known(&probe, base, 4) && bindings_.root_word(probe.group, base) != 0)
+            wrong = "it does not start with the first group";
+         if (nvk_probe_root_read_known(&probe, count, 4) && bindings_.root_word(probe.group, count) != groups[i])
+            wrong = "it reads another number of groups";
+      }
       if (wrong.empty())
          wrong = transfers_->run(pipeline->name, push, groups);
       if (!wrong.empty())
@@ -844,15 +858,16 @@ Check::dispatch_seen(const uint32_t *qmd)
       error("dispatch %zu: %s", next_dispatch_, wrong.c_str());
 }
 
-/* An indirect dispatch writes its size into its root table.  No other one may
- * still look there. */
+/* An indirect dispatch writes its size into a root table, but not into one
+ * which another dispatch has used. */
 void
 Check::store_seen(uint64_t address, uint32_t bytes)
 {
-   for (const Range &r : running_) {
-      if (address <= r.end && address + bytes > r.base)
-         error("the root table of a dispatch changes while it may still run");
-   }
+   const auto hit = [&](const Range &r) { return address <= r.end && address + bytes > r.base; };
+   if (std::any_of(running_.begin(), running_.end(), hit))
+      error("the root table of a dispatch changes while it may still run");
+   if (std::any_of(cached_.begin(), cached_.end(), hit))
+      error("a root table changes but the constant buffer cache may keep it");
 }
 
 VkDescriptorBufferInfo
@@ -1786,6 +1801,7 @@ Check::submit(const VkCommandBuffer *cmds, unsigned count)
    }
    submission_goes_on_ = false;
    running_.clear();
+   cached_.clear();
    NVK_HOST_VK(vk_.QueueSubmit2(vk_.queue, batches.size(), batches.data(), VK_NULL_HANDLE));
    NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
    if (failed())

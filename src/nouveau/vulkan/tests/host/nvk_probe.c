@@ -85,6 +85,12 @@ nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset
       const uint32_t sets = nvk_root_descriptor_offset(sets), push = nvk_root_descriptor_offset(push);
       const uint32_t starts = nvk_root_descriptor_offset(set_dynamic_buffer_start);
       const uint32_t dynamic = nvk_root_descriptor_offset(dynamic_buffers);
+      const uint32_t base = nvk_root_descriptor_offset(cs.base_group);
+      const uint32_t count = nvk_root_descriptor_offset(cs.group_count);
+      if (shader->group == NVK_PROBE_COMPUTE_GROUP && b < sets &&
+          !(b - base < sizeof(root->cs.base_group) ? reads->base_group :
+            b - count < sizeof(root->cs.group_count) ? reads->group_count : reads->other))
+         return false;
       if (b >= sets && b < sets + sizeof(root->sets) &&
           !(reads->sets & (1u << (b - sets) / sizeof(root->sets[0]))))
          return false;
