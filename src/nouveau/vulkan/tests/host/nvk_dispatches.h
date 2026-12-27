@@ -32,13 +32,17 @@ enum ComputeReads : uint32_t {
    CS_PUSHED = 1 << 7,     /* push descriptors */
    CS_SEVERAL = 1 << 8,
    CS_DATA = 1 << 9,
+   CS_CROWD = 1 << 10,     /* so many buffers that the sets have no slot */
 };
+
+enum { CROWD = 7 };
 
 struct ComputeShader {
    const char *name;
    uint32_t reads;
    uint32_t shared; /* bytes of memory for each workgroup */
    uint32_t invocations; /* in one */
+   VkPipelineLayout layout;
    VkPipeline pipeline;
    nvk_probe_shader probe;
 };
@@ -46,9 +50,10 @@ struct ComputeShader {
 struct ComputeState {
    const ComputeShader *shader = nullptr;
    uint32_t push[32] = {}, pushed = 0; /* a bit for each word which has a value */
+   VkPipelineLayout layout = VK_NULL_HANDLE; /* of the sets */
    bool sets[3] = {};                  /* are they bound? */
    uint32_t descriptors = 0;           /* a bit for each of those pushed */
-   BufferPart params, data, moving, moving_data, pushed_params, pushed_data, several[2];
+   BufferPart params, data, moving, moving_data, crowd[CROWD], pushed_params, pushed_data, several[2];
    uint32_t image = 0;                 /* the word of its descriptor */
 };
 
@@ -86,7 +91,7 @@ private:
    enum { SETS = 6, QUERIES = 256 };
    struct Set {
       VkDescriptorSet handle = VK_NULL_HANDLE;
-      BufferPart params, data;
+      BufferPart params, data, crowd[CROWD];
       uint32_t moving = 0, moving_data = 0; /* offsets */
       bool moving_null = false;
    };
@@ -96,6 +101,7 @@ private:
    VkDescriptorBufferInfo storage(BufferPart &part);
    void write(Set &set, bool all);
    void bind_shader(const ComputeShader &shader);
+   void use_layout(VkPipelineLayout layout);
    void push(unsigned first, unsigned count);
    void bind_set();
    void bind_several();
@@ -107,7 +113,9 @@ private:
    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
    std::vector<ComputeShader> shaders_;
    VkDescriptorSetLayout layouts_[3];
-   VkPipelineLayout layout_;
+   /* All sets, and one which leaves out the pushed one.  Shaders with that do
+    * not know how many dynamic buffers come before those of the last set. */
+   VkPipelineLayout layout_, partial_layout_;
    VkDescriptorPool pool_;
    Set sets_[SETS];
    VkDescriptorSet several_;

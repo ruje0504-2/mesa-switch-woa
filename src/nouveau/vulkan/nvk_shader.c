@@ -29,6 +29,7 @@
 
 #include "cla097.h"
 #include "clb097.h"
+#include "clc0c0.h"
 #include "clc597.h"
 #include "nv_push_cl9097.h"
 #include "nv_push_clb197.h"
@@ -1174,6 +1175,44 @@ nvk_shader_fill_push(struct nvk_device *dev,
 
 static const struct vk_shader_ops nvk_shader_ops;
 
+VkResult
+nvk_shader_init_qmd(struct nvk_device *dev, struct nvk_shader *shader,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+
+   /* nvk_fill_qmd() only knows where QMDs of version 0.6 have the rest */
+   if (pdev->info.cls_compute >= PASCAL_COMPUTE_A)
+      return VK_SUCCESS;
+
+   struct nak_qmd_info info = {
+      .addr = shader->hdr_addr,
+      .smem_size = shader->info.cs.smem_size,
+   };
+   for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
+      if (shader->cbuf_map.cbufs[c].type == NVK_CBUF_TYPE_SHADER_DATA &&
+          shader->data_size > 0) {
+         const uint32_t size = align(shader->data_size,
+                                     nvk_min_cbuf_alignment(&pdev->info));
+         info.cbufs[info.num_cbufs++] = (struct nak_qmd_cbuf) {
+            .index = c,
+            .addr = shader->data_addr,
+            .size = MIN2(size, NVK_MAX_CBUF_SIZE),
+         };
+      }
+   }
+
+   const uint32_t size_B = nak_qmd_size_B(&pdev->info);
+   shader->qmd = vk_zalloc2(&dev->vk.alloc, pAllocator, size_B, 8,
+                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (shader->qmd == NULL)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   nak_fill_qmd(&pdev->info, &shader->info, &info, shader->qmd, size_B);
+
+   return VK_SUCCESS;
+}
+
 static void
 nvk_shader_init_cbuf_slots(struct nvk_shader *shader)
 {
@@ -1219,6 +1258,7 @@ nvk_shader_destroy(struct vk_device *vk_dev,
    struct nvk_shader *shader = container_of(vk_shader, struct nvk_shader, vk);
 
    vk_free2(&dev->vk.alloc, pAllocator, shader->push_dw);
+   vk_free2(&dev->vk.alloc, pAllocator, shader->qmd);
 
    if (shader->upload_size > 0) {
       nvk_heap_free(dev, &dev->shader_heap,
@@ -1295,8 +1335,11 @@ nvk_compile_shader(struct nvk_device *dev,
       }
    }
 
-   if (info->stage != MESA_SHADER_COMPUTE && dev->nvkmd) {
-      result = nvk_shader_fill_push(dev, shader, pAllocator);
+   if (dev->nvkmd) {
+      if (info->stage == MESA_SHADER_COMPUTE)
+         result = nvk_shader_init_qmd(dev, shader, pAllocator);
+      else
+         result = nvk_shader_fill_push(dev, shader, pAllocator);
       if (result != VK_SUCCESS) {
          nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          return result;
@@ -1470,8 +1513,11 @@ nvk_deserialize_shader(struct vk_device *vk_dev,
       }
    }
 
-   if (info.stage != MESA_SHADER_COMPUTE && dev->nvkmd) {
-      result = nvk_shader_fill_push(dev, shader, pAllocator);
+   if (dev->nvkmd) {
+      if (info.stage == MESA_SHADER_COMPUTE)
+         result = nvk_shader_init_qmd(dev, shader, pAllocator);
+      else
+         result = nvk_shader_fill_push(dev, shader, pAllocator);
       if (result != VK_SUCCESS) {
          nvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          return result;

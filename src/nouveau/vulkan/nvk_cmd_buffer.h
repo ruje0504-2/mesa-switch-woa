@@ -130,10 +130,11 @@ enum nvk_descriptor_flush {
 
 /** Root table words which describe descriptor sets and push constants
  *
- * The CPU copy in nvk_descriptor_state::root is always current.  The compute
- * path uploads all of it for each dispatch.  Graphics shares one table with
- * the whole queue, updated by inline methods between draws, so we only send
- * words which are both stale on the GPU and read by a bound shader:
+ * The CPU copy in nvk_descriptor_state::root is always current.  Compute has
+ * tables in upload memory and only asks what has changed, see
+ * nvk_compute_state::root_addr.  Graphics shares one table with the whole
+ * queue, updated by inline methods between draws, so we only send words which
+ * are both stale on the GPU and read by a bound shader:
  *
  *  - "known" means that this command buffer has set the word.  Before that
  *    the GPU holds whatever an earlier command buffer left behind.
@@ -412,6 +413,25 @@ struct nvk_compute_state {
    struct nvk_descriptor_state descriptors;
    struct nvk_shader *shader;
    bool active_compute_invocations_query;
+
+   /** Upload memory with the root table of the latest dispatch, or 0
+    *
+    * All dispatches of a command buffer may run at the same time, and more than
+    * once, so nothing in a root table may change after one of them has been
+    * told to use it.  Later ones share it as long as they need the same
+    * values, and may still add what no earlier one reads.
+    */
+   uint64_t root_addr;
+   struct nvk_root_descriptor_table *root_map;
+   /** What root_map contains */
+   struct nvk_root_reads root_written;
+   /** What of it is still the same as in descriptors.root */
+   struct nvk_root_reads root_current;
+
+   /** Memory for a group count nobody reads, or 0.  Indirect dispatches always
+    * write it.
+    */
+   uint64_t group_count_sink_addr;
 };
 
 struct nvk_cmd_push {
@@ -704,12 +724,23 @@ nvk_cmd_buffer_get_cbuf_descriptor_addr(struct nvk_cmd_buffer *cmd,
                                         const struct nvk_descriptor_state *desc,
                                         const struct nvk_cbuf *cbuf);
 
+/** Fills in a QMD, qmd_size_B says how large those of this device are
+ *
+ * The shader finds its root table at root.  Without descriptors it may only
+ * have that and constant data as constant buffers.
+ */
+void nvk_fill_qmd(const struct nvk_physical_device *pdev,
+                  const struct nvk_shader *shader,
+                  const struct nvk_descriptor_state *desc,
+                  const struct nvk_buffer_address *root,
+                  const uint32_t global_size[3],
+                  uint32_t *qmd, uint32_t qmd_size_B);
+
 VkResult nvk_cmd_flush_cs_qmd(struct nvk_cmd_buffer *cmd,
                               const struct nvk_cmd_state *state,
-                              uint32_t global_size[3],
+                              const uint32_t global_size[3],
                               uint64_t *qmd_addr_out,
-                              uint64_t *root_desc_addr_out,
-                              uint32_t *inline_qmd);
+                              uint64_t *root_desc_addr_out);
 
 void nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd);

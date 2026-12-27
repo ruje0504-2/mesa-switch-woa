@@ -2562,7 +2562,7 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
       if (shader == NULL)
          continue;
 
-      nvk_root_reads_add(&reads, &shader->cbuf_map.root_reads);
+      reads.bits |= shader->cbuf_map.root_reads.bits;
       memory_sets |= shader->cbuf_memory_sets;
 
       const uint32_t g = nvk_cbuf_binding_for_stage(stage, has_task_shader);

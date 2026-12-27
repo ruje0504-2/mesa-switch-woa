@@ -17,13 +17,17 @@ namespace {
 enum { ARGUMENTS = 4096, ARGUMENT_BYTES = 16, PART = 1024 };
 
 /* The shaders of meson.build, with as much shared memory as they are built for */
-const ComputeShader variants[] = {
-   {"count", CS_PUSH_FIRST | CS_COUNT | CS_DATA, 0, 8, VK_NULL_HANDLE, {}},
-   {"group", CS_PUSH_LAST | CS_GROUP | CS_MOVING, 1024, 32, VK_NULL_HANDLE, {}},
-   {"index", CS_PUSH_ANY | CS_PARAMS | CS_DATA, 0, 16, VK_NULL_HANDLE, {}},
-   {"pushed", CS_PUSHED, 0, 64, VK_NULL_HANDLE, {}},
-   {"several", CS_SEVERAL | CS_PARAMS | CS_PUSH_FIRST | CS_PUSH_LAST | CS_DATA, 0, 1, VK_NULL_HANDLE, {}},
-   {"plain", CS_PARAMS | CS_DATA, 0, 64, VK_NULL_HANDLE, {}},
+const struct {
+   const char *name;
+   uint32_t reads, shared, invocations;
+} variants[] = {
+   {"count", CS_PUSH_FIRST | CS_COUNT | CS_DATA, 0, 8},
+   {"group", CS_PUSH_LAST | CS_GROUP | CS_MOVING, 1024, 32},
+   {"index", CS_PUSH_ANY | CS_PARAMS | CS_DATA, 0, 16},
+   {"pushed", CS_PUSHED, 0, 64},
+   {"several", CS_SEVERAL | CS_PARAMS | CS_PUSH_FIRST | CS_PUSH_LAST | CS_DATA, 0, 1},
+   {"plain", CS_PARAMS | CS_DATA, 0, 64},
+   {"crowd", CS_CROWD | CS_PUSHED | CS_DATA, 0, 12},
 };
 
 uint32_t
@@ -48,17 +52,18 @@ text(const char *format, ...)
 
 Dispatches::Dispatches(scene *s, const char *spirv_dir, std::mt19937 &rng) : s_(s), vk_(*s->host), rng_(rng)
 {
-   const VkDescriptorType types[3][4] = {
+   const VkDescriptorType types[3][5] = {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC},
    };
-   const unsigned counts[3] = {4, 3, 1};
+   const unsigned counts[3] = {5, 3, 1};
    for (unsigned set = 0; set < 3; set++) {
-      VkDescriptorSetLayoutBinding bindings[4] = {};
+      VkDescriptorSetLayoutBinding bindings[5] = {};
       for (unsigned b = 0; b < counts[set]; b++)
-         bindings[b] = {b, types[set][b], set == 2 ? 2u : 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+         bindings[b] = {b, types[set][b], b == 4 ? CROWD : set == 2 ? 2u : 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
       VkDescriptorSetLayoutCreateInfo info = {};
       info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
       info.flags = set == 1 ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
@@ -74,10 +79,16 @@ Dispatches::Dispatches(scene *s, const char *spirv_dir, std::mt19937 &rng) : s_(
    layout.pushConstantRangeCount = 1;
    layout.pPushConstantRanges = &range;
    NVK_HOST_VK(vk_.CreatePipelineLayout(vk_.device, &layout, nullptr, &layout_));
+   const VkDescriptorSetLayout without_pushed[] = {layouts_[0], VK_NULL_HANDLE, layouts_[2]};
+   layout.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+   layout.pSetLayouts = without_pushed;
+   NVK_HOST_VK(vk_.CreatePipelineLayout(vk_.device, &layout, nullptr, &partial_layout_));
 
    VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_->commands);
    nvk_host_begin(&vk_, cmd);
-   for (ComputeShader shader : variants) {
+   for (const auto &v : variants) {
+      ComputeShader shader = {v.name, v.reads, v.shared, v.invocations,
+                              v.reads & CS_SEVERAL ? partial_layout_ : layout_, VK_NULL_HANDLE, {}};
       std::ifstream in(std::string(spirv_dir) + "/dispatch_" + shader.name + ".comp.spv", std::ios::binary);
       const std::vector<char> code((std::istreambuf_iterator<char>(in)), {});
       NVK_HOST_CHECK(!code.empty());
@@ -92,7 +103,7 @@ Dispatches::Dispatches(scene *s, const char *spirv_dir, std::mt19937 &rng) : s_(
       info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
       info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
       info.stage.pName = "main";
-      info.layout = layout_;
+      info.layout = shader.layout;
       NVK_HOST_VK(vk_.CreateShaderModule(vk_.device, &module, nullptr, &info.stage.module));
       NVK_HOST_VK(vk_.CreateComputePipelines(vk_.device, VK_NULL_HANDLE, 1, &info, nullptr, &shader.pipeline));
       vk_.DestroyShaderModule(vk_.device, info.stage.module, nullptr);
@@ -104,7 +115,7 @@ Dispatches::Dispatches(scene *s, const char *spirv_dir, std::mt19937 &rng) : s_(
    vk_.FreeCommandBuffers(vk_.device, s_->commands, 1, &cmd);
 
    const VkDescriptorPoolSize sizes[] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SETS * (1 + CROWD)}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS},
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, SETS + 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, SETS},
    };
    VkDescriptorPoolCreateInfo pool = {};
@@ -185,6 +196,7 @@ Dispatches::~Dispatches()
    vk_.DestroyDescriptorPool(vk_.device, pool_, nullptr);
    for (const ComputeShader &shader : shaders_)
       vk_.DestroyPipeline(vk_.device, shader.pipeline, nullptr);
+   vk_.DestroyPipelineLayout(vk_.device, partial_layout_, nullptr);
    vk_.DestroyPipelineLayout(vk_.device, layout_, nullptr);
    for (VkDescriptorSetLayout layout : layouts_)
       vk_.DestroyDescriptorSetLayout(vk_.device, layout, nullptr);
@@ -217,16 +229,17 @@ Dispatches::storage(BufferPart &part)
 void
 Dispatches::write(Set &set, bool all)
 {
-   VkDescriptorBufferInfo infos[4];
-   VkWriteDescriptorSet writes[4] = {};
+   VkDescriptorBufferInfo infos[4 + CROWD];
+   VkWriteDescriptorSet writes[5] = {};
    static const VkDescriptorType types[] = {
       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
    };
    unsigned n = 0;
-   for (unsigned b = 0; b < 4; b++) {
+   for (unsigned b = 0; b < 5; b++) {
       if (!all && pick(2))
          continue;
+      writes[n].descriptorCount = 1;
       switch (b) {
       case 0: infos[n] = uniform(set.params); break;
       case 1: infos[n] = storage(set.data); break;
@@ -240,11 +253,18 @@ Dispatches::write(Set &set, bool all)
          infos[n] = {set.moving_null ? VK_NULL_HANDLE : s_->storage.handle, set.moving_null ? 0 : set.moving_data,
                      set.moving_null ? VK_WHOLE_SIZE : VkDeviceSize(4 * PART)};
          break;
+      case 4: { /* the last ones, so that all fit behind the others */
+         const unsigned first = all ? 0 : pick(CROWD);
+         writes[n].dstArrayElement = first;
+         writes[n].descriptorCount = CROWD - first;
+         for (unsigned i = first; i < CROWD; i++)
+            infos[n + i - first] = uniform(set.crowd[i]);
+         break;
+      }
       }
       writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[n].dstSet = set.handle;
       writes[n].dstBinding = b;
-      writes[n].descriptorCount = 1;
       writes[n].descriptorType = types[b];
       writes[n].pBufferInfo = &infos[n];
       n++;
@@ -268,6 +288,7 @@ Dispatches::begin(VkCommandBuffer cmd)
 {
    cmd_ = cmd;
    now_ = {};
+   use_layout(layout_);
 }
 
 void
@@ -275,6 +296,18 @@ Dispatches::bind_shader(const ComputeShader &shader)
 {
    vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, shader.pipeline);
    now_.shader = &shader;
+}
+
+/* What has been bound with another layout is lost.  Push constants aren't,
+ * because all have the same. */
+void
+Dispatches::use_layout(VkPipelineLayout layout)
+{
+   if (now_.layout == layout)
+      return;
+   now_.layout = layout;
+   std::fill(std::begin(now_.sets), std::end(now_.sets), false);
+   now_.descriptors = 0;
 }
 
 void
@@ -292,9 +325,10 @@ Dispatches::bind_set()
 {
    const Set &set = sets_[pick(SETS)];
    const uint32_t offsets[2] = {pick(3) * 256, pick(3) * PART};
-   vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set.handle, 2, offsets);
+   vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, now_.layout, 0, 1, &set.handle, 2, offsets);
    now_.params = set.params;
    now_.data = set.data;
+   std::copy(std::begin(set.crowd), std::end(set.crowd), now_.crowd);
    now_.moving = {s_->constants.address + set.moving + offsets[0], PART};
    now_.moving_data = {};
    if (!set.moving_null)
@@ -310,7 +344,7 @@ Dispatches::bind_several()
       offsets[i] = pick(4) * SCENE_STEP;
       now_.several[i] = {s_->constants.address + several_offsets_[i] + offsets[i], PART};
    }
-   vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 2, 1, &several_, 2, offsets);
+   vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, now_.layout, 2, 1, &several_, 2, offsets);
    now_.sets[2] = true;
 }
 
@@ -364,7 +398,10 @@ Dispatches::change()
    }
    case 5: case 6: bind_set(); break;
    case 7: bind_several(); break;
-   case 8: push_descriptors(1 + pick(7)); break;
+   case 8:
+      if (now_.layout == layout_)
+         push_descriptors(1 + pick(7));
+      break;
    case 9: /* the same again */
       if (now_.pushed & 1)
          vk_.CmdPushConstants(cmd_, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, now_.push);
@@ -418,6 +455,7 @@ Dispatches::dispatch()
    if (!now_.shader)
       bind_shader(shaders_[pick(shaders_.size())]);
    const uint32_t reads = now_.shader->reads;
+   use_layout(now_.shader->layout);
    if (push_words(reads) & ~now_.pushed)
       push(0, 32);
    if ((reads & (CS_PARAMS | CS_MOVING | CS_DATA)) && !now_.sets[0])
@@ -527,6 +565,8 @@ Dispatches::check(const ExpectedDispatch &want, const uint32_t *qmd, StreamBindi
       buffer(0, 2, state.moving);
       buffer(0, 3, state.moving_data);
    }
+   for (unsigned i = 0; i < CROWD && (shader.reads & CS_CROWD); i++)
+      buffer(0, 4, state.crowd[i], i);
    if (shader.reads & CS_PUSHED) {
       buffer(1, 1, state.pushed_params);
       buffer(1, 2, state.pushed_data);

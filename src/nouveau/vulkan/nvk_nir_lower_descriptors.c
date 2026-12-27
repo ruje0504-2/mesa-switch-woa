@@ -1797,11 +1797,17 @@ nvk_nir_lower_descriptors(nir_shader *nir,
    return pass_lower_ubo || pass_lower_descriptors || pass_lower_ssbo;
 }
 
+struct gather_root_reads_ctx {
+   struct nvk_root_reads *reads;
+   bool compute;
+};
+
 static bool
 gather_root_reads_intrin(UNUSED nir_builder *b, nir_intrinsic_instr *intrin,
                          void *data)
 {
-   struct nvk_root_reads *reads = data;
+   const struct gather_root_reads_ctx *ctx = data;
+   struct nvk_root_reads *reads = ctx->reads;
 
    /* Descriptor lowering reads the root table through constant offsets into
     * cbuf 0 only.
@@ -1849,6 +1855,24 @@ gather_root_reads_intrin(UNUSED nir_builder *b, nir_intrinsic_instr *intrin,
       reads->push |= BITFIELD_RANGE(first, last - first + 1);
    }
 
+   if (ctx->compute) {
+      const uint32_t base_group = nvk_root_descriptor_offset(cs.base_group);
+      const uint32_t group_count = nvk_root_descriptor_offset(cs.group_count);
+      STATIC_ASSERT(nvk_root_descriptor_offset(cs.base_group) == 0);
+      STATIC_ASSERT(nvk_root_descriptor_offset(cs.group_count) ==
+                    sizeof(root->cs.base_group));
+
+      if (start < base_group + sizeof(root->cs.base_group))
+         reads->base_group = true;
+      if (start < group_count + sizeof(root->cs.group_count) &&
+          end > group_count)
+         reads->group_count = true;
+      if ((start < sets && end > sizeof(root->cs)) ||
+          (start < dynamic &&
+           end > starts + sizeof(root->set_dynamic_buffer_start)))
+         reads->other = true;
+   }
+
    return false;
 }
 
@@ -1860,8 +1884,9 @@ nvk_nir_gather_root_reads(nir_shader *nir,
                           const struct nvk_physical_device *pdev,
                           struct nvk_root_reads *reads)
 {
-   if (nvk_use_hw_root_table(&pdev->info,
-                             nir->info.stage != MESA_SHADER_COMPUTE)) {
+   const bool compute = mesa_shader_stage_is_compute(nir->info.stage);
+
+   if (nvk_use_hw_root_table(&pdev->info, !compute)) {
       /* The hardware root table spans several cbufs.  Keep it complete. */
       *reads = (struct nvk_root_reads) {
          .sets = UINT32_MAX,
@@ -1873,6 +1898,12 @@ nvk_nir_gather_root_reads(nir_shader *nir,
    }
 
    *reads = (struct nvk_root_reads) { 0 };
+
+   /* NAK looks for the address of the buffer itself */
+   if (compute && NAK_CAN_PRINTF)
+      reads->other = true;
+
+   struct gather_root_reads_ctx ctx = { .reads = reads, .compute = compute };
    nir_shader_intrinsics_pass(nir, gather_root_reads_intrin,
-                              nir_metadata_all, reads);
+                              nir_metadata_all, &ctx);
 }
