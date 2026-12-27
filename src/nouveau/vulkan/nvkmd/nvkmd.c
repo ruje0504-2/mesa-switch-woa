@@ -366,6 +366,17 @@ static void
 nvkmd_ctx_exec_dump(struct nvkmd_dev *dev, struct vk_object_base *log_obj,
                     FILE *fp, const struct nvkmd_ctx_exec *exec)
 {
+#ifdef _WIN32
+   if (exec->words != NULL) {
+      struct nv_push push = {
+         .start = (uint32_t *)exec->words,
+         .end = (uint32_t *)exec->words + exec->size_B / 4,
+      };
+      vk_push_print(fp, &push, &dev->pdev->dev_info);
+      return;
+   }
+#endif
+
    uint64_t mem_offset_B = 0;
    struct nvkmd_mem *mem =
       nvkmd_dev_lookup_mem_by_va(dev, exec->addr, &mem_offset_B);

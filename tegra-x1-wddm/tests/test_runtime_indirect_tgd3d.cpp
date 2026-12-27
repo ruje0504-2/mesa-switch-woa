@@ -7,9 +7,9 @@
  * calls are host stand-ins; pfnSubmitCommandCb is a fake that records the
  * D3DDDICB_SUBMITCOMMAND the D3D runtime would receive.
  *
- * NVK's runtime-owned records are replayed in order: linear words through
- * submit(), serialized payloads through submit_payload(). The callback
- * arguments go to the KMD stage. Not a D3D runtime or dxgkrnl test.
+ * NVK's runtime-owned records are replayed in order through submit_payload().
+ * NVK no longer has linear words for submit(), it is only called directly here.
+ * The callback arguments go to the KMD stage. Not a D3D runtime or dxgkrnl test.
  */
 #include <atomic>
 #include <cstdint>
@@ -186,40 +186,30 @@ int main(int argc, char **argv)
    UINT expected_sequence = 0, v1 = 0, v2 = 0;
    for (auto &[h, data] : records) {
       const unsigned before = callbacks;
-      const VkResult r = h.kind == 1 ?
-         submit(&state, ctx, h.address, data.data(), h.bytes, h.count, h.count ? h.written : nullptr) :
+      const VkResult r =
          submit_payload(&state, ctx, h.address, data.data(), h.bytes, h.count, h.count ? h.written : nullptr);
       CHECK(r == VK_SUCCESS && callbacks == before + 1);
-      /* One sequence across both kinds of submission on a context. */
+      /* One sequence across both kinds of payload on a context. */
       CHECK(last.RenderCBSequence == ++expected_sequence && ctx->sequence == expected_sequence);
       CHECK(last.Commands == h.address && last.Flags.Value == 0 && last.BroadcastContextCount == 1 &&
             last.BroadcastContext[0] == ctx->handle && last.NumPrimaries == h.count);
       for (UINT i = 0; i < 16; ++i)
          CHECK(last.WrittenPrimaries[i] == (i < h.count ? h.written[i] : 0u));
       const tg_gpu_submit_request q = header_of(last_private);
-      if (h.kind == 1) {
-         /* Linear words: tgd3d builds the version 1 header in its scratch. */
-         CHECK(last.pPrivateDriverData == ctx->scratch.get());
-         CHECK(q.version == TG_GPU_SUBMIT_ABI && q.size == sizeof(q) + h.bytes &&
-               q.command_bytes == h.bytes && !q.reserved);
-         CHECK(last.CommandLength == h.bytes && last.PrivateDriverDataSize == q.size);
-         CHECK(!std::memcmp(last_private.data() + sizeof(q), data.data(), h.bytes));
-         ++v1;
-      } else {
-         /* NVK's serialized payload goes through unchanged and uncopied. */
-         CHECK(last.pPrivateDriverData == data.data());
-         CHECK(last.PrivateDriverDataSize == h.bytes && last_private == data);
-         CHECK(q.version == TG_GPU_SUBMIT_ABI_INDIRECT && last.CommandLength == q.command_bytes &&
-               last.CommandLength + sizeof(q) + sizeof(tg_gpu_submit_indirect) == h.bytes);
-         ++v2;
-      }
+      /* NVK's serialized payload goes through unchanged and uncopied. */
+      CHECK(last.pPrivateDriverData == data.data());
+      CHECK(last.PrivateDriverDataSize == h.bytes && last_private == data);
+      const UINT header = sizeof(q) + (h.kind == 2 ? sizeof(tg_gpu_submit_indirect) : 0);
+      CHECK(q.version == (h.kind == 2 ? TG_GPU_SUBMIT_ABI_INDIRECT : TG_GPU_SUBMIT_ABI) &&
+            last.CommandLength == q.command_bytes && last.CommandLength + header == h.bytes);
+      ++(h.kind == 2 ? v2 : v1);
       DmaRecord d = {h.scenario, last.RenderCBSequence, last.Commands, last.CommandLength,
                      last.PrivateDriverDataSize, last.NumPrimaries, h.kind, {}};
       std::memcpy(d.written, last.WrittenPrimaries, sizeof(d.written));
       CHECK(std::fwrite(&d, sizeof(d), 1, out) == 1);
       CHECK(std::fwrite(last_private.data(), 1, last_private.size(), out) == last_private.size());
    }
-   CHECK(!std::fclose(out) && v2);
+   CHECK(!std::fclose(out) && v1 && v2);
 
    /* Malformed payloads, bad metadata and dead tokens never reach the
     * runtime and do not consume a sequence number. */
@@ -367,7 +357,7 @@ int main(int argc, char **argv)
    /* Release everything; ASan reports leaks. */
    state.contexts = nullptr;
    for (auto *c : {ta, tb, ctx, closing}) context_unref(c);
-   std::printf("PASS tgd3d: %zu NVK submissions replayed (%u linear, %u payload) with one context sequence, "
+   std::printf("PASS tgd3d: %zu NVK submissions replayed (%u linear, %u indirect) with one context sequence, "
                "payloads forwarded uncopied with CommandLength = command_bytes; %u malformed or "
                "unowned submissions rejected before the callback; %d threaded submissions serialized "
                "per context\n", records.size(), v1, v2, rejected, THREADS * PER_THREAD);

@@ -9,9 +9,9 @@
  * DXGKARG_SUBMITCOMMANDVIRTUAL dxgkrnl builds from D3DDDICB_SUBMITCOMMAND:
  * Commands and CommandLength become the DMA address and size, and the private
  * data is copied into a buffer of the context's DmaBufferPrivateDataSize. The
- * matching KMT-route submission is serialized as tg_kmt_submit_primaries() or
- * tg_kmt_submit_payload() passes it to D3DKMTSubmitCommand. Both must give the
- * same arguments and the same KMD snapshot. Not a dxgkrnl or GPU test.
+ * matching KMT-route submission is what tg_kmt_submit_payload() passes to
+ * D3DKMTSubmitCommand. Both must give the same arguments and the same KMD
+ * snapshot. Not a dxgkrnl or GPU test.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -141,7 +141,7 @@ static unsigned read_runtime(const char *path, struct submission *out, unsigned 
    return n;
 }
 
-/* Serialize as kmt_native.c does before D3DKMTSubmitCommand. */
+/* As tg_kmt_submit_payload() in kmt_native.c does before D3DKMTSubmitCommand. */
 static unsigned read_kmt(const char *path, struct submission *out, unsigned max)
 {
    FILE *f = open_input(path);
@@ -154,22 +154,11 @@ static unsigned read_kmt(const char *path, struct submission *out, unsigned max)
       struct submission *s = &out[n++];
       *s = (struct submission){h.scenario, h.kind, h.count, h.address, 0, 0, {0}, NULL};
       memcpy(s->written, h.written, sizeof(s->written));
-      if (h.kind == 1) { /* tg_kmt_submit_primaries() -> tg_kmt_submit_indirect(..., NULL, ...) */
-         CHECK(tg_native_submit_valid(9, h.address, h.bytes, NULL, h.count, h.written, 16));
-         const uint32_t header = sizeof(struct tg_gpu_submit_request);
-         s->data = malloc(header + h.bytes);
-         CHECK(s->data);
-         s->private_bytes = tg_native_payload_write_header(s->data, h.bytes, NULL);
-         memcpy(s->data + header, data, h.bytes);
-         s->command_length = h.bytes;
-         free(data);
-      } else { /* tg_kmt_submit_payload() */
-         s->command_length = tg_native_payload_command_bytes(9, h.address, data, h.bytes, h.count,
-                                                             h.written, 16);
-         CHECK(s->command_length);
-         s->private_bytes = h.bytes;
-         s->data = data;
-      }
+      s->command_length = tg_native_payload_command_bytes(9, h.address, data, h.bytes, h.count,
+                                                          h.written, 16);
+      CHECK(s->command_length);
+      s->private_bytes = h.bytes;
+      s->data = data;
    }
    CHECK(feof(f) && !fclose(f));
    return n;
@@ -257,7 +246,7 @@ int main(int argc, char **argv)
       TgGpuFreeCommandSnapshot(a);
       TgGpuFreeCommandSnapshot(b);
    }
-   CHECK(indirect && qmd == 1);
+   CHECK(indirect && indirect < n && qmd >= 1);
 
    /* The KMD rejects the shapes a wrong runtime-route call would deliver. */
    unsigned rejected = 0;

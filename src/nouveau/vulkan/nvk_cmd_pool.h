@@ -15,7 +15,9 @@ struct nvkmd_mem;
 
 /* Recyclable command buffer BO, used for both push buffers and upload */
 struct nvk_cmd_mem {
+   /** NULL for push buffers which the GPU doesn't read, see NVK_HOST_PUSH */
    struct nvkmd_mem *mem;
+   void *map;
    uint32_t dirty_end_B;
 
    /** Link in nvk_cmd_pool::free_bos or nvk_cmd_buffer::bos */
@@ -50,6 +52,11 @@ nvk_cmd_pool_device(struct nvk_cmd_pool *pool)
    return (struct nvk_device *)pool->vk.base.device;
 }
 
+/** Allocates NVK_CMD_MEM_SIZE bytes
+ *
+ * force_gart is for push buffers.  With NVK_HOST_PUSH they also get
+ * NVKMD_EXEC_HEADER_SIZE_B bytes in front.
+ */
 VkResult nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool,
                                 bool force_gart,
                                 struct nvk_cmd_mem **mem_out);

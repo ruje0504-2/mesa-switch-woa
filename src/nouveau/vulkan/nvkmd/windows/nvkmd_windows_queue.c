@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvkmd_windows.h"
 #include "exec_transport.h"
-#include "indirect_payload.h"
+#include "native_payload.h"
 #include "nvk_device.h"
-#include "submit_abi.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
@@ -30,7 +29,11 @@ struct windows_ctx {
    uint64_t idle_value;
    void *runtime_context;
    struct wsi_win32_runtime_fence runtime_idle;
+   /* Pushes which are submitted together, behind room for the header */
+   uint8_t *payload;
 };
+
+static_assert(TG_GPU_INDIRECT_HEADER_BYTES == NVKMD_EXEC_HEADER_SIZE_B, "Space in front of pushes");
 
 static const struct wsi_win32_runtime *
 ctx_runtime(struct nvkmd_dev *dev)
@@ -369,32 +372,6 @@ win_ctx_signal(struct nvkmd_ctx *base, struct vk_object_base *log,
    return VK_SUCCESS;
 }
 
-static VkResult
-copy_exec_cpu_words(struct nvkmd_dev *dev, struct vk_object_base *log,
-                    uint64_t addr, uint32_t size_B, void *dst)
-{
-   uint64_t offset = 0;
-   struct nvkmd_mem *mem = nvkmd_dev_lookup_mem_by_va(dev, addr, &offset);
-   if (!mem)
-      return vk_error(log, VK_ERROR_DEVICE_LOST);
-
-   VkResult result = VK_ERROR_DEVICE_LOST;
-   if (win_memory_range_valid(addr, size_B, offset, mem->size_B)) {
-      void *cpu = NULL;
-      result = nvkmd_mem_map(mem, log, NVKMD_MEM_MAP_RD, NULL, &cpu);
-      if (result == VK_SUCCESS) {
-         memcpy(dst, (const uint8_t *)cpu + offset, size_B);
-         nvkmd_mem_unmap(mem, 0);
-      } else {
-         result = vk_error(log, result);
-      }
-   } else {
-      result = vk_error(log, VK_ERROR_DEVICE_LOST);
-   }
-   nvkmd_mem_unref(mem);
-   return result;
-}
-
 static bool
 exec_va_range_live(struct nvkmd_dev *dev, uint64_t addr, uint32_t size_B)
 {
@@ -405,83 +382,6 @@ exec_va_range_live(struct nvkmd_dev *dev, uint64_t addr, uint32_t size_B)
    const bool ok = win_memory_range_valid(addr, size_B, offset, mem->size_B);
    nvkmd_mem_unref(mem);
    return ok;
-}
-
-struct indirect_payload_context {
-   struct nvkmd_dev *dev;
-   struct vk_object_base *log;
-   VkResult result;
-};
-
-static bool
-copy_indirect_payload_words(void *data, uint64_t address, uint32_t bytes, void *dst)
-{
-   struct indirect_payload_context *ctx = data;
-   ctx->result = copy_exec_cpu_words(ctx->dev, ctx->log, address, bytes, dst);
-   return ctx->result == VK_SUCCESS;
-}
-
-static bool
-indirect_payload_range_live(void *data, uint64_t address, uint32_t bytes)
-{
-   struct indirect_payload_context *ctx = data;
-   return exec_va_range_live(ctx->dev, address, bytes);
-}
-
-static VkResult
-win_ctx_exec_indirect(struct nvkmd_ctx *base, struct vk_object_base *log,
-                      const struct nvkmd_ctx_exec *execs, uint32_t remaining,
-                      uint32_t *consumed)
-{
-   struct tg_win_exec_slice slices[3];
-   const uint32_t count = MIN2(remaining, ARRAY_SIZE(slices));
-   for (uint32_t i = 0; i < count; i++) {
-      slices[i] = (struct tg_win_exec_slice) {
-         .addr = execs[i].addr, .size_B = execs[i].size_B,
-         .incomplete = execs[i].incomplete, .no_prefetch = execs[i].no_prefetch,
-      };
-   }
-   enum tg_win_exec_status status = tg_win_exec_check_head(slices, 0, count);
-   if (status != TG_WIN_EXEC_INDIRECT)
-      return vk_errorf(log, VK_ERROR_FEATURE_NOT_PRESENT, "%s", tg_win_exec_status_str(status));
-
-   struct indirect_payload_context copy_ctx = {.dev = base->dev, .log = log};
-   struct tg_win_indirect_payload payload;
-   switch (tg_win_indirect_payload_build(slices, count, copy_indirect_payload_words,
-                                         indirect_payload_range_live, &copy_ctx, &payload)) {
-   case TG_WIN_PAYLOAD_SUCCESS:
-      break;
-   case TG_WIN_PAYLOAD_NO_MEMORY:
-      return vk_error(log, VK_ERROR_OUT_OF_HOST_MEMORY);
-   case TG_WIN_PAYLOAD_COPY_FAILED:
-      return copy_ctx.result;
-   case TG_WIN_PAYLOAD_INDIRECT_NOT_LIVE:
-      return vk_error(log, VK_ERROR_DEVICE_LOST);
-   case TG_WIN_PAYLOAD_INVALID_EXEC:
-      return vk_errorf(log, VK_ERROR_FEATURE_NOT_PRESENT, "%s (MME slot %u)",
-                       tg_win_exec_status_str(payload.packet.status), payload.packet.mme_slot);
-   }
-
-   struct windows_ctx *ctx = container_of(base, struct windows_ctx, base);
-   const struct wsi_win32_runtime *runtime = ctx_runtime(base->dev);
-   VkResult result;
-   if (runtime) {
-      /* A runtime-owned context sends the same private payload that
-       * D3DKMTSubmitCommand would carry. The KMD captures either one. */
-      result = runtime->submit_payload(runtime->context, ctx->runtime_context,
-                                       slices[0].addr, payload.data, payload.size_B,
-                                       execs[0].written_count,
-                                       execs[0].written_allocations);
-   } else {
-      LONG submit = tg_kmt_submit_payload(ctx->context, slices[0].addr, payload.data,
-                                         payload.size_B, execs[0].written_count,
-                                         execs[0].written_allocations);
-      result = nvkmd_windows_status(log, "D3DKMTSubmitCommand (indirect)", submit,
-                                    VK_ERROR_DEVICE_LOST);
-   }
-   *consumed = payload.packet.consumed;
-   free(payload.data);
-   return result;
 }
 
 #define TG_WIN_EXEC_MAX_WRITTEN 16u
@@ -520,29 +420,93 @@ merge_written_allocations(uint32_t *merged_count, uint32_t *merged,
    return true;
 }
 
-static VkResult
-submit_linear_words(struct windows_ctx *ctx, struct vk_object_base *log,
-                    uint64_t addr, const void *words, uint32_t size_B,
-                    uint32_t written_count, const uint32_t *written_allocations)
+/* Address which the OS gets to see for the commands of all submissions.  The
+ * KMD checks and runs the copy in the private data, never what is there.
+ */
+static uint64_t
+command_address(struct nvkmd_dev *dev)
 {
-   const struct wsi_win32_runtime *runtime = ctx_runtime(ctx->base.dev);
-   if (runtime)
-      return runtime->submit(runtime->context, ctx->runtime_context, addr,
-                             words, size_B, written_count, written_allocations);
-
-   LONG status = tg_kmt_submit_primaries(ctx->context, addr, words, size_B,
-                                         written_count, written_allocations);
-   return nvkmd_windows_status(log, "D3DKMTSubmitCommand", status,
-                               VK_ERROR_DEVICE_LOST);
+   return nvkmd_windows_dev(dev)->command_window->va->addr;
 }
 
-static bool
-exec_is_coalesceable_linear(const struct nvkmd_ctx_exec *exec, uint32_t remaining_B)
+/* Checks the push at the head of execs.  If it ends in an indirect call, the
+ * packet covers the arguments and the continuation of the call as well.
+ */
+static VkResult
+win_ctx_check_exec(struct nvkmd_dev *dev, struct vk_object_base *log,
+                   const struct nvkmd_ctx_exec *execs, uint32_t remaining,
+                   struct tg_win_exec_packet *packet)
 {
-   return !exec->incomplete && !exec->no_prefetch &&
-          exec->addr && !(exec->addr & 3u) &&
-          exec->size_B && !(exec->size_B & 3u) &&
-          exec->size_B <= remaining_B;
+   struct tg_win_exec_slice slices[3];
+   const uint32_t count = execs[0].incomplete ? MIN2(remaining, ARRAY_SIZE(slices)) : 1;
+   for (uint32_t i = 0; i < count; i++) {
+      slices[i] = (struct tg_win_exec_slice) {
+         .addr = execs[i].words ? command_address(dev) : execs[i].addr,
+         .size_B = execs[i].size_B,
+         .incomplete = execs[i].incomplete, .no_prefetch = execs[i].no_prefetch,
+      };
+   }
+
+   *packet = tg_win_exec_plan_step(slices, 0, count, execs[0].words);
+   if (packet->status != TG_WIN_EXEC_LINEAR && packet->status != TG_WIN_EXEC_INDIRECT)
+      return vk_errorf(log, VK_ERROR_FEATURE_NOT_PRESENT, "%s (MME slot %u)",
+                       tg_win_exec_status_str(packet->status), packet->mme_slot);
+
+   /* Only the arguments may be out of reach for the CPU, and nothing else
+    * may be in their place.
+    */
+   for (uint32_t i = 0; i < packet->consumed; i++) {
+      if ((execs[i].words != NULL) == (i == 1))
+         return vk_errorf(log, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "Windows NVK requires complete CPU-visible push buffers");
+   }
+   if (packet->status == TG_WIN_EXEC_INDIRECT &&
+       !exec_va_range_live(dev, packet->indirect.address, packet->indirect.bytes))
+      return vk_error(log, VK_ERROR_DEVICE_LOST);
+
+   return VK_SUCCESS;
+}
+
+/* Returns the start of the words if all of them are in one piece already and
+ * have room for a header in front.  Several threads may submit the same
+ * command buffer at a time, but they all write the same header then: a piece
+ * always contains the same calls.
+ */
+static uint8_t *
+exec_words_in_place(const struct nvkmd_ctx_exec *execs, uint32_t count)
+{
+   if (!execs[0].has_header)
+      return NULL;
+
+   const uint8_t *next = (const uint8_t *)execs[0].words;
+   for (uint32_t i = 0; i < count; i++) {
+      if (!execs[i].words)
+         continue;
+      if ((const uint8_t *)execs[i].words != next)
+         return NULL;
+      next += execs[i].size_B;
+   }
+   return (uint8_t *)execs[0].words;
+}
+
+static VkResult
+win_ctx_submit_payload(struct windows_ctx *ctx, struct vk_object_base *log,
+                       const void *payload, uint32_t size_B,
+                       uint32_t written_count, const uint32_t *written)
+{
+   const uint64_t address = command_address(ctx->base.dev);
+   const struct wsi_win32_runtime *runtime = ctx_runtime(ctx->base.dev);
+   if (runtime) {
+      /* A runtime-owned context sends the same private payload that
+       * D3DKMTSubmitCommand would carry. The KMD captures either one. */
+      return runtime->submit_payload(runtime->context, ctx->runtime_context, address,
+                                     payload, size_B, written_count, written);
+   }
+
+   LONG status = tg_kmt_submit_payload(ctx->context, address, payload, size_B,
+                                       written_count, written);
+   return nvkmd_windows_status(log, "D3DKMTSubmitCommand", status,
+                               VK_ERROR_DEVICE_LOST);
 }
 
 static VkResult
@@ -550,78 +514,63 @@ win_ctx_exec(struct nvkmd_ctx *base, struct vk_object_base *log,
              uint32_t count, const struct nvkmd_ctx_exec *execs)
 {
    struct windows_ctx *ctx = container_of(base, struct windows_ctx, base);
+
    for (uint32_t i = 0; i < count; ) {
-      const struct nvkmd_ctx_exec *exec = &execs[i];
-      if (exec->incomplete || exec->no_prefetch) {
-         uint32_t consumed;
-         VkResult result = win_ctx_exec_indirect(base, log, exec, count - i, &consumed);
-         if (result != VK_SUCCESS)
-            return result;
-         i += consumed;
-         continue;
-      }
-      if (!exec->size_B || exec->size_B > TG_GPU_SUBMIT_MAX_BYTES)
-         return vk_errorf(log, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "Windows NVK requires complete CPU-visible push buffers");
-
-      uint64_t offset0 = 0;
-      struct nvkmd_mem *mem0 = nvkmd_dev_lookup_mem_by_va(base->dev, exec->addr, &offset0);
-      if (!mem0)
-         return vk_error(log, VK_ERROR_DEVICE_LOST);
-      if (!win_memory_range_valid(exec->addr, exec->size_B, offset0, mem0->size_B)) {
-         nvkmd_mem_unref(mem0);
-         return vk_error(log, VK_ERROR_DEVICE_LOST);
-      }
-
       uint32_t written[TG_WIN_EXEC_MAX_WRITTEN];
       uint32_t written_count = 0;
-      const bool can_coalesce = exec_is_coalesceable_linear(exec, TG_GPU_SUBMIT_MAX_BYTES) &&
-         merge_written_allocations(&written_count, written,
-                                   exec->written_count, exec->written_allocations);
-      uint32_t batch_bytes = exec->size_B;
-      uint32_t j = i + 1;
+      struct tg_gpu_submit_indirect indirect = {0};
+      uint32_t command_bytes = 0;
+      uint32_t end = i;
 
-      while (can_coalesce && j < count) {
-         const struct nvkmd_ctx_exec *next = &execs[j];
-         if (!exec_is_coalesceable_linear(next, TG_GPU_SUBMIT_MAX_BYTES - batch_bytes))
+      /* The KMD starts a submission only after the one before is done and
+       * retired, so that each of them takes as many pushes as possible.  An
+       * indirect call ends it: the KMD takes one range of arguments, behind
+       * all other commands but for the continuation of a dispatch.
+       */
+      while (end < count && !indirect.bytes) {
+         struct tg_win_exec_packet packet;
+         VkResult result = win_ctx_check_exec(base->dev, log, &execs[end], count - end, &packet);
+         if (result != VK_SUCCESS)
+            return result;
+
+         if (packet.command_bytes > TG_GPU_SUBMIT_MAX_BYTES - command_bytes ||
+             !merge_written_allocations(&written_count, written, execs[end].written_count,
+                                        execs[end].written_allocations))
             break;
-         if (exec->addr > UINT64_MAX - batch_bytes ||
-             next->addr != exec->addr + batch_bytes ||
-             !win_memory_range_valid(exec->addr, (uint64_t)batch_bytes + next->size_B,
-                                     offset0, mem0->size_B))
-            break;
-         uint32_t next_written[TG_WIN_EXEC_MAX_WRITTEN];
-         uint32_t next_written_count = written_count;
-         if (written_count)
-            memcpy(next_written, written, written_count * sizeof(*written));
-         if (!merge_written_allocations(&next_written_count, next_written,
-                                        next->written_count, next->written_allocations))
-            break;
-         written_count = next_written_count;
-         if (written_count)
-            memcpy(written, next_written, written_count * sizeof(*written));
-         batch_bytes += next->size_B;
-         j++;
+
+         if (packet.status == TG_WIN_EXEC_INDIRECT) {
+            indirect = packet.indirect;
+            if (indirect.suffix_offset)
+               indirect.suffix_offset += command_bytes;
+         }
+         command_bytes += packet.command_bytes;
+         end += packet.consumed;
+      }
+      if (end == i) /* a push always fits, so it is the list */
+         return vk_errorf(log, VK_ERROR_DEVICE_LOST, "invalid list of written allocations");
+
+      uint8_t *words = exec_words_in_place(&execs[i], end - i);
+      if (!words) {
+         words = ctx->payload + TG_GPU_INDIRECT_HEADER_BYTES;
+         uint8_t *next = words;
+         for (uint32_t j = i; j < end; j++) {
+            if (!execs[j].words)
+               continue;
+            memcpy(next, execs[j].words, execs[j].size_B);
+            next += execs[j].size_B;
+         }
       }
 
-      void *cpu0 = NULL;
-      VkResult result = nvkmd_mem_map(mem0, log, NVKMD_MEM_MAP_RD, NULL, &cpu0);
-      if (result != VK_SUCCESS) {
-         nvkmd_mem_unref(mem0);
-         return result;
-      }
-
-      const uint32_t submit_written_count = can_coalesce ? written_count : exec->written_count;
-      const uint32_t *submit_written = can_coalesce ?
-         (written_count ? written : NULL) : exec->written_allocations;
-      result = submit_linear_words(ctx, log, exec->addr,
-                                   (const uint8_t *)cpu0 + offset0, batch_bytes,
-                                   submit_written_count, submit_written);
-      nvkmd_mem_unmap(mem0, 0);
-      nvkmd_mem_unref(mem0);
+      const uint32_t header_bytes = indirect.bytes ? TG_GPU_INDIRECT_HEADER_BYTES :
+                                    (uint32_t)sizeof(struct tg_gpu_submit_request);
+      void *payload = words - header_bytes;
+      const uint32_t size_B =
+         tg_native_payload_write_header(payload, command_bytes, indirect.bytes ? &indirect : NULL);
+      VkResult result = win_ctx_submit_payload(ctx, log, payload, size_B, written_count,
+                                               written_count ? written : NULL);
       if (result != VK_SUCCESS)
          return result;
-      i = j;
+      i = end;
    }
    return VK_SUCCESS;
 }
@@ -682,11 +631,11 @@ win_destroy_ctx(struct nvkmd_ctx *base)
    if (runtime) {
       runtime->destroy_context(runtime->context, ctx->runtime_context);
       runtime->release_fence(runtime->context, ctx->runtime_idle.token);
-      free(ctx);
-      return;
+   } else {
+      tg_kmt_destroy_context(ctx->context);
+      tg_kmt_destroy_fence(&ctx->idle);
    }
-   tg_kmt_destroy_context(ctx->context);
-   tg_kmt_destroy_fence(&ctx->idle);
+   free(ctx->payload);
    free(ctx);
 }
 
@@ -704,37 +653,52 @@ VkResult
 nvkmd_windows_create_ctx(struct nvkmd_dev *dev, struct vk_object_base *log,
                          enum nvkmd_engines engines, struct nvkmd_ctx **out)
 {
+   /* Contexts are created one by one, together with the device. */
+   struct nvkmd_windows_dev *win = nvkmd_windows_dev(dev);
+   VkResult result = VK_SUCCESS;
+   if (!win->command_window)
+      result = nvkmd_dev_alloc_mem(dev, log, TG_GPU_SUBMIT_MAX_BYTES, 0,
+                                   NVKMD_MEM_LOCAL, &win->command_window);
+   if (result != VK_SUCCESS)
+      return result;
+
    struct windows_ctx *ctx = calloc(1, sizeof(*ctx));
-   if (!ctx)
+   if (ctx)
+      ctx->payload = malloc(TG_GPU_INDIRECT_HEADER_BYTES + TG_GPU_SUBMIT_MAX_BYTES);
+   if (!ctx || !ctx->payload) {
+      free(ctx);
       return vk_error(log, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   ctx->base = (struct nvkmd_ctx){ .ops = &win_ctx_ops, .dev = dev };
+
    const struct wsi_win32_runtime *runtime = ctx_runtime(dev);
    if (runtime) {
       uint32_t types = 0;
       if (engines & (NVKMD_ENGINE_3D | NVKMD_ENGINE_2D)) types |= WSI_WIN32_RUNTIME_3D;
       if (engines & NVKMD_ENGINE_COMPUTE) types |= WSI_WIN32_RUNTIME_COMPUTE;
       if (engines & (NVKMD_ENGINE_COPY | NVKMD_ENGINE_M2MF | NVKMD_ENGINE_BIND)) types |= WSI_WIN32_RUNTIME_COPY;
-      VkResult result = runtime->create_context(runtime->context, types, &ctx->runtime_context);
+      result = runtime->create_context(runtime->context, types, &ctx->runtime_context);
       if (result == VK_SUCCESS) result = runtime->create_fence(runtime->context, 0, &ctx->runtime_idle);
-      if (result != VK_SUCCESS) {
-         if (ctx->runtime_context) runtime->destroy_context(runtime->context, ctx->runtime_context);
-         free(ctx); return result;
+      if (result != VK_SUCCESS && ctx->runtime_context)
+         runtime->destroy_context(runtime->context, ctx->runtime_context);
+   } else {
+      struct tg_kmt_device *kmt = &win->kmt;
+      LONG status = tg_kmt_create_context(kmt, &ctx->context);
+      if (status >= 0)
+         status = tg_kmt_create_fence(kmt, 0, &ctx->idle);
+      if (status < 0) {
+         if (ctx->context)
+            tg_kmt_destroy_context(ctx->context);
+         result = nvkmd_windows_status(log, "create KMT context and idle fence", status,
+                                       VK_ERROR_INITIALIZATION_FAILED);
       }
-      ctx->base = (struct nvkmd_ctx){.ops = &win_ctx_ops, .dev = dev};
-      *out = &ctx->base;
-      return VK_SUCCESS;
    }
-   struct tg_kmt_device *kmt = &nvkmd_windows_dev(dev)->kmt;
-   LONG status = tg_kmt_create_context(kmt, &ctx->context);
-   if (status >= 0)
-      status = tg_kmt_create_fence(kmt, 0, &ctx->idle);
-   if (status < 0) {
-      if (ctx->context)
-         tg_kmt_destroy_context(ctx->context);
+   if (result != VK_SUCCESS) {
+      free(ctx->payload);
       free(ctx);
-      return nvkmd_windows_status(log, "create KMT context and idle fence", status,
-                                  VK_ERROR_INITIALIZATION_FAILED);
+      return result;
    }
-   ctx->base = (struct nvkmd_ctx){ .ops = &win_ctx_ops, .dev = dev };
+
    *out = &ctx->base;
    return VK_SUCCESS;
 }

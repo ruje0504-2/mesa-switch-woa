@@ -19,6 +19,12 @@
 #define NVK_WDDM_STREAM DETECT_OS_WINDOWS
 #endif
 
+/* That driver gets the commands of a submission by value and runs a copy of
+ * its own.  They are recorded in ordinary memory there, which the CPU reads
+ * back fast and which takes nothing from the memory of the GPU.
+ */
+#define NVK_HOST_PUSH DETECT_OS_WINDOWS
+
 #define NVK_MAX_SETS 32
 #define NVK_MAX_PUSH_SIZE 256
 #define NVK_MAX_DYNAMIC_BUFFERS 64

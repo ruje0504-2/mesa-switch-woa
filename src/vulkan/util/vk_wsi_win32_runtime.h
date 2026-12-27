@@ -51,7 +51,9 @@ struct wsi_win32_runtime {
     * request header, optional indirect descriptor and command words. The
     * frontend checks the header, forwards the bytes unchanged and uses the
     * header's command length as the DMA length. Indirect arguments stay in
-    * GPU memory; only their address is in the payload. */
+    * GPU memory; only their address is in the payload. The adopter's memory
+    * belongs to it again on return. NVK sends all its commands this way; the
+    * address is the same for all of them, nobody reads the words there. */
    VkResult (*submit_payload)(void *, void *token, uint64_t address, const void *payload,
                               uint32_t payload_bytes, uint32_t count, const uint32_t *written);
 };

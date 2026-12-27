@@ -686,7 +686,7 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
       if (inline_qmd) {
          nvk_push_legacy_host_wfi(p, SUBC_NV9097);
          nvk_push_direct_dispatch(cmd, qmd_addr, inline_qmd, false);
-         nvk_cmd_buffer_flush_indirect_continuation(cmd);
+         nvk_cmd_buffer_end_indirect(cmd);
          return;
       }
    }

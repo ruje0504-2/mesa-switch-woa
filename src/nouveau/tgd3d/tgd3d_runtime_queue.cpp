@@ -413,8 +413,9 @@ static UINT payload_command_bytes(const void *payload, uint32_t payload_bytes)
    return bytes;
 }
 
-/* Indirect draws, DrawAuto, stream-output resume and DispatchIndirect use the
- * same private payload on runtime-owned contexts as on NVK's own KMT queue.
+/* NVK sends all its commands with the same private payload on runtime-owned
+ * contexts as on its own KMT queue, linear ones as well as indirect draws,
+ * DrawAuto, stream-output resume and DispatchIndirect.
  * The runtime copies it during the callback, so NVK's buffer is used as-is. */
 static VkResult submit_payload(void *opaque, void *token, uint64_t address, const void *payload,
                                uint32_t payload_bytes, uint32_t count, const uint32_t *written)
@@ -440,9 +441,12 @@ static VkResult submit_payload(void *opaque, void *token, uint64_t address, cons
    args.NumPrimaries = count;
    if (count) memcpy(args.WrittenPrimaries, written, count * sizeof(*written));
    args.RenderCBSequence = ++c->sequence;
-   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, E_PENDING, (UINT64_C(10) << 32) | count, bytes);
+   /* 3 is what submit() reports for linear commands. */
+   const UINT64 kind = payload_bytes - bytes == sizeof(tg_gpu_submit_request) ? 3 : 10;
+   MemoryBarrier();
+   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, E_PENDING, (kind << 32) | count, bytes);
    HRESULT hr = state->device->kt.pfnSubmitCommandCb(state->device->hRTDevice.handle, &args);
-   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, hr, (UINT64_C(10) << 32) | count, bytes);
+   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, hr, (kind << 32) | count, bytes);
    return result(hr);
 }
 

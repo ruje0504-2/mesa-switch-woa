@@ -534,9 +534,11 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
 
             execs[exec_count++] = (struct nvkmd_ctx_exec) {
                .addr = push->addr,
+               .words = push->map,
                .size_B = push->range,
                .incomplete = push->incomplete,
                .no_prefetch = push->no_prefetch,
+               .has_header = push->has_header,
                .written_count = submit->win32_written_count,
                .written_allocations = submit->win32_written_allocations,
             };
