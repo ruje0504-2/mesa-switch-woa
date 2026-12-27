@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: MIT */
+/* Compute shaders which differ in what they read and in what the hardware has
+ * to provide.  nvk_dispatches.cpp lists the variants. */
+#version 460
+layout(local_size_x = LOCAL_X, local_size_y = LOCAL_Y, local_size_z = LOCAL_Z) in;
+
+layout(push_constant, std430) uniform Push { uint v[32]; } pc;
+layout(set = 0, binding = 0, std140) uniform Params { uvec4 c[16]; } params;
+layout(set = 0, binding = 1, std430) buffer Data { uint v[]; } data;
+layout(set = 0, binding = 2, std140) uniform Moving { uvec4 c[16]; } moving;
+layout(set = 0, binding = 3, std430) buffer MovingData { uint v[]; } moving_data;
+layout(set = 1, binding = 0, r32ui) uniform uimage2D image;
+layout(set = 1, binding = 1, std140) uniform Pushed { uvec4 c[16]; } pushed;
+layout(set = 1, binding = 2, std430) buffer PushedData { uint v[]; } pushed_data;
+layout(set = 2, binding = 0, std140) uniform Several { uvec4 c[16]; } several[2];
+
+#ifdef SHARED
+shared uint cells[SHARED];
+#endif
+
+void main()
+{
+   const uint i = gl_LocalInvocationIndex;
+   uint x = i;
+#ifdef PUSH_FIRST
+   x += pc.v[0] ^ pc.v[3];
+#endif
+#ifdef PUSH_LAST
+   x += pc.v[29] * pc.v[30];
+#endif
+#ifdef PUSH_ANY
+   x += pc.v[i & 31u];
+#endif
+#ifdef COUNT
+   x += gl_NumWorkGroups.x + gl_NumWorkGroups.y * gl_NumWorkGroups.z;
+#endif
+#ifdef GROUP
+   x += gl_WorkGroupID.x * gl_WorkGroupID.y + gl_WorkGroupID.z;
+#endif
+#ifdef PARAMS
+   x += params.c[1].x * params.c[2].y;
+#endif
+#ifdef MOVING
+   x += moving.c[2].y + moving_data.v[i];
+#endif
+#ifdef PUSHED
+   x += pushed.c[0].x + imageLoad(image, ivec2(gl_GlobalInvocationID.xy)).x;
+   imageStore(image, ivec2(gl_GlobalInvocationID.yx), uvec4(x));
+   pushed_data.v[i] = x;
+#endif
+#ifdef SEVERAL
+   x += several[pc.v[0] & 1u].c[3].x;
+#endif
+#ifdef SHARED
+   cells[i] = x;
+   barrier();
+   x += cells[(i + 1u) % uint(SHARED)];
+#endif
+#ifdef SCRATCH
+   uint big[SCRATCH];
+   for (uint j = 0u; j < uint(SCRATCH); j++)
+      big[j] = x ^ (j * i);
+   for (uint j = 0u; j < 9u; j++)
+      x += big[(x + j) % uint(SCRATCH)];
+#endif
+#ifdef MOVING
+   moving_data.v[i + 1024u] = x;
+#endif
+#ifdef DATA
+   data.v[i] = x;
+#endif
+}

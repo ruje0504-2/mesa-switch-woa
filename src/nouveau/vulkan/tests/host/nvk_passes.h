@@ -109,7 +109,6 @@ private:
    bool linear(const RenderPass &p) const;
    std::string check_address(const PassView &view, bool zeta, bool shadow, uint64_t address);
 
-   scene *s_;
    nvk_host &vk_;
    std::mt19937 &rng_;
    std::deque<PassImage> images_;

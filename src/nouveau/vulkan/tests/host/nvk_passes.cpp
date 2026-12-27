@@ -69,7 +69,7 @@ RenderPass::text() const
    return text;
 }
 
-Passes::Passes(scene *s, std::mt19937 &rng) : s_(s), vk_(*s->host), rng_(rng)
+Passes::Passes(scene *s, std::mt19937 &rng) : vk_(*s->host), rng_(rng)
 {
    adopt(s->color[0], "color0");
    adopt(s->color[1], "color1");
@@ -143,9 +143,7 @@ Passes::adopt(const nvk_host_image &from, const char *name)
    image.width = from.width;
    image.height = from.height;
    image.address = nvk_probe_image_address(from.handle);
-   VkMemoryRequirements req;
-   vk_.GetImageMemoryRequirements(vk_.device, from.handle, &req);
-   image.size = req.size;
+   image.size = nvk_probe_image_bytes(from.handle);
    image.name = name;
    images_.push_back(image);
 }
@@ -184,13 +182,13 @@ Passes::add(const char *name, VkFormat format, uint32_t width, uint32_t height, 
    info.arrayLayers = layers;
    info.samples = VkSampleCountFlagBits(samples);
    info.tiling = pitch ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL;
-   info.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+   info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                 (image.aspects == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                                                             : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
    NVK_HOST_VK(vk_.CreateImage(vk_.device, &info, nullptr, &image.handle));
    VkMemoryRequirements req;
    vk_.GetImageMemoryRequirements(vk_.device, image.handle, &req);
-   image.size = req.size;
+   image.size = nvk_probe_image_bytes(image.handle);
    VkMemoryAllocateInfo allocate = {};
    allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
    allocate.allocationSize = req.size;

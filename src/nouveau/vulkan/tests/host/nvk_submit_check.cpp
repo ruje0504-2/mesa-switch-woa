@@ -289,7 +289,7 @@ private:
    }
    void dispatches(VkCommandBuffer cmd, unsigned direct, unsigned indirect)
    {
-      vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
+      vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute[0]);
       vk_.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute_layout, 0, 1, &s_.compute_sets[0],
                                 0, nullptr);
       for (unsigned i = 0; i < std::max(direct, indirect); i++) {

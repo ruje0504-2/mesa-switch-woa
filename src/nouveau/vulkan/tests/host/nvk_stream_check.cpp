@@ -11,6 +11,10 @@
  *    index buffers and attachments against what the API calls asked for, and
  *  - appends the change in effective hardware state to <log>.
  *
+ * Dispatches get the same treatment.  Transfers are carried out in memory as
+ * far as they go from buffers to buffers; what the driver's own shaders get to
+ * see goes to the log for all of them.
+ *
  * Two driver builds are equivalent for these workloads when both runs pass
  * and their logs are identical.  Lines starting with '~' hold values which
  * may legitimately change with the compiler and are ignored by compare.py.
@@ -22,8 +26,11 @@
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
  */
+#include "nvk_dispatches.h"
+#include "nvk_internal.h"
 #include "nvk_passes.h"
 #include "nvk_programs.h"
+#include "nvk_transfers.h"
 #include "stream_bindings.h"
 
 #include <cinttypes>
@@ -143,7 +150,6 @@ struct Expected {
    uint64_t vb = 0, vb_size = 0, ib = 0, ib_size = 0;
    uint32_t vb_stride = 0;
    float push[16] = {};
-   UboState compute_ubo;
    BarrierNeeds needs; /* of the barriers since the command before */
 };
 
@@ -165,21 +171,36 @@ public:
    {
       log_ = fopen(log_path, "w");
       NVK_HOST_CHECK(log_);
+      /* Shows when a shader reads upload memory which nobody has written */
+#ifdef _WIN32
+      _putenv_s("NVK_DEBUG", "trash_memory");
+#else
+      setenv("NVK_DEBUG", "trash_memory", 1);
+#endif
       /* First: device creation submits the context setup. */
       nvk_stream_set_exec(exec, this);
       nvk_host_open(&vk_, driver, nullptr);
+      internal_ = std::make_unique<InternalPipelines>(vk_);
       scene_create(&s_, &vk_, spirv);
       name(s_.constants, "constants");
       name(s_.geometry, "geometry");
       name(s_.storage, "storage");
       passes_ = std::make_unique<Passes>(&s_, rng_);
-      for (const PassImage &image : passes_->images())
-         ranges_.push_back({image.address, image.address + image.size - 1, "image " + image.name});
+      dispatches_ = std::make_unique<Dispatches>(&s_, spirv, rng_);
+      name(dispatches_->arguments(), "arguments");
+      transfers_ = std::make_unique<Transfers>(&s_, *passes_, rng_);
+      for (unsigned i = 0; i < Transfers::BUFFERS; i++)
+         name(transfers_->buffer(i), ("buffer " + std::to_string(i)).c_str());
+      for (const auto *images : {&passes_->images(), &transfers_->images()}) {
+         for (const PassImage &image : *images)
+            ranges_.push_back({image.address, image.address + image.size - 1, "image " + image.name});
+      }
       model_.on_draw = [this](const StreamDraw &d) { draw_seen(d); };
       model_.on_clear = [this](uint32_t v) { log("clear %x\n", v); log_state(nullptr); };
       model_.on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
       model_.on_copy = [this](const StreamCopy &c) { copy_seen(c); };
       model_.on_barrier = [this](uint32_t m, uint32_t v) { barrier_seen(m, v); };
+      model_.on_store = [this](uint64_t a, uint32_t bytes) { store_seen(a, bytes); };
       for (unsigned i = 0; i < SCENE_SETS; i++) {
          for (unsigned b = 0; b < SCENE_UBOS; b++)
             sets_[i][b] = {constant((i + b) * SCENE_STEP), SCENE_STEP};
@@ -197,9 +218,12 @@ public:
    {
       nvk_stream_set_exec(nullptr, nullptr);
       vk_.DestroyDescriptorPool(vk_.device, extra_pool_, nullptr);
+      transfers_.reset();
+      dispatches_.reset();
       programs_.reset();
       passes_.reset();
       scene_destroy(&s_);
+      internal_.reset();
       nvk_host_close(&vk_);
       fclose(log_);
    }
@@ -221,8 +245,10 @@ public:
    const StreamBindings &bindings() const { return bindings_; }
    uint64_t checked_ubos = 0, promoted_ubos = 0, checked_draws = 0, checked_root_reads = 0;
    uint64_t set_updates = 0, secondaries = 0;
-   uint64_t passes = 0, internal_draws = 0;
+   uint64_t passes = 0, internal_draws = 0, internal_dispatches = 0;
    uint64_t barriers = 0, command_buffers = 0;
+   const Dispatches &dispatches() const { return *dispatches_; }
+   uint64_t transfers() const { return transfers_->recorded; }
 
 private:
    static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
@@ -271,6 +297,12 @@ private:
       return va ? "internal" : "0";
    }
    uint64_t constant(uint32_t offset) const { return s_.constants.address + offset; }
+   /* Of something of the application's, otherwise an empty string */
+   std::string known_address(uint64_t va) const
+   {
+      const std::string text = address(va);
+      return text == "internal" || text == "0" ? "" : text;
+   }
 
    void create_extra_sets();
    VkDescriptorImageInfo extra_image(unsigned texture) const;
@@ -279,7 +311,9 @@ private:
    void check_listing(const nvk_probe_shader &shader, const char *name);
    void log_state(const Expected *e, const StreamDraw *d = nullptr);
    void draw_seen(const StreamDraw &d);
+   void internal_draw_seen(const StreamDraw &d);
    void dispatch_seen(const uint32_t *qmd);
+   void store_seen(uint64_t address, uint32_t bytes);
    void copy_seen(const StreamCopy &c);
    void barrier_seen(uint32_t method, uint32_t value);
    void check_barriers(const BarrierNeeds &needs);
@@ -292,6 +326,7 @@ private:
    void begin();
    void begin_pass(const RenderPass &pass, VkRenderingFlags flags = 0);
    void end_pass(bool suspend = false);
+   void forget_state();
    void start_state(const Expected *before = nullptr);
    void bind_all(const Expected *before = nullptr);
    void bind_ubos();
@@ -303,7 +338,7 @@ private:
    bool bind_pipeline(const Pipeline *again = nullptr);
    void step();
    void draw();
-   void dispatch();
+   void work();
    void barrier();
    void submit(const VkCommandBuffer *cmds, unsigned count);
    void execute_secondary();
@@ -325,7 +360,6 @@ private:
    std::string error_;
    std::vector<Range> ranges_;
    StageShader many_[2][2];
-   nvk_probe_shader compute_ = {};
    std::set<uint32_t> vertex_programs_; /* as opposed to the driver's */
    const Pipeline *recent_pipelines_[SCENE_UBO_MODES][PASS_KINDS][3] = {};
    std::map<uint32_t, std::string> last_state_;
@@ -355,10 +389,14 @@ private:
    std::vector<ExpectedDraw> expected_;
    size_t next_expected_ = 0;
    unsigned views_seen_ = 0;         /* of the expected draw */
-   std::vector<Expected> expected_dispatches_;
+   std::vector<std::pair<ExpectedDispatch, BarrierNeeds>> expected_dispatches_;
    size_t next_dispatch_ = 0;
+   std::vector<Range> running_;      /* root tables of dispatches nobody has waited for */
+   std::unique_ptr<InternalPipelines> internal_;
    std::unique_ptr<Passes> passes_;
    std::unique_ptr<Programs> programs_;
+   std::unique_ptr<Dispatches> dispatches_;
+   std::unique_ptr<Transfers> transfers_;
    StateCommands state_{&s_, rng_};
    std::deque<RenderPass> used_passes_; /* of the command buffer */
    const RenderPass *pass_ = nullptr;
@@ -401,12 +439,8 @@ Check::learn_shaders()
          vertex_programs_.insert(shader.probe.program);
    }
 
-   VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_.commands);
-   nvk_host_begin(&vk_, cmd);
-   vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
-   compute_ = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_COMPUTE_BIT);
-   NVK_HOST_VK(vk_.EndCommandBuffer(cmd));
-   vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd);
+   for (const ComputeShader &shader : dispatches_->shaders())
+      check_listing(shader.probe, shader.name);
 }
 
 /* Descriptor memory holds opaque handles.  Learn each set's handles from the
@@ -549,10 +583,7 @@ Check::draw_seen(const StreamDraw &d)
    for (const std::string &e : model_.events)
       log("event %s\n", e.c_str());
    if (!vertex_programs_.count(model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(1)))) {
-      /* The driver resolves attachments with draws of its own. */
-      log("internal draw first %u count %u instances %u topology %x\n", d.first, d.count, d.instances, d.topology);
-      log_state(nullptr, &d);
-      internal_draws++;
+      internal_draw_seen(d);
       return;
    }
    if (next_expected_ >= expected_.size()) {
@@ -699,6 +730,8 @@ Check::barrier_seen(uint32_t m, uint32_t v)
    seen_.any |= seen;
    if ((seen | seen_.after_wait) & NEED_WAIT)
       seen_.after_wait |= seen;
+   if (seen & NEED_WAIT)
+      running_.clear();
 }
 
 void
@@ -723,6 +756,37 @@ Check::copy_seen(const StreamCopy &c)
        c.dst_linear ? " linear" : "", c.lines, c.src_line_bytes);
 }
 
+/* The driver resolves, copies and blits with draws of its own. */
+void
+Check::internal_draw_seen(const StreamDraw &d)
+{
+   const InternalPipeline *pipeline = internal_->graphics(model_);
+   log("internal draw first %u count %u instances %u topology %x with %s\n", d.first, d.count, d.instances, d.topology,
+       pipeline ? pipeline->name.c_str() : "unknown shaders");
+   log_state(nullptr, &d);
+   internal_draws++;
+   if (!pipeline) {
+      error("a draw with shaders nobody has bound");
+      return;
+   }
+   const auto name = [this](uint64_t va) { return known_address(va); };
+   log("%s", internal_->inputs(*pipeline, model_, bindings_, name).c_str());
+   /* Corners of rectangles: x, y, z and the layer */
+   const uint32_t stride = NVVAL_GET(model_.reg3d(NVB197_SET_VERTEX_STREAM_A_FORMAT(0)), NVB197,
+                                     SET_VERTEX_STREAM_A_FORMAT, STRIDE);
+   const uint64_t vertices = model_.address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(0));
+   for (uint32_t i = d.first; i < d.first + d.count; i++) {
+      const auto *v = static_cast<const float *>(nvk_stream_map(vertices + i * stride, 16));
+      if (!v || stride != 16) {
+         error("no vertices for a draw of the driver");
+         return;
+      }
+      log("  vertex %g %g %g %g\n", v[0], v[1], v[2], v[3]);
+   }
+   if (!bindings_.error.empty())
+      error("%s: %s", pipeline->name.c_str(), bindings_.error.c_str());
+}
+
 void
 Check::dispatch_seen(const uint32_t *qmd)
 {
@@ -730,53 +794,61 @@ Check::dispatch_seen(const uint32_t *qmd)
       return;
    for (const std::string &e : model_.events)
       log("event %s\n", e.c_str());
-   if (next_dispatch_ >= expected_dispatches_.size()) {
-      error("unexpected dispatch");
-      return;
-   }
-   const Expected &e = expected_dispatches_[next_dispatch_++];
-   check_barriers(e.needs);
    const uint32_t groups[3] = {
       uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_WIDTH)),
       uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_HEIGHT)),
       uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_DEPTH)),
    };
-   log("dispatch %u %u %u\n", groups[0], groups[1], groups[2]);
-   if (groups[0] != 8 || groups[1] != 8 || groups[2] != 1)
-      error("wrong dispatch size");
-   const auto cbuf = [qmd](unsigned slot) {
-      StreamCbuf c;
-      c.valid = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_VALID(slot));
-      c.address = (uint64_t)NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_UPPER(slot)) << 32 |
-                  NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_LOWER(slot));
-      c.size = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_SIZE(slot));
-      return c;
-   };
-   const uint32_t offset = nvk_probe_binding_offset(s_.compute_set, 0, 0);
-   const int slot = nvk_probe_ubo_slot(&compute_, 0, offset, -1);
-   UboState got;
-   checked_ubos++;
-   if (slot >= 0) {
-      const StreamCbuf c = cbuf(slot);
-      if (c.valid)
-         got = {c.address, c.size};
-      promoted_ubos++;
-   } else {
-      /* Root table in slot 0 and set 0 through its published address. */
-      const StreamCbuf root = cbuf(0);
-      const auto *table = static_cast<const uint32_t *>(nvk_stream_map(root.address + nvk_probe_root_set(0), 8));
-      if (!root.valid || !table) {
-         error("compute root table is not mapped");
-         return;
-      }
-      const uint64_t set = (uint64_t)table[1] << 32 | table[0];
-      const auto *desc = static_cast<const uint32_t *>(nvk_stream_map(set + offset, 16));
-      if (desc)
-         got = {(uint64_t)desc[1] << 32 | desc[0], desc[2]};
+   const auto name = [this](uint64_t va) { return known_address(va); };
+   const StreamCbuf &root = model_.cbuf(NVK_PROBE_COMPUTE_GROUP, 0);
+   if (root.valid)
+      running_.push_back({root.address, root.address + root.size - 1, ""});
+
+   /* Conditional rendering is for the application's dispatches only. */
+   const InternalPipeline *pipeline = internal_->compute(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, PROGRAM_OFFSET));
+   if (model_.regcs(NVB1C0_SET_RENDER_ENABLE_OVERRIDE) !=
+       (pipeline ? NVB1C0_SET_RENDER_ENABLE_OVERRIDE_MODE_ALWAYS_RENDER :
+                   NVB1C0_SET_RENDER_ENABLE_OVERRIDE_MODE_USE_RENDER_ENABLE))
+      error("a dispatch %s conditional rendering", pipeline ? "of the driver depends on" : "ignores");
+   if (pipeline) {
+      internal_dispatches++;
+      log("internal dispatch %u %u %u with %s\n%s%s", groups[0], groups[1], groups[2], pipeline->name.c_str(),
+          describe_qmd(qmd, name).c_str(), internal_->inputs(*pipeline, model_, bindings_, name).c_str());
+      uint32_t push[8];
+      for (unsigned i = 0; i < 8; i++)
+         push[i] = bindings_.root_word(NVK_PROBE_COMPUTE_GROUP, nvk_probe_root_push() + 4 * i);
+      std::string wrong = !internal_->error.empty() ? internal_->error : bindings_.error;
+      if (wrong.empty())
+         wrong = transfers_->run(pipeline->name, push, groups);
+      if (!wrong.empty())
+         error("%s: %s", pipeline->name.c_str(), wrong.c_str());
+      return;
    }
-   if (got.address != e.compute_ubo.address || got.size != e.compute_ubo.size)
-      error("compute uniform buffer (%s): shader sees %s size %x, API bound %s size %x", slot >= 0 ? "slot" : "memory",
-            address(got.address).c_str(), got.size, address(e.compute_ubo.address).c_str(), e.compute_ubo.size);
+
+   if (next_dispatch_ >= expected_dispatches_.size()) {
+      error("unexpected dispatch");
+      return;
+   }
+   const auto &[want, needs] = expected_dispatches_[next_dispatch_++];
+   check_barriers(needs);
+   log("dispatch %u %u %u with %s\n%s", groups[0], groups[1], groups[2], want.state.shader->name,
+       describe_qmd(qmd, name).c_str());
+   std::string wrong = dispatches_->check(want, qmd, bindings_);
+   if (wrong.empty())
+      wrong = bindings_.error;
+   if (!wrong.empty())
+      error("dispatch %zu: %s", next_dispatch_, wrong.c_str());
+}
+
+/* An indirect dispatch writes its size into its root table.  No other one may
+ * still look there. */
+void
+Check::store_seen(uint64_t address, uint32_t bytes)
+{
+   for (const Range &r : running_) {
+      if (address <= r.end && address + bytes > r.base)
+         error("the root table of a dispatch changes while it may still run");
+   }
 }
 
 VkDescriptorBufferInfo
@@ -1265,8 +1337,17 @@ Check::end_pass(bool suspend)
       resolves_ += pass_->resolves();
 }
 
-/* Everything a command buffer has to set because it starts with nothing, or
- * with nothing left from before it executed another one. */
+/* The command buffer starts with nothing, or has nothing left from before it
+ * executed another one. */
+void
+Check::forget_state()
+{
+   now_ = {};
+   state_.begin(cmd_);
+   dispatches_->begin(cmd_);
+}
+
+/* Everything a draw needs then */
 void
 Check::start_state(const Expected *before)
 {
@@ -1288,8 +1369,9 @@ Check::begin()
    info.flags = usage_;
    NVK_HOST_VK(vk_.BeginCommandBuffer(cmd_, &info));
    command_buffers++;
-   now_ = {};
-   state_.begin(cmd_);
+   forget_state();
+   if (!pick(4))
+      work();
    begin_pass(passes_->next());
    start_state();
 }
@@ -1325,7 +1407,7 @@ Check::execute_secondary()
    cmd_ = inner;
    in_secondary_ = pass_fixed_ = true;
    passes_->begin_secondary(cmd_, *pass_, samples_);
-   state_.begin(cmd_);
+   forget_state();
    start_state(&before);
    for (unsigned i = 1 + pick(8); i; i--) {
       for (unsigned n = pick(3); n; n--)
@@ -1339,8 +1421,7 @@ Check::execute_secondary()
    passes_->begin(cmd_, *pass_, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
    vk_.CmdExecuteCommands(cmd_, 1, &inner);
    end_pass();
-   now_ = {};
-   state_.begin(cmd_);
+   forget_state();
    begin_pass(passes_->next());
    start_state(&before);
 }
@@ -1362,8 +1443,7 @@ Check::execute_whole_passes()
    info.flags = usage_;
    info.pInheritanceInfo = &inheritance;
    NVK_HOST_VK(vk_.BeginCommandBuffer(cmd_, &info));
-   now_ = {};
-   state_.begin(cmd_);
+   forget_state();
    begin_pass(passes_->next());
    start_state(&before);
    for (unsigned i = 1 + pick(16); i; i--) {
@@ -1377,8 +1457,7 @@ Check::execute_whole_passes()
    cmd_ = primary;
 
    vk_.CmdExecuteCommands(cmd_, 1, &inner);
-   now_ = {};
-   state_.begin(cmd_);
+   forget_state();
    begin_pass(passes_->next());
    start_state(&before);
 }
@@ -1453,19 +1532,23 @@ Check::draw()
    expected_.push_back(d);
 }
 
+/* Dispatches and transfers, outside of a render pass */
 void
-Check::dispatch()
+Check::work()
 {
-   vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
-   const unsigned set = pick(2);
-   vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute_layout, 0, 1, &s_.compute_sets[set], 0,
-                             nullptr);
-   vk_.CmdDispatch(cmd_, 8, 8, 1);
-   Expected e;
-   e.compute_ubo = {constant(set * SCENE_STEP), SCENE_STEP};
-   e.needs = needs_;
-   needs_ = {};
-   expected_dispatches_.push_back(e);
+   if (!pick(4))
+      dispatches_->begin_query();
+   for (unsigned n = 1 + pick(10); n; n--) {
+      while (!pick(3))
+         dispatches_->change();
+      if (!pick(3)) {
+         log("record: %s\n", transfers_->record(cmd_).c_str());
+         continue;
+      }
+      expected_dispatches_.push_back({dispatches_->dispatch(), needs_});
+      needs_ = {};
+   }
+   dispatches_->end_query();
 }
 
 /* One or more barriers in one command, each for one or more things which can
@@ -1551,8 +1634,8 @@ Check::barrier()
 void
 Check::step()
 {
-   unsigned op = pick(34);
-   if ((pass_fixed_ && (op == 23 || op == 24 || op >= 28)) || (in_secondary_ && op == 28))
+   unsigned op = pick(36);
+   if ((pass_fixed_ && (op == 23 || op == 24 || (op >= 28 && op < 32))) || (in_secondary_ && op == 28))
       op = 0;
    switch (op) {
    case 0: case 1: case 2: case 3: bind_ubos(); break;
@@ -1608,7 +1691,7 @@ Check::step()
    case 23:
       end_pass();
       if (pick(2))
-         dispatch();
+         work();
       begin_pass(passes_->next());
       break;
    case 24:
@@ -1616,7 +1699,7 @@ Check::step()
       for (unsigned n = 1 + pick(3); n; n--) {
          barrier();
          if (!pick(3))
-            dispatch();
+            work();
       }
       begin_pass(pick(2) ? passes_->next() : RenderPass(*pass_));
       break;
@@ -1667,6 +1750,7 @@ Check::step()
       if (!pick(3))
          draw_nothing();
       break;
+   case 32: case 33: dispatches_->change(); break;
    default: /* the same again */
       if (now_.pipeline)
          vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, now_.pipeline->handle);
@@ -1697,8 +1781,15 @@ Check::submit(const VkCommandBuffer *cmds, unsigned count)
       batches.back().commandBufferInfoCount++;
    }
    submission_goes_on_ = false;
+   running_.clear();
    NVK_HOST_VK(vk_.QueueSubmit2(vk_.queue, batches.size(), batches.data(), VK_NULL_HANDLE));
    NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
+   if (failed())
+      return;
+   for (const std::string &wrong : {transfers_->check(), dispatches_->check_queries()}) {
+      if (!wrong.empty())
+         error("%s", wrong.c_str());
+   }
 }
 
 void
@@ -1723,6 +1814,8 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
       memset(bound_, 0, sizeof(bound_));
       many_set_bound_ = false;
       change_sets();
+      dispatches_->restart();
+      transfers_->restart();
 
       /* Often one long command buffer, sometimes several which go together,
        * and what has been recorded can be submitted more than once. */
@@ -1739,6 +1832,8 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
             draw();
          }
          end_pass();
+         if (!pick(4))
+            work();
          NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
       }
       submit(primaries, count);
@@ -1756,7 +1851,7 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
       if (!failed() && next_dispatch_ != expected_dispatches_.size())
          error("%zu of %zu dispatches reached the hardware", next_dispatch_, expected_dispatches_.size());
       const uint64_t resolves = internal_draws - internal;
-      if (!failed() && (resolves_ ? resolves < resolves_ : resolves != 0))
+      if (!failed() && (resolves < resolves_ || (!resolves_ && resolves && !transfers_->draws)))
          error("%" PRIu64 " internal draws for %u resolves", resolves, resolves_);
    }
    vk_.FreeCommandBuffers(vk_.device, s_.commands, std::size(primaries), primaries);
@@ -1803,6 +1898,10 @@ main(int argc, char **argv)
    printf("render passes %" PRIu64 ", internal draws %" PRIu64 ", barriers %" PRIu64 ", command buffers %" PRIu64
           " and secondary ones %" PRIu64 "\n",
           check.passes, check.internal_draws, check.barriers, check.command_buffers, check.secondaries);
+   printf("dispatches %" PRIu64 " and indirect ones %" PRIu64 ", counted by %" PRIu64 " queries, transfers %" PRIu64
+          ", internal dispatches %" PRIu64 "\n",
+          check.dispatches().direct, check.dispatches().indirect, check.dispatches().queries, check.transfers(),
+          check.internal_dispatches);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);

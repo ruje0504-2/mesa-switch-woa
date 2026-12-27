@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "stream_model.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@ extern "C" {
 #include "clb06f.h"
 #include "clb197.h"
 #include "clb1c0.h"
+#include "clb1c0qmd.h"
 #include "clb0b5.h"
 #include "mme_sim.h"
 #include "tegra-x1-wddm/core/command_stream.h"
@@ -214,6 +216,15 @@ StreamModel::matters(uint32_t m, bool indexed) const
          return reg3d(NVB197_SET_COLOR_TARGET_FORMAT(j)) != NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED;
       if (within(NVB197_SET_WINDOW_CLIP_HORIZONTAL(j), NVB197_SET_WINDOW_CLIP_VERTICAL(j)))
          return on(NVB197_SET_WINDOW_CLIP_ENABLE);
+   }
+   const bool constant = within(NVB197_SET_BLEND_CONST_RED, NVB197_SET_BLEND_CONST_ALPHA);
+   if (constant || m == NVB197_SET_LOGIC_OP || m == NVB197_SET_LOGIC_OP_FUNC) {
+      for (unsigned j = 0; j < 8; j++) {
+         if (reg3d(NVB197_SET_COLOR_TARGET_FORMAT(j)) != NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED &&
+             (!constant || on(NVB197_SET_BLEND(j))))
+            return true;
+      }
+      return false;
    }
    for (unsigned j = 0; j < 32; j++) {
       if (within(NVB197_SET_VERTEX_STREAM_A_FORMAT(j), NVB197_SET_VERTEX_STREAM_A_FREQUENCY(j)) ||
@@ -428,6 +439,10 @@ StreamModel::method3d(uint32_t m, uint32_t v)
          on_barrier(m, v);
    };
 
+   if (m == NVB197_LAUNCH_DMA || m == NVB197_LOAD_INLINE_DATA) {
+      inline_data(0, m, v);
+      return;
+   }
    if (m >= NVB197_LOAD_CONSTANT_BUFFER(0) && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) {
       uint32_t *cpu = static_cast<uint32_t *>(
          selector_.address && load_offset_ + 4 <= selector_.size ?
@@ -569,11 +584,49 @@ StreamModel::report(uint32_t operation)
                     NVB197_SET_REPORT_SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD;
    const uint64_t value = release ? reg3d(NVB197_SET_REPORT_SEMAPHORE_C) : samples ? samples_ : 0;
    const uint32_t words[4] = {uint32_t(value), uint32_t(value >> 32)};
-   void *cpu = nvk_stream_map(address3d(NVB197_SET_REPORT_SEMAPHORE_A), one ? 4 : 16);
-   if (cpu)
-      memcpy(cpu, words, one ? 4 : 16);
+   const uint64_t address = address3d(NVB197_SET_REPORT_SEMAPHORE_A);
+   /* On Windows the description of an indirect dispatch follows in the
+    * stream; the KMD puts the address of its copy here. */
+   if (one && address < TG_GPU_QMD_WORDS * 4)
+      qmd_patches_[address / 4] = words[0];
    else
-      fail("a report goes to memory which is not mapped");
+      store(address, words, one ? 4 : 16);
+}
+
+void
+StreamModel::store(uint64_t address, const void *data, uint32_t bytes)
+{
+   if (on_store)
+      on_store(address, bytes);
+   void *cpu = nvk_stream_map(address, bytes);
+   if (cpu)
+      memcpy(cpu, data, bytes);
+   else
+      fail("a store goes to memory which is not mapped");
+}
+
+/* Both classes have the same methods for this. */
+void
+StreamModel::inline_data(unsigned subc, uint32_t m, uint32_t v)
+{
+   const auto reg = [&](uint32_t method) { return state_[subc][method / 4]; };
+   if (m == NVB197_LAUNCH_DMA) {
+      finish_draw();
+      inline_at_ = (uint64_t)(reg(NVB197_OFFSET_OUT_UPPER) & 0xff) << 32 | reg(NVB197_OFFSET_OUT);
+      inline_left_ = reg(NVB197_LINE_LENGTH_IN) * reg(NVB197_LINE_COUNT);
+      if (NVVAL_GET(v, NVB197, LAUNCH_DMA, DST_MEMORY_LAYOUT) != NVB197_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH ||
+          reg(NVB197_LINE_COUNT) != 1)
+         fail("inline data which is not one line of plain memory");
+      return;
+   }
+   const uint32_t bytes = std::min(inline_left_, 4u);
+   if (!bytes) {
+      fail("more inline data than announced");
+      return;
+   }
+   store(inline_at_, &v, bytes);
+   inline_at_ += bytes;
+   inline_left_ -= bytes;
 }
 
 void
@@ -617,20 +670,37 @@ StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
          if (on_barrier)
             on_barrier(m, v);
       }
+      if (m == NVB1C0_LAUNCH_DMA || m == NVB1C0_LOAD_INLINE_DATA)
+         inline_data(1, m, v);
       if (m == NVB1C0_SEND_SIGNALING_PCAS_B) {
          finish_draw();
          counters.dispatches++;
-         /* Windows carries the QMD inline; the KMD relocates it. */
-         const uint64_t qmd = (uint64_t)regcs(NVB1C0_SEND_PCAS_A) << 8;
-         const uint32_t *cpu = qmd_.empty() ? static_cast<const uint32_t *>(nvk_stream_map(qmd, 256)) : qmd_.data();
-         if (!cpu)
-            fail("dispatch without a mapped QMD");
-         else if (on_dispatch)
-            on_dispatch(cpu);
+         dispatch();
          qmd_.clear();
          events.clear();
       }
    }
+}
+
+void
+StreamModel::dispatch()
+{
+   /* Windows carries the QMD inline; the KMD relocates it. */
+   const uint64_t address = (uint64_t)regcs(NVB1C0_SEND_PCAS_A) << 8;
+   const uint32_t *qmd = qmd_.empty() ? static_cast<const uint32_t *>(nvk_stream_map(address, 256)) : qmd_.data();
+   if (!qmd) {
+      fail("dispatch without a mapped QMD");
+      return;
+   }
+   for (unsigned i = 0; i < 8; i++) {
+      StreamCbuf &c = cbufs_[NVK_PROBE_COMPUTE_GROUP][i];
+      c.valid = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_VALID(i));
+      c.address = (uint64_t)NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_UPPER(i)) << 32 |
+                  NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_LOWER(i));
+      c.size = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_SIZE(i));
+   }
+   if (on_dispatch)
+      on_dispatch(qmd);
 }
 
 void
@@ -693,8 +763,9 @@ StreamModel::copy(uint32_t launch)
    }
 }
 
-/* Walks one push.  A method whose data runs into the following pushes (an
- * indirect draw) consumes them; `consumed` counts those extra pushes. */
+/* Walks one push.  A packet whose data runs into the following pushes (an
+ * indirect draw or dispatch) takes the walk there; `consumed` counts those
+ * extra pushes. */
 bool
 StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push *next,
                      uint32_t left, uint32_t *consumed)
@@ -738,7 +809,10 @@ StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push 
                fail("indirect data is not mapped");
                return false;
             }
-            joined.insert(joined.end(), p.words, p.words + p.bytes / 4);
+            words = p.words;
+            count = p.bytes / 4;
+            n = std::min<size_t>(length - joined.size(), count);
+            joined.insert(joined.end(), words, words + n);
          }
          if (joined.size() != length) {
             fail("packet runs past the submission");
@@ -756,6 +830,9 @@ StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push 
       }
       if (subc == 1 && addr == NVB1C0_NO_OPERATION && length == TG_GPU_QMD_RECORD_WORDS) {
          qmd_.assign(data, data + TG_GPU_QMD_WORDS);
+         for (const auto &[word, value] : qmd_patches_)
+            qmd_[word] = value;
+         qmd_patches_.clear();
          continue;
       }
       /* Every command buffer starts with a NOP, and only primary ones go on

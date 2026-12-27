@@ -108,6 +108,9 @@ public:
    std::function<void(uint32_t value)> on_clear;
    /* Before the copy takes effect in memory. */
    std::function<void(const StreamCopy &)> on_copy;
+   /* Before one of the two classes writes a semaphore, a counter or data from
+    * the stream. */
+   std::function<void(uint64_t address, uint32_t bytes)> on_store;
 
    /* Barrier-like methods since the previous draw or dispatch, and as they
     * happen. */
@@ -136,6 +139,9 @@ private:
    void call_macro(uint32_t slot, const uint32_t *params, uint32_t count);
    void copy(uint32_t launch);
    void report(uint32_t operation);
+   void inline_data(unsigned subc, uint32_t method, uint32_t value);
+   void store(uint64_t address, const void *data, uint32_t bytes);
+   void dispatch();
    bool packets(const uint32_t *words, size_t count, const nvk_stream_push *next, uint32_t left,
                 uint32_t *consumed);
    bool lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, uint64_t value);
@@ -152,13 +158,16 @@ private:
    std::vector<uint32_t> shadow_; /* values for a replay, and whose they are */
    std::vector<Owner> shadow_owner_;
    std::set<uint64_t> constants_; /* addresses of the inline constants command buffers wrote */
-   StreamCbuf cbufs_[5][18];
+   StreamCbuf cbufs_[6][18];      /* the last group is what a dispatch gets */
    bool cbuf_owned_[5][18] = {};  /* set by command buffers */
    StreamCbuf selector_;
    uint32_t load_offset_ = 0;
    uint64_t samples_ = 0; /* see report() */
    std::vector<uint32_t> zcull_shown_ = std::vector<uint32_t>(256);
    std::vector<uint32_t> qmd_;
+   std::map<uint64_t, uint32_t> qmd_patches_; /* which a macro makes before it arrives */
+   uint64_t inline_at_ = 0;       /* where the next inline data goes */
+   uint32_t inline_left_ = 0;
    StreamDraw pending_;
    bool in_draw_ = false;
    std::unique_ptr<Mme> mme_;

@@ -63,8 +63,7 @@ struct scene {
    VkDescriptorSet many_set;
    VkDescriptorSetLayout compute_set;
    VkPipelineLayout compute_layout;
-   VkPipeline compute;
-   VkShaderModule compute_module;
+   VkPipeline compute[2]; /* the second one reads push constants */
 
    struct nvk_host_buffer constants; /* SCENE_STEP-spaced uniform data */
    struct nvk_host_buffer geometry;
