@@ -740,14 +740,20 @@ nvk_cmd_buffer_get_cbuf_addr(const struct nvk_physical_device *pdev,
          FALLTHROUGH;
 
       default:
-         /* Only the GPU can read this descriptor.  Before Turing, shaders
-          * never rely on that, see ubo_desc_is_cpu_visible().  Whatever is
-          * bound there does not match the shader's layout, so treat it like
-          * nothing.  The WDDM transport would reject the GPU's way.
+         /* Horizon uses indirect cbuf loads for GM20B fragment helpers
+          * even when a binding cannot have a CPU copy.  Keep that path
+          * paired with fragment_cbufs in build_cbuf_map().
+          */
+#if defined(HAVE_SWITCH_PLATFORM) && !NVK_WDDM_STREAM
+         return false;
+#else
+         /* Pre-Turing WDDM cannot submit the indirect packet.  Only an
+          * incompatible set can reach this path there.
           */
          if (pdev->info.cls_eng3d >= TURING_A)
             return false;
          break;
+#endif
       }
 
       *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
