@@ -451,7 +451,7 @@ void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
          s.cb[start + i] = buffer;
          s.cbOffset[start + i] = offset;
          s.cbBytes[start + i] = bytes;
-         s.cbDirty |= 1u << (start + i);
+         constants_changed(dev, stage, 1u << (start + i));
       }
    }
 }
@@ -585,6 +585,7 @@ static void APIENTRY SoSetTargets(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
          TG_ERROR(dev, E_INVALIDARG); return;
       }
    }
+   dev->passReady = false; /* the next draw may have to capture */
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    for (UINT i = 0; i < count; ++i) {
       Resource *res = static_cast<Resource *>(buffers[i].pDrvPrivate);

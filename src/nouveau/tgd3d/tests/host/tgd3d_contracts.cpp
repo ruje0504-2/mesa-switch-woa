@@ -50,7 +50,7 @@ static const Contract contracts[] = {
    C(retirement_oom_contract), C(completion_failure_propagates), C(removed_fence_never_completes), C(displayable_write_batches),
    C(shared_ownership_contract), C(ddi11_contracts), C(overlap_contracts), C(clear_view_contract), C(device_error_contract),
    C(rotated_views), C(graphics_storage_layout), C(state_rebind_contract), C(descriptor_contract), C(descriptor_scratch_contract),
-   C(direct_binding_contract), C(draw_error_contract), C(empty_box_contract), C(packed_raster_contract), C(immutable_raster_contract), C(immutable_depth_contract),
+   C(direct_binding_contract), C(repeated_draw_contract), C(draw_error_contract), C(empty_box_contract), C(packed_raster_contract), C(immutable_raster_contract), C(immutable_depth_contract),
    C(immutable_blend_contract), C(packed_additional_contract), C(indirect_draw_contract), C(readonly_depth_contract),
    C(color_tir_contract), C(independent_blend_contract), C(msaa_draw_resolve_contract), C(msaa_resolve_write_batches),
    C(msaa_srv_binding_contract), C(query_contract), C(query_failure_contract), C(so_producer_contract),

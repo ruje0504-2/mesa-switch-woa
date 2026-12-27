@@ -729,7 +729,7 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
       return false;
    dev->vk.CmdBeginRendering(cmd, &info);
    dev->rendering = true;
-   if (trace_timing_enabled()) ++dev->stats.renderPasses;
+   ++dev->stats.renderPasses;
    query_pass_begin(dev, cmd);
    if (dev->renderWidth != width || dev->renderHeight != height || dev->boundColorCount != colors)
       dev->dirty |= DIRTY_SCISSORS | DIRTY_BLEND;
@@ -1088,7 +1088,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          std::memcpy(last.offsets, offsets, bytes);
          std::memcpy(last.sizes, sizes, bytes);
          std::memcpy(last.strides, strides, bytes);
-         if (trace_timing_enabled()) ++dev->frame.vertexBinds;
+         ++dev->frame.vertexBinds;
       }
    }
 }
@@ -1156,26 +1156,50 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    return true;
 }
 
-/* Returns the command buffer positioned inside a render pass with all bound
- * state applied, or null when Direct3D defines the draw as a no-op. */
-static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+/* What a draw writes besides the targets. */
+struct DrawOutput {
+   uint64_t uavs = 0;
+   bool capturing = false;
+   explicit operator bool() const { return uavs || capturing; }
+};
+
+/* State which draw_valid() depends on. */
+constexpr uint32_t DIRTY_VALIDITY = DIRTY_SHADERS | DIRTY_TOPOLOGY | DIRTY_VIEWPORTS | DIRTY_RASTERIZER;
+
+/* False when Direct3D defines the draw as a no-op, or it is not supported. */
+static bool draw_valid(const Device *dev, DrawOutput *output)
 {
-   if (FAILED(dev->lost) || !dev->stage[STAGE_VS].shader)
-      return VK_NULL_HANDLE;
+   if (!dev->stage[STAGE_VS].shader)
+      return false;
    const Shader *hs = dev->stage[STAGE_HS].shader, *ds = dev->stage[STAGE_DS].shader;
    const UINT points = patch_points(dev->topology);
    if (points || hs || ds) {
       if (!points || !hs || !ds || points != hs->inputControlPoints || hs->tessDomain != ds->tessDomain)
-         return VK_NULL_HANDLE;
+         return false;
    }
-   if (indexed && (!dev->indexBuffer || !dev->indexBuffer->slice))
-      return VK_NULL_HANDLE;
-   uint64_t slots = 0;
    for (UINT s = 0; s < GRAPHICS_STAGE_COUNT; ++s)
-      if (const Shader *sh = dev->stage[s].shader) slots |= sh->uavMask;
+      if (const Shader *sh = dev->stage[s].shader) output->uavs |= sh->uavMask;
    const Shader *gs = dev->stage[STAGE_GS].shader;
-   const bool capturing = gs && gs->so && gs->so->stride && dev->soTargets[0];
-   if (!dev->viewportCount && !slots && !capturing) return VK_NULL_HANDLE;
+   output->capturing = gs && gs->so && gs->so->stride && dev->soTargets[0];
+   if (!dev->viewportCount && !*output) return false;
+   if (dev->rasterizer && dev->rasterizer->samples > VK_SAMPLE_COUNT_1_BIT &&
+       (dev->dsv || !(dev->caps->tirColorSamples & dev->rasterizer->samples))) {
+      bool attachments = dev->dsv != nullptr;
+      for (const View *rtv : dev->rtv) attachments |= rtv != nullptr;
+      if (attachments) {
+         // Older NVK and other Vulkan implementations retain the original
+         // rejection. The separate private query proves the color-TIR contract.
+         trace_message("Forced multisampling with an attachment is unsupported");
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Orders the draw after everything it depends on and leaves a render pass
+ * open for it. */
+static bool enter_pass(Device *dev, const DrawOutput &output)
+{
    flush_pending_clears(dev, dev->dsv ? dev->dsv : dev->rtv[0]);
    ImageStorage *writes[D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + D3D_UAV_SLOTS];
    UINT count = 0;
@@ -1183,46 +1207,75 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       if (dev->rtv[i]) writes[count++] = &dev->rtv[i]->res->storage;
    if (dev->dsv) writes[count++] = &dev->dsv->res->storage;
    const UINT attachments = count;
-   if (attachments && dev->rasterizer && dev->rasterizer->samples > VK_SAMPLE_COUNT_1_BIT &&
-       (dev->dsv || !(dev->caps->tirColorSamples & dev->rasterizer->samples))) {
-      // Older NVK and other Vulkan implementations retain the original
-      // rejection. The separate private query proves the color-TIR contract.
-      trace_message("Forced multisampling with an attachment is unsupported");
-      return VK_NULL_HANDLE;
-   }
-   for (uint64_t mask = slots; mask; mask &= mask - 1) {
+   for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
       const View *v = dev->graphicsUav[__builtin_ctzll(mask)];
       if (v && v->res->kind == ResKind::Image) writes[count++] = &v->res->storage;
    }
    if (!prepare_image_writes(dev, writes, count))
-      return VK_NULL_HANDLE;
+      return false;
    prepare_reads(dev);
    // SO targets may have been read as vertex/indirect data in the preceding
    // draw. Order those reads as well as earlier SO writes before capturing.
-   if (capturing) end_rendering(dev);
-   if (slots) {
+   if (output.capturing) end_rendering(dev);
+   if (output.uavs) {
       // UAVs can read and write in the same draw, including after an SRV or
       // indirect read in the previous draw. Complete these uses before the pass.
       end_rendering(dev);
       for (UINT i = attachments; i < count; ++i)
          image_use(dev, *writes[i], false);
-   } else if (!capturing) {
+   } else if (!output.capturing) {
       barrier_for_read(dev, dev->bufferWriteSerial);
    }
-   if (FAILED(dev->lost) || (!dev->rendering && !begin_rendering(dev, slots || capturing)))
+   if (FAILED(dev->lost) || (!dev->rendering && !begin_rendering(dev, bool(output))))
+      return false;
+   return cmd_draw(dev) != VK_NULL_HANDLE;
+}
+
+/* Does a shader read an image which the open pass writes? Every draw then
+ * has to wait for the one before. */
+static bool reads_targets(const Device *dev)
+{
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      const Shader *shader = dev->stage[s].shader;
+      for (uint32_t word = 0; shader && word < std::size(shader->srvMask); word++) {
+         for (uint32_t mask = shader->srvMask[word]; mask; mask &= mask - 1) {
+            const View *view = dev->stage[s].srv[word * 32 + __builtin_ctz(mask)];
+            if (view && view->res->kind == ResKind::Image && view->res->storage.writeSerial > dev->barrierSerial)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Returns the command buffer positioned inside a render pass with all bound
+ * state applied, or null when Direct3D defines the draw as a no-op. */
+static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+{
+   if (FAILED(dev->lost) || (indexed && (!dev->indexBuffer || !dev->indexBuffer->slice)))
       return VK_NULL_HANDLE;
-   VkCommandBuffer cmd = cmd_draw(dev);
-   if (!cmd)
+   DrawOutput output;
+   if (!dev->passReady || (dev->dirty & DIRTY_VALIDITY)) {
+      if (!draw_valid(dev, &output))
+         return VK_NULL_HANDLE;
+      if (output)
+         dev->passReady = false;
+   }
+   /* This ends the pass if a new resource has to be waited for. */
+   if (dev->passReady && (dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
+      prepare_reads(dev);
+   if (!dev->passReady && !enter_pass(dev, output))
       return VK_NULL_HANDLE;
+   const VkCommandBuffer cmd = dev->cmd;
    constexpr uint32_t shaderState = DIRTY_SHADERS | DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_VERTEX_INPUT | DIRTY_STATIC;
    if ((dev->dirty & shaderState) && !bind_shaders(dev, cmd))
       return VK_NULL_HANDLE;
    emit_state(dev, cmd);
-   if (!bind_constant_buffers(dev, cmd))
+   if ((dev->dirty & DIRTY_CONSTANTS) && !bind_constant_buffers(dev, cmd))
       return VK_NULL_HANDLE;
    if (!bind_textures(dev, cmd))
       return VK_NULL_HANDLE;
-   if (slots && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
+   if (output.uavs && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
       return VK_NULL_HANDLE;
    if (indexed && (dev->dirty & DIRTY_INDEX_BUFFER)) {
       Resource *res = dev->indexBuffer;
@@ -1234,13 +1287,12 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
          dev->emittedIB = buffer;
          dev->emittedIBOffset = offset;
          dev->emittedIBType = type;
-         if (trace_timing_enabled()) ++dev->frame.indexBinds;
+         ++dev->frame.indexBinds;
       }
+      res->sliceLastUse = dev->recordingSeq();
       dev->dirty &= ~DIRTY_INDEX_BUFFER;
    }
-   if (indexed)
-      dev->indexBuffer->sliceLastUse = dev->recordingSeq();
-   for (uint64_t mask = slots; mask; mask &= mask - 1) {
+   for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
       View *v = dev->graphicsUav[__builtin_ctzll(mask)];
       if (!v) continue;
       if (v->res->kind == ResKind::Image) {
@@ -1252,7 +1304,8 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
    }
    if (FAILED(dev->lost)) return VK_NULL_HANDLE;
    dev->dirty &= DIRTY_INDEX_BUFFER;
-   if (trace_timing_enabled()) ++dev->stats.draws;
+   if (!dev->passReady)
+      dev->passReady = !output && !reads_targets(dev);
    return cmd;
 }
 
@@ -1261,8 +1314,16 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
 template<typename DrawCommand>
 static void record_draw(Device *dev, bool indexed, DrawCommand draw)
 {
+   /* The common case of a draw with the same state as the one before. */
+   if (dev->passReady && !(dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER))) && SUCCEEDED(dev->lost)) {
+      ++dev->stats.draws;
+      draw(dev->cmd);
+      return;
+   }
+   RemovalOnlyErrorScope errors(dev);
    VkCommandBuffer cmd = prepare_draw(dev, indexed);
    if (!cmd) return;
+   ++dev->stats.draws;
    Shader *gs = dev->stage[STAGE_GS].shader;
    Resource *target = dev->soTargets[0];
    if (!gs || !gs->so || !gs->so->stride || !target) {
@@ -1282,14 +1343,12 @@ static void record_draw(Device *dev, bool indexed, DrawCommand draw)
 static void APIENTRY Draw(D3D10DDI_HDEVICE hDevice, UINT count, UINT start)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, 1, start, 0); });
 }
 
 static void APIENTRY DrawIndexed(D3D10DDI_HDEVICE hDevice, UINT count, UINT start, INT base)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, 1, start, base, 0); });
 }
 
@@ -1297,7 +1356,6 @@ static void APIENTRY DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT in
                                    UINT start_instance)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, instances, start, start_instance); });
 }
 
@@ -1305,7 +1363,6 @@ static void APIENTRY DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT count, 
                                           UINT start, INT base, UINT start_instance)
 {
    Device *dev = D(hDevice);
-   RemovalOnlyErrorScope errors(dev);
    record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, instances, start, base, start_instance); });
 }
 

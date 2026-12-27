@@ -278,7 +278,7 @@ void end_rendering(Device *dev)
    query_pass_end(dev, dev->cmd);
    dev->vk.CmdEndRendering(dev->cmd);
    dev->workSinceBarrier = true;
-   dev->rendering = false;
+   dev->rendering = dev->passReady = false;
 }
 
 VkCommandBuffer cmd_draw(Device *dev)

@@ -364,6 +364,28 @@ static void buffer_rename_contracts()
    CHECK(s.pooledAllocations == 1 && dev.renames == 601 && dev.renameAllocations == 1 && !s.errors);
    s.render = dev.submitted; retire(&dev);
    CHECK(!resource_runtime(b) && s.allocations.size() == 1 && a->slice.chunk == b->slice.chunk && a->slice.chunk->live == 2);
+   // Whoever reads the buffer has to look at it again, and nobody else.
+   Shader reader; reader.dev = &dev; reader.stage = STAGE_PS; reader.cbMask = 1 << 2; reader.srvBufferMask[1] = 1 << 3;
+   auto &ps = dev.stage[STAGE_PS]; ps.shader = &reader;
+   auto bind = [&](UINT slot, Resource *res) {
+      const D3D10DDI_HRESOURCE buffer = {res};
+      table.pfnPsSetConstantBuffers({&dev}, slot, 1, &buffer, nullptr, nullptr);
+   };
+   auto renamed = [&](Resource *res) {
+      dev.dirty = ps.cbDirty = 0; std::memset(ps.srvDirty, 0, sizeof(ps.srvDirty));
+      res->sliceLastUse = ++dev.submitted;
+      CHECK(map(res, true)); s.render = dev.submitted; return dev.dirty;
+   };
+   CHECK(renamed(a) == DIRTY_VERTEX_BUFFERS && !ps.cbDirty && !ps.srvDirty[1]);
+   a->bind = D3D10_DDI_BIND_CONSTANT_BUFFER; bind(7, a);
+   CHECK(!renamed(a) && ps.cbDirty == 1 << 7); // The shader does not read this slot.
+   bind(2, a); CHECK(renamed(a) == DIRTY_CONSTANTS && ps.cbDirty == (1 << 7 | 1 << 2));
+   CHECK(!(renamed(b) & DIRTY_CONSTANTS) && !ps.cbDirty);
+   bind(2, nullptr); bind(7, nullptr); CHECK(!renamed(a) && !ps.cbDirty);
+   a->bind = D3D10_DDI_BIND_SHADER_RESOURCE;
+   CHECK(renamed(a) == DIRTY_TEXEL_BUFFERS && ps.srvDirty[1] == 1 << 3 && !ps.srvDirty[0] && !ps.srvDirty[2]);
+   a->bind = D3D10_DDI_BIND_INDEX_BUFFER; CHECK(renamed(a) == DIRTY_INDEX_BUFFER);
+   a->bind = D3D10_DDI_BIND_VERTEX_BUFFER; ps.shader = nullptr;
    // A destroyed resource leaves its slot to the GPU, also when a new resource
    // gets the same private memory from the runtime.
    BYTE *last = a->slice.cpu(); std::memset(last, 0x77, 256);

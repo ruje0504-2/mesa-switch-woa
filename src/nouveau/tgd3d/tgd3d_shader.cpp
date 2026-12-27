@@ -882,7 +882,7 @@ void set_shader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle, Stage stage)
    if (!dev->vk.Binding.owner)
       dev->stage[stage].cbDirty = ~0u;
    dev->stage[stage].textures_changed();
-   dev->dirty |= DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
+   dev->dirty |= DIRTY_SHADERS | DIRTY_CONSTANTS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
 }
 
 void APIENTRY VsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER s) { set_shader(h, s, STAGE_VS); }
@@ -905,7 +905,7 @@ HRESULT create_legacy9_shader(Device *dev, const std::shared_ptr<const legacy9::
       binding.bound = VK_NULL_HANDLE;
       binding.cbDirty = ~0u;
       binding.textures_changed();
-      dev->dirty |= DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
+      dev->dirty |= DIRTY_SHADERS | DIRTY_CONSTANTS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
    }
    shader->dev = dev;
    shader->stage = stage;

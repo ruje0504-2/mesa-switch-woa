@@ -807,10 +807,9 @@ void resource_unbind(Device *dev, Resource *res)
       end_rendering(dev); dev->dsv = nullptr; dev->dirty = DIRTY_ALL;
    }
    for (unsigned s = 0; s < STAGE_COUNT; ++s) {
-      auto &stage = dev->stage[s];
-      stage.cbDirty |= res->cbSlots[s];
+      constants_changed(dev, s, res->cbSlots[s]);
       for (uint32_t mask = std::exchange(res->cbSlots[s], 0); mask; mask &= mask - 1)
-         stage.cb[__builtin_ctz(mask)] = nullptr;
+         dev->stage[s].cb[__builtin_ctz(mask)] = nullptr;
    }
    for (auto &vb : dev->vb)
       if (vb.buffer == res) {
@@ -1343,7 +1342,7 @@ static void buffer_renamed(Device *dev, Resource *res)
    if (res->bind & D3D10_DDI_BIND_INDEX_BUFFER)
       dev->dirty |= DIRTY_INDEX_BUFFER;
    for (unsigned s = 0; s < STAGE_COUNT; ++s)
-      dev->stage[s].cbDirty |= res->cbSlots[s];
+      constants_changed(dev, s, res->cbSlots[s]);
    if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE) {
       dev->dirty |= DIRTY_TEXEL_BUFFERS;
       for (auto &stage : dev->stage)

@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <d3dcompiler.h>
@@ -2237,7 +2239,7 @@ static void descriptor_contract()
    countTextureAllocations = false;
    std::printf("Steady descriptor draw allocations: %u\n", textureAllocations);
    CHECK(updates == 1 && textureAllocations == 0);
-   cb[0].slice.offset = 768; dev.stage[0].cbDirty = 1 << 13;
+   cb[0].slice.offset = 768; constants_changed(&dev, 0, 1 << 13);
    table.pfnDraw({&dev}, 3, 0);
    CHECK(updates == 2 && cbOffsets[0] == 768 && cbOffsets[1] == 256 && cbOffsets[2] == 512);
    D3D11_1DDI_DEVICEFUNCS modern = {}; device_fill_table11(&modern);
@@ -2629,6 +2631,28 @@ static void direct_binding_contract()
       /* A slot which lost its sampler reads through the default one. */
       bound = {}; table.pfnPsSetSamplers({&dev}, 2, 1, &bound);
       CHECK(draw() && wrote({{first + 13, {0x55u << 20}}}));
+      /* So does one whose sampler was destroyed while it was bound. Views and
+       * images which are gone leave null handles, those with another image
+       * the handle of this one. */
+      alignas(Sampler) BYTE shortLived[sizeof(Sampler)];
+      bound = {new (shortLived) Sampler{&dev, handle<VkSampler>(9), 9u << 20}};
+      table.pfnPsSetSamplers({&dev}, 0, 1, &bound); CHECK(draw() && wrote({{first + 15, {9u << 20}}}));
+      table.pfnDestroySampler({&dev}, bound); CHECK(draw() && wrote({{first + 15, {0x55u << 20}}}));
+      resource_fill_table(&table);
+      alignas(View) BYTE viewStorage[sizeof(View)];
+      auto *other = new (viewStorage) View; image(images[2], *other, 0x82, ViewType::SRV);
+      srv(1, other); CHECK(draw() && wrote({{first + 17, {0x82}}}));
+      table.pfnDestroyShaderResourceView({&dev}, {other});
+      CHECK(!dev.stage[STAGE_PS].srv[1] && draw() && wrote({{first + 17, {0}}}));
+      srv(1, &views[1]); CHECK(draw() && wrote({{first + 17, {0x81}}}));
+      DXGI1_1_DDI_BASE_FUNCTIONS dxgi = {}; dxgi_fill_table(&dxgi, true);
+      DXGI_DDI_HRESOURCE resources[] = {(DXGI_DDI_HRESOURCE)&images[1], (DXGI_DDI_HRESOURCE)&images[2]};
+      DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {};
+      rotate.hDevice = (DXGI_DDI_HDEVICE)&dev; rotate.Resources = 2; rotate.pResources = resources;
+      CHECK(SUCCEEDED(dxgi.pfnRotateResourceIdentities(&rotate)));
+      CHECK(draw() && wrote({{first + 17, {0x82}}, {first + 25, {0x81}}}));
+      resource_unbind(&dev, &images[1]);
+      CHECK(!dev.stage[STAGE_PS].srv[1] && draw() && wrote({{first + 17, {0}}}));
       /* A draw without its textures must not happen. */
       for (auto &entry : views[0].cache) entry = {};
       srv(9, &views[0]); directViewFails = true;
@@ -2636,7 +2660,143 @@ static void direct_binding_contract()
       cmd_destroy(&dev);
    }
    std::puts("PASS: handles of 5 x (16 + 32) or 4 x (16 + 48) slots; only changed slots that shaders read are written, in ascending ranges; "
-             "arrays, mismatches, empty slots, slots without handles, new command buffers and failures (CPU control)");
+             "arrays, mismatches, empty slots, slots without handles, new command buffers, destroyed and rotated objects and failures (CPU control)");
+}
+
+/* Every command by name, in the order of recording. */
+static std::vector<std::string> commands;
+template<typename F, typename Name> struct Recorded;
+template<typename R, typename... A, typename Name> struct Recorded<R(VKAPI_PTR *)(A...), Name> {
+   static R VKAPI_CALL call(A...) { commands.push_back(Name::name); if constexpr (!std::is_void_v<R>) return R{}; }
+};
+namespace command_names {
+#define X(n) struct n { static constexpr const char *name = #n; };
+TGD3D_VK_DEVICE_FUNCS(X)
+TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+}
+
+/* A draw with the state of the one before is a single command. After a
+ * change there is as much as the change needs, and passes stay open unless
+ * something has to be waited for. */
+static void repeated_draw_contract()
+{
+   using Commands = std::vector<std::string>;
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   auto &caps = adapter.vk.caps;
+   caps.transformFeedback = true; caps.maxFeedbackBuffer = UINT_MAX;
+   caps.maxFramebufferWidth = caps.maxFramebufferHeight = 1024;
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
+   TGD3D_VK_DEVICE_FUNCS(X)
+   TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+   dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *,
+                                        const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSetLayout>(100 + layouts++); return VK_SUCCESS;
+   };
+   dev.framePools.push_back(handle<VkDescriptorPool>(200));
+   dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSet>(300 + descriptorSets++); return VK_SUCCESS;
+   };
+   CHECK(device_layouts_create(&dev) == S_OK);
+   D3D10DDI_DEVICEFUNCS table = {};
+   draw_fill_table(&table); state_fill_table(&table); shader_fill_table(&table);
+   const D3D10DDI_HDEVICE h = {&dev};
+   Shader vs, gs, ps, reader;
+   for (Shader *s : {&vs, &gs, &ps, &reader}) {
+      s->dev = &dev; s->stage = s == &vs ? STAGE_VS : s == &gs ? STAGE_GS : STAGE_PS;
+      s->variants.push_back({0, handle<VkShaderEXT>(600 + (s == &gs) + 2 * (s == &ps) + 3 * (s == &reader))});
+   }
+   ps.cbMask = 1 << 3; ps.srvMask[0] = 1 << 2; ps.srvKind[2] = 5; ps.srvKind[4] = 5;
+   reader.cbMask = 1 << 5; reader.srvMask[0] = 1 << 4; reader.srvKind[4] = 5;
+   gs.so = std::make_shared<StreamOutput>(StreamOutput{{}, 16, false});
+   Chunk chunk; chunk.buffer = handle<VkBuffer>(500);
+   Resource target, textures[2], buffers[3]; View rtv, srvs[3];
+   auto view = [&](View &v, Resource &res, ViewType type) {
+      res.dev = &dev; res.kind = ResKind::Image; res.samples = VK_SAMPLE_COUNT_1_BIT;
+      res.storage.image = handle<VkImage>(uintptr_t(&res)); res.storage.layoutReady = true;
+      v.dev = &dev; v.res = &res; v.type = type; v.width = v.height = 32; v.layers = 1;
+      v.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      v.cache[0] = {res.storage.image, handle<VkImageView>(uintptr_t(&v)), false};
+   };
+   view(rtv, target, ViewType::RTV); view(srvs[0], textures[0], ViewType::SRV);
+   view(srvs[1], textures[1], ViewType::SRV); view(srvs[2], target, ViewType::SRV);
+   for (unsigned i = 0; i < 3; ++i) {
+      buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 256;
+      buffers[i].slice = {&chunk, 256u * i, 256};
+      buffers[i].bind = D3D10_DDI_BIND_CONSTANT_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_STREAM_OUTPUT;
+   }
+   buffers[2].soCounter = {&chunk, 1024, 4};
+   D3D10DDI_HRENDERTARGETVIEW rtvs{&rtv}; table.pfnSetRenderTargets(h, &rtvs, 1, 7, {});
+   D3D10_DDI_VIEWPORT viewport{0, 0, 32, 32, 0, 1}; table.pfnSetViewports(h, 1, 15, &viewport);
+   table.pfnVsSetShader(h, {&vs}); table.pfnPsSetShader(h, {&ps});
+   auto draw = [&] { commands.clear(); table.pfnDraw(h, 3, 0); return commands; };
+   auto indexed = [&] { commands.clear(); table.pfnDrawIndexed(h, 3, 0, 0); return commands; };
+   auto constants = [&](UINT slot, unsigned i) { D3D10DDI_HRESOURCE b{&buffers[i]}; table.pfnPsSetConstantBuffers(h, slot, 1, &b); };
+   auto srv = [&](UINT slot, unsigned i) { D3D10DDI_HSHADERRESOURCEVIEW v{&srvs[i]}; table.pfnPsSetShaderResources(h, slot, 1, &v); };
+   auto has = [](const Commands &list, const char *name) { return std::count(list.begin(), list.end(), name) == 1; };
+   const Commands one{"CmdDraw"}, bound{"CmdBindDescriptorSets", "CmdDraw"};
+   const Commands restarted{"CmdPipelineBarrier2", "CmdBeginRendering", "CmdDraw"};
+   Commands first = draw();
+   CHECK(first.size() > 20 && first.back() == "CmdDraw" && has(first, "CmdBeginRendering") && has(first, "CmdBindShadersEXT"));
+   CHECK(draw() == one && draw() == one && dev.passReady && dev.stats.draws == 3 && dev.stats.renderPasses == 1);
+   commands.clear(); table.pfnDrawInstanced(h, 3, 2, 0, 1); CHECK(commands == one);
+   /* An index buffer waits for the first indexed draw. */
+   CHECK(indexed().empty()); // Without one there is nothing to draw.
+   table.pfnIaSetIndexBuffer(h, {&buffers[0]}, DXGI_FORMAT_R16_UINT, 0);
+   CHECK(draw() == one && draw() == one);
+   CHECK(indexed() == Commands({"CmdBindIndexBuffer", "CmdDrawIndexed"}) && indexed() == Commands{"CmdDrawIndexed"});
+   CHECK(buffers[0].sliceLastUse == dev.recordingSeq());
+   table.pfnIaSetIndexBuffer(h, {&buffers[0]}, DXGI_FORMAT_R16_UINT, 0); CHECK(indexed() == Commands{"CmdDrawIndexed"});
+   table.pfnIaSetIndexBuffer(h, {&buffers[0]}, DXGI_FORMAT_R16_UINT, 64);
+   CHECK(draw() == one && indexed() == Commands({"CmdBindIndexBuffer", "CmdDrawIndexed"}));
+   /* Constant buffers count for the slots the shader reads. */
+   constants(5, 0); CHECK(!(dev.dirty & DIRTY_CONSTANTS) && draw() == one);
+   constants(3, 1); CHECK(draw() == bound && draw() == one && buffers[1].sliceLastUse == dev.recordingSeq());
+   constants(3, 1); CHECK(draw() == one);
+   resource_unbind(&dev, &buffers[1]); CHECK(draw() == bound && draw() == one);
+   /* So do textures. The next shader reads the other ones. */
+   srv(4, 1); CHECK(draw() == one);
+   srv(2, 0); CHECK(draw() == bound && draw() == one && textures[0].storage.lastUse == dev.recordingSeq());
+   table.pfnPsSetShader(h, {&reader});
+   CHECK(draw() == Commands({"CmdBindShadersEXT", "CmdSetRasterizerDiscardEnable", "CmdBindDescriptorSets",
+                             "CmdBindDescriptorSets", "CmdDraw"}) && draw() == one);
+   CHECK(buffers[0].sliceLastUse == dev.recordingSeq() && textures[1].storage.lastUse == dev.recordingSeq());
+   table.pfnPsSetShader(h, {&ps}); draw(); CHECK(draw() == one && dev.stats.renderPasses == 1);
+   /* A pass which ended begins again, with all state still in place. */
+   end_rendering(&dev); CHECK(!dev.passReady && draw() == restarted && draw() == one);
+   /* A texture which was written has to be waited for, once. */
+   textures[1].storage.writeSerial = ++dev.writeSerial;
+   srv(2, 1); CHECK(draw() == Commands({"CmdEndRendering", "CmdPipelineBarrier2", "CmdBeginRendering", "CmdBindDescriptorSets",
+                                        "CmdDraw"}) && draw() == one);
+   /* The target read as a texture: every draw waits for the one before. */
+   const Commands feedback{"CmdEndRendering", "CmdPipelineBarrier2", "CmdBeginRendering", "CmdDraw"};
+   srv(2, 2); draw(); CHECK(!dev.passReady && draw() == feedback && draw() == feedback);
+   srv(2, 0); CHECK(draw() == bound && draw() == one);
+   /* Streaming out begins with the target, not with the shader. */
+   table.pfnGsSetShader(h, {&gs}); draw(); CHECK(draw() == one && dev.passReady);
+   D3D10DDI_HRESOURCE so{&buffers[2]}; UINT offset = UINT_MAX;
+   table.pfnSoSetTargets(h, 1, 3, &so, &offset);
+   for (unsigned i = 0; i < 3; ++i) {
+      const Commands captured = draw();
+      CHECK(has(captured, "CmdBeginRendering") && has(captured, "CmdPipelineBarrier2") && has(captured, "CmdBeginTransformFeedbackEXT") &&
+            has(captured, "CmdEndTransformFeedbackEXT") && !dev.passReady);
+   }
+   table.pfnSoSetTargets(h, 0, 4, nullptr, nullptr);
+   CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
+   table.pfnGsSetShader(h, {}); draw(); CHECK(draw() == one);
+   /* Nothing is drawn without a viewport, whatever was ready. */
+   table.pfnSetViewports(h, 0, 16, nullptr); CHECK(draw().empty() && draw().empty());
+   table.pfnSetViewports(h, 1, 15, &viewport); CHECK(draw().back() == "CmdDraw" && draw() == one);
+   table.pfnVsSetShader(h, {}); CHECK(draw().empty()); table.pfnVsSetShader(h, {&vs}); draw(); CHECK(draw() == one);
+   /* The next recording starts from nothing. */
+   CHECK(SUCCEEDED(flush(&dev, false)) && !dev.passReady);
+   Commands again = draw(); CHECK(again.size() > 20 && has(again, "CmdBeginRendering") && draw() == one);
+   CHECK(!setErrorCalls);
+   dev.lost = DXGI_ERROR_DEVICE_REMOVED; CHECK(draw().empty() && indexed().empty());
+   cmd_destroy(&dev);
+   std::puts("PASS: a repeated draw is one command; index, constant and texture bindings, ended passes, dependencies, feedback, "
+             "stream output, no-ops, new recordings and device loss (CPU control)");
 }
 
 static VkResult drawFailure;
@@ -4701,7 +4861,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();
