@@ -177,6 +177,7 @@ struct D3DDDI_DEVICECALLBACKS {
    HOST_CALLBACK(pfnUnlock2Cb, const D3DDDICB_UNLOCK2)
    HOST_CALLBACK(pfnOfferAllocationsCb, const D3DDDICB_OFFERALLOCATIONS)
    HOST_CALLBACK(pfnReclaimAllocations2Cb, D3DDDICB_RECLAIMALLOCATIONS2)
+   HOST_CALLBACK(pfnGetResourcePresentPrivateDriverDataCb, void) /* A newer runtime's tail, which the driver must not read. */
 #undef HOST_CALLBACK
 };
 using PFND3DDDI_ALLOCATECB = decltype(D3DDDI_DEVICECALLBACKS::pfnAllocateCb);

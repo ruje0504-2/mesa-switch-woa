@@ -145,7 +145,6 @@ HRESULT runtime_queue_prepare(Device *, wsi_win32_runtime *) { return DXGI_ERROR
 HRESULT runtime_queue_quiesce(Device *) { return S_OK; }
 HRESULT runtime_queue_finish(Device *) { return S_OK; }
 
-UINT native_pipeline_levels(const Adapter *) { return 0xff; }
 void dxgi_fill_table(DXGI1_1_DDI_BASE_FUNCTIONS *, bool) {}
 void dxgi_fill_presentation12(DXGI1_2_DDI_BASE_FUNCTIONS *table, bool) { dxgi_fill_residency12(table); }
 void dxgi_fill_presentation14(DXGI1_4_DDI_BASE_FUNCTIONS *) {}
@@ -199,7 +198,10 @@ void fill_callbacks(D3DDDI_DEVICECALLBACKS *c)
    c->pfnDestroySynchronizationObjectCb = destroy_fence;
    c->pfnWaitForSynchronizationObjectFromGpuCb = wait_fence;
    c->pfnSignalSynchronizationObjectFromGpuCb = signal_fence;
-   c->pfnOfferAllocationsCb = c->pfnEvictCb = reinterpret_cast<void *>(uintptr_t(1));
+   /* Present, which is what the driver looks at. runtime_offer() and
+    * runtime_evict() here do not go through them. */
+   c->pfnOfferAllocationsCb = [](HANDLE, const D3DDDICB_OFFERALLOCATIONS *) APIENTRY -> HRESULT { return E_FAIL; };
+   c->pfnEvictCb = [](HANDLE, D3DDDICB_EVICT *) APIENTRY -> HRESULT { return E_FAIL; };
 }
 
 Adapter::Adapter()

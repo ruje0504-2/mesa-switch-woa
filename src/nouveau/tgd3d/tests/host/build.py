@@ -13,11 +13,10 @@ import shlex
 import subprocess
 import sys
 
-CORE = """blit clear cmd compute ddi11 device draw format legacy9_device legacy9_draw
-legacy9_shader legacy9_shader_ddi legacy9_texture offer query resource shader
-shader_cache state trace upload vk""".split()
-# Not built: video, and legacy9 with the capabilities of the Direct3D 9
-# adapter. host_absent.cpp answers for both.
+CORE = """blit clear cmd compute ddi11 device draw entry format legacy9 legacy9_device
+legacy9_draw legacy9_shader legacy9_shader_ddi legacy9_texture offer query
+resource shader shader_cache state trace upload vk""".split()
+# Not built: video. host_absent.cpp answers for it.
 
 # What stands around the driver. The benchmark and the stream check load the
 # NVK of the same tree and keep the kernel's side in host_runtime.cpp. The
@@ -26,7 +25,7 @@ shader_cache state trace upload vk""".split()
 AROUND = 'windows absent vulkan runtime d3d'.split()
 CONTRACTS = {
     'host': ['windows', 'absent'],
-    'driver': 'runtime runtime_queue dxgi entry'.split(),
+    'driver': 'runtime runtime_queue dxgi'.split(),
     'tests': """runtime_contracts runtime_queue_contracts resource_contracts program_contracts
 ddi11_contracts overlap_contracts offer_contracts legacy9_shader_contracts
 legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts""".split(),
@@ -135,7 +134,7 @@ def main():
              args.nvk_build / 'src/nouveau/mme/libnouveau_mme.a']
     for name, objs in programs.items():
         out = args.out / f'tgd3d-{name}'
-        parts = [str(l) for l in ([] if name == 'contracts' else model) + libs if l.exists()]
+        parts = [str(l) for l in (model if name == 'stream_check' else []) + libs if l.exists()]
         r = subprocess.run([args.cxx, '-o', str(out), *map(str, objs), *map(str, core), str(dxbc_lib),
                             '-Wl,--start-group', *parts, '-Wl,--end-group',
                             '-ldl', '-lpthread', '-lm', '-lz', '-lzstd'], capture_output=True, text=True)
