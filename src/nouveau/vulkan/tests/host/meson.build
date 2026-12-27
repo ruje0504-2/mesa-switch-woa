@@ -76,3 +76,12 @@ nvk_stream_check = executable(
   link_with : [nvk_stream_model, nvk_stream_shim],
   dependencies : [dep_dl, idep_nvidia_headers, idep_nouveau_mme, idep_mesautil],
 )
+
+nvk_static_state_check = executable(
+  'nvk-static-state-check',
+  'static_state_check.c',
+  include_directories : [inc_include, inc_src, include_directories('../..')],
+  dependencies : nvk_deps,
+  link_with : libnvk,
+  link_args : ld_args_gc_sections,
+)

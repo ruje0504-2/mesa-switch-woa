@@ -1136,6 +1136,16 @@ struct vk_graphics_pipeline {
          struct vk_vertex_input_state _dynamic_vi;
          struct vk_sample_locations_state _dynamic_sl;
          struct vk_dynamic_graphics_state dynamic;
+
+         /* What to do when the pipeline is bound: which shaders go to the
+          * graphics stages of the device, NULL for those it doesn't use, and
+          * which state it sets.
+          */
+         VkShaderStageFlags bind_vk_stages;
+         uint32_t bind_stage_count;
+         mesa_shader_stage bind_stages[MESA_SHADER_MESH_STAGES];
+         struct vk_shader *bind_shaders[MESA_SHADER_MESH_STAGES];
+         struct vk_static_state *static_state;
       } linked;
    };
 
@@ -1156,6 +1166,9 @@ vk_graphics_pipeline_destroy(struct vk_device *device,
 
    for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++)
       vk_pipeline_stage_finish(device, &gfx_pipeline->stages[i]);
+
+   if (!(pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))
+      vk_free2(&device->alloc, pAllocator, gfx_pipeline->linked.static_state);
 
    for (uint32_t i = 0; i < gfx_pipeline->set_layout_count; i++) {
       if (gfx_pipeline->set_layouts[i] != NULL)
@@ -1200,6 +1213,48 @@ static const mesa_shader_stage all_gfx_stages[] = {
    MESA_SHADER_FRAGMENT,
 };
 
+static uint32_t
+vk_device_get_graphics_stages(struct vk_device *device,
+                              mesa_shader_stage stages[MESA_SHADER_MESH_STAGES],
+                              VkShaderStageFlags *vk_stages)
+{
+   STATIC_ASSERT(ARRAY_SIZE(all_gfx_stages) <= MESA_SHADER_MESH_STAGES);
+
+   uint32_t stage_count = 0;
+   *vk_stages = 0;
+   for (uint32_t i = 0; i < ARRAY_SIZE(all_gfx_stages); i++) {
+      if (vk_device_supports_stage(device, all_gfx_stages[i])) {
+         *vk_stages |= mesa_to_vk_shader_stage(all_gfx_stages[i]);
+         stages[stage_count++] = all_gfx_stages[i];
+      }
+   }
+
+   return stage_count;
+}
+
+static void
+vk_graphics_pipeline_init_bind(struct vk_device *device,
+                               struct vk_graphics_pipeline *pipeline)
+{
+   assert(!(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
+
+   struct vk_shader *stage_shader[MESA_SHADER_MESH_STAGES] = { NULL, };
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      const mesa_shader_stage stage = pipeline->stages[i].stage;
+      assert(vk_device_supports_stage(device, stage));
+      assert(pipeline->stages[i].shader->stage == stage);
+      stage_shader[stage] = pipeline->stages[i].shader;
+   }
+
+   pipeline->linked.bind_stage_count =
+      vk_device_get_graphics_stages(device, pipeline->linked.bind_stages,
+                                    &pipeline->linked.bind_vk_stages);
+   for (uint32_t i = 0; i < pipeline->linked.bind_stage_count; i++) {
+      pipeline->linked.bind_shaders[i] =
+         stage_shader[pipeline->linked.bind_stages[i]];
+   }
+}
+
 static void
 vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
                               struct vk_pipeline *pipeline)
@@ -1207,45 +1262,33 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
    struct vk_device *device = cmd_buffer->base.device;
    const struct vk_device_shader_ops *ops = device->shader_ops;
 
-   struct vk_graphics_pipeline *gfx_pipeline = NULL;
-   struct vk_shader *stage_shader[MESA_SHADER_MESH_STAGES] = { NULL, };
-   if (pipeline != NULL) {
-      assert(pipeline->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
-      assert(!(pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
-      gfx_pipeline = container_of(pipeline, struct vk_graphics_pipeline, base);
-
-      for (uint32_t i = 0; i < gfx_pipeline->stage_count; i++) {
-         struct vk_shader *shader = gfx_pipeline->stages[i].shader;
-         stage_shader[shader->stage] = shader;
-      }
+   if (pipeline == NULL) {
+      VkShaderStageFlags vk_stages;
+      mesa_shader_stage stages[MESA_SHADER_MESH_STAGES];
+      struct vk_shader *shaders[MESA_SHADER_MESH_STAGES] = { NULL, };
+      const uint32_t stage_count =
+         vk_device_get_graphics_stages(device, stages, &vk_stages);
+      ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
+      cmd_buffer->pipeline_shader_stages &= ~vk_stages;
+      return;
    }
 
-   uint32_t stage_count = 0;
-   mesa_shader_stage stages[ARRAY_SIZE(all_gfx_stages)];
-   struct vk_shader *shaders[ARRAY_SIZE(all_gfx_stages)];
+   assert(pipeline->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+   assert(!(pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
+   struct vk_graphics_pipeline *gfx_pipeline =
+      container_of(pipeline, struct vk_graphics_pipeline, base);
 
-   VkShaderStageFlags vk_stages = 0;
-   for (uint32_t i = 0; i < ARRAY_SIZE(all_gfx_stages); i++) {
-      mesa_shader_stage stage = all_gfx_stages[i];
-      if (!vk_device_supports_stage(device, stage)) {
-         assert(stage_shader[stage] == NULL);
-         continue;
-      }
+   ops->cmd_bind_shaders(cmd_buffer, gfx_pipeline->linked.bind_stage_count,
+                         gfx_pipeline->linked.bind_stages,
+                         gfx_pipeline->linked.bind_shaders);
+   cmd_buffer->pipeline_shader_stages |= gfx_pipeline->linked.bind_vk_stages;
 
-      vk_stages |= mesa_to_vk_shader_stage(stage);
-
-      stages[stage_count] = stage;
-      shaders[stage_count] = stage_shader[stage];
-      stage_count++;
-   }
-   ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
-
-   if (gfx_pipeline != NULL) {
-      cmd_buffer->pipeline_shader_stages |= vk_stages;
+   if (ops->cmd_set_dynamic_graphics_state != vk_cmd_set_dynamic_graphics_state) {
       ops->cmd_set_dynamic_graphics_state(cmd_buffer,
                                           &gfx_pipeline->linked.dynamic);
    } else {
-      cmd_buffer->pipeline_shader_stages &= ~vk_stages;
+      vk_dynamic_graphics_state_copy_static(&cmd_buffer->dynamic_graphics_state,
+                                            gfx_pipeline->linked.static_state);
    }
 }
 
@@ -2065,6 +2108,13 @@ vk_create_graphics_pipeline(struct vk_device *device,
       pipeline->linked.dynamic.ms.sample_locations =
          &pipeline->linked._dynamic_sl;
       vk_dynamic_graphics_state_fill(&pipeline->linked.dynamic, &state_tmp);
+
+      pipeline->linked.static_state =
+         vk_static_state_create(device, pAllocator, &pipeline->linked.dynamic);
+      if (pipeline->linked.static_state == NULL) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto fail_stages;
+      }
    }
 
    if (bin_info != NULL && bin_info->binaryCount > 0) {
@@ -2170,6 +2220,9 @@ vk_create_graphics_pipeline(struct vk_device *device,
       pipeline->base.stages |= mesa_to_vk_shader_stage(compile_info.stages[i].stage);
       pipeline->stages[i] = vk_pipeline_stage_clone(&compile_info.stages[i]);
    }
+
+   if (!is_library)
+      vk_graphics_pipeline_init_bind(device, pipeline);
 
    /* Throw away precompiled shaders unless the client explicitly asks us to
     * keep them.

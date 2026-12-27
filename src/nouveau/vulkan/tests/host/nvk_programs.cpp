@@ -588,6 +588,7 @@ StateCommands::begin(VkCommandBuffer cmd)
    vk_ = s_->host;
    cmd_ = cmd;
    known_.reset();
+   object_stages = 0;
    pipeline_ = nullptr;
    stages_ = {};
    viewports_ = scissors_ = 0;

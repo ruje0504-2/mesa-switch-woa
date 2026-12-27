@@ -205,6 +205,7 @@ public:
 
    uint64_t vb_offset = 0, vb_size = 0;
    uint32_t vb_stride = 0; /* wherever it comes from */
+   unsigned object_stages = 0; /* bound as shader objects since begin() */
 
 private:
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }

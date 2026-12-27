@@ -832,16 +832,25 @@ Check::bind_stages(unsigned mask)
    }
    vk_.CmdBindShadersEXT(cmd_, n, stages, objects);
    state_.bound(nullptr, now_.stages);
+   state_.object_stages |= mask;
 }
 
 void
 Check::bind_objects()
 {
+   const bool had_pipeline = now_.pipeline;
    now_.pipeline = nullptr;
    now_.stages = {};
    now_.stages[STAGE_VERTEX] = programs_->shader(now_.mode, STAGE_VERTEX, rng_);
    now_.stages[STAGE_FRAGMENT] = programs_->shader(now_.mode, STAGE_FRAGMENT, rng_);
-   bind_stages((1 << STAGES) - 1);
+
+   /* All shaders of a pipeline go when objects are bound, and stages don't
+    * have to be mentioned once more to remain unused. */
+   const unsigned all = (1 << STAGES) - 1;
+   if (had_pipeline && state_.object_stages == all && pick(2))
+      bind_stages(now_.stages[STAGE_FRAGMENT] ? 1 << STAGE_VERTEX | 1 << STAGE_FRAGMENT : 1 << STAGE_VERTEX);
+   else
+      bind_stages(all);
 }
 
 /* If there are any for the render pass */
