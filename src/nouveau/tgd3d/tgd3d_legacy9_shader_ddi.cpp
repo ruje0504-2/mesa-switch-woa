@@ -224,10 +224,12 @@ HRESULT upload_stage(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
          }
          const uint32_t copied = std::min(std::max(used, p.kept), bytes);
          D3D10DDI_MAPPED_SUBRESOURCE mapped{};
+         // Discard can replace storage before Map fails. Even a shader that
+         // reads only the unchanged prefix must upload it again on retry.
+         p.current = 0;
          dev->graphics.pfnDynamicConstantBufferMapDiscard(dev->handle(), {p.gpu->storage}, 0,
             D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
          if (FAILED(dev->error)) return dev->error;
-         p.current = 0; // Nothing survives in the new storage, even if this upload fails.
          if (!mapped.pData) {
             dev->graphics.pfnDynamicConstantBufferUnmap(dev->handle(), {p.gpu->storage}, 0);
             return E_OUTOFMEMORY;

@@ -184,13 +184,14 @@ void APIENTRY cpu_map(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE handle, UINT subresou
    }
    if (r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER) {
       ++nativeIo->cbMapAttempts;
+      // A discard can replace the storage before mapping it fails.
+      auto &bytes = nativeIo->memory.at(r);
+      std::fill(bytes.begin(), bytes.end(), 0xcd);
       if (nativeIo->failConstantMap) {
          nativeIo->failConstantMap = false;
          nativeIo->owner->error = E_OUTOFMEMORY;
          return;
       }
-      auto &bytes = nativeIo->memory.at(r);
-      std::fill(bytes.begin(), bytes.end(), 0xcd); // New storage: only what is written now is there.
    } else if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) {
       if (nativeIo->changeIndexOnMap) {
          *nativeIo->changeIndexOnMap = UINT16_MAX;
@@ -1351,6 +1352,12 @@ void native_constant_ranges()
    f.io.failConstantMap = true;
    CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws);
    CHECK(draw(wide, 10) == 10);
+   // Even c0, which did not change, must be restored after a failed discard.
+   set(9, 1);
+   f.io.failConstantMap = true;
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws + 1);
+   CHECK(draw(narrow, 1) >= 1);
+   draw(wide, 10);
 
    // The other banks count their own registers.
    const INT loop[]{1, 0, 1, 7};
