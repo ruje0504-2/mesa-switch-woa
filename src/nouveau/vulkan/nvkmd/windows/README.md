@@ -94,6 +94,26 @@ build. The host chain test covers NVK, tgd3d and the KMD capture; the runtime
 path is not yet tested on hardware.
 [Runtime indirect submission](../../../../../tegra-x1-wddm/docs/RUNTIME_INDIRECT_SUBMIT_20261221.md)
 
+Command buffers are recorded in ordinary memory (`NVK_HOST_PUSH`).
+`D3DKMTSubmitCommand` hands the words over by value, and the KMD checks and
+runs its own copy of them. The GPU never reads what NVK has recorded, so it
+needs no GPU address, and nothing is read back from write-combined memory.
+
+The KMD runs one submission after the other and retires each before the next
+one starts. `win_ctx_exec()` therefore puts the pushes of all command buffers of
+a queue submission together, as long as they fit into 64 KiB and write to no
+more than 16 primaries. The arguments of an indirect call end a submission: the
+KMD takes one range of them, and behind it only the continuation of an indirect
+dispatch. Words which are in one piece and have `NVKMD_EXEC_HEADER_SIZE_B` bytes
+in front, as at the start of a command buffer, get their header there and are not
+copied again; others are gathered in a buffer of the context.
+
+`Commands` names the same 64 KiB of memory for all submissions of a device
+(`command_window`). The KMD checks and records that address, but does not read
+from it, so its diagnostic records show the same address for each submission.
+`test-nvk-win32-sync.exe` covers how pushes are put together, which words arrive
+and what happens on errors.
+
 Native offscreen Vulkan and D3D11 runtime rendering at feature level 10_0
 have physical passes on Switch Lite. Win32 Vulkan presentation, D3D runtime
 shared-resource integration and sustained DWM composition remain in

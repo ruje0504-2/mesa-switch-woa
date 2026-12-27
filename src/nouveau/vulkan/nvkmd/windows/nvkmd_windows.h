@@ -19,6 +19,9 @@ struct nvkmd_windows_dev {
    SRWLOCK alias_cleanup_lock;
    struct nvkmd_windows_mem *pending_aliases;
    struct wsi_win32_runtime runtime;
+   /* Memory which submissions name as their commands, created with the first
+    * context. */
+   struct nvkmd_mem *command_window;
 };
 
 static inline struct nvkmd_windows_dev *

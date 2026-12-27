@@ -351,10 +351,21 @@ struct nvkmd_ctx_exec {
    bool incomplete;
    bool no_prefetch;
 #ifdef _WIN32
+   /* True if there are NVKMD_EXEC_HEADER_SIZE_B bytes in front of the words
+    * which the backend may write to.
+    */
+   bool has_header;
+   /* The words of the push in ordinary memory.  The kernel gets a copy of
+    * them and the GPU only ever sees that, so there is no address.  NULL for
+    * the arguments of an indirect call, which the GPU reads by itself.
+    */
+   const uint32_t *words;
    uint32_t written_count;
    const uint32_t *written_allocations;
 #endif
 };
+
+#define NVKMD_EXEC_HEADER_SIZE_B 32
 
 struct nvkmd_ctx_bind {
    enum nvkmd_bind_op op;

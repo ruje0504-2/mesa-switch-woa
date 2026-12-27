@@ -403,6 +403,17 @@ sync_gpu(struct context *context, enum op_kind kind, uint32_t count, const uint3
    return 0;
 }
 
+static bool
+is_gpu_memory(const void *cpu)
+{
+   for (uint32_t i = 0; i < model.allocations.count; i++) {
+      const struct allocation *a = model.allocations.items[i];
+      if (a && (const uint8_t *)cpu >= a->cpu && (const uint8_t *)cpu < a->cpu + a->size)
+         return true;
+   }
+   return false;
+}
+
 static LONG
 submit(struct context *context, uint64_t address, const void *payload, uint32_t payload_bytes, uint32_t count,
        const uint32_t *allocations)
@@ -439,19 +450,10 @@ submit(struct context *context, uint64_t address, const void *payload, uint32_t 
    }
    memcpy(op->words, (const uint8_t *)payload + payload_bytes - bytes, bytes);
    model.counts.command_bytes += bytes;
+   if (is_gpu_memory(payload))
+      model.counts.mapped_bytes += bytes;
    enqueue(context, op);
    return 0;
-}
-
-static bool
-is_gpu_memory(const void *cpu)
-{
-   for (uint32_t i = 0; i < model.allocations.count; i++) {
-      const struct allocation *a = model.allocations.items[i];
-      if (a && (const uint8_t *)cpu >= a->cpu && (const uint8_t *)cpu < a->cpu + a->size)
-         return true;
-   }
-   return false;
 }
 
 /* Like kmt_native.c: a payload of its own around the caller's words. */
@@ -1124,9 +1126,8 @@ runtime_submit(void *data, void *token, uint64_t address, const void *words, uin
                const uint32_t *written)
 {
    enter_runtime(data);
-   if (model.quiesced)
-      failure("a submission after the runtime's contexts were stopped");
-   const LONG status = submit_words(token, address, words, bytes, NULL, count, written);
+   const LONG status = model.quiesced ? TG_KMT_DEVICE_REMOVED :
+                       submit_words(token, address, words, bytes, NULL, count, written);
    leave();
    return runtime_result(status);
 }
@@ -1136,9 +1137,8 @@ runtime_submit_payload(void *data, void *token, uint64_t address, const void *pa
                        uint32_t count, const uint32_t *written)
 {
    enter_runtime(data);
-   if (model.quiesced)
-      failure("a submission after the runtime's contexts were stopped");
-   const LONG status = submit(token, address, payload, payload_bytes, count, written);
+   const LONG status = model.quiesced ? TG_KMT_DEVICE_REMOVED :
+                       submit(token, address, payload, payload_bytes, count, written);
    leave();
    return runtime_result(status);
 }
@@ -1150,7 +1150,8 @@ runtime_gpu_sync(void *data, void *token, bool signal, uint32_t count, const uin
    enter_runtime(data);
    if (count > WSI_WIN32_RUNTIME_MAX_SYNCS)
       failure("%u fences in one call", count);
-   const LONG status = sync_gpu(token, signal ? OP_SIGNAL : OP_WAIT, count, handles, values);
+   const LONG status = model.quiesced ? TG_KMT_DEVICE_REMOVED :
+                       sync_gpu(token, signal ? OP_SIGNAL : OP_WAIT, count, handles, values);
    leave();
    return runtime_result(status);
 }
@@ -1216,6 +1217,7 @@ runtime_signal_cpu(void *data, void *token, uint64_t value)
    return VK_SUCCESS;
 }
 
+/* From here on the runtime refuses whatever still comes for its contexts. */
 static VkResult
 runtime_quiesce(void *data)
 {

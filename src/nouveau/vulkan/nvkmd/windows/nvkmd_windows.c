@@ -538,6 +538,10 @@ static void
 win_destroy_device(struct nvkmd_dev *base)
 {
    struct nvkmd_windows_dev *dev = nvkmd_windows_dev(base);
+   if (dev->command_window) {
+      nvkmd_mem_unref(dev->command_window);
+      dev->command_window = NULL;
+   }
    struct nvkmd_windows_mem **link = &dev->pending_aliases;
    while (*link) {
       struct nvkmd_windows_mem *mem = *link;

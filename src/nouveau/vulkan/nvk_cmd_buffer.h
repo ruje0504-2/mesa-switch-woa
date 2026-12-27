@@ -415,11 +415,14 @@ struct nvk_compute_state {
 };
 
 struct nvk_cmd_push {
+   /* NULL for what an indirect command reads */
    void *map;
    uint64_t addr;
    uint32_t range;
    bool incomplete;
    bool no_prefetch;
+   /* See nvkmd_ctx_exec::has_header */
+   bool has_header;
 };
 
 /** Remembers what a barrier needs for its stages and accesses
@@ -466,6 +469,10 @@ struct nvk_cmd_buffer {
    struct nvk_cmd_mem *push_mem;
    uint32_t *push_mem_limit;
    struct nv_push push;
+#if NVK_HOST_PUSH
+   /* Commands which start here have room for a header in front of them */
+   uint32_t *push_header_end;
+#endif
 
    /** Array of struct nvk_cmd_push
     *
@@ -507,7 +514,14 @@ nvk_cmd_buffer_pool(struct nvk_cmd_buffer *cmd)
 }
 
 void nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd);
-void nvk_cmd_buffer_flush_indirect_continuation(struct nvk_cmd_buffer *cmd);
+
+/** Ends an indirect call which was made with nvk_cmd_buffer_push_indirect()
+ *
+ * On Windows the arguments of the call end a submission and only an indirect
+ * dispatch may add its own continuation, which is what has been pushed since
+ * then.  Whatever comes next has to be a push of its own.
+ */
+void nvk_cmd_buffer_end_indirect(struct nvk_cmd_buffer *cmd);
 
 void nvk_push_legacy_host_wfi(struct nv_push *p, uint32_t subchannel);
 

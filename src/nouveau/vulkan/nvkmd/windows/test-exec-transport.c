@@ -123,6 +123,84 @@ main(void)
    assert(pkt.status == TG_WIN_EXEC_UNSUPPORTED_INDIRECT_MACRO);
 
    assert(strlen(tg_win_exec_status_str(pkt.status)) > 0);
+
+   const uint32_t malformed_prefix[] = {
+      0xffffffffu, NVB06F_WFI_SCOPE_ALL,
+      ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_DISPATCH_INDIRECT), 8),
+   };
+   pkt = tg_win_exec_plan_step(disp_slices, 0, 3, malformed_prefix);
+   assert(pkt.status == TG_WIN_EXEC_MALFORMED_PREFIX);
+
+   struct tg_win_exec_slice bad_suffix[3];
+   memcpy(bad_suffix, disp_slices, sizeof(bad_suffix));
+   bad_suffix[2].incomplete = true;
+   pkt = tg_win_exec_plan_step(bad_suffix, 0, 3, disp_prefix);
+   assert(pkt.status == TG_WIN_EXEC_MISSING_CONTINUATION);
+   memcpy(bad_suffix, disp_slices, sizeof(bad_suffix));
+   bad_suffix[2].size_B = UINT64_MAX - 3;
+   pkt = tg_win_exec_plan_step(bad_suffix, 0, 3, disp_prefix);
+   assert(pkt.status == TG_WIN_EXEC_OVERSIZED);
+
+   /* 7. What comes after a draw and its parameters does not matter to it. */
+   const struct tg_win_exec_slice later[] = {
+      { .addr = 0x300000, .size_B = 8 },
+      { .addr = 0x300000, .size_B = UINT64_MAX - 3 },
+      { .addr = 0x300000, .size_B = 4, .no_prefetch = true },
+      { .addr = 0x300000, .size_B = 4, .incomplete = true },
+      { .addr = 0, .size_B = 0 },
+   };
+   for (unsigned i = 0; i < sizeof(later) / sizeof(later[0]); i++) {
+      const struct tg_win_exec_slice slices[3] = { draw_slices[0], draw_slices[1], later[i] };
+      pkt = tg_win_exec_plan_step(slices, 0, 3, draw_prefix);
+      assert(pkt.status == TG_WIN_EXEC_INDIRECT && pkt.consumed == 2);
+      assert(pkt.command_bytes == sizeof(draw_prefix) && !pkt.indirect.suffix_offset);
+   }
+
+   /* 8. Exactly 64 KiB of commands, one word more, and bounds of the slices. */
+   static uint32_t large[TG_GPU_SUBMIT_MAX_BYTES / 4];
+   memcpy(large + TG_GPU_SUBMIT_MAX_BYTES / 4 - 3, idx_prefix + 2, 3 * 4);
+   const struct tg_win_exec_slice large_draw[2] = {
+      { .addr = 0x100000, .size_B = TG_GPU_SUBMIT_MAX_BYTES, .incomplete = true },
+      { .addr = 0x200000, .size_B = 20, .no_prefetch = true },
+   };
+   pkt = tg_win_exec_plan_step(large_draw, 0, 2, large);
+   assert(pkt.status == TG_WIN_EXEC_INDIRECT && pkt.command_bytes == TG_GPU_SUBMIT_MAX_BYTES);
+
+   struct tg_win_exec_slice large_disp[3] = {
+      { .addr = 0x100000, .size_B = 4, .incomplete = true },
+      { .addr = 0x200000, .size_B = 12, .no_prefetch = true },
+      { .addr = 0x300000, .size_B = TG_GPU_SUBMIT_MAX_BYTES - 4 },
+   };
+   pkt = tg_win_exec_plan_step(large_disp, 0, 3, disp_prefix + 2);
+   assert(pkt.status == TG_WIN_EXEC_INDIRECT && pkt.command_bytes == TG_GPU_SUBMIT_MAX_BYTES &&
+          pkt.indirect.suffix_offset == 4);
+   large_disp[2].size_B += 4;
+   pkt = tg_win_exec_plan_step(large_disp, 0, 3, disp_prefix + 2);
+   assert(pkt.status == TG_WIN_EXEC_OVERSIZED);
+
+   for (unsigned bad = 0; bad < 8; bad++) {
+      struct tg_win_exec_slice invalid[3];
+      memcpy(invalid, disp_slices, sizeof(invalid));
+      if (bad == 0) invalid[0].size_B = TG_GPU_SUBMIT_MAX_BYTES + 4;
+      if (bad == 1) invalid[0].addr = 0;
+      if (bad == 2) invalid[0].addr++;
+      if (bad == 3) invalid[1].size_B = UINT64_MAX - 3;
+      if (bad == 4) invalid[1].no_prefetch = false;
+      if (bad == 5) invalid[0].no_prefetch = true;
+      if (bad == 6) invalid[1].incomplete = true;
+      if (bad == 7) invalid[1].addr = 0;
+      /* All of this is found without a look at the words. */
+      pkt = tg_win_exec_plan_step(invalid, 0, 3, NULL);
+      assert(pkt.status == (bad == 0 || bad == 3 ? TG_WIN_EXEC_OVERSIZED :
+                            bad == 1 || bad == 2 ? TG_WIN_EXEC_INVALID_SLICE :
+                            bad == 5 ? TG_WIN_EXEC_ORPHAN_NO_PREFETCH :
+                            TG_WIN_EXEC_MISSING_INDIRECT_SEGMENT));
+      assert(!pkt.consumed && !pkt.command_bytes);
+   }
+   assert(tg_win_exec_plan_step(NULL, 0, 0, NULL).status == TG_WIN_EXEC_INVALID_SLICE);
+   assert(tg_win_exec_plan_step(disp_slices, 3, 3, disp_prefix).status == TG_WIN_EXEC_INVALID_SLICE);
+   assert(tg_win_exec_plan_step(disp_slices, 0, 3, NULL).status == TG_WIN_EXEC_INVALID_SLICE);
+
    puts("NVK Windows indirect exec transport tests passed");
    return 0;
 }

@@ -5844,6 +5844,7 @@ nvk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
 
          nv_push_update_count(p, range / 4);
          nvk_cmd_buffer_push_indirect(cmd, draw_addr, range);
+         nvk_cmd_buffer_end_indirect(cmd);
 
          draw_addr += count * (uint64_t)stride;
          draw_count -= count;
@@ -5959,6 +5960,7 @@ nvk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
 
          nv_push_update_count(p, range / 4);
          nvk_cmd_buffer_push_indirect(cmd, draw_addr, range);
+         nvk_cmd_buffer_end_indirect(cmd);
 
          draw_addr += count * (uint64_t)stride;
          draw_count -= count;
@@ -6202,6 +6204,7 @@ nvk_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
       P_INLINE_DATA(p, firstInstance);
       nv_push_update_count(p, 1);
       nvk_cmd_buffer_push_indirect(cmd, counter_addr, 4);
+      nvk_cmd_buffer_end_indirect(cmd);
    }
 }
 
@@ -6556,6 +6559,7 @@ nvk_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
          P_INLINE_DATA(p, cr_idx);
          nv_push_update_count(p, 1);
          nvk_cmd_buffer_push_indirect(cmd, cr_addr, 4);
+         nvk_cmd_buffer_end_indirect(cmd);
       }
    }
 }

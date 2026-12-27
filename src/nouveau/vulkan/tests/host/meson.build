@@ -110,6 +110,17 @@ nvk_stream_check = executable(
   build_by_default : not with_platform_windows,
 )
 
+if with_platform_windows
+  nvk_submit_check = executable(
+    'nvk-submit-check',
+    ['nvk_submit_check.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
+    include_directories : [inc_include, inc_src, include_directories('../../../../..')],
+    link_with : [nvk_stream_model, nvk_host_streams],
+    dependencies : [idep_nvidia_headers, idep_mesautil],
+    build_by_default : false,
+  )
+endif
+
 nvk_static_state_check = executable(
   'nvk-static-state-check',
   'static_state_check.c',

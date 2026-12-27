@@ -142,6 +142,9 @@ nvk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->push_mem = NULL;
    cmd->push_mem_limit = NULL;
    cmd->push = (struct nv_push) {0};
+#if NVK_HOST_PUSH
+   cmd->push_header_end = NULL;
+#endif
    cmd->cond_render_mem = NULL;
 
    util_dynarray_clear(&cmd->pushes);
@@ -194,7 +197,7 @@ nvk_cmd_mem_mark_dirty(struct nvk_cmd_mem *mem, uint32_t end_B)
 static void
 nvk_cmd_mem_flush(struct nvk_device *dev, struct nvk_cmd_mem *mem)
 {
-   if (mem->dirty_end_B == 0)
+   if (mem->dirty_end_B == 0 || mem->mem == NULL)
       return;
 
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
@@ -228,20 +231,24 @@ nvk_cmd_buffer_flush_push_flags(struct nvk_cmd_buffer *cmd,
                                 bool incomplete, bool no_prefetch)
 {
    if (likely(cmd->push_mem != NULL)) {
-      const uint32_t mem_offset =
-         (char *)cmd->push.start - (char *)cmd->push_mem->mem->map;
       const uint32_t range = nv_push_dw_count(&cmd->push) * 4;
 
       if (range > 0) {
          struct nvk_cmd_push push = {
             .map = cmd->push.start,
-            .addr = cmd->push_mem->mem->va->addr + mem_offset,
             .range = range,
             .incomplete = incomplete,
             .no_prefetch = no_prefetch,
          };
 
+#if NVK_HOST_PUSH
+         push.has_header = cmd->push.start == cmd->push_header_end;
+#else
+         const uint32_t mem_offset =
+            (char *)cmd->push.start - (char *)cmd->push_mem->map;
+         push.addr = cmd->push_mem->mem->va->addr + mem_offset;
          nvk_cmd_mem_mark_dirty(cmd->push_mem, mem_offset + range);
+#endif
 
          if (cmd->pushes.size >= sizeof(struct nvk_cmd_push)) {
             struct nvk_cmd_push *last =
@@ -253,7 +260,7 @@ nvk_cmd_buffer_flush_push_flags(struct nvk_cmd_buffer *cmd,
             if (!push.no_prefetch &&
                 last->map != NULL &&
                 (char *)last->map + last->range == push.map &&
-                last->addr + last->range == push.addr) {
+                (NVK_HOST_PUSH || last->addr + last->range == push.addr)) {
                last->range += push.range;
                last->incomplete = push.incomplete;
                cmd->prev_subc = NVC0_FIFO_SUBC_FROM_PKHDR(cmd->push.last_hdr_dw);
@@ -304,9 +311,12 @@ nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd)
       nv_push_init(&cmd->push, push_runout, 0, subc_mask);
       cmd->push_mem_limit = &push_runout[NVK_CMD_BUFFER_MAX_PUSH];
    } else {
-      nv_push_init(&cmd->push, cmd->push_mem->mem->map, 0, subc_mask);
+      nv_push_init(&cmd->push, cmd->push_mem->map, 0, subc_mask);
       cmd->push_mem_limit =
-         (uint32_t *)((char *)cmd->push_mem->mem->map + NVK_CMD_MEM_SIZE);
+         (uint32_t *)((char *)cmd->push_mem->map + NVK_CMD_MEM_SIZE);
+#if NVK_HOST_PUSH
+      cmd->push_header_end = cmd->push_mem->map;
+#endif
    }
 }
 
@@ -331,20 +341,34 @@ nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
 }
 
 void
-nvk_cmd_buffer_flush_indirect_continuation(struct nvk_cmd_buffer *cmd)
+nvk_cmd_buffer_end_indirect(struct nvk_cmd_buffer *cmd)
 {
    nvk_cmd_buffer_flush_push(cmd, false);
 
-   /* Leave a 4-byte gap in push_mem so subsequent commands in the same
-    * VkCommandBuffer start a separate nvk_cmd_push rather than merging into
-    * this DispatchIndirect continuation suffix.
+   if (cmd->push_mem == NULL)
+      return;
+
+#if NVK_HOST_PUSH
+   /* A gap keeps later commands apart.  With a header in it they can be
+    * submitted from here.
     */
-   if (cmd->push_mem != NULL && cmd->push.end < cmd->push_mem_limit) {
-      *cmd->push.end++ = 0;
-      cmd->push.start = cmd->push.end;
-      cmd->push.last_hdr = NULL;
-      cmd->push.last_hdr_dw = 0;
+   uint32_t *start = (uint32_t *)
+      align64((uintptr_t)cmd->push.end + NVKMD_EXEC_HEADER_SIZE_B, 16);
+   if (start < cmd->push_mem_limit) {
+      cmd->push_header_end = start;
+      cmd->push.end = start;
+   } else {
+      cmd->push.end = cmd->push_mem_limit;
    }
+#else
+   /* The gap keeps later commands apart */
+   if (cmd->push.end < cmd->push_mem_limit)
+      *cmd->push.end++ = 0;
+#endif
+
+   cmd->push.start = cmd->push.end;
+   cmd->push.last_hdr = NULL;
+   cmd->push.last_hdr_dw = 0;
 }
 
 VkResult
@@ -362,7 +386,7 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
    assert(offset <= NVK_CMD_MEM_SIZE);
    if (cmd->upload_mem != NULL && size <= NVK_CMD_MEM_SIZE - offset) {
       *addr = cmd->upload_mem->mem->va->addr + offset;
-      *ptr = (char *)cmd->upload_mem->mem->map + offset;
+      *ptr = (char *)cmd->upload_mem->map + offset;
 
       cmd->upload_offset = offset + size;
       nvk_cmd_mem_mark_dirty(cmd->upload_mem, cmd->upload_offset);
@@ -376,7 +400,7 @@ nvk_cmd_buffer_upload_alloc(struct nvk_cmd_buffer *cmd,
       return result;
 
    *addr = mem->mem->va->addr;
-   *ptr = mem->mem->map;
+   *ptr = mem->map;
    nvk_cmd_mem_mark_dirty(mem, size);
 
    /* Pick whichever of the current upload BO and the new BO will have more

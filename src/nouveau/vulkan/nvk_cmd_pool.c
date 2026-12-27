@@ -16,6 +16,23 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
    struct nvk_cmd_mem *mem;
    VkResult result;
 
+#if NVK_HOST_PUSH
+   if (force_gart) {
+      const size_t header_B = NVKMD_EXEC_HEADER_SIZE_B;
+      mem = vk_alloc(&pool->vk.alloc,
+                     sizeof(*mem) + 63 + header_B + NVK_CMD_MEM_SIZE, 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (mem == NULL)
+         return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      *mem = (struct nvk_cmd_mem) {
+         .map = (char *)align64((uintptr_t)(mem + 1) + header_B, 64),
+      };
+      *mem_out = mem;
+      return VK_SUCCESS;
+   }
+#endif
+
    mem = vk_zalloc(&pool->vk.alloc, sizeof(*mem), 8,
                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (mem == NULL)
@@ -34,6 +51,7 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
       vk_free(&pool->vk.alloc, mem);
       return result;
    }
+   mem->map = mem->mem->map;
 
    *mem_out = mem;
    return VK_SUCCESS;
@@ -42,7 +60,8 @@ nvk_cmd_mem_create(struct nvk_cmd_pool *pool, bool force_gart, struct nvk_cmd_me
 static void
 nvk_cmd_mem_destroy(struct nvk_cmd_pool *pool, struct nvk_cmd_mem *mem)
 {
-   nvkmd_mem_unref(mem->mem);
+   if (mem->mem != NULL)
+      nvkmd_mem_unref(mem->mem);
    vk_free(&pool->vk.alloc, mem);
 }
 
@@ -152,7 +171,7 @@ nvk_cmd_pool_alloc_mem(struct nvk_cmd_pool *pool, bool force_gart,
    }
 
    if (unlikely(pdev->debug_flags & NVK_DEBUG_TRASH_MEMORY)) {
-      memset(mem->mem->map, 0xF1, mem->mem->size_B);
+      memset(mem->map, 0xF1, NVK_CMD_MEM_SIZE);
    }
 
    mem->dirty_end_B = 0;
@@ -187,7 +206,12 @@ void
 nvk_cmd_pool_free_gart_mem_list(struct nvk_cmd_pool *pool,
                                 struct list_head *mem_list)
 {
+#if NVK_HOST_PUSH
+   /* Commands written to what was used last find it in the caches */
+   list_splice(mem_list, &pool->free_gart_mem);
+#else
    list_splicetail(mem_list, &pool->free_gart_mem);
+#endif
    list_inithead(mem_list);
 }
 

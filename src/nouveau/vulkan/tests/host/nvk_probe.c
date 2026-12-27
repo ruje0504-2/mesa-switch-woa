@@ -36,6 +36,24 @@ nvk_probe_bound_shader(VkCommandBuffer handle, VkShaderStageFlagBits stage)
                 cmd->state.gfx.shaders[vk_to_mesa_shader_stage(stage)]);
 }
 
+uint32_t
+nvk_probe_pushes(VkCommandBuffer handle, struct nvk_probe_push *pushes, uint32_t max)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, handle);
+   uint32_t count = 0;
+   util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {
+      if (!push->range)
+         continue;
+      if (count < max) {
+         pushes[count] = (struct nvk_probe_push) {
+            .words = push->map, .address = push->addr, .bytes = push->range, .incomplete = push->incomplete,
+         };
+      }
+      count++;
+   }
+   return count;
+}
+
 const char *
 nvk_probe_shader_asm(const struct nvk_probe_shader *shader)
 {

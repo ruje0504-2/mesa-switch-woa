@@ -294,6 +294,17 @@ nvk_mem_stream_push(struct nvk_device *dev,
 {
    VkResult result;
 
+#if NVK_HOST_PUSH
+   const struct nvkmd_ctx_exec exec = {
+      .words = push_data,
+      .size_B = push_dw_count * 4,
+   };
+
+   /* Nothing of the stream is needed for the push itself, but whoever waits
+    * for the stream also waits for what has been pushed.
+    */
+   stream->needs_flush = true;
+#else
    uint64_t push_addr;
    void *push_map;
    result = nvk_mem_stream_alloc(dev, stream, push_dw_count * 4, 4,
@@ -307,6 +318,8 @@ nvk_mem_stream_push(struct nvk_device *dev,
       .addr = push_addr,
       .size_B = push_dw_count * 4,
    };
+#endif
+
    result = nvkmd_ctx_exec(ctx, &dev->vk.base, 1, &exec);
    if (result != VK_SUCCESS)
       return result;

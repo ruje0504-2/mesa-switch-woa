@@ -29,6 +29,17 @@ struct nvk_probe_shader nvk_probe_shader_object(VkShaderEXT handle);
  * find the shaders inside pipelines. */
 struct nvk_probe_shader nvk_probe_bound_shader(VkCommandBuffer cmd, VkShaderStageFlagBits stage);
 
+/* What has been recorded into a command buffer, in the pieces in which the
+ * driver submits it. */
+struct nvk_probe_push {
+   const uint32_t *words; /* NULL for the arguments of an indirect call */
+   uint64_t address;      /* of the arguments */
+   uint32_t bytes;
+   bool incomplete;       /* arguments follow */
+};
+/* Returns how many there are, and fills in as many as fit. */
+uint32_t nvk_probe_pushes(VkCommandBuffer cmd, struct nvk_probe_push *pushes, uint32_t max);
+
 /* NAK's listing, NULL unless the shader was created with
  * VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA. */
 const char *nvk_probe_shader_asm(const struct nvk_probe_shader *shader);

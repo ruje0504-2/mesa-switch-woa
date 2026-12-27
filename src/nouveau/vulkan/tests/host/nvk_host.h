@@ -34,6 +34,7 @@
    X(GetDeviceQueue)                                                          \
    X(DeviceWaitIdle)                                                          \
    X(QueueSubmit2)                                                            \
+   X(QueueWaitIdle)                                                           \
    X(CreateBuffer)                                                            \
    X(DestroyBuffer)                                                           \
    X(GetBufferMemoryRequirements)                                             \
@@ -80,8 +81,12 @@
    X(CreateSemaphore)                                                         \
    X(DestroySemaphore)                                                        \
    X(GetSemaphoreCounterValue)                                                \
+   X(SignalSemaphore)                                                         \
    X(CreateFence)                                                             \
    X(DestroyFence)                                                            \
+   X(GetFenceStatus)                                                          \
+   X(ResetFences)                                                             \
+   X(WaitForFences)                                                           \
    X(CreateQueryPool)                                                         \
    X(DestroyQueryPool)                                                        \
    X(CmdBeginRendering)                                                       \
@@ -181,6 +186,8 @@ struct nvk_host {
    uint32_t host_type; /* host-visible, coherent */
    uint32_t image_type;
    VkPhysicalDeviceProperties properties;
+   const char *extensions[32]; /* which devices are created with */
+   uint32_t extension_count;
    bool has_format_modifiers; /* VK_EXT_image_drm_format_modifier */
 
 #ifdef NVK_TGD3D_BINDING_VERSION
@@ -201,6 +208,12 @@ struct nvk_host {
 /* pNext is chained to VkDeviceCreateInfo and may be NULL. */
 void nvk_host_open(struct nvk_host *host, const char *library, const void *pNext);
 void nvk_host_close(struct nvk_host *host);
+/* The parts of these, for tests in which a device cannot be created or gets
+ * lost. There is one device at a time. */
+void nvk_host_open_instance(struct nvk_host *host, const char *library);
+VkResult nvk_host_create_device(struct nvk_host *host, const void *pNext);
+void nvk_host_destroy_device(struct nvk_host *host);
+void nvk_host_close_instance(struct nvk_host *host);
 
 struct nvk_host_buffer {
    VkBuffer handle;

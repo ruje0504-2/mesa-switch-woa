@@ -9,31 +9,26 @@ become an indirect packet on GM20B: an inline prefix that opens an MME call,
 the GPU-resident argument range and, for dispatch, a continuation.
 
 Three host programs are built from production code:
-  1. win_ctx_exec()/win_ctx_exec_indirect() and helpers from NVK's
-     nvkmd_windows_queue.c, with the real exec_transport.h,
-     indirect_payload.h and native_payload.h;
+  1. win_ctx_exec() and helpers from NVK's nvkmd_windows_queue.c, with the
+     real exec_transport.h and native_payload.h;
   2. tgd3d's runtime transport (submit, submit_payload and the context guard)
      from tgd3d_runtime_queue.cpp;
   3. the KMD's TgGpuCaptureCommandSnapshot() from windows/command_snapshot.c,
      linked with core/command_stream.c.
-Stage 1 runs each scenario on a KMT-owned and a runtime-owned context and
-requires identical submissions on both. Stage 2 replays the runtime records
-through tgd3d's callbacks. Stage 3 captures what the D3D runtime callback would
-deliver and the KMT payloads, and requires the same snapshots.
-
---baseline REV also builds stage 1 from REV, expects its rejection of every
-indirect packet on runtime-owned contexts and requires each submission REV did
-make to be unchanged. Mutants of the new code must each fail a stage. Not a
+Stage 1 runs each scenario on a KMT-owned and a runtime-owned context, requires
+identical submissions on both and compares the words of all of them with the
+pushes. Stage 2 replays the runtime records through tgd3d's callback. Stage 3
+captures what the D3D runtime callback would deliver and the KMT payloads, and
+requires the same snapshots. Mutants of the code must each fail a stage. Not a
 GPU, dxgkrnl, D3D runtime or browser test.
 """
 from pathlib import Path
-import argparse, io, os, re, subprocess, sys, tarfile
+import argparse, os, re, subprocess, sys
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--cc', default='cc')
 p.add_argument('--cxx', default=None, help='C++ compiler (default: derived from --cc)')
 p.add_argument('--out', type=Path, required=True)
-p.add_argument('--baseline', metavar='REV', help='build NVK from REV and expect its behavior')
 p.add_argument('--no-mutants', action='store_true')
 a = p.parse_args()
 here = Path(__file__).resolve().parents[1]
@@ -53,27 +48,14 @@ def fragment(source, begin, end, name):
     return source[start:stop] + '\n'
 
 
-def tree(rev):
-    """Return the source root for REV (extracted) or the working tree."""
-    if not rev:
-        return top
-    blob = subprocess.run(['git', '-C', str(top), 'archive', rev, 'src/nouveau', 'src/vulkan/util',
-                           'include/vulkan', 'include/vk_video'],
-                          check=True, capture_output=True).stdout
-    dest = a.out / 'baseline-src'
-    with tarfile.open(fileobj=io.BytesIO(blob)) as t:
-        t.extractall(dest, filter='data')
-    return dest
-
-
-def nvk_fragments(src, mutate=None):
-    queue = (src / nvk_rel / 'nvkmd_windows_queue.c').read_text()
+def nvk_fragments(mutate=None):
+    queue = (top / nvk_rel / 'nvkmd_windows_queue.c').read_text()
     if mutate:
         old, new = mutate
         assert queue.count(old) == 1, ('mutant does not apply', old)
         queue = queue.replace(old, new)
-    nvkmd = (src / 'src/nouveau/vulkan/nvkmd/nvkmd.h').read_text()
-    index = (src / nvk_rel / 'win_memory_index.h').read_text()
+    nvkmd = (top / 'src/nouveau/vulkan/nvkmd/nvkmd.h').read_text()
+    index = (top / nvk_rel / 'win_memory_index.h').read_text()
     exec_struct = fragment(nvkmd, 'struct nvkmd_ctx_exec {', 'struct nvkmd_ctx_bind {', 'nvkmd.h')
     exec_struct = re.sub(r'^#(ifdef _WIN32|endif)\s*$\n', '', exec_struct, flags=re.M)
     return {
@@ -82,7 +64,7 @@ def nvk_fragments(src, mutate=None):
         'TG_EXEC_STRUCT_FRAGMENT': exec_struct,
         'TG_CTX_FRAGMENT': fragment(queue, 'struct windows_ctx {',
                                     'static const struct wsi_win32_runtime *\nsync_runtime(', 'queue.c'),
-        'TG_EXEC_FRAGMENT': fragment(queue, 'static VkResult\ncopy_exec_cpu_words(',
+        'TG_EXEC_FRAGMENT': fragment(queue, 'static bool\nexec_va_range_live(',
                                      'static VkResult\nwin_ctx_bind(', 'queue.c'),
     }
 
@@ -145,13 +127,11 @@ sanitize = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,unde
             '-fno-sanitize-recover=all']
 
 
-def build_nvk(out, src, baseline, mutate=None):
-    defines = write_defines(out, nvk_fragments(src, mutate))
-    if baseline:
-        defines.append('-DTG_EXPECT_BASELINE=1')
+def build_nvk(out, mutate=None):
+    defines = write_defines(out, nvk_fragments(mutate))
     exe = out / 'nvk'
-    run([a.cc, '-std=c11', *sanitize, f'-I{src / "src"}', f'-I{src / nvk_rel}',
-         f'-I{src / "src/nouveau/headers"}', f'-I{src / "include"}', *defines,
+    run([a.cc, '-std=c11', *sanitize, f'-I{top / "src"}', f'-I{top / nvk_rel}',
+         f'-I{top / "src/nouveau/headers"}', f'-I{top / "include"}', *defines,
          here / 'tests/test_runtime_indirect_nvk.c', '-o', exe], quiet=mutate is not None)
     return exe
 
@@ -181,7 +161,7 @@ def chain(out, nvk_mut=None, tgd3d_mut=None, kmd_mut=None, quiet=False):
     rt, kmt, dma = out / 'runtime.bin', out / 'kmt.bin', out / 'dma.bin'
     logs = []
     for stage, exe, args in (
-            ('NVK', lambda: build_nvk(out / 'nvk', top, False, nvk_mut), (rt, kmt)),
+            ('NVK', lambda: build_nvk(out / 'nvk', nvk_mut), (rt, kmt)),
             ('tgd3d', lambda: build_tgd3d(out / 'tgd3d', tgd3d_mut), (rt, dma)),
             ('KMD', lambda: build_kmd(out / 'kmd', kmd_mut), (dma, kmt))):
         r = run([exe(), *args], expect_ok=False, quiet=True)
@@ -206,40 +186,32 @@ for log in logs:
     sys.stdout.write(''.join(l + '\n' for l in lines(log, 'PASS')))
 (a.out / 'current-routes.txt').write_text(nvk_log)
 
-if a.baseline:
-    # REV's NVK on the same scenarios: what changed, and what did not.
-    src = tree(a.baseline)
-    exe = build_nvk(a.out / 'baseline-nvk', src, True)
-    r = run([exe, a.out / 'baseline-runtime.bin', a.out / 'baseline-kmt.bin'], quiet=True)
-    (a.out / 'baseline-routes.txt').write_text(r.stdout)
-    sys.stdout.write(''.join(l + '\n' for l in lines(r.stdout, 'BASELINE')))
-    if lines(r.stdout, 'KMT ') != lines(nvk_log, 'KMT '):
-        sys.exit('FAILED: KMT-owned submissions differ from the baseline')
-    # Every runtime-owned submission the baseline made is unchanged and in order.
-    current = iter(lines(nvk_log, 'RUNTIME '))
-    old = lines(r.stdout, 'RUNTIME ')
-    if not all(l in current for l in old):
-        sys.exit('FAILED: runtime-owned submissions the baseline accepted have changed')
-    print(f'PASS fidelity: {len(lines(nvk_log, "KMT "))} KMT-owned submissions identical to {a.baseline[:12]}; '
-          f'its {len(old)} runtime-owned submissions unchanged; '
-          f'{len(lines(nvk_log, "RUNTIME ")) - len(old)} indirect or later submissions added')
-
 if not a.no_mutants:
     mutants = [
         ('NVK rejects runtime-owned indirect packets again',
          ('   struct tg_win_exec_slice slices[3];\n',
-          '   if (ctx_runtime(base->dev)) return VK_ERROR_FEATURE_NOT_PRESENT;\n'
+          '   if (ctx_runtime(dev) && execs[0].incomplete) return VK_ERROR_FEATURE_NOT_PRESENT;\n'
           '   struct tg_win_exec_slice slices[3];\n'), None, None),
-        ('NVK sends the payload through the linear callback',
-         ('result = runtime->submit_payload(runtime->context, ctx->runtime_context,',
-          'result = runtime->submit(runtime->context, ctx->runtime_context,'), None, None),
+        ('NVK does not move the continuation behind the commands in front',
+         ('indirect.suffix_offset += command_bytes;', 'indirect.suffix_offset += 0;'), None, None),
+        ('NVK puts more commands behind an indirect call',
+         ('while (end < count && !indirect.bytes) {', 'while (end < count) {'), None, None),
+        ('NVK ignores the size limit',
+         ('if (packet.command_bytes > TG_GPU_SUBMIT_MAX_BYTES - command_bytes ||', 'if ('), None, None),
+        ('NVK takes separate pieces for one',
+         ('if ((const uint8_t *)execs[i].words != next)',
+          'if (false && (const uint8_t *)execs[i].words != next)'), None, None),
+        ('NVK writes a header where there is no room',
+         ('   if (!execs[0].has_header)\n      return NULL;\n', ''), None, None),
         ('NVK truncates the payload',
-         ('slices[0].addr, payload.data, payload.size_B,\n                                       execs[0]',
-          'slices[0].addr, payload.data, payload.size_B - 4,\n                                       execs[0]'),
-         None, None),
+         ('win_ctx_submit_payload(ctx, log, payload, size_B, written_count,',
+          'win_ctx_submit_payload(ctx, log, payload, size_B - 4, written_count,'), None, None),
         ('NVK drops the written primaries',
-         ('payload.size_B,\n                                       execs[0].written_count,',
-          'payload.size_B,\n                                       0,'), None, None),
+         ('win_ctx_submit_payload(ctx, log, payload, size_B, written_count,',
+          'win_ctx_submit_payload(ctx, log, payload, size_B, 0,'), None, None),
+        ('NVK takes any memory for the arguments',
+         ('       !exec_va_range_live(dev, packet->indirect.address, packet->indirect.bytes))',
+          '       (exec_va_range_live(dev, packet->indirect.address, packet->indirect.bytes), false))'), None, None),
         ('tgd3d uses the payload size as the DMA length', None,
          ('args.Commands = address; args.CommandLength = bytes;\n   args.BroadcastContextCount = 1; args.BroadcastContext[0] = c->handle;\n   args.pPrivateDriverData = const_cast',
           'args.Commands = address; args.CommandLength = payload_bytes;\n   args.BroadcastContextCount = 1; args.BroadcastContext[0] = c->handle;\n   args.pPrivateDriverData = const_cast'),
@@ -251,8 +223,8 @@ if not a.no_mutants:
          ('   } else if (request.version != TG_GPU_SUBMIT_ABI) {\n      return 0;\n   }\n   const UINT bytes',
           '   } else if (request.version > 9) {\n      return 0;\n   }\n   const UINT bytes'), None),
         ('tgd3d does not advance the context sequence', None,
-         ('   args.RenderCBSequence = ++c->sequence;\n   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, E_PENDING, (UINT64_C(10)',
-          '   args.RenderCBSequence = c->sequence;\n   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, E_PENDING, (UINT64_C(10)'),
+         ('   args.RenderCBSequence = ++c->sequence;\n   /* 3 is what',
+          '   args.RenderCBSequence = c->sequence;\n   /* 3 is what'),
          None),
         ('tgd3d skips the per-context lock', None,
          ('   auto *state = static_cast<RuntimeQueueState *>(opaque);\n   ContextCall call(state, token);\n   if (!call.context) return VK_ERROR_INVALID_EXTERNAL_HANDLE;\n   auto *c = call.context;\n   if (c->sequence == 0x7fffffffu) return VK_ERROR_DEVICE_LOST;\n   D3DDDICB_SUBMITCOMMAND',
