@@ -535,6 +535,11 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
 
    P_IMMD(p, NV9097, SET_VIEWPORT_SCALE_OFFSET, ENABLE_TRUE);
 
+   /* This is dynamic state with VK_EXT_depth_clip_control only.  Without it,
+    * nothing but a pipeline would ever set the range which Vulkan demands.
+    */
+   P_IMMD(p, NV9097, SET_VIEWPORT_Z_CLIP, RANGE_ZERO_TO_POSITIVE_W);
+
    P_IMMD(p, NV9097, SET_VIEWPORT_CLIP_CONTROL, {
       .min_z_zero_max_z_one      = MIN_Z_ZERO_MAX_Z_ONE_FALSE,
       .pixel_min_z               = PIXEL_MIN_Z_CLAMP,
