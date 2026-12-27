@@ -64,7 +64,7 @@ has_extension(const VkExtensionProperties *props, uint32_t count, const char *na
 }
 
 void
-nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
+nvk_host_open_instance(struct nvk_host *host, const char *library)
 {
    memset(host, 0, sizeof(*host));
    host->library = open_library(library);
@@ -139,11 +139,10 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
       VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME,
    };
-   const char *enabled[sizeof(wanted) / sizeof(wanted[0])];
-   uint32_t enabled_count = 0;
+   NVK_HOST_CHECK(sizeof(wanted) <= sizeof(host->extensions));
    for (uint32_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
       if (has_extension(exts, ext_count, wanted[i]))
-         enabled[enabled_count++] = wanted[i];
+         host->extensions[host->extension_count++] = wanted[i];
       else
          fprintf(stderr, "nvk_host: %s is not exposed\n", wanted[i]);
    }
@@ -151,6 +150,23 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       has_extension(exts, ext_count, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
    free(exts);
 
+   VkPhysicalDeviceMemoryProperties memory;
+   host->GetPhysicalDeviceMemoryProperties(host->physical, &memory);
+   const VkMemoryPropertyFlags visible =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   host->host_type = UINT32_MAX;
+   for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+      if ((memory.memoryTypes[i].propertyFlags & visible) == visible) {
+         host->host_type = i;
+         break;
+      }
+   }
+   NVK_HOST_CHECK(host->host_type != UINT32_MAX);
+}
+
+VkResult
+nvk_host_create_device(struct nvk_host *host, const void *pNext)
+{
    /* Enable everything the driver reports for the structures below, exactly
     * as tgd3d does through its own query. */
    VkPhysicalDeviceTransformFeedbackFeaturesEXT stream_out = {
@@ -247,14 +263,18 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
       .queueCount = 1,
       .pQueuePriorities = &priority,
    };
-   NVK_HOST_VK(host->CreateDevice(host->physical, &(VkDeviceCreateInfo) {
+   const VkResult result = host->CreateDevice(host->physical, &(VkDeviceCreateInfo) {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = device_next,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue,
-      .enabledExtensionCount = enabled_count,
-      .ppEnabledExtensionNames = enabled,
-   }, NULL, &host->device));
+      .enabledExtensionCount = host->extension_count,
+      .ppEnabledExtensionNames = host->extensions,
+   }, NULL, &host->device);
+   if (result != VK_SUCCESS) {
+      host->device = VK_NULL_HANDLE;
+      return result;
+   }
 
 #define X(name) \
    host->name = (PFN_vk##name)host->GetDeviceProcAddr(host->device, "vk" #name); \
@@ -262,28 +282,36 @@ nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
    NVK_HOST_DEVICE_FUNCS(X)
 #undef X
    host->GetDeviceQueue(host->device, 0, 0, &host->queue);
+   return VK_SUCCESS;
+}
 
-   VkPhysicalDeviceMemoryProperties memory;
-   host->GetPhysicalDeviceMemoryProperties(host->physical, &memory);
-   const VkMemoryPropertyFlags visible =
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   host->host_type = UINT32_MAX;
-   for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
-      if ((memory.memoryTypes[i].propertyFlags & visible) == visible) {
-         host->host_type = i;
-         break;
-      }
-   }
-   NVK_HOST_CHECK(host->host_type != UINT32_MAX);
+void
+nvk_host_destroy_device(struct nvk_host *host)
+{
+   host->DestroyDevice(host->device, NULL);
+   host->device = VK_NULL_HANDLE;
+}
+
+void
+nvk_host_close_instance(struct nvk_host *host)
+{
+   host->DestroyInstance(host->instance, NULL);
+   close_library(host->library);
+}
+
+void
+nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
+{
+   nvk_host_open_instance(host, library);
+   NVK_HOST_VK(nvk_host_create_device(host, pNext));
 }
 
 void
 nvk_host_close(struct nvk_host *host)
 {
    NVK_HOST_VK(host->DeviceWaitIdle(host->device));
-   host->DestroyDevice(host->device, NULL);
-   host->DestroyInstance(host->instance, NULL);
-   close_library(host->library);
+   nvk_host_destroy_device(host);
+   nvk_host_close_instance(host);
 }
 
 static VkDeviceMemory

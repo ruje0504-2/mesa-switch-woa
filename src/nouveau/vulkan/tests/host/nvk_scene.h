@@ -86,6 +86,9 @@ struct scene {
 };
 
 void scene_create(struct scene *scene, struct nvk_host *host, const char *shader_dir);
+/* Only the buffers, the pools and what a dispatch needs, which takes a single
+ * shader. The rest stays zero. */
+void scene_create_compute(struct scene *scene, struct nvk_host *host, const char *shader_dir);
 void scene_destroy(struct scene *scene);
 
 /* Complete dynamic state for shader objects, or the subset pipelines leave

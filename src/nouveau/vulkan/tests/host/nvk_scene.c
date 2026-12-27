@@ -317,59 +317,14 @@ scene_handles(struct scene *s, unsigned i, uint32_t handles[SCENE_HANDLES])
 }
 
 void
-scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
+scene_create_compute(struct scene *s, struct nvk_host *host, const char *shader_dir)
 {
    memset(s, 0, sizeof(*s));
    s->host = host;
 
-   struct program_code programs[SCENE_PROGRAMS];
-   load_programs(host, shader_dir, false, programs);
-
    s->constants = nvk_host_buffer_create(host, (SCENE_SETS + 8) * SCENE_STEP);
    s->geometry = nvk_host_buffer_create(host, 1 << 20);
    s->storage = nvk_host_buffer_create(host, 1 << 16);
-   for (unsigned i = 0; i < 2; i++) {
-      s->color[i] = nvk_host_image_create(host, VK_FORMAT_B8G8R8A8_UNORM, 1280, 720, VK_SAMPLE_COUNT_1_BIT,
-                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-   }
-   s->depth = nvk_host_image_create(host, VK_FORMAT_D24_UNORM_S8_UINT, 1280, 720, VK_SAMPLE_COUNT_1_BIT,
-                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-   for (unsigned i = 0; i < SCENE_TEXTURES; i++) {
-      s->textures[i] = nvk_host_image_create(host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_1_BIT,
-                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-   }
-   for (unsigned i = 0; i < 2; i++) {
-      NVK_HOST_VK(host->CreateSampler(host->device, &(VkSamplerCreateInfo) {
-         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-         .magFilter = i ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
-         .minFilter = VK_FILTER_LINEAR,
-         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-         .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-         .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-         .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-         .maxLod = 16.0f,
-      }, NULL, &s->samplers[i]));
-   }
-
-   s->modes = SCENE_UBO_VULKAN_MODES;
-   for (unsigned mode = 0; mode < SCENE_UBO_VULKAN_MODES; mode++)
-      create_layout(s, mode, programs);
-#ifdef NVK_TGD3D_BINDING_VERSION
-   if (host->binding.owner) {
-      struct program_code direct[SCENE_PROGRAMS];
-      load_programs(host, shader_dir, true, direct);
-      create_layout(s, SCENE_UBO_DIRECT, direct);
-      free_programs(host, direct);
-      s->modes = SCENE_UBO_MODES;
-   }
-#endif
-   size_t many_size;
-   void *many = read_file(shader_dir, "many.frag", &many_size);
-   for (unsigned i = 0; i < 2; i++)
-      create_many(s, &s->many[i], i, (void *[2]) {programs[SCENE_BASIC].code[0], many},
-                  (const size_t[2]) {programs[SCENE_BASIC].size[0], many_size});
-   free(many);
-   free_programs(host, programs);
 
    const VkDescriptorSetLayoutBinding compute_bindings[2] = {
       {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
@@ -416,6 +371,81 @@ scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
          .pPoolSizes = sizes,
       }, NULL, pools[i]));
    }
+
+   for (unsigned i = 0; i < 2; i++) {
+      NVK_HOST_VK(host->AllocateDescriptorSets(host->device, &(VkDescriptorSetAllocateInfo) {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = s->pool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &s->compute_set,
+      }, &s->compute_sets[i]));
+      const VkDescriptorBufferInfo infos[2] = {
+         {s->constants.handle, i * SCENE_STEP, SCENE_STEP}, {s->storage.handle, i * 8192, 8192},
+      };
+      const VkWriteDescriptorSet writes[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->compute_sets[i], .dstBinding = 0,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &infos[0],
+         }, {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->compute_sets[i], .dstBinding = 1,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[1],
+         },
+      };
+      host->UpdateDescriptorSets(host->device, 2, writes, 0, NULL);
+   }
+   s->commands = nvk_host_command_pool(host);
+}
+
+void
+scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
+{
+   scene_create_compute(s, host, shader_dir);
+
+   struct program_code programs[SCENE_PROGRAMS];
+   load_programs(host, shader_dir, false, programs);
+
+   for (unsigned i = 0; i < 2; i++) {
+      s->color[i] = nvk_host_image_create(host, VK_FORMAT_B8G8R8A8_UNORM, 1280, 720, VK_SAMPLE_COUNT_1_BIT,
+                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   }
+   s->depth = nvk_host_image_create(host, VK_FORMAT_D24_UNORM_S8_UINT, 1280, 720, VK_SAMPLE_COUNT_1_BIT,
+                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+   for (unsigned i = 0; i < SCENE_TEXTURES; i++) {
+      s->textures[i] = nvk_host_image_create(host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_1_BIT,
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      NVK_HOST_VK(host->CreateSampler(host->device, &(VkSamplerCreateInfo) {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = i ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .maxLod = 16.0f,
+      }, NULL, &s->samplers[i]));
+   }
+
+   s->modes = SCENE_UBO_VULKAN_MODES;
+   for (unsigned mode = 0; mode < SCENE_UBO_VULKAN_MODES; mode++)
+      create_layout(s, mode, programs);
+#ifdef NVK_TGD3D_BINDING_VERSION
+   if (host->binding.owner) {
+      struct program_code direct[SCENE_PROGRAMS];
+      load_programs(host, shader_dir, true, direct);
+      create_layout(s, SCENE_UBO_DIRECT, direct);
+      free_programs(host, direct);
+      s->modes = SCENE_UBO_MODES;
+   }
+#endif
+   size_t many_size;
+   void *many = read_file(shader_dir, "many.frag", &many_size);
+   for (unsigned i = 0; i < 2; i++)
+      create_many(s, &s->many[i], i, (void *[2]) {programs[SCENE_BASIC].code[0], many},
+                  (const size_t[2]) {programs[SCENE_BASIC].size[0], many_size});
+   free(many);
+   free_programs(host, programs);
 
    VkDescriptorUpdateTemplateEntry entries[SCENE_UBOS];
    for (unsigned b = 0; b < SCENE_UBOS; b++) {
@@ -497,35 +527,13 @@ scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
          .pImageInfo = &infos[1],
       }, 0, NULL);
    }
-   for (unsigned i = 0; i < 2; i++) {
-      NVK_HOST_VK(host->AllocateDescriptorSets(host->device, &(VkDescriptorSetAllocateInfo) {
-         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-         .descriptorPool = s->pool,
-         .descriptorSetCount = 1,
-         .pSetLayouts = &s->compute_set,
-      }, &s->compute_sets[i]));
-      const VkDescriptorBufferInfo infos[2] = {
-         {s->constants.handle, i * SCENE_STEP, SCENE_STEP}, {s->storage.handle, i * 8192, 8192},
-      };
-      const VkWriteDescriptorSet writes[2] = {
-         {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->compute_sets[i], .dstBinding = 0,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &infos[0],
-         }, {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s->compute_sets[i], .dstBinding = 1,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[1],
-         },
-      };
-      host->UpdateDescriptorSets(host->device, 2, writes, 0, NULL);
-   }
-   s->commands = nvk_host_command_pool(host);
 }
 
 void
 scene_destroy(struct scene *s)
 {
    struct nvk_host *host = s->host;
-   NVK_HOST_VK(host->DeviceWaitIdle(host->device));
+   host->DeviceWaitIdle(host->device); /* unless the device is lost */
    host->DestroyCommandPool(host->device, s->commands, NULL);
    host->DestroyDescriptorPool(host->device, s->pool, NULL);
    host->DestroyDescriptorPool(host->device, s->free_pool, NULL);
