@@ -321,6 +321,69 @@ nvk_host_close_instance(struct nvk_host *host)
       close_library(host->library);
 }
 
+/* The driver and its threads allocate. */
+static int64_t allocations;
+
+struct block {
+   void *start;
+   size_t size;
+};
+
+static void *VKAPI_PTR
+counting_allocate(void *user, size_t size, size_t alignment, VkSystemAllocationScope scope)
+{
+   (void)user, (void)scope;
+   if (alignment < sizeof(struct block))
+      alignment = sizeof(struct block);
+   uint8_t *start = malloc(size + sizeof(struct block) + alignment);
+   if (!start)
+      return NULL;
+   const uintptr_t first = (uintptr_t)start + sizeof(struct block);
+   uint8_t *data = start + sizeof(struct block) + (-first & (alignment - 1));
+   ((struct block *)data)[-1] = (struct block) {start, size};
+   memset(data, 0xa5, size);
+   __atomic_add_fetch(&allocations, 1, __ATOMIC_RELAXED);
+   return data;
+}
+
+static void VKAPI_PTR
+counting_free(void *user, void *data)
+{
+   (void)user;
+   if (!data)
+      return;
+   const struct block block = ((struct block *)data)[-1];
+   memset(data, 0x5a, block.size);
+   free(block.start);
+   __atomic_sub_fetch(&allocations, 1, __ATOMIC_RELAXED);
+}
+
+static void *VKAPI_PTR
+counting_reallocate(void *user, void *old, size_t size, size_t alignment, VkSystemAllocationScope scope)
+{
+   void *data = size ? counting_allocate(user, size, alignment, scope) : NULL;
+   if (size && !data)
+      return NULL;
+   if (data && old) {
+      const size_t before = ((struct block *)old)[-1].size;
+      memcpy(data, old, size < before ? size : before);
+   }
+   counting_free(user, old);
+   return data;
+}
+
+const VkAllocationCallbacks nvk_host_counting_allocator = {
+   .pfnAllocation = counting_allocate,
+   .pfnReallocation = counting_reallocate,
+   .pfnFree = counting_free,
+};
+
+int64_t
+nvk_host_allocations(void)
+{
+   return __atomic_load_n(&allocations, __ATOMIC_RELAXED);
+}
+
 void
 nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
 {

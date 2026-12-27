@@ -625,6 +625,8 @@ Check::submission_failures()
          nvk_host_destroy_device(&vk_);
          if (nvk_kmt_live_objects() != live)
             error("%u kernel objects are left after %s %u failed", nvk_kmt_live_objects() - live, c.name, n);
+         if (nvk_host_allocations())
+            error("%" PRId64 " blocks of host memory are left after %s %u failed", nvk_host_allocations(), c.name, n);
       }
       printf("   a failed %s loses the device and nothing else: %u calls\n", c.name, n - 1);
    }
@@ -662,6 +664,10 @@ Check::device_failures()
             error("%u kernel objects are left after %s %u failed", nvk_kmt_live_objects() - live, c.name, n);
             break;
          }
+         if (nvk_host_allocations()) {
+            error("%" PRId64 " blocks of host memory are left after %s %u failed", nvk_host_allocations(), c.name, n);
+            break;
+         }
       }
       printf("   no device without each %s: %u calls\n", c.name, n - 1);
    }
@@ -680,6 +686,7 @@ main(int argc, char **argv)
    setvbuf(stdout, nullptr, _IONBF, 0);
    nvk_host vk;
    nvk_host_open_instance(&vk, argv[1]);
+   vk.allocator = &nvk_host_counting_allocator;
    for (const bool runtime : {false, true}) {
       Check check(vk, argv[2], runtime, counts);
       check.shapes();
@@ -694,6 +701,8 @@ main(int argc, char **argv)
       error("%u failures in the kernel model", nvk_stream_failures());
    if (nvk_kmt_live_objects())
       error("%u kernel objects are left", nvk_kmt_live_objects());
+   if (nvk_host_allocations())
+      error("%" PRId64 " blocks of host memory are left", nvk_host_allocations());
    if (failures) {
       printf("FAIL: %u\n", failures);
       return 1;

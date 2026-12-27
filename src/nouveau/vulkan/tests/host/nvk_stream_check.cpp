@@ -181,7 +181,10 @@ public:
 #endif
       /* First: device creation submits the context setup. */
       nvk_stream_set_exec(exec, this);
-      nvk_host_open(&vk_, driver, nullptr);
+      nvk_host_open_instance(&vk_, driver);
+      vk_.allocator = &nvk_host_counting_allocator;
+      NVK_HOST_VK(nvk_host_create_device(&vk_, nullptr));
+      NVK_HOST_CHECK(nvk_host_allocations() > 0);
       internal_ = std::make_unique<InternalPipelines>(vk_);
       scene_create(&s_, &vk_, spirv);
       name(s_.constants, "constants");
@@ -1017,6 +1020,9 @@ Check::push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip)
       return 0;
    if (now_.mode == SCENE_UBO_DIRECT) {
 #ifdef NVK_TGD3D_BINDING_VERSION
+      /* They come in any order. */
+      for (unsigned i = n - 1; i > 0; i--)
+         std::swap(buffers[i], buffers[pick(i + 1)]);
       vk_.binding.set_constant_buffers(cmd_, 0, n, buffers);
 #endif
    } else {
@@ -1947,7 +1953,8 @@ main(int argc, char **argv)
       fprintf(stderr, "unknown fault %s\n", argv[6]);
       return 2;
    }
-   Check check(argv[1], argv[2], argv[3], fault);
+   auto owner = std::make_unique<Check>(argv[1], argv[2], argv[3], fault);
+   Check &check = *owner;
    for (unsigned seed = 1; seed <= seeds && !check.failed(); seed++)
       check.run(seed, draws, false);
    const auto report = [&](const char *what) {
@@ -1987,6 +1994,11 @@ main(int argc, char **argv)
    }
    if (nvk_stream_failures()) {
       printf("FAIL: %u shim failures\n", nvk_stream_failures());
+      return 1;
+   }
+   owner.reset();
+   if (nvk_host_allocations()) {
+      printf("FAIL: %" PRId64 " blocks of host memory are left\n", nvk_host_allocations());
       return 1;
    }
    printf("PASS\n");
