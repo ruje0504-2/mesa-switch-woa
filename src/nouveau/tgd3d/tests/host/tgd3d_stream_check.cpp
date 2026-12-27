@@ -234,13 +234,12 @@ private:
    }
    void check_residency()
    {
-      for (const RuntimeResource *r : used_) {
-         switch (runtime_backing(r)) {
-         case Backing::Usable: break;
-         case Backing::Evicted: error("a submission uses an evicted allocation"); break;
-         case Backing::Offered: error("a submission uses an offered allocation"); break;
-         case Backing::Destroyed: error("a submission uses a destroyed allocation"); break;
-         }
+      static const char *const backing[] = {"usable", "evicted", "offered", "destroyed"};
+      for (const Use &u : used_) {
+         const Backing b = runtime_backing(u.runtime);
+         if (b != Backing::Usable)
+            error("the submission uses %s allocation of %s", b == Backing::Evicted || b == Backing::Offered ?
+                  (std::string("an ") + backing[int(b)]).c_str() : "a destroyed", u.what);
       }
       used_.clear();
    }
@@ -312,8 +311,8 @@ private:
    void offer();
    void reclaim();
    void recreate();
-   void use(const BufferRef *b) { if (b) used_.push_back(resource_runtime(R(b->object.handle))); }
-   void use(const TextureRef *t) { if (t) used_.push_back(resource_runtime(R(t->object.handle))); }
+   void use(const BufferRef *b, const char *what) { if (b) used_.push_back({resource_runtime(R(b->object.handle)), what}); }
+   void use(const TextureRef *t, const char *what) { if (t) used_.push_back({resource_runtime(R(t->object.handle)), what}); }
    void healthy(const char *what)
    {
       if (device_->errors)
@@ -329,7 +328,8 @@ private:
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;
-   std::vector<const RuntimeResource *> used_;
+   struct Use { const RuntimeResource *runtime; const char *what; };
+   std::vector<Use> used_; /* by the commands being recorded */
    bool late_ = false, flushing_ = false;
    unsigned seed_ = 0;
 
@@ -818,8 +818,10 @@ state_methods()
             program |= m == NVB197_SET_PIPELINE_PROGRAM(j);
             registers |= m == NVB197_SET_PIPELINE_REGISTER_COUNT(j);
          }
+         /* ZCULL is on only in passes which start with a clear. */
          const bool clear = (m >= NVB197_SET_COLOR_CLEAR_VALUE(0) && m <= NVB197_SET_COLOR_CLEAR_VALUE(3)) ||
-                            m == NVB197_SET_Z_CLEAR_VALUE || m == NVB197_SET_STENCIL_CLEAR_VALUE;
+                            m == NVB197_SET_Z_CLEAR_VALUE || m == NVB197_SET_STENCIL_CLEAR_VALUE ||
+                            m == NVB197_SET_ACTIVE_ZCULL_REGION;
          if (!program)
             v.push_back({uint16_t(m), registers, clear});
       }
@@ -1353,8 +1355,8 @@ Check::copy_buffer()
    auto words = std::make_shared<std::vector<uint32_t>>(*dst.data);
    memcpy(words->data() + to / 4, src.data->data() + from / 4, bytes);
    dst.data = words;
-   use(&src);
-   use(&dst);
+   use(&src, "a copy source");
+   use(&dst, "a copy destination");
 }
 
 void
@@ -1385,7 +1387,7 @@ Check::update_texture(TextureRef &t)
       d3d_->ddi.pfnResourceUpdateSubresourceUP(d3d_->h, t.object.handle, 0, &box, data->data(), w * 4, 0, 0);
       t.serial = 0;
    }
-   use(&t);
+   use(&t, "an updated texture");
 }
 
 void
@@ -1402,7 +1404,7 @@ Check::clear()
       d3d_->ddi.pfnClearRenderTargetView(d3d_->h, t.target.handle, color);
       memcpy(t.clear, color, sizeof(color));
       t.cleared = true;
-      use(&t);
+      use(&t, "a cleared target");
    } else {
       TextureRef &t = now_.zeta ? *now_.zeta : *any(zetas_);
       const FLOAT depth = serial_ / 1048576.0f;
@@ -1412,7 +1414,7 @@ Check::clear()
       memcpy(&t.clear[0], &depth, 4);
       t.clear[1] = stencil ? serial_ & 0xff : 0;
       t.cleared = true;
-      use(&t);
+      use(&t, "a cleared target");
    }
 }
 
@@ -1702,12 +1704,12 @@ Check::expect(ExpectDraw &e, bool indexed)
       for (uint32_t mask = d.constant_buffers; mask; mask &= mask - 1) {
          const unsigned slot = __builtin_ctz(mask);
          out.constants.push_back({slot, range(now.cb[slot].buffer, now.cb[slot].offset, now.cb[slot].bytes)});
-         use(now.cb[slot].buffer);
+         use(now.cb[slot].buffer, "a constant buffer");
       }
       const auto texture = [&](unsigned slot) {
          const TextureRef *t = now.srv[slot].texture;
          out.textures.push_back({slot, t != nullptr, d.array_textures, t ? t->desc : TextureDesc{}, t ? t->serial : 0});
-         use(t);
+         use(t, "a texture");
       };
       for (uint32_t mask = d.textures; mask; mask &= mask - 1)
          texture(__builtin_ctz(mask));
@@ -1726,7 +1728,7 @@ Check::expect(ExpectDraw &e, bool indexed)
          if (const BufferViewRef *v = now.srv[slot].buffer) {
             t.range = range(v->buffer, v->first * v->element, v->count * v->element);
             t.elements = v->count;
-            use(v->buffer);
+            use(v->buffer, "a texel buffer");
          }
          out.texels.push_back(std::move(t));
       }
@@ -1737,12 +1739,12 @@ Check::expect(ExpectDraw &e, bool indexed)
    for (; slots; slots &= slots - 1) {
       const unsigned slot = __builtin_ctz(slots);
       e.streams.push_back({slot, now_.vb[slot].stride, range(now_.vb[slot].buffer, now_.vb[slot].offset, UINT64_MAX)});
-      use(now_.vb[slot].buffer);
+      use(now_.vb[slot].buffer, "a vertex buffer");
    }
    if (indexed) {
       e.index = range(now_.ib, now_.ib_offset, UINT64_MAX);
       e.index32 = now_.ib32;
-      use(now_.ib);
+      use(now_.ib, "an index buffer");
    }
    const auto target = [this](const TextureRef *t) {
       ExpectTarget r;
@@ -1754,7 +1756,7 @@ Check::expect(ExpectDraw &e, bool indexed)
       r.height = t->desc.height;
       r.integer = t->desc.format == DXGI_FORMAT_R32_UINT || t->desc.format == DXGI_FORMAT_R32_SINT;
       memcpy(r.clear, t->clear, sizeof(r.clear));
-      use(t);
+      use(t, "a target");
       return r;
    };
    for (unsigned i = 0; i < 2; i++)
@@ -1987,11 +1989,9 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
       for (unsigned f = 0; f < 2; f++) {
          for (const Change &c : changes_[f][i]) {
             const uint32_t plain = value[0][c.first], flushed = value[1][c.first];
-            if (plain != flushed) {
-if (getenv("DBG")) { fprintf(stderr, "D %s %x %x draw %zu\n", stream_method_name(c.first), plain, flushed, i); continue; }
+            if (plain != flushed)
                error("%s at draw %zu is %x, but %x if commands are flushed before", stream_method_name(c.first), i, plain,
                      flushed);
-}
          }
       }
    }
