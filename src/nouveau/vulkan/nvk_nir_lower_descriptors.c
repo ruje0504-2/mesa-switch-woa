@@ -27,29 +27,38 @@ struct lower_desc_cbuf {
 
 DERIVE_HASH_TABLE(nvk_cbuf);
 
+#define COMPAR(field, pos) \
+   if (a->field < b->field) return -(pos); \
+   if (a->field > b->field) return (pos);
+
+static int
+compar_cbuf_keys(const void *_a, const void *_b)
+{
+   const struct lower_desc_cbuf *a = _a;
+   const struct lower_desc_cbuf *b = _b;
+
+   COMPAR(key.type, 1)
+   COMPAR(key.desc_set, 1)
+   COMPAR(key.dynamic_idx, 1)
+   COMPAR(key.desc_offset, 1)
+
+   return 0;
+}
+
 static int
 compar_cbufs(const void *_a, const void *_b)
 {
    const struct lower_desc_cbuf *a = _a;
    const struct lower_desc_cbuf *b = _b;
 
-#define COMPAR(field, pos) \
-   if (a->field < b->field) return -(pos); \
-   if (a->field > b->field) return (pos);
-
    /* Sort by most used first */
    COMPAR(use_count, -1)
 
    /* Keep the list stable by then sorting by key fields. */
-   COMPAR(key.type, 1)
-   COMPAR(key.desc_set, 1)
-   COMPAR(key.dynamic_idx, 1)
-   COMPAR(key.desc_offset, 1)
+   return compar_cbuf_keys(a, b);
+}
 
 #undef COMPAR
-
-   return 0;
-}
 
 struct lower_descriptors_ctx {
    const struct nv_device_info *dev_info;
@@ -427,10 +436,106 @@ ubo_desc_is_cpu_visible(const struct lower_descriptors_ctx *ctx,
    return cbuf->dynamic_idx > 0 || cbuf_set_is_push(ctx, cbuf->desc_set);
 }
 
+/** Finds the place of a uniform buffer among all those in the layout */
+static uint32_t
+get_ubo_index(const struct lower_descriptors_ctx *ctx,
+              const struct nvk_cbuf *cbuf)
+{
+   uint32_t index = 0;
+   for (uint32_t s = 0; s <= cbuf->desc_set; s++) {
+      const struct nvk_descriptor_set_layout *set_layout = ctx->set_layouts[s];
+      if (set_layout == NULL)
+         continue;
+
+      for (uint32_t b = 0; b < set_layout->binding_count; b++) {
+         const struct nvk_descriptor_set_binding_layout *binding =
+            &set_layout->binding[b];
+
+         uint32_t element = UINT32_MAX;
+         switch (binding->type) {
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            if (cbuf->type == NVK_CBUF_TYPE_DYNAMIC_UBO &&
+                cbuf->dynamic_idx >= binding->dynamic_buffer_index)
+               element = cbuf->dynamic_idx - binding->dynamic_buffer_index;
+            break;
+
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+            if (cbuf->type == NVK_CBUF_TYPE_UBO_DESC &&
+                cbuf->desc_offset >= binding->offset && binding->stride > 0)
+               element = (cbuf->desc_offset - binding->offset) / binding->stride;
+            break;
+
+         default:
+            continue;
+         }
+
+         if (s == cbuf->desc_set && element < binding->array_size)
+            return index + element;
+
+         index += binding->array_size;
+      }
+   }
+
+   return index;
+}
+
+/** Puts constant buffers into the slots of a graphics shader
+ *
+ * The hardware doesn't care, but whatever two shaders have in the same slot
+ * can stay bound when one follows the other.  A slot therefore comes from the
+ * place of the buffer in the pipeline layout and not from what else the shader
+ * reads, unless two of them would have the same.
+ */
+static void
+place_gfx_cbufs(struct lower_desc_cbuf *cbufs, uint32_t cbuf_count,
+                struct lower_descriptors_ctx *ctx)
+{
+   struct nvk_cbuf_map *map = ctx->cbuf_map;
+
+   /* After the root table and the constant data.  The slot of the latter is
+    * the last one to be used if the shader has none.
+    */
+   const uint32_t first = NVK_FIRST_STABLE_CBUF_SLOT;
+   const uint32_t count = ARRAY_SIZE(map->cbufs) - first;
+   assert(map->cbuf_count <= first);
+   assert(cbuf_count <= ARRAY_SIZE(map->cbufs) - map->cbuf_count);
+
+   /* Who comes first when two want the same slot must not depend on how often
+    * they are used either.  Descriptor sets come last because other shaders
+    * tend to come with other sets.
+    */
+   qsort(cbufs, cbuf_count, sizeof(*cbufs), compar_cbuf_keys);
+
+   for (uint32_t pass = 0; pass < 2; pass++) {
+      for (uint32_t i = 0; i < cbuf_count; i++) {
+         const struct nvk_cbuf *cbuf = &cbufs[i].key;
+         if ((cbuf->type == NVK_CBUF_TYPE_DESC_SET) != (pass == 1))
+            continue;
+
+         uint32_t slot;
+         if (cbuf->type == NVK_CBUF_TYPE_DESC_SET)
+            slot = first + count - 1 - cbuf->desc_set % count;
+         else
+            slot = first + get_ubo_index(ctx, cbuf) % count;
+
+         uint32_t tries = 0;
+         while (map->cbufs[slot].type != NVK_CBUF_TYPE_INVALID) {
+            slot = ++tries < count ? first + (slot + 1 - first) % count : 1;
+            assert(tries <= count);
+         }
+
+         map->cbufs[slot] = *cbuf;
+         map->cbuf_count = MAX2(map->cbuf_count, slot + 1);
+      }
+   }
+}
+
 static void
 build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
 {
    ctx->cbuf_map->cbuf_count = 0;
+   memset(ctx->cbuf_map->cbufs, 0, sizeof(ctx->cbuf_map->cbufs));
 
    /* Root descriptors always go in cbuf 0 */
    ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = (struct nvk_cbuf) {
@@ -486,8 +591,9 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
    const bool fragment_cbufs = false;
 #endif
 
+   uint32_t num_chosen = 0;
    for (uint32_t i = 0; i < num_cbufs; i++) {
-      if (ctx->cbuf_map->cbuf_count >= max_cbuf_bindings)
+      if (ctx->cbuf_map->cbuf_count + num_chosen >= max_cbuf_bindings)
          break;
 
       if (cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC) {
@@ -509,7 +615,15 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
             continue;
       }
 
-      ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
+      cbufs[num_chosen++] = cbufs[i];
+   }
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_KERNEL) {
+      for (uint32_t i = 0; i < num_chosen; i++)
+         ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
+   } else {
+      place_gfx_cbufs(cbufs, num_chosen, ctx);
    }
 
    ralloc_free(ctx->cbufs);

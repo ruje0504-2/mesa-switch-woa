@@ -804,11 +804,12 @@ nvk_max_shader_push_dw(const struct nvk_physical_device *pdev,
    return max_dw_count;
 }
 
+/* Never returns 0 */
 static uint64_t
-nvk_push_id(const uint32_t *dw, uint32_t dw_count)
+nvk_hash_id(const void *data, size_t size)
 {
    blake3_hash hash;
-   _mesa_blake3_compute(dw, dw_count * sizeof(*dw), hash);
+   _mesa_blake3_compute(data, size, hash);
 
    uint64_t id;
    memcpy(&id, hash, sizeof(id));
@@ -1077,8 +1078,9 @@ nvk_shader_fill_push(struct nvk_device *dev,
 
    const bool has_setup_ids = pdev->info.cls_eng3d < VOLTA_A;
    if (has_setup_ids) {
-      shader->setup_id = nvk_push_id(&push_dw[setup_start],
-                                     shader->push_dw_count - setup_start);
+      shader->setup_id =
+         nvk_hash_id(&push_dw[setup_start],
+                     (shader->push_dw_count - setup_start) * sizeof(*push_dw));
    }
 
    if (shader->info.stage != MESA_SHADER_FRAGMENT &&
@@ -1149,8 +1151,9 @@ nvk_shader_fill_push(struct nvk_device *dev,
 
       if (has_setup_ids) {
          shader->vtgm_setup_id =
-            nvk_push_id(&push_dw[shader->push_dw_count],
-                        shader->vtgm_push_dw_count - shader->push_dw_count);
+            nvk_hash_id(&push_dw[shader->push_dw_count],
+                        (shader->vtgm_push_dw_count -
+                         shader->push_dw_count) * sizeof(*push_dw));
       }
    }
 
@@ -1177,6 +1180,7 @@ nvk_shader_init_cbuf_slots(struct nvk_shader *shader)
    for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
       const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
       switch (cbuf->type) {
+      case NVK_CBUF_TYPE_INVALID:
       case NVK_CBUF_TYPE_ROOT_DESC:
          continue;
       case NVK_CBUF_TYPE_DESC_SET:
@@ -1198,6 +1202,12 @@ nvk_shader_init_cbuf_slots(struct nvk_shader *shader)
       }
       shader->cbuf_slots |= BITFIELD_BIT(c);
    }
+
+   const struct nvk_cbuf *stable =
+      &shader->cbuf_map.cbufs[NVK_FIRST_STABLE_CBUF_SLOT];
+   shader->cbufs_id =
+      nvk_hash_id(stable, sizeof(shader->cbuf_map.cbufs) -
+                          NVK_FIRST_STABLE_CBUF_SLOT * sizeof(*stable));
 }
 
 static void

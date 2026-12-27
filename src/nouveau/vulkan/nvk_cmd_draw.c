@@ -947,15 +947,20 @@ nvk_cmd_flush_gfx_root(struct nvk_cmd_buffer *cmd,
    }
 }
 
+/* Requests a flush if shaders read what the GPU doesn't have yet */
 static void
-nvk_descriptor_state_check_flush(struct nvk_descriptor_state *desc)
+nvk_descriptor_state_check_flush(struct nvk_descriptor_state *desc,
+                                 const struct nvk_root_reads *reads,
+                                 uint32_t memory_sets)
 {
    const struct nvk_root_tracking *tracking = &desc->tracking;
 
-   if (tracking->sets_stale || tracking->push_stale ||
-       tracking->dynamic_stale || tracking->starts_stale)
+   if ((tracking->sets_stale & reads->sets) ||
+       (tracking->push_stale & reads->push) ||
+       (tracking->dynamic_stale && reads->dynamic_buffers) ||
+       (tracking->starts_stale && reads->dynamic_starts))
       desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
-   if (desc->push_dirty)
+   if (desc->push_dirty & (reads->sets | memory_sets))
       desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
 }
 
@@ -969,7 +974,6 @@ nvk_cmd_graphics_state_clobbered(struct nvk_cmd_buffer *cmd, bool shaders)
    tracking->push_stale = tracking->push_known;
    tracking->dynamic_stale = tracking->dynamic_known;
    tracking->starts_stale = tracking->starts_known;
-   nvk_descriptor_state_check_flush(&gfx->descriptors);
 
    for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
       gfx->cbuf_groups[g] = (struct nvk_cbuf_group) { 0 };
@@ -980,7 +984,9 @@ nvk_cmd_graphics_state_clobbered(struct nvk_cmd_buffer *cmd, bool shaders)
    gfx->vertex_fetch.buffers_known = 0;
    gfx->vertex_fetch.ib_known = false;
 
-   /* Rebuilds cbuf_groups even if the programs themselves are still bound */
+   /* Rebuilds cbuf_groups even if the programs themselves are still bound,
+    * and sees to the root table.
+    */
    if (shaders) {
       gfx->hw_shaders = (struct nvk_shader_shadow) { 0 };
       gfx->shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
@@ -2514,6 +2520,30 @@ const struct nvk_mme_test_case nvk_mme_set_tess_params_tests[] = {{
 },
 {}};
 
+/** Finds slots which don't have the buffer that the new shader wants there
+ *
+ * Unless they were dirty before, the others have it: the same descriptor means
+ * the same buffer for all shaders.
+ */
+static uint32_t
+nvk_shader_changed_cbuf_slots(const struct nvk_shader *shader,
+                              const struct nvk_shader *old)
+{
+   if (old == NULL)
+      return shader->cbuf_slots;
+
+   const uint32_t stable = ~BITFIELD_MASK(NVK_FIRST_STABLE_CBUF_SLOT);
+   uint32_t changed = shader->cbuf_slots & ~stable;
+   if (shader->cbufs_id != old->cbufs_id) {
+      u_foreach_bit(c, shader->cbuf_slots & stable) {
+         if (!nvk_cbufs_match(&shader->cbuf_map.cbufs[c],
+                              &old->cbuf_map.cbufs[c]))
+            changed |= BITFIELD_BIT(c);
+      }
+   }
+   return changed;
+}
+
 /* Matches the cbuf groups and what we know about them to the bound shaders */
 static void
 nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
@@ -2524,42 +2554,41 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
    const bool has_task_shader =
       mesh_shader != NULL && mesh_shader->info.mesh.has_task_shader;
 
-   const struct nvk_shader *shaders[ARRAY_SIZE(gfx->cbuf_groups)] = { NULL, };
    struct nvk_root_reads reads = { 0 };
    uint32_t memory_sets = 0;
+   uint32_t unused_groups = BITFIELD_MASK(ARRAY_SIZE(gfx->cbuf_groups));
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
       const struct nvk_shader *shader = gfx->shaders[stage];
       if (shader == NULL)
          continue;
 
-      shaders[nvk_cbuf_binding_for_stage(stage, has_task_shader)] = shader;
-
-      const struct nvk_root_reads *stage_reads = &shader->cbuf_map.root_reads;
-      reads.sets |= stage_reads->sets;
-      reads.push |= stage_reads->push;
-      reads.dynamic_starts |= stage_reads->dynamic_starts;
-      reads.dynamic_buffers |= stage_reads->dynamic_buffers;
+      nvk_root_reads_add(&reads, &shader->cbuf_map.root_reads);
       memory_sets |= shader->cbuf_memory_sets;
-   }
-   gfx->root_reads = reads;
-   gfx->cbuf_memory_sets = memory_sets;
 
-   for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
+      const uint32_t g = nvk_cbuf_binding_for_stage(stage, has_task_shader);
       struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
-      if (group->shader == shaders[g])
+      unused_groups &= ~BITFIELD_BIT(g);
+      if (group->shader == shader)
          continue;
 
-      /* Slot assignments differ between shaders so look at all of them */
-      group->shader = shaders[g];
-      group->dirty = shaders[g] != NULL ? shaders[g]->cbuf_slots : 0;
+      group->dirty = (group->dirty & shader->cbuf_slots) |
+                     nvk_shader_changed_cbuf_slots(shader, group->shader);
+      group->shader = shader;
       if (group->dirty) {
          gfx->cbuf_groups_dirty |= BITFIELD_BIT(g);
          gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
       }
    }
+   gfx->root_reads = reads;
+   gfx->cbuf_memory_sets = memory_sets;
+
+   u_foreach_bit(g, unused_groups) {
+      gfx->cbuf_groups[g].shader = NULL;
+      gfx->cbuf_groups[g].dirty = 0;
+   }
 
    /* The new shaders may read words which the old ones didn't */
-   nvk_descriptor_state_check_flush(&gfx->descriptors);
+   nvk_descriptor_state_check_flush(&gfx->descriptors, &reads, memory_sets);
 }
 
 /* Mesh and task shaders share hardware shader types with other stages */
