@@ -14,7 +14,15 @@ also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/ga
 
 ### Switch Lite (HDH-001): selected daily GPU baseline
 
-The [selected profile](tegra-x1-wddm/docs/graphics-baseline.json) combines the .165 KMD from 375d0837, tgd3d from 6d35815e and NVK from cb4221dc. Commit 418afb73 records their local integration. The owner selected the exact desktop package on boot 161645. [Permanent approval](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-readback.json) covers all ten component hashes. The previous .165 package remains available for recovery. On the [planned restart](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-restart.json), boot 161746, the GPU returned Code 0 and both desktop processes loaded the selected components. No one-use or pending grant remained.
+The [selected desktop profile](tegra-x1-wddm/docs/graphics-baseline.json) uses tgd3d and NVK from `bec0efe0` with the signed 0.1.0.165 kernel driver from `375d0837`. Integration commit `ca2cc51f` retains the previous kernel, firmware and Vulkan forwarder.
+
+The owner approved the running desktop on boot 161930. [Readback after permanent approval](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/permanent-readback.json) matched all ten component hashes. The GPU reported Code 0. DWM and Explorer kept their process IDs and loaded the expected modules. No one-use permit or pending approval remained. The [6d35815e recovery profile](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/previous-device-baseline.json) passed a read-only rollback check.
+
+Approval did not restart Windows. A subsequent boot, physical display, game performance and new client draw tests remain unverified. All 82 open faults remain tracked.
+
+### Previous .165 desktop with tgd3d 6d35815e
+
+The [previous profile](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/qualification.json) combined the .165 KMD from 375d0837, tgd3d from 6d35815e and NVK from cb4221dc. Commit 418afb73 records their local integration. The owner selected the exact desktop package on boot 161645. [Permanent approval](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-readback.json) covers all ten component hashes. The previous .165 package remains available for recovery. On the [planned restart](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-restart.json), boot 161746, the GPU returned Code 0 and both desktop processes loaded the selected components. No one-use or pending grant remained.
 
 ARM64, ARM64EC and x64 clients completed FL11_0 pixel readback. The x86 private DLL exports and ICD handshake succeeded. System D3D11 creation returned 0x887a0004 for x86 FL11_0 and ARM64 FL11_1. The owner stopped further workload testing. Desktop selection leaves the DWM PID change, lost EMC telemetry, PAL4 audio and all 82 tracked faults open. Use software rendering for WebGL.
 
@@ -43,18 +51,20 @@ covers .163. The issue remains open on the .165 baseline. Leave WebGL
 disabled when a browser cannot provide a reliable software path.
 Video decoding has a separate acceleration path.
 
-[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-165-20261227/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-grant.json)
+### Current desktop components
+
+[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/permanent-grant.json)
 
 | Component | Implementation | SHA-256 prefix |
 | --- | --- | --- |
 | WDDM kernel driver | 0.1.0.165 | `fde144735fb9` |
-| tgd3d | ARM64X with ARM64 and ARM64EC implementations | `5ad049e2809c` |
-| NVK native ARM64 | `tg_nvk_arm64.dll` | `c890a346311e` |
-| NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` | `eaf5ce44ea5e` |
+| tgd3d | ARM64X with ARM64 and ARM64EC implementations | `1d4a63e54ac5` |
+| NVK native ARM64 | `tg_nvk_arm64.dll` | `af29d317392f` |
+| NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` | `5efea98b4b26` |
 | NVK system entry | `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
-| Private x86 tgd3d and NVK | Private D3D and Vulkan drivers | `b9afbc655421` / `5bf82fea4def` |
+| Private x86 tgd3d and NVK | Private D3D and Vulkan drivers | `17b48c31b1ee` / `7dd9c40d30bf` |
 
-The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-165-20261227/selection-faults.json) retains 93 records, 82 open.
+The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/selection-faults.json) retains 93 records, 82 open.
 The [live replacement timeout](tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json)
 occurred while .163 was active. Close the boot grant and restart first.
 Verify the service has stopped before changing packages. Keep the latest

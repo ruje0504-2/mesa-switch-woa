@@ -1,0 +1,15 @@
+{
+  "output": [
+    "PASS policy, .165 rollback, signatures, ten components, DWM, Explorer, power=Online and trial 161930 through record 162004",
+    "{\"entry\":\"C:\\\\Program Files\\\\SwitchWOA-GpuBoot\\\\Native-Boot.ps1\",\"revision\":\"79afc2c493efeffc69963ed2940191125a7972ce207b48c23c64005d1dc7cb37\",\"open_faults\":82,\"gpu_permission_modified\":false}",
+    "{\"Mode\":\"Accept\",\"Approval\":\"QualifiedPromotion\",\"Directory\":\"C:\\\\ProgramData\\\\SwitchWOA\\\\GpuUpdate\\\\woa-bec0efe0-165\",\"Images\":\"FDE144735FB9C3B5E154A4792D9C127D04E243B57B3BDF530D041AB345779123/1D4A63E54AC5F2856F59B5EE25E5542B9892E66A627DB7E45BC7DA78850A2F6A/3CA2D9EB0FDFD6AFF8A7B667CB364F605629CB3E97DD7A4FE9AC924B10A6A8AB\",\"PersistentNativeBoot\":true,\"OneUsePermit\":false}",
+    "Grant approved and checked. Fallback C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165",
+    "Verified .165 rollback record for C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165"
+  ],
+  "previous_receipt": "2dc2a32b1479ee92786f40a716f454b0de4d5814aad957f8caae50798d8cba93",
+  "receipt": "96da1ce7693b0a13f170ff01306dfac054e24529bf83177ff925b836a240df73",
+  "scope": "Owner selected the active desktop on boot 161930. No restart, hardware workload, physical display or game verification for this grant. All 82 open faults retained.",
+  "rollback_script": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\recovery-165-bec0efe0\\owner165-161930\\Restore-165-after-bec0efe0.ps1",
+  "rollback_sha256": "89d40658980e90ff45ab0cbd9efdeaf38094296d044a08d55e7a2d8a495aba61",
+  "rollback_check_only": true
+}
