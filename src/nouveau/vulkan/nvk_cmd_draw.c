@@ -977,7 +977,6 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
          render->area = (VkRect2D) { };
          render->layer_count = 0;
          render->view_mask = inheritance_info->viewMask;
-         render->samples = inheritance_info->rasterizationSamples;
 
          render->color_att_count = inheritance_info->colorAttachmentCount;
          for (uint32_t i = 0; i < render->color_att_count; i++) {
@@ -988,6 +987,19 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
             inheritance_info->depthAttachmentFormat;
          render->stencil_att.vk_format =
             inheritance_info->stencilAttachmentFormat;
+
+         /* The render pass has set up the sample layout of its attachments.
+          * Without any it couldn't, and then that is up to each draw.
+          */
+         bool has_attachments =
+            render->depth_att.vk_format != VK_FORMAT_UNDEFINED ||
+            render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+         for (uint32_t i = 0; i < render->color_att_count; i++) {
+            has_attachments |=
+               render->color_att[i].vk_format != VK_FORMAT_UNDEFINED;
+         }
+         render->samples =
+            has_attachments ? inheritance_info->rasterizationSamples : 0;
 
          const VkRenderingAttachmentLocationInfoKHR att_loc_info_default = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
