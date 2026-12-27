@@ -2001,6 +2001,13 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
 
+   /* Draws leave the layer of their last view selected.  Shaders select the
+    * first one, but only when they are emitted, and pipelines with and without
+    * views can have the same shaders.
+    */
+   if (render->view_mask)
+      cmd->state.gfx.shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
+
    if (render->tir_samples) {
       if (render->color_att_count) {
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
