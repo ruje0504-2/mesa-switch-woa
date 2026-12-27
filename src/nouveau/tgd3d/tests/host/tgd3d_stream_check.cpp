@@ -55,7 +55,7 @@ using namespace tgd3d;
 
 namespace {
 
-enum : unsigned { STAGES = 3 }; /* STAGE_VS, STAGE_GS, STAGE_PS */
+enum : unsigned { STAGES = 3 /* STAGE_VS, STAGE_GS, STAGE_PS */, TARGET_GROUPS = 3 };
 const char *const stage_name[STAGES] = {"vs", "gs", "ps"};
 /* Hardware pipeline slot of each. */
 const unsigned stage_slot[STAGES] = {1, 4, 5};
@@ -82,6 +82,7 @@ struct TextureRef {
    RenderTargetView target;
    DepthStencilView zeta;
    uint32_t serial = 0; /* contents of the first subresource, if known */
+   unsigned group = 0;  /* targets of one group fit together */
    bool cleared = false, offered = false;
    uint32_t clear[4] = {};
 };
@@ -131,7 +132,12 @@ struct ExpectStage {
    std::vector<ExpectTexels> texels;
    std::vector<std::pair<unsigned, int>> samplers; /* slot, maximum LOD or -1 */
 };
-struct ExpectTarget { bool present = false, cleared = false, integer = false; UINT width = 0, height = 0; uint32_t clear[4] = {}; };
+struct ExpectTarget {
+   bool present = false, cleared = false, integer = false;
+   UINT width = 0, height = 0;
+   uint32_t format = 0; /* as the hardware calls it */
+   uint32_t clear[4] = {};
+};
 struct ExpectDraw {
    unsigned number = 0;
    StreamDraw call;
@@ -263,7 +269,7 @@ private:
    void dispatch_seen(const uint32_t *qmd);
    void barrier_seen(uint32_t method, uint32_t value);
    void check_stage(const ExpectStage &e, unsigned s);
-   void check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height);
+   void check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format);
    bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
    void read_linear(uint64_t address, uint64_t bytes, const char *what);
    const uint32_t *header(uint32_t index, const char *what);
@@ -280,7 +286,7 @@ private:
    template<typename T> T *any(std::vector<std::unique_ptr<T>> &v) { return v[pick(v.size())].get(); }
    Words contents(UINT bytes);
    std::unique_ptr<BufferRef> new_buffer(UINT bytes, UINT bind, UINT usage, bool initial, UINT misc = 0);
-   std::unique_ptr<TextureRef> new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers);
+   std::unique_ptr<TextureRef> new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group = -1);
    std::unique_ptr<BufferViewRef> new_view(BufferRef *buffer);
    std::unique_ptr<ShaderRef> new_shader(Stage stage);
    std::unique_ptr<LayoutRef> new_layout();
@@ -340,7 +346,7 @@ private:
    std::vector<Write> writes_;                                 /* linear, by copies, not waited for */
    std::map<uint64_t, uint64_t> surface_written_;              /* address -> clock */
    std::map<uint64_t, uint32_t> surface_serial_;               /* address -> contents */
-   std::map<uint32_t, std::array<uint32_t, 4>> hardware_clear_; /* extent -> last value */
+   std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
    std::map<uint64_t, std::pair<uint64_t, uint32_t>> cached_constants_; /* address -> clock, first word */
    struct Shown { uint32_t logged = 0, drawn = 0; };
    std::vector<Shown> shown_;                 /* by method: last logged, at the last draw */
@@ -389,8 +395,24 @@ Check::error(const char *format, ...)
    error_ = text;
 }
 
-/* Which extent a surface has; every texture of a run gets its own. */
-constexpr uint32_t extent_key(UINT width, UINT height) { return width << 16 | height; }
+/* Addresses change when tgd3d renames storage. Targets are told apart by
+ * extent and format instead, which differ for every target of a run. */
+enum : uint32_t { DEPTH_BUFFER = 0x100 };
+constexpr uint64_t target_key(UINT width, UINT height, uint32_t format)
+{
+   return uint64_t(format) << 32 | width << 16 | height;
+}
+static uint32_t
+target_format(DXGI_FORMAT format)
+{
+   switch (format) {
+   case DXGI_FORMAT_R8G8B8A8_UNORM: return NVB197_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8;
+   case DXGI_FORMAT_R16G16B16A16_FLOAT: return NVB197_SET_COLOR_TARGET_FORMAT_V_RF16_GF16_BF16_AF16;
+   case DXGI_FORMAT_R32_UINT: return NVB197_SET_COLOR_TARGET_FORMAT_V_RU32;
+   case DXGI_FORMAT_R32_SINT: return NVB197_SET_COLOR_TARGET_FORMAT_V_RS32;
+   default: return DEPTH_BUFFER;
+   }
+}
 
 void
 Check::barrier_seen(uint32_t m, uint32_t v)
@@ -543,7 +565,7 @@ Check::clear_seen(uint32_t v)
    };
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE) || NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE)) {
       covers(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B));
-      auto &value = hardware_clear_[extent_key(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B))];
+      auto &value = hardware_clear_[target_key(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B), DEPTH_BUFFER)];
       if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE))
          value[0] = reg(NVB197_SET_Z_CLEAR_VALUE);
       if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE))
@@ -553,7 +575,8 @@ Check::clear_seen(uint32_t v)
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE)) {
       const unsigned rt = NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT);
       covers(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)));
-      auto &value = hardware_clear_[extent_key(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)))];
+      auto &value = hardware_clear_[target_key(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)),
+                                               NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(rt)), NVB197, SET_COLOR_TARGET_FORMAT, V))];
       for (unsigned i = 0; i < 4; i++)
          value[i] = reg(NVB197_SET_COLOR_CLEAR_VALUE(i));
       surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(rt))] = now;
@@ -662,6 +685,10 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       const UINT layers = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, DEPTH_MINUS_ONE) + 1;
       const UINT type = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, TEXTURE_TYPE);
       const UINT last = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, RES_VIEW_MAX_MIP_LEVEL);
+      const UINT components = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, COMPONENTS);
+      if (components != (t.desc.format == DXGI_FORMAT_R8G8B8A8_UNORM ? NVB197_TEXHEAD_BL_COMPONENTS_SIZES_A8B8G8R8 :
+                                                                      NVB197_TEXHEAD_BL_COMPONENTS_SIZES_R16_G16_B16_A16))
+         error("%s: components %x do not fit format %u", what, components, t.desc.format);
       if (width != t.desc.width || height != t.desc.height || last + 1 != t.desc.mips ||
           type != (t.array ? NVB197_TEXHEAD_BL_TEXTURE_TYPE_TWO_D_ARRAY : NVB197_TEXHEAD_BL_TEXTURE_TYPE_TWO_D) ||
           (t.array && layers != t.desc.layers)) {
@@ -721,16 +748,16 @@ Check::check_stage(const ExpectStage &e, unsigned s)
 }
 
 void
-Check::check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height)
+Check::check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format)
 {
    const char *what = i < 8 ? "render target" : "depth buffer";
    if (!e.present)
       return;
-   if (width != e.width || height != e.height) {
-      error("%s %u: %ux%u, Direct3D bound %ux%u", what, i, width, height, e.width, e.height);
+   if (width != e.width || height != e.height || format != e.format) {
+      error("%s %u: %ux%u format %x, Direct3D bound %ux%u format %x", what, i, width, height, format, e.width, e.height, e.format);
       return;
    }
-   const auto clear = hardware_clear_.find(extent_key(width, height));
+   const auto clear = hardware_clear_.find(target_key(width, height, format));
    if ((clear != hardware_clear_.end()) != e.cleared) {
       error("%s %u was %s", what, i, e.cleared ? "never cleared" : "cleared without being asked to");
       return;
@@ -802,11 +829,12 @@ Check::draw_seen(const StreamDraw &d)
    }
    const uint64_t now = ++clock_;
    for (unsigned i = 0; i < 2; i++) {
-      check_target(e.color[i], i, reg(NVB197_SET_COLOR_TARGET_WIDTH(i)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(i)));
+      check_target(e.color[i], i, reg(NVB197_SET_COLOR_TARGET_WIDTH(i)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(i)),
+                   NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(i)), NVB197, SET_COLOR_TARGET_FORMAT, V));
       if (e.color[i].present)
          surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(i))] = now;
    }
-   check_target(e.zeta, 8, reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B));
+   check_target(e.zeta, 8, reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B), DEPTH_BUFFER);
    if (e.zeta.present)
       surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
    if (!bindings_->error.empty())
@@ -895,18 +923,20 @@ Check::new_buffer(UINT bytes, UINT bind, UINT usage, bool initial, UINT misc)
 }
 
 std::unique_ptr<TextureRef>
-Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers)
+Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group)
 {
    auto t = std::make_unique<TextureRef>();
    const uint32_t n = extents_++;
    t->desc = {40 + n % 64, 40 + n / 64, mips, layers, format, bind, usage};
-   if (bind & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) {
-      /* The hardware is given a multiple of the tile width for these. */
+   if (group >= 0) {
+      /* The hardware is given a multiple of the tile width for targets, and
+       * the runtime takes only targets of the same size together. */
+      t->group = group;
       t->desc.width = 128;
-      t->desc.height = 200 + n;
+      t->desc.height = 200 + group;
    }
    std::vector<uint32_t> data;
-   if (!(bind & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) && usage == D3D10_DDI_USAGE_DEFAULT) {
+   if (group < 0 && usage == D3D10_DDI_USAGE_DEFAULT) {
       /* Every subresource starts with the same texels; only the first is
        * looked at, and each level is tightly packed for its own width. */
       Words w = contents(t->desc.width * t->desc.height * 4);
@@ -1023,12 +1053,19 @@ Check::create()
                                       dynamic ? D3D10_DDI_USAGE_DYNAMIC : D3D10_DDI_USAGE_DEFAULT,
                                       dynamic ? 1 : 1 + pick(4), dynamic || chance(70) ? 1 : 2 + pick(3)));
    }
-   for (DXGI_FORMAT f : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                         DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT})
-      colors_.push_back(new_texture(f, D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
-                                    D3D10_DDI_USAGE_DEFAULT, 1, 1));
-   for (DXGI_FORMAT f : {DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT})
-      zetas_.push_back(new_texture(f, D3D10_DDI_BIND_DEPTH_STENCIL, D3D10_DDI_USAGE_DEFAULT, 1, 1));
+   static const struct { DXGI_FORMAT color[3], zeta; } groups[TARGET_GROUPS] = {
+      {{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT}, DXGI_FORMAT_D24_UNORM_S8_UINT},
+      {{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_SINT}, DXGI_FORMAT_D32_FLOAT},
+      {{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM}, DXGI_FORMAT_D24_UNORM_S8_UINT},
+   };
+   for (unsigned g = 0; g < TARGET_GROUPS; g++) {
+      for (DXGI_FORMAT f : groups[g].color) {
+         if (f != DXGI_FORMAT_UNKNOWN)
+            colors_.push_back(new_texture(f, D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
+                                          D3D10_DDI_USAGE_DEFAULT, 1, 1, g));
+      }
+      zetas_.push_back(new_texture(groups[g].zeta, D3D10_DDI_BIND_DEPTH_STENCIL, D3D10_DDI_USAGE_DEFAULT, 1, 1, g));
+   }
    for (UINT i = 0; i < 6; i++) {
       auto s = std::make_unique<SamplerRef>();
       s->max_lod = 16 * (1 + sampler_lods_++ % 200);
@@ -1236,12 +1273,13 @@ Check::set_indices()
 void
 Check::set_targets()
 {
-   const unsigned count = pick(3);
-   TextureRef *next[2] = {}, *zeta = chance(70) ? any(zetas_) : nullptr;
+   const unsigned count = pick(3), group = pick(TARGET_GROUPS);
+   TextureRef *next[2] = {}, *zeta = chance(70) ? zetas_[group].get() : nullptr;
    for (unsigned i = 0; i < count; i++) {
-      next[i] = chance(90) ? any(colors_) : nullptr;
-      if (next[i] && next[i]->offered)
-         next[i] = nullptr;
+      if (chance(10))
+         continue;
+      do next[i] = any(colors_);
+      while (next[i]->group != group);
    }
    if (next[1] == next[0])
       next[1] = nullptr;
@@ -1775,6 +1813,7 @@ Check::expect(ExpectDraw &e, bool indexed)
       r.cleared = t->cleared;
       r.width = t->desc.width;
       r.height = t->desc.height;
+      r.format = target_format(t->desc.format);
       r.integer = t->desc.format == DXGI_FORMAT_R32_UINT || t->desc.format == DXGI_FORMAT_R32_SINT;
       memcpy(r.clear, t->clear, sizeof(r.clear));
       use(t, "a target");
