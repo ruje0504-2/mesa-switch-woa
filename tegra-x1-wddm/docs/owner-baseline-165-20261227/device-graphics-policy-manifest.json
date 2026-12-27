@@ -1,0 +1,12 @@
+{
+  "files": {
+    "Baseline-Device.ps1": "fe921923d40e3cf8eefd0829ec41c2d7fb0ef6e1c66c6ceb422888e604410f6d",
+    "Baseline-Promotion.ps1": "26b1c8fa44fd41fa45b423e1467691af541e023bcf8c352c9f1f30e009ee0f06",
+    "Install-GraphicsBootPolicy.ps1": "5ecebad470d243814b2ce90354f2e09dcd947715babda834152a59c074c5d505",
+    "Invoke-GraphicsBootPolicy.ps1": "b366e79db9c0f55aed09a9c7d19bf71df63b5c361e2cf7f8b48f517c3f62f0a2",
+    "Native-Boot.ps1": "0c5042119305badca6665086f266dce7ab384356114b672255a79e58a9eec640",
+    "graphics-baseline.json": "4a7a91a25158e4c992c41127e4ccea18c1b966e7ea7409b6d1684e9730020d8e",
+    "open-faults.json": "3eec999c1b4ac13ea56a41d9c4500837b2f1d68604e07d99a1656f913698e639"
+  },
+  "schema": 1
+}

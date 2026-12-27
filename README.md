@@ -2,16 +2,10 @@
 
 This repository contains the GM20B WDDM kernel driver, the `tgd3d` Direct3D user-mode driver and the Mesa NVK Vulkan driver for Windows 11 ARM64 on Nintendo Switch. On the tested Switch Lite configuration, DWM uses `tgd3d` from the `tgd3d-vulkan` branch to render through NVK on the Tegra X1 GPU. This configuration uses WinX firmware and ACPI tables. The companion Windows driver project supplies its board drivers and NVDEC clocks. [WinX firmware](https://github.com/ruje0504-2/winx) · [Windows board drivers](https://github.com/ruje0504-2/Windows-for-Switch-Drivers)
 
-## Switch Chromium for Windows ARM64
+## Earlier game tests
 
-[Browser source and installation](tegra-x1-wddm/tools/switch-chromium/README.md) · [Download the ARM64 installer](tegra-x1-wddm/tools/switch-chromium/release/Switch-Chromium-ARM64.zip)
-
-Switch Chromium can use NVDEC for clear H.264 web video while keeping WebGL and page compositing on software. [On-device results](tegra-x1-wddm/tools/switch-chromium/tests/acceptance.json) cover Bilibili playback on driver .164 and a synthetic 720p test. This optional browser does not install a driver or change the selected baseline.
-
-## Game progress
-
-**PAL4 (Chinese Paladin 4 / 仙剑奇侠传四)** now starts and reaches a game scene
-on the tested Switch Lite. **Warcraft III** reaches a map through Mesa NVK on
+**PAL4 (Chinese Paladin 4 / 仙剑奇侠传四)** started and reached a game scene
+on the tested Switch Lite. **Warcraft III** reached a map through Mesa NVK on
 GM20B. **Frame rates still need optimization**: CPU/D3D translation overhead
 and NVK/KMD driver performance remain to be distinguished. PAL4 game audio
 also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/game-runs-20261127/README.md).
@@ -20,36 +14,45 @@ also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/ga
 
 ### Switch Lite (HDH-001): selected daily GPU baseline
 
-The owner confirmed acceptance of **KMD 0.1.0.161 (`5b390fa9`) and tgd3d
-`4358074b`**, and waived the remaining workload suites on December 4, 2026.
-The source integration is `4f6d7dfa`. One-use activation **159314** reached
-**11/11 Code 0**; DWM/Explorer responded with six matching native module
-paths and full hashes. All **26 files and four directories** passed explicit
-ACL checks, and the ICD JSON points into the selected permanent directory.
-Permanent boot **159404** also reached **11/11 Code 0**, with matching desktop
-modules and all 30 ACL objects. Permanent permission is active; trial tokens
-and the trial bookmark are absent. The recorded interval has no abnormal
-events. [Permanent readback](tegra-x1-wddm/docs/owner-baseline-20261204/permanent-readback.json).
-[Owner selection](tegra-x1-wddm/docs/owner-baseline-20261204/qualification.json) ·
-[Current baseline](tegra-x1-wddm/docs/graphics-baseline.json)
+**KMD 0.1.0.165** at `375d0837` is the Switch Lite
+[desktop baseline](tegra-x1-wddm/docs/graphics-baseline.json). The other nine components
+match .164, including tgd3d at `9aaa2ca0` and NVK at `b2272ede`.
+All 11 checked devices reported Code 0 on boot 161371. On the
+[restart after permanent approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-restart.json),
+boot 161460, the GPU reported Code 0. DWM and Explorer loaded the expected
+modules. All ten component hashes matched the [approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-readback.json).
+Keep the [.164 profile](tegra-x1-wddm/docs/owner-baseline-165-20261227/previous-device-baseline.json) for recovery.
+A power-off boot, games and GPU performance remain outside this desktop selection.
 
-After the owner reported a manual restart, boot **159477** retained **11/11 Code 0** and permanent permission. **85 temporary tasks and all three task temp directories were removed** after a SHA-256-verified host archive. Pacecar, Switch Power and WindowsUpdateLock remain. [Final readback](tegra-x1-wddm/docs/owner-baseline-20261204/owner-restart-readback.json) · [Cleanup](tegra-x1-wddm/docs/owner-baseline-20261204/cleanup.json)
+**1080p H.264 playback still falls back to software.** Reserving the NVDEC
+workspace before picture surfaces cleared the first-frame failure in the
+[1080p test](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json). The release decoder returned 240 of
+240 frames in 17.77 seconds with readback. On the same 30 fps clip, the
+browser drew 12 hardware frames after the restart before switching back.
+The direct KMT diagnostic also fell behind. Live 1080p streaming remains unverified.
 
-| Component | Implementation / entry | SHA-256 prefix |
+**Open issue — hardware WebGL can hang or crash the device. Use software
+rendering for WebGL.** The [owner report](tegra-x1-wddm/docs/games-163-20261227/webgl-hardware-path.json)
+covers .163. The issue remains open on the .165 baseline. Leave WebGL
+disabled when a browser cannot provide a reliable software path.
+Video decoding has a separate acceleration path.
+
+[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-165-20261227/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-grant.json)
+
+| Component | Implementation | SHA-256 prefix |
 | --- | --- | --- |
-| WDDM kernel driver **0.1.0.161** | Integrated event-driven DVFS and WDDM 2.6 repairs | `db7d5743d288` |
-| tgd3d **4358074b** | Complete ARM64X with native ARM64 and ARM64EC implementations | `442910bd889c` |
-| NVK native ARM64 | `tg_nvk_arm64.dll`, reused accepted implementation | `c119460f005b` |
-| NVK x64 / ARM64EC clients | ARM64EC implementation in `tg_nvk_x64.dll` | `f2a8739e4e50` |
-| NVK system entry | Existing ARM64X routing `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
-| Private x86 tgd3d / NVK | Existing private ICD entry | `85f93a0ce204` / `cccce2d2d9bd` |
+| WDDM kernel driver | 0.1.0.165 | `fde144735fb9` |
+| tgd3d | ARM64X with ARM64 and ARM64EC implementations | `5ad049e2809c` |
+| NVK native ARM64 | `tg_nvk_arm64.dll` | `c890a346311e` |
+| NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` | `eaf5ce44ea5e` |
+| NVK system entry | `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
+| Private x86 tgd3d and NVK | Private D3D and Vulkan drivers | `b9afbc655421` / `5bf82fea4def` |
 
-This is **owner-confirmed acceptance**, not a measured D3D9Ex 5/5 pass or a
-proven same-clock FTE performance improvement. The standalone KMD 161 graphics
-matrix and remaining ABI/game checks were waived. All **86 fault records**
-remain, including **75 open faults**: historical `4358074b` watchdog/restart
-observations and the SIO 0.2.8.0 War3 restart are not closed by this decision.
-[Complete fault ledger](tegra-x1-wddm/docs/open-faults.json) · [Next queue](NEXT_QUEUE.md)
+The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-165-20261227/selection-faults.json) retains 93 records, 82 open.
+The [live replacement timeout](tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json)
+occurred while .163 was active. Close the boot grant and restart first.
+Verify the service has stopped before changing packages. Keep the latest
+fault history when restoring. [Outstanding work](NEXT_QUEUE.md)
 
 The platform baseline is SD 0.5.1.12, SIO 0.2.8.1, I²C 1.0.0.12, Fan 1.0.0.38
 and the retained Stage 1 v2 drivers/Pacecar. SD dump capture remains unverified
@@ -72,11 +75,9 @@ with `TGD3D_WDDM20_APPLICATION=1` and `TGD3D_FL11_1_APPLICATION=1`; it uses a
 separate browser profile and does not change machine or user settings.
 The installed desktop launcher was not updated or run during this closing task.
 
-**WebGL freezing/watchdog failures remain open.** The owner reports that they
-appeared after FL_11.1 and NAK/NVK Windows adaptation. This chronology does not
-establish the introducing commit or causal subsystem. **“Complex concurrent
-shaders overwhelm NAK” remains an unproven hypothesis.** Investigation is
-deferred until the driver is more complete; WebGL was not rerun for this selection.
+Hardware WebGL was not retried for this selection. Its stop code and
+root cause are unknown. The Widgets 0x133 photograph and the 147 preemptions
+observed in Warcraft III are separate evidence.
 [Open faults](tegra-x1-wddm/docs/open-faults.json) ·
 [Recorded limitations](tegra-x1-wddm/docs/mpo-disabled-20261201/qualification.json)
 

@@ -1,7 +1,21 @@
 # Next queue after owner baseline selection
 
+## Current GPU baseline · 2026-12-27
+
+Use [KMD .165 at `375d0837`](tegra-x1-wddm/docs/graphics-baseline.json) with tgd3d `9aaa2ca0` and NVK `b2272ede`.
+[Desktop boot 161371](tegra-x1-wddm/docs/owner-baseline-165-20261227/qualification.json) and [restart 161460](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-restart.json) verified the selected package and permanent grant.
+Retain .164 for rollback. Close the grant and reboot before replacing a running driver.
+
+Profile the [1080p H.264 path](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json). The initial allocation now succeeds.
+Measure the cost of tiled NV12 readback, escape buffer copies, D3D staging and browser transport separately. Check the 720p transition and seeks as well as continuous 1080p playback. Keep the browser fallback active.
+
+Hardware WebGL hangs and crashes remain open. **Use software rendering for WebGL.**
+The Widgets watchdog, Warcraft III loading failure and PAL4 rendering still need separate validation.
+
+## Earlier platform and GPU decisions · 2026-12-04
+
 The owner instruction on December 4, 2026 was: “不用了，全部确认验收，晋升基线”.
-The current closeout selects KMD 0.1.0.161, tgd3d4358074b, SwitchSio0.2.8.1,
+That closeout selected KMD 0.1.0.161, tgd3d4358074b, SwitchSio0.2.8.1,
 Tegra210I2c1.0.0.12 and nvtsdhc0.5.1.12. Further closeout workload tests are
 waived. This changes the acceptance basis, not the recorded measurements.
 
@@ -24,4 +38,4 @@ Q31 public WOW D3D11, Q28 remaining DXVK failures and Q29 Zink follow-up.
 Those are future work, not passed tests in this closeout. Q30 remains
 hardware-blocked. Do not restart the waived suites automatically.
 
-Final owner-restart boot159477:11/11Code0 and permanent permission.85 temporary tasks and3 temp directories removed; no trial token or E2 helper service remains. The prior three-root archive is retained on the host with SHA-256 `9ab6b3be8f7d41f9fabae972934a9aa422430e166036d8ddbb50c46b4170f829`.
+Historical owner-restart boot 159477 recorded 11/11Code0 and permanent permission.85 temporary tasks and3 temp directories removed; no trial token or E2 helper service remains. The prior three-root archive is retained on the host with SHA-256 `9ab6b3be8f7d41f9fabae972934a9aa422430e166036d8ddbb50c46b4170f829`.
