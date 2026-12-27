@@ -3046,12 +3046,19 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
              RANGE_ZERO_TO_POSITIVE_W);
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) || vp_broadcast_dirty) {
+   const bool scissor_count_dirty =
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) ||
+      vp_broadcast_dirty;
+   if (scissor_count_dirty) {
       for (unsigned i = scissor_count; i < NVK_MAX_VIEWPORTS; i++)
          P_IMMD(p, NV9097, SET_SCISSOR_ENABLE(i), V_FALSE);
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) || vp_broadcast_dirty) {
+   /* With a higher count, scissors which were disabled above come back.  If
+    * their rectangles are the ones from before, only the count is dirty.
+    */
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+       scissor_count_dirty) {
       for (unsigned i = 0; i < scissor_count; i++) {
          const VkRect2D *s = &dyn->vp.scissors[need_turing_vp_broadcast ? 0 : i];
          nvk_emit_scissor(cmd, p, s, i);

@@ -291,7 +291,7 @@ private:
    std::unique_ptr<ShaderRef> new_shader(Stage stage);
    std::unique_ptr<LayoutRef> new_layout();
    void create();
-   void destroy(bool all);
+   void destroy();
    void forget();
    void step();
    void draw();
@@ -352,6 +352,7 @@ private:
    std::vector<Shown> shown_;                 /* by method: last logged, at the last draw */
    std::vector<std::vector<Change>> changes_[2]; /* between draws, without and with flushes */
    uint64_t executed_ = 0;
+   uint32_t streams_read_ = 0; /* by the last draw */
 
    /* Application side */
    std::mt19937 rng_;
@@ -795,7 +796,9 @@ Check::draw_seen(const StreamDraw &d)
       else if (s != STAGE_PS && NVVAL_GET(reg(NVB197_SET_PIPELINE_SHADER(stage_slot[s])), NVB197, SET_PIPELINE_SHADER, ENABLE))
          error("%s should be off", stage_name[s]);
    }
+   streams_read_ = 0;
    for (const auto &v : e.streams) {
+      streams_read_ |= uint32_t(v.range.data != nullptr) << v.slot;
       const uint32_t format = reg(NVB197_SET_VERTEX_STREAM_A_FORMAT(v.slot));
       const uint64_t begin = model_->address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(v.slot));
       const uint64_t limit = model_->address3d(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(v.slot));
@@ -847,7 +850,7 @@ Check::draw_seen(const StreamDraw &d)
 
 /* Everything a draw or clear depends on by value. Addresses are left out:
  * what they point to has been checked, and where things lie may differ. */
-struct StateMethod { uint16_t method; bool compiler, clear; };
+struct StateMethod { uint16_t method; bool compiler, clear; int8_t stream; };
 static const std::vector<StateMethod> &
 state_methods()
 {
@@ -867,8 +870,14 @@ state_methods()
                             m == NVB197_SET_Z_CLEAR_VALUE || m == NVB197_SET_STENCIL_CLEAR_VALUE ||
                             m == NVB197_SET_CLEAR_RECT_HORIZONTAL || m == NVB197_SET_CLEAR_RECT_VERTICAL ||
                             m == NVB197_SET_ACTIVE_ZCULL_REGION;
+         int stream = -1;
+         for (int j = 0; j < 32; j++) {
+            if (m == NVB197_SET_VERTEX_STREAM_A_FORMAT(j) || m == NVB197_SET_VERTEX_STREAM_A_FREQUENCY(j) ||
+                m == NVB197_SET_VERTEX_STREAM_INSTANCE_A(j))
+               stream = j;
+         }
          if (!program)
-            v.push_back({uint16_t(m), registers, clear});
+            v.push_back({uint16_t(m), registers, clear, int8_t(stream)});
       }
       return v;
    }();
@@ -880,6 +889,9 @@ Check::state_seen(bool draw)
 {
    std::vector<Change> changed;
    for (const StateMethod &m : state_methods()) {
+      /* How to step through a stream without data makes no difference. */
+      if (m.stream >= 0 && !(streams_read_ & 1u << m.stream))
+         continue;
       const uint32_t v = reg(m.method);
       Shown &last = shown_[m.method / 4];
       if (last.logged != v) {
@@ -1101,34 +1113,32 @@ Check::create()
 /* The runtime usually destroys every object before the device, but a driver
  * cannot rely on it. */
 void
-Check::destroy(bool all)
+Check::destroy()
 {
    auto &ddi = d3d_->ddi;
    const D3D10DDI_HDEVICE h = d3d_->h;
-   if (all) {
-      if (occlusion_.active) ddi.pfnQueryEnd(h, occlusion_.object.handle);
-      for (Event *q : {&event_, &occlusion_}) ddi.pfnDestroyQuery(h, q->object.handle);
-      for (auto &v : views_) ddi.pfnDestroyShaderResourceView(h, v->object.handle);
-      for (auto *list : {&textures_, &colors_, &zetas_}) {
-         for (auto &t : *list) {
-            if (t->view) ddi.pfnDestroyShaderResourceView(h, t->view.handle);
-            if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
-            if (t->zeta) ddi.pfnDestroyDepthStencilView(h, t->zeta.handle);
-            ddi.pfnDestroyResource(h, t->object.handle);
-         }
+   if (occlusion_.active) ddi.pfnQueryEnd(h, occlusion_.object.handle);
+   for (Event *q : {&event_, &occlusion_}) ddi.pfnDestroyQuery(h, q->object.handle);
+   for (auto &v : views_) ddi.pfnDestroyShaderResourceView(h, v->object.handle);
+   for (auto *list : {&textures_, &colors_, &zetas_}) {
+      for (auto &t : *list) {
+         if (t->view) ddi.pfnDestroyShaderResourceView(h, t->view.handle);
+         if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
+         if (t->zeta) ddi.pfnDestroyDepthStencilView(h, t->zeta.handle);
+         ddi.pfnDestroyResource(h, t->object.handle);
       }
-      for (auto *list : {&constants_, &vertices_, &indices_, &tables_})
-         for (auto &b : *list) ddi.pfnDestroyResource(h, b->object.handle);
-      ddi.pfnDestroyResource(h, staging_.handle);
-      for (auto &s : samplers_) ddi.pfnDestroySampler(h, s->object.handle);
-      for (auto &list : shaders_)
-         for (auto &s : list) ddi.pfnDestroyShader(h, s->object.handle);
-      for (auto &l : layouts_) ddi.pfnDestroyElementLayout(h, l->object.handle);
-      for (auto &o : blends_) ddi.pfnDestroyBlendState(h, o.handle);
-      for (auto &o : depths_) ddi.pfnDestroyDepthStencilState(h, o.handle);
-      for (auto &o : rasters_) ddi.pfnDestroyRasterizerState(h, o.handle);
-      healthy("destruction");
    }
+   for (auto *list : {&constants_, &vertices_, &indices_, &tables_})
+      for (auto &b : *list) ddi.pfnDestroyResource(h, b->object.handle);
+   ddi.pfnDestroyResource(h, staging_.handle);
+   for (auto &s : samplers_) ddi.pfnDestroySampler(h, s->object.handle);
+   for (auto &list : shaders_)
+      for (auto &s : list) ddi.pfnDestroyShader(h, s->object.handle);
+   for (auto &l : layouts_) ddi.pfnDestroyElementLayout(h, l->object.handle);
+   for (auto &o : blends_) ddi.pfnDestroyBlendState(h, o.handle);
+   for (auto &o : depths_) ddi.pfnDestroyDepthStencilState(h, o.handle);
+   for (auto &o : rasters_) ddi.pfnDestroyRasterizerState(h, o.handle);
+   healthy("destruction");
 }
 
 void
@@ -1993,6 +2003,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
       cached_constants_.clear();
       serial_ = extents_ = sampler_lods_ = draws_ = 0;
       executed_ = draws_expected_ = 0;
+      streams_read_ = 0;
       late_ = false;
       {
          VulkanConfig config;
@@ -2017,17 +2028,19 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
                step();
             draw();
          }
-         if (!failed()) {
+         /* Every other run destroys its objects while the last commands are
+          * not even submitted. The GPU still needs all of them. */
+         if (!failed() && seed % 2) {
             d3d.ddi.pfnFlush(d3d.h, 0);
             healthy("the last flush");
             complete_submissions(0);
-            if (!expected_.empty() && !failed())
-               error("%zu draws never reached the GPU", expected_.size());
          }
-         destroy(seed % 2);
-         expected_.clear();
-         used_.clear();
+         destroy();
       }
+      if (!expected_.empty() && !failed())
+         error("%zu draws never reached the GPU", expected_.size());
+      expected_.clear();
+      used_.clear();
       forget();
       offered_buffers_.clear();
       offered_textures_.clear();
