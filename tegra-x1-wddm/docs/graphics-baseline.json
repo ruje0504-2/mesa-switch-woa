@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "source_commit": "9aaa2ca062db364651e154a2fe326d2658200f55",
-  "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-9aaa2ca0-164",
+  "source_commit": "375d08370f994520b154bb59370d0b15eecf6428",
+  "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-375d0837-165",
   "components": {
-    "tegragpurender.sys": "34effda51c7741c7b2266da94ce5b470a322ca643dba39865fc24b956cb0eb10",
+    "tegragpurender.sys": "fde144735fb9c3b5e154a4792d9c127d04e243b57b3bdf530d041ab345779123",
     "TegraGpuD3DVk.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
     "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
     "tg_d3d_arm64.dll": "5ad049e2809c8af61c81d309d7f18b843b19593be0888fb40069f327c80a15f7",
@@ -14,6 +14,6 @@
     "private-x86/libvulkan_nouveau.dll": "5bf82fea4defc247787f8c25692bf218892fa41ca181a6f2e9c3d8026b981190",
     "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
   },
-  "qualification": "tegra-x1-wddm/docs/owner-baseline-164-20261227/qualification.json",
-  "qualification_sha256": "c673032e969a52151c6821f7a7d743b4d7ac91fe00ef62837be5695af4c89259"
+  "qualification": "tegra-x1-wddm/docs/owner-baseline-165-20261227/qualification.json",
+  "qualification_sha256": "63dcaf36deb8fde78fcf566a106a75eacd18b9f436b7383ad07ddded1763143e"
 }

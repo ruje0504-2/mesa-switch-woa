@@ -2,9 +2,13 @@
 
 ## Current GPU baseline · 2026-12-27
 
-Use [.164 and tgd3d at `9aaa2ca0`](tegra-x1-wddm/docs/graphics-baseline.json) for future comparisons.
-[Desktop boot 161085](tegra-x1-wddm/docs/owner-baseline-164-20261227/qualification.json) and the permanent grant were verified.
-Retain .163 for rollback. Close the grant and reboot before replacing a running driver.
+Use [KMD .165 at `375d0837`](tegra-x1-wddm/docs/graphics-baseline.json) with tgd3d `9aaa2ca0` and NVK `b2272ede`.
+[Desktop boot 161371](tegra-x1-wddm/docs/owner-baseline-165-20261227/qualification.json) and [restart 161460](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-restart.json) verified the selected package and permanent grant.
+Retain .164 for rollback. Close the grant and reboot before replacing a running driver.
+
+Profile the [1080p H.264 path](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json). The initial allocation now succeeds.
+Measure the cost of tiled NV12 readback, escape buffer copies, D3D staging and browser transport separately. Check the 720p transition and seeks as well as continuous 1080p playback. Keep the browser fallback active.
+
 Hardware WebGL hangs and crashes remain open. **Use software rendering for WebGL.**
 The Widgets watchdog, Warcraft III loading failure and PAL4 rendering still need separate validation.
 

@@ -1,0 +1,687 @@
+{
+  "schema": 1,
+  "driver_source": "375d08370f994520b154bb59370d0b15eecf6428",
+  "device": "Switch Lite HDH-001, Windows ARM64",
+  "date_device": "2026-12-27",
+  "scope": "Diagnostic follow-up. Desktop approval is independent of video throughput.",
+  "decision": "1080p first-frame allocation succeeded on .165. Sustained 1080p30 in the browser remains open.",
+  "limits": [
+    "Local synthetic H.264 samples only. Live Bilibili 1080p delivery was not evaluated.",
+    "No WebGL, GPU compositor, audio, visual fidelity, physical screen or power-off boot qualification.",
+    "One loop per path. Timing includes setup, native decoding, NV12 readback, a JS memory copy and sparse luma sampling. It excludes browser rendering and IPC. These rates do not isolate NVDEC hardware throughput.",
+    "The release and forced KMT diagnostic use distinct modules. The latter was used in an isolated test directory only.",
+    "Only tgd3d submissions generate the paired ETW counters below. KMT-only frames do not contribute to them."
+  ],
+  "fixture": {
+    "generator": "ffmpeg testsrc2, libx264, profile high, level 4.0, yuv420p, 60-frame GOP, 3 B frames, 3 references, video-only fragmented MP4",
+    "width": 1920,
+    "height": 1080,
+    "coded_height": 1088,
+    "rate": 30,
+    "frames": 240,
+    "sha256": "1a485a3af0cfe6687fe82a53f71533feebe56a7f8c0502a590bedd4da3fc5513",
+    "frame_budget_ms": 33.333
+  },
+  "browser": {
+    "release": "Switch Chromium 0.4.1",
+    "chromium": "156.0.8078.100",
+    "electron": "45.4.1 ARM64",
+    "setup": "Instrumented hidden MSE fixture, muted, isolated profile. Release runs use the installed native binary by SHA-256. Worker and preload probes record timing. WebGL disabled and software compositing.",
+    "field_guide": "decoded counts hardware frames returned to the browser. drawn counts draws to canvas. last is the last hardware frame timestamp in seconds. browserDecoded counts frames decoded on the original video element. Driver completions include frames in flight or discarded."
+  },
+  "old_release": {
+    "version": "0.1.0.164",
+    "boot": 161179,
+    "native_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+    "fixture_bundle_sha256": "605ed7f104603c7cf4de860e86b4a600ed01cd035f27c41d4ab10462c014df8e",
+    "test_sha256": "54bfabed2ab9089813f18fee614d509f6d7b509d3ee68370477caefe8d0cdc98",
+    "post_test_gpu_code": 0,
+    "decoded": 0,
+    "drawn": 0,
+    "late": 0,
+    "browserDecoded": 240,
+    "reason": "FFmpeg decoder - Invalid data found when processing input",
+    "finish": true,
+    "showing": false
+  },
+  "old_forced_KMT": {
+    "version": "0.1.0.164",
+    "boot": 161179,
+    "native_sha256": "d89100b4a179845e44de2b4886ceb98df20e289b2c157819c6f175bf058fd07b",
+    "fixture_bundle_sha256": "605ed7f104603c7cf4de860e86b4a600ed01cd035f27c41d4ab10462c014df8e",
+    "test_sha256": "54bfabed2ab9089813f18fee614d509f6d7b509d3ee68370477caefe8d0cdc98",
+    "post_test_gpu_code": 0,
+    "decoded": 0,
+    "drawn": 0,
+    "late": 0,
+    "browserDecoded": 240,
+    "reason": "FFmpeg decoder - Generic error in an external library",
+    "finish": true,
+    "showing": false,
+    "diagnostic": "KMT submission 0xC000009A. The session workspace allocation failed."
+  },
+  "trial_browser": {
+    "version": "0.1.0.165",
+    "boot": 161371,
+    "native_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+    "fixture_bundle_sha256": "605ed7f104603c7cf4de860e86b4a600ed01cd035f27c41d4ab10462c014df8e",
+    "test_sha256": "54bfabed2ab9089813f18fee614d509f6d7b509d3ee68370477caefe8d0cdc98",
+    "post_test_gpu_code": 0,
+    "backend": "D3D11VA",
+    "output": [
+      1920,
+      1080
+    ],
+    "decoded": 20,
+    "drawn": 14,
+    "late": 1,
+    "last": 0.533333,
+    "browserDecoded": 209,
+    "reason": "视频帧不足",
+    "finish": true,
+    "showing": false,
+    "tgd3d": {
+      "pid": 4436,
+      "trace_sha256": "f3b5f760f23be4ccc51f0c99f5130ebb3710b5358ef8e64c78d72f3c6f8e8fd1",
+      "reported_lost": 0,
+      "parse_errors": 0,
+      "unretained_in_sequence_span": 1,
+      "events": 41750,
+      "decode_call_pairs": 26,
+      "unpaired": 0,
+      "decode_errors": 0,
+      "driver_completions": 26,
+      "unique_successful_sync_matches": 26,
+      "median_decode_call_ms": 39.023,
+      "mean_decode_call_ms": 40.201,
+      "median_completion_interval_ms": 85.317
+    }
+  },
+  "permanent_browser": {
+    "version": "0.1.0.165",
+    "boot": 161460,
+    "native_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+    "fixture_bundle_sha256": "605ed7f104603c7cf4de860e86b4a600ed01cd035f27c41d4ab10462c014df8e",
+    "test_sha256": "54bfabed2ab9089813f18fee614d509f6d7b509d3ee68370477caefe8d0cdc98",
+    "post_test_gpu_code": 0,
+    "backend": "D3D11VA",
+    "output": [
+      1920,
+      1080
+    ],
+    "decoded": 18,
+    "drawn": 12,
+    "late": 2,
+    "last": 0.5,
+    "browserDecoded": 210,
+    "reason": "视频帧不足",
+    "finish": true,
+    "showing": false,
+    "tgd3d": {
+      "pid": 5280,
+      "trace_sha256": "ea962c6693dc98b82d1ab9651136a8fc2684ee160e9101de2ca1d029054d96eb",
+      "reported_lost": 0,
+      "parse_errors": 0,
+      "unretained_in_sequence_span": 0,
+      "events": 41738,
+      "decode_call_pairs": 24,
+      "unpaired": 0,
+      "decode_errors": 0,
+      "driver_completions": 24,
+      "unique_successful_sync_matches": 24,
+      "median_decode_call_ms": 41.765,
+      "mean_decode_call_ms": 42.7,
+      "median_completion_interval_ms": 97.162
+    }
+  },
+  "diagnostic_browser": {
+    "version": "0.1.0.165",
+    "boot": 161460,
+    "native_sha256": "d89100b4a179845e44de2b4886ceb98df20e289b2c157819c6f175bf058fd07b",
+    "fixture_bundle_sha256": "605ed7f104603c7cf4de860e86b4a600ed01cd035f27c41d4ab10462c014df8e",
+    "test_sha256": "54bfabed2ab9089813f18fee614d509f6d7b509d3ee68370477caefe8d0cdc98",
+    "post_test_gpu_code": 0,
+    "backend": "NVDEC/KMT",
+    "output": [
+      1920,
+      1080
+    ],
+    "decoded": 21,
+    "drawn": 13,
+    "late": 3,
+    "last": 0.566667,
+    "browserDecoded": 208,
+    "reason": "视频帧不足",
+    "finish": true,
+    "showing": false
+  },
+  "release_module_loop": {
+    "boot": 161460,
+    "native_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+    "post_test_gpu_code": 0,
+    "frames": 240,
+    "d3d11va": 240,
+    "kmt": 0,
+    "elapsed_ms": 17774.2116,
+    "fps": 13.5027,
+    "steadystate_fps": 14.4132,
+    "changed_luma": 239,
+    "pts_strictly_increasing": true,
+    "first_frame_ms": 1191.99,
+    "tgd3d": {
+      "pid": 3848,
+      "trace_sha256": "7e4397e990b950ccf1673d7a9d27b9cd59227b2e22567049fe8ef7f5cecbe070",
+      "reported_lost": 0,
+      "parse_errors": 0,
+      "unretained_in_sequence_span": 0,
+      "events": 21763,
+      "decode_call_pairs": 240,
+      "unpaired": 0,
+      "decode_errors": 0,
+      "driver_completions": 240,
+      "unique_successful_sync_matches": 240,
+      "median_decode_call_ms": 40.157,
+      "mean_decode_call_ms": 40.354,
+      "median_completion_interval_ms": 69.487
+    }
+  },
+  "diagnostic_module_loop": {
+    "boot": 161460,
+    "native_sha256": "d89100b4a179845e44de2b4886ceb98df20e289b2c157819c6f175bf058fd07b",
+    "post_test_gpu_code": 0,
+    "frames": 240,
+    "d3d11va": 0,
+    "kmt": 240,
+    "elapsed_ms": 13233.8942,
+    "fps": 18.1353,
+    "steadystate_fps": 19.3283,
+    "changed_luma": 239,
+    "pts_strictly_increasing": true,
+    "first_frame_ms": 868.45
+  },
+  "trace_notes": "Per worker PID, sort TGD3D_TRACE_VIDEO events by timestamp. Pair E_PENDING to completion for command 3 in tgd3d_video.cpp native_call. This interval includes D3DKMTEscape, surface readback and copies. Command 7 reports status and expected/observed syncpoint. Retention and parse counters describe each captured trace. Samples may share ETW events and must not be summed.",
+  "resolution_and_seek": {
+    "setup": "Local 24 fps H.264 Main. Six seconds per size. The two seek runs jump from about 19.8 to 8.1 seconds and from about 11 to 15 seconds. Sample rows are selected observations. Last hardware size persists in diagnostics after a software fallback.",
+    "switch_360_1080_720_360": {
+      "version": "0.1.0.165",
+      "boot": 161460,
+      "native_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+      "fixture_bundle_sha256": "0c504d85ce27578e8e9f2e578bc367957a30ce8f0dbd6516a6da346e3fa660aa",
+      "test_sha256": "ddeefd756dd16821261566ae8f75b71b3b4b7b71d006efabded8dd77fd6e9dd6",
+      "post_test_gpu_code": 0,
+      "backend": "D3D11VA",
+      "output": [
+        1920,
+        1080
+      ],
+      "decoded": 154,
+      "drawn": 149,
+      "late": 0,
+      "last": 6.166667,
+      "browserDecoded": 416,
+      "reason": "视频帧不足",
+      "finish": true,
+      "showing": false,
+      "samples_legend": [
+        "media_seconds",
+        "hw_frames_returned",
+        "hw_frames_drawn",
+        "browser_decoded",
+        "last_hw_size",
+        "video_track_selected",
+        "last_backend"
+      ],
+      "tgd3d": {
+        "pid": 5456,
+        "trace_sha256": "642f60a91407db79ef6952181a3909d5ebef07eedde96c7e45353a31e8453cb1",
+        "reported_lost": 0,
+        "parse_errors": 0,
+        "unretained_in_sequence_span": 1,
+        "events": 17925,
+        "decode_call_pairs": 14,
+        "unpaired": 0,
+        "decode_errors": 0,
+        "driver_completions": 14,
+        "unique_successful_sync_matches": 14,
+        "median_decode_call_ms": 36.14,
+        "mean_decode_call_ms": 36.932,
+        "median_completion_interval_ms": 89.167
+      },
+      "samples": [
+        [
+          0,
+          0,
+          0,
+          0,
+          null,
+          null,
+          null
+        ],
+        [
+          1.23,
+          47,
+          30,
+          4,
+          [
+            640,
+            360
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          6,
+          144,
+          144,
+          4,
+          [
+            640,
+            360
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          7.18,
+          154,
+          149,
+          4,
+          [
+            1920,
+            1080
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          11.3,
+          154,
+          149,
+          113,
+          [
+            1920,
+            1080
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          16.85,
+          154,
+          149,
+          247,
+          [
+            1920,
+            1080
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          22.5,
+          154,
+          149,
+          380,
+          [
+            1920,
+            1080
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          23.66,
+          154,
+          149,
+          408,
+          [
+            1920,
+            1080
+          ],
+          null,
+          "D3D11VA"
+        ]
+      ]
+    },
+    "seek_360_480_720_360": {
+      "version": "0.1.0.165",
+      "boot": 161460,
+      "native_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+      "fixture_bundle_sha256": "0c504d85ce27578e8e9f2e578bc367957a30ce8f0dbd6516a6da346e3fa660aa",
+      "test_sha256": "d1bfb2046cd834334b39ed818d38f803a824d5418905a31b459e616130757232",
+      "post_test_gpu_code": 0,
+      "backend": "D3D11VA",
+      "output": [
+        1280,
+        720
+      ],
+      "decoded": 329,
+      "drawn": 315,
+      "late": 12,
+      "last": 13.583333,
+      "browserDecoded": 431,
+      "reason": "视频帧不足",
+      "finish": true,
+      "showing": false,
+      "samples_legend": [
+        "media_seconds",
+        "hw_frames_returned",
+        "hw_frames_drawn",
+        "browser_decoded",
+        "last_hw_size",
+        "video_track_selected",
+        "last_backend"
+      ],
+      "tgd3d": {
+        "pid": 4776,
+        "trace_sha256": "74414ddf664e41adb41958448971b7e51f3fcd5fc7fbe652efc7f827ee2df53d",
+        "reported_lost": 0,
+        "parse_errors": 0,
+        "unretained_in_sequence_span": 3,
+        "events": 17340,
+        "decode_call_pairs": 45,
+        "unpaired": 0,
+        "decode_errors": 0,
+        "driver_completions": 45,
+        "unique_successful_sync_matches": 45,
+        "median_decode_call_ms": 13.345,
+        "mean_decode_call_ms": 20.657,
+        "median_completion_interval_ms": 36.712
+      },
+      "samples": [
+        [
+          0,
+          0,
+          0,
+          0,
+          null,
+          null,
+          null
+        ],
+        [
+          1.11,
+          45,
+          28,
+          4,
+          [
+            640,
+            360
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          5.91,
+          160,
+          143,
+          4,
+          [
+            640,
+            360
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          7.13,
+          189,
+          172,
+          4,
+          [
+            854,
+            480
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          11.46,
+          288,
+          273,
+          4,
+          [
+            854,
+            480
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          12.47,
+          309,
+          288,
+          4,
+          [
+            1280,
+            720
+          ],
+          false,
+          "D3D11VA"
+        ],
+        [
+          14.81,
+          329,
+          315,
+          17,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          16.81,
+          329,
+          315,
+          67,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          8.21,
+          329,
+          315,
+          147,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          10.49,
+          329,
+          315,
+          199,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          15,
+          329,
+          315,
+          215,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          19.22,
+          329,
+          315,
+          319,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ],
+        [
+          23.72,
+          329,
+          315,
+          427,
+          [
+            1280,
+            720
+          ],
+          null,
+          "D3D11VA"
+        ]
+      ]
+    },
+    "diagnostic_seek_360_480_720_360": {
+      "version": "0.1.0.165",
+      "boot": 161460,
+      "native_sha256": "d89100b4a179845e44de2b4886ceb98df20e289b2c157819c6f175bf058fd07b",
+      "fixture_bundle_sha256": "0c504d85ce27578e8e9f2e578bc367957a30ce8f0dbd6516a6da346e3fa660aa",
+      "test_sha256": "d1bfb2046cd834334b39ed818d38f803a824d5418905a31b459e616130757232",
+      "post_test_gpu_code": 0,
+      "backend": "NVDEC/KMT",
+      "output": [
+        640,
+        360
+      ],
+      "decoded": 498,
+      "drawn": 480,
+      "late": 0,
+      "last": 19.958333,
+      "browserDecoded": 292,
+      "reason": "进度跳转",
+      "finish": true,
+      "showing": false,
+      "samples_legend": [
+        "media_seconds",
+        "hw_frames_returned",
+        "hw_frames_drawn",
+        "browser_decoded",
+        "last_hw_size",
+        "video_track_selected",
+        "last_backend"
+      ],
+      "samples": [
+        [
+          0,
+          0,
+          0,
+          0,
+          null,
+          null,
+          null
+        ],
+        [
+          1.21,
+          48,
+          30,
+          4,
+          [
+            640,
+            360
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          6.01,
+          162,
+          145,
+          4,
+          [
+            854,
+            480
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          12.02,
+          297,
+          289,
+          4,
+          [
+            1280,
+            720
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          18.03,
+          451,
+          434,
+          4,
+          [
+            640,
+            360
+          ],
+          false,
+          "NVDEC/KMT"
+        ],
+        [
+          8.11,
+          498,
+          480,
+          4,
+          [
+            640,
+            360
+          ],
+          true,
+          "NVDEC/KMT"
+        ],
+        [
+          15,
+          498,
+          480,
+          76,
+          [
+            640,
+            360
+          ],
+          true,
+          "NVDEC/KMT"
+        ],
+        [
+          20.89,
+          498,
+          480,
+          218,
+          [
+            640,
+            360
+          ],
+          true,
+          "NVDEC/KMT"
+        ],
+        [
+          23.19,
+          498,
+          480,
+          271,
+          [
+            640,
+            360
+          ],
+          true,
+          "NVDEC/KMT"
+        ]
+      ]
+    },
+    "result": "The release lost hardware frames during the 1080p switch and separately during the 720p switch, before seeking. The forced KMT run drew through 720p and back to 360p, then fell back on seek. Continuous hardware playback across changes is unverified."
+  },
+  "follow_up": "Measure block-linear conversion, kernel and user buffer transfers, D3D staging and presentation separately. Keep automatic fallback active."
+}

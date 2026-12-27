@@ -1,8 +1,10 @@
 ## Current hardware status
 
-The [Switch Lite GPU baseline](graphics-baseline.json) is .164 at `9aaa2ca0` with NVK from `b2272ede`. The [permanent boot grant](owner-baseline-164-20261227/permanent-readback.json) was verified on desktop boot 161085. Restore .163 only after the adapter has stopped.
+The [Switch Lite desktop baseline](graphics-baseline.json) uses KMD .165 at `375d0837`, tgd3d at `9aaa2ca0` and NVK at `b2272ede`. The [permanent grant](owner-baseline-165-20261227/permanent-readback.json) on boot 161371 survived a [Windows restart](owner-baseline-165-20261227/permanent-restart.json) on boot 161460. The GPU reported Code 0. Restore .164 only after the adapter has stopped.
 
-**Hardware-accelerated WebGL hangs and crashes remain open. Use software rendering.** The [failure report](games-163-20261227/webgl-hardware-path.json) is from .163. Hardware WebGL was not retested during .164 activation. The stop code remains unknown. Video decoding is independent.
+**1080p H.264 playback remains open.** The [hardware test](owner-baseline-165-20261227/nvdec-1080p.json) returned 240/240 frames, averaging 13.50 fps through D3D11VA and 18.14 fps in the direct KMT diagnostic including readback. The 30 fps browser test switched back to software on both paths. The desktop selection leaves sustained playback and live streaming unqualified.
+
+**Hardware-accelerated WebGL hangs and crashes remain open. Use software rendering.** The [failure report](games-163-20261227/webgl-hardware-path.json) is from .163. Hardware WebGL was not retested during .165 activation. The stop code remains unknown. Video decoding is independent.
 
 ## Switch Lite graphics baseline recorded on 2026-11-20
 

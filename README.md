@@ -14,32 +14,41 @@ also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/ga
 
 ### Switch Lite (HDH-001): selected daily GPU baseline
 
-**KMD 0.1.0.164 and tgd3d at `9aaa2ca0`** are the current Switch Lite
-[desktop baseline](tegra-x1-wddm/docs/graphics-baseline.json). NVK remains at `b2272ede`.
-Boot 161085 reported Code 0 on 11 devices. DWM and Explorer each loaded
-the three expected modules. The [permanent grant](tegra-x1-wddm/docs/owner-baseline-164-20261227/permanent-readback.json)
-matches all ten components. A later cold boot, games, GPU performance and
-hardware WebGL remain unqualified. Keep the [signed .163 profile](tegra-x1-wddm/docs/owner-baseline-164-20261227/previous-device-baseline.json)
-for recovery.
+**KMD 0.1.0.165** at `375d0837` is the Switch Lite
+[desktop baseline](tegra-x1-wddm/docs/graphics-baseline.json). The other nine components
+match .164, including tgd3d at `9aaa2ca0` and NVK at `b2272ede`.
+All 11 checked devices reported Code 0 on boot 161371. On the
+[restart after permanent approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-restart.json),
+boot 161460, the GPU reported Code 0. DWM and Explorer loaded the expected
+modules. All ten component hashes matched the [approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-readback.json).
+Keep the [.164 profile](tegra-x1-wddm/docs/owner-baseline-165-20261227/previous-device-baseline.json) for recovery.
+A power-off boot, games and GPU performance remain outside this desktop selection.
+
+**1080p H.264 playback still falls back to software.** Reserving the NVDEC
+workspace before picture surfaces cleared the first-frame failure in the
+[1080p test](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json). The release decoder returned 240 of
+240 frames in 17.77 seconds with readback. On the same 30 fps clip, the
+browser drew 12 hardware frames after the restart before switching back.
+The direct KMT diagnostic also fell behind. Live 1080p streaming remains unverified.
 
 **Open issue — hardware WebGL can hang or crash the device. Use software
 rendering for WebGL.** The [owner report](tegra-x1-wddm/docs/games-163-20261227/webgl-hardware-path.json)
-covers .163. The issue remains open on the .164 baseline. Leave WebGL
+covers .163. The issue remains open on the .165 baseline. Leave WebGL
 disabled when a browser cannot provide a reliable software path.
 Video decoding has a separate acceleration path.
 
-[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-164-20261227/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-164-20261227/permanent-grant.json)
+[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-165-20261227/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-20261227/permanent-grant.json)
 
 | Component | Implementation | SHA-256 prefix |
 | --- | --- | --- |
-| WDDM kernel driver | 0.1.0.164 | `34effda51c77` |
+| WDDM kernel driver | 0.1.0.165 | `fde144735fb9` |
 | tgd3d | ARM64X with ARM64 and ARM64EC implementations | `5ad049e2809c` |
 | NVK native ARM64 | `tg_nvk_arm64.dll` | `c890a346311e` |
 | NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` | `eaf5ce44ea5e` |
 | NVK system entry | `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
 | Private x86 tgd3d and NVK | Private D3D and Vulkan drivers | `b9afbc655421` / `5bf82fea4def` |
 
-The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-164-20261227/selection-faults.json) retains 93 records, 82 open.
+The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-165-20261227/selection-faults.json) retains 93 records, 82 open.
 The [live replacement timeout](tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json)
 occurred while .163 was active. Close the boot grant and restart first.
 Verify the service has stopped before changing packages. Keep the latest
