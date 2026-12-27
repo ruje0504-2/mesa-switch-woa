@@ -1,8 +1,57 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_host.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#undef CreateSemaphore
+#else
 #include <dlfcn.h>
+#endif
 #include <string.h>
+
+#ifdef _WIN32
+static void *
+open_library(const char *name)
+{
+   HMODULE library = LoadLibraryA(name);
+   if (!library)
+      fprintf(stderr, "%s: error %lu\n", name, GetLastError());
+   return library;
+}
+
+static void *
+library_symbol(void *library, const char *name)
+{
+   return (void *)GetProcAddress(library, name);
+}
+
+static void
+close_library(void *library)
+{
+   FreeLibrary(library);
+}
+#else
+static void *
+open_library(const char *name)
+{
+   void *library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+   if (!library)
+      fprintf(stderr, "%s\n", dlerror());
+   return library;
+}
+
+static void *
+library_symbol(void *library, const char *name)
+{
+   return dlsym(library, name);
+}
+
+static void
+close_library(void *library)
+{
+   dlclose(library);
+}
+#endif
 
 static bool
 has_extension(const VkExtensionProperties *props, uint32_t count, const char *name)
@@ -18,13 +67,11 @@ void
 nvk_host_open(struct nvk_host *host, const char *library, const void *pNext)
 {
    memset(host, 0, sizeof(*host));
-   host->library = dlopen(library, RTLD_NOW | RTLD_LOCAL);
-   if (!host->library) {
-      fprintf(stderr, "%s\n", dlerror());
+   host->library = open_library(library);
+   if (!host->library)
       abort();
-   }
    host->GetInstanceProcAddr =
-      (PFN_vkGetInstanceProcAddr)dlsym(host->library, "vk_icdGetInstanceProcAddr");
+      (PFN_vkGetInstanceProcAddr)library_symbol(host->library, "vk_icdGetInstanceProcAddr");
    NVK_HOST_CHECK(host->GetInstanceProcAddr);
    host->CreateInstance =
       (PFN_vkCreateInstance)host->GetInstanceProcAddr(NULL, "vkCreateInstance");
@@ -236,7 +283,7 @@ nvk_host_close(struct nvk_host *host)
    NVK_HOST_VK(host->DeviceWaitIdle(host->device));
    host->DestroyDevice(host->device, NULL);
    host->DestroyInstance(host->instance, NULL);
-   dlclose(host->library);
+   close_library(host->library);
 }
 
 static VkDeviceMemory
