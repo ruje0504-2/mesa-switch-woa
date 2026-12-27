@@ -361,6 +361,10 @@ Check::check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned bin
                                      binding);
    checked_ubos++;
    promoted_ubos += u.promoted;
+   if (!u.read) {
+      error("%s binding %u: the shader was compiled without its use", stage, binding);
+      return;
+   }
    if (u.address != want.address || u.size != want.size) {
       error("%s binding %u (%s): shader sees %s size %x, API bound %s size %x", stage, binding,
             u.promoted ? "slot" : "memory", address(u.address).c_str(), u.size,

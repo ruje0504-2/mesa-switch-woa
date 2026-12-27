@@ -12,11 +12,13 @@ namespace {
 
 enum : UINT {
    MOV = 0x02000001, ADD = 0x03000002, MUL = 0x03000005, DP4 = 0x03000009, DCL = 0x0200001f, TEXLD = 0x03000042,
-   DEF = 0x05000051, END = 0x0000ffff,
+   DEF = 0x05000051, END = 0x0000ffff, MOVA = 0x0200002e, ADD_RELATIVE = 0x04000002,
+   REP = 0x01000026, ENDREP = 0x00000027, IF = 0x01000028, ENDIF = 0x0000002b,
    /* destination registers with a full write mask, and as sources */
    D_TEMP = 0x800f0000, D_INPUT = 0x900f0000, D_CONST = 0xa00f0000, D_TEXCOORD = 0xb00f0000,
    D_POSITION = 0xc0000000, D_COLOR = 0xd00f0000, D_COORD = 0xe00f0000, D_TARGET = 0x800f0800, D_SAMPLER = 0xa00f0800,
    S_TEMP = 0x80e40000, S_INPUT = 0x90e40000, S_CONST = 0xa0e40000, S_TEXCOORD = 0xb0e40000, S_SAMPLER = 0xa0e40800,
+   S_INTEGER = 0xf0e40000, S_BOOLEAN = 0xe0e40800, D_ADDRESS_X = 0xb0010000, S_ADDRESS_X = 0xb0000000, RELATIVE = 0x2000,
 };
 
 void append(std::vector<UINT> &code, std::initializer_list<UINT> tokens) { code.insert(code.end(), tokens); }
@@ -37,12 +39,16 @@ std::vector<UINT> assemble9_vertex(const Shader9Desc &d)
    HOST_CHECK(d.constants >= 4 && d.constants < 255);
    std::vector<UINT> code = {0xfffe0200};
    define_salt(code, 255, d.salt);
-   append(code, {DCL, 0x80000000u | D3DDECLUSAGE_POSITION, D_INPUT | 0, DCL, 0x80000000u | D3DDECLUSAGE_COLOR, D_INPUT | 1,
-                 DCL, 0x80000000u | D3DDECLUSAGE_TEXCOORD, D_INPUT | 2});
+   append(code, {DCL, 0x80000000u | D3DDECLUSAGE_POSITION, D_INPUT | 0});
+   if (d.color) append(code, {DCL, 0x80000000u | D3DDECLUSAGE_COLOR, D_INPUT | 1});
+   if (d.coordinates) append(code, {DCL, 0x80000000u | D3DDECLUSAGE_TEXCOORD, D_INPUT | 2});
    for (UINT i = 0; i < 4; i++) append(code, {DP4, D_POSITION | 0x10000u << i, S_INPUT | 0, S_CONST | i});
-   append(code, {MUL, D_TEMP | 0, S_INPUT | 1, S_CONST | 255});
+   append(code, {MUL, D_TEMP | 0, S_INPUT | (d.color ? 1u : 0u), S_CONST | 255});
    for (UINT i = 4; i < d.constants; i++) append(code, {ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | i});
-   append(code, {MOV, D_COLOR | 0, S_TEMP | 0, MOV, D_COORD | 0, S_INPUT | 2, END});
+   if (d.relative) append(code, {MOVA, D_ADDRESS_X, S_INPUT | 0, ADD_RELATIVE, D_TEMP | 0, S_TEMP | 0, S_CONST | 4 | RELATIVE, S_ADDRESS_X});
+   if (d.loop) append(code, {REP, S_INTEGER | 0, ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | 0, ENDREP,
+                             IF, S_BOOLEAN | 0, ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | 1, ENDIF});
+   append(code, {MOV, D_COLOR | 0, S_TEMP | 0, MOV, D_COORD | 0, S_INPUT | (d.coordinates ? 2u : 0u), END});
    return code;
 }
 
@@ -173,6 +179,16 @@ void Device9::stream(UINT index, HANDLE buffer, UINT offset, UINT stride)
 {
    const D3DDDIARG_SETSTREAMSOURCE d = {index, buffer, offset, stride};
    check(ddi.pfnSetStreamSource(handle, &d), "SetStreamSource");
+}
+void Device9::user_stream(UINT index, const void *data, UINT stride)
+{
+   const D3DDDIARG_SETSTREAMSOURCEUM d = {index, stride};
+   check(ddi.pfnSetStreamSourceUm(handle, &d, data), "SetStreamSourceUm");
+}
+void Device9::frequency(UINT index, UINT divider)
+{
+   const D3DDDIARG_SETSTREAMSOURCEFREQ d = {index, divider};
+   check(ddi.pfnSetStreamSourceFreq(handle, &d), "SetStreamSourceFreq");
 }
 void Device9::indices(HANDLE buffer, UINT index_size)
 {

@@ -1,0 +1,160 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * The GPU's side of a stream check. Whatever a workload submits goes through
+ * the KMD's admission code and a model of the GPU front end, either when it is
+ * submitted or as late as its fences allow. Transfers, waits and cache
+ * invalidations take effect on the real memory, and the state of every draw is
+ * written down.
+ *
+ * A check derives from StreamCheck. It says what each draw should find and
+ * compares that with what the model shows in draw_seen().
+ */
+#ifndef TGD3D_HOST_STREAM_H
+#define TGD3D_HOST_STREAM_H
+
+#include "host_support.h"
+#include "nouveau/vulkan/tests/host/stream_bindings.h"
+
+#include <cinttypes>
+#include <cstdarg>
+#include <cstdio>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+extern "C" {
+#include "drf.h"
+#include "clb06f.h"
+#include "clb197.h"
+#include "clb197tex.h"
+#include "clb1c0.h"
+#include "clb1c0qmd.h"
+}
+
+namespace host {
+
+/* Contents of a buffer. Never modified once made, so a draw can keep what it
+ * should read. Every word says which update it came from and where it belongs. */
+using Words = std::shared_ptr<const std::vector<uint32_t>>;
+constexpr uint32_t pattern(uint32_t serial, uint32_t index) { return serial << 14 | (index & 0x3fff); }
+
+struct Bytes {
+   Words data;            /* null: reads zero */
+   uint32_t offset = 0, bytes = 0;
+   uint32_t total = 0;    /* size of the binding; bytes covers what is defined */
+};
+
+class StreamCheck {
+public:
+   virtual ~StreamCheck();
+   StreamCheck(const StreamCheck &) = delete;
+
+   /* One workload, without and with a flush before each draw. */
+   virtual void run(Adapter &adapter, unsigned seed, unsigned operations) = 0;
+   /* Prints what has been checked. */
+   virtual void report() const = 0;
+   bool failed() const { return !error_.empty(); }
+
+   /* The program around it. Usage:
+    * <program> <driver> <log> [seeds] [operations] [bind:N|constant:N|state:N] */
+   using Create = std::function<std::unique_ptr<StreamCheck>(const char *log, StreamFault fault)>;
+   static int main(int argc, char **argv, const Create &create);
+
+protected:
+   StreamCheck(const char *log_path, StreamFault fault);
+
+   /* Around each run of a workload. */
+   void begin_pass(unsigned seed, bool flushing);
+   void end_pass();
+   /* Both runs have to leave the same state at every draw. */
+   void compare_passes();
+
+   /* What the check derived from this one does about each. */
+   virtual void draw_seen(const StreamDraw &d) = 0;
+   virtual void clear_seen(uint32_t value) = 0;
+   /* A transfer with its addresses, waiting for the dispatch which does it. */
+   struct Copy {
+      Transfer::Kind kind;
+      uint64_t src, dst, bytes;
+      uint32_t row_bytes, row_pitch, rows, value;
+      VkBufferImageCopy region;
+   };
+   /* A texture upload. All of it has to be one update of the application. */
+   virtual void uploaded(const Copy &c, const uint32_t *src);
+   /* Does this state have to be the same whenever Direct3D asks for the same? */
+   virtual bool comparable(uint32_t) const { return true; }
+
+   void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
+   void log(const char *format, ...) __attribute__((format(printf, 2, 3)));
+   bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
+   /* May the GPU read this now? */
+   void read_linear(uint64_t address, uint64_t bytes, const char *what);
+   /* Has the last write to a surface been waited for before sampling it? */
+   void read_surface(uint64_t address, const char *what);
+   const uint32_t *texture_header(uint32_t index, const char *what);
+   const uint32_t *sampler_header(uint32_t index);
+   /* Writes down changed state. After a draw, `streams` has the vertex streams
+    * which it read. */
+   void state_seen(bool draw, uint32_t streams = 0);
+   uint32_t reg(uint32_t m) const { return model_->reg3d(m); }
+
+   unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
+   bool chance(unsigned percent) { return pick(100) < percent; }
+   template<typename T> T *any(std::vector<std::unique_ptr<T>> &v) { return v[pick(v.size())].get(); }
+   /* Memory the commands being recorded now depend on. */
+   void use(const tgd3d::RuntimeResource *runtime, const char *what) { used_.push_back({runtime, what}); }
+   void dropped() { used_.clear(); }
+
+   std::unique_ptr<StreamModel> model_;
+   std::unique_ptr<StreamBindings> bindings_;
+   bool late_ = false;               /* run submissions as late as possible */
+   bool flushing_ = false;
+   uint64_t clock_ = 1, idle_ = 1, constants_invalidated_ = 1, texels_invalidated_ = 1;
+   std::map<uint64_t, uint64_t> surface_written_;              /* address -> clock */
+   std::map<uint64_t, uint32_t> surface_serial_;               /* address -> contents, see uploaded() */
+   std::map<uint64_t, std::pair<uint64_t, uint32_t>> cached_constants_; /* address -> clock, first word */
+   std::mt19937 rng_;
+   uint64_t executed_ = 0;           /* draws the GPU has run */
+   unsigned draws_ = 0;              /* draws the application has issued */
+   struct { uint64_t late, transfers, uploads; } gpu_ = {};
+
+private:
+   using Change = std::pair<uint16_t, uint32_t>; /* method, value */
+   struct Exec {
+      uint64_t submission;
+      std::vector<nvk_stream_push> pushes;
+      std::vector<std::vector<uint32_t>> words;
+   };
+   static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count);
+   void execute(uint64_t submission);
+   void check_residency();
+   void record(VkCommandBuffer cmd, const Transfer &t);
+   void dispatch_seen(const uint32_t *qmd);
+   void barrier_seen(uint32_t method, uint32_t value);
+
+   FILE *log_[2];
+   std::string error_, lost_;
+   StreamFault fault_;
+   uint64_t fault_points_[StreamFault::KINDS] = {};
+   StreamCounters total_;
+   std::deque<Exec> pending_;
+   std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
+   std::deque<Copy> submitted_;
+   struct Use { const tgd3d::RuntimeResource *runtime; const char *what; };
+   std::vector<Use> used_;
+   unsigned seed_ = 0;
+   uint32_t streams_ = 0;                        /* read by the last draw */
+   struct Write { uint64_t begin, end; };
+   std::vector<Write> writes_;                   /* linear, by copies, not waited for */
+   struct Shown { uint32_t logged = 0, drawn = 0; };
+   std::vector<Shown> shown_;                    /* by method: last logged, at the last draw */
+   std::vector<std::vector<Change>> changes_[2]; /* between draws, without and with flushes */
+};
+
+}
+
+#endif

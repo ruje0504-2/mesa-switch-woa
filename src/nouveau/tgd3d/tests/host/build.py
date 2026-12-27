@@ -23,7 +23,7 @@ resource shader shader_cache state trace upload vk""".split()
 # contract tests bring their own substitutes for both and take the driver's
 # whole runtime half as shipped.
 AROUND = 'windows absent vulkan runtime'.split()
-EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d']}
+EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d', 'stream'], 'stream_check9': ['d3d9', 'stream']}
 # The benchmarks are linked once more with host_memory.cpp, as <name>-counts.
 COUNTED = ['bench', 'bench9']
 CONTRACTS = {
@@ -134,14 +134,14 @@ def main():
     libs = [util / 'libmesa_util.a', util / 'libmesa_util_simd.a', util / 'libmesa_util_clflush.a',
             util / 'libmesa_util_clflushopt.a', util / 'blake3/libblake3.a']
     libs += [args.nvk_build / 'src/c11/impl/libmesa_util_c11.a']
-    # The stream check looks at the GPU's side with the model used for NVK.
+    # The stream checks look at the GPU's side with the model used for NVK.
     nvk_tests = args.nvk_build / 'src/nouveau/vulkan/tests/host'
     model = [nvk_tests / 'libnvk_stream_model.a', nvk_tests / 'libnvk_stream_shim.so',
              args.nvk_build / 'src/nouveau/headers/libnvidia_headers_c.a',
              args.nvk_build / 'src/nouveau/mme/libnouveau_mme.a']
     for name, objs in programs.items():
         out = args.out / f'tgd3d-{name}'
-        parts = [str(l) for l in (model if name == 'stream_check' else []) + libs if l.exists()]
+        parts = [str(l) for l in (model if 'stream' in EXTRA.get(name, []) else []) + libs if l.exists()]
         wrap = ['-Wl,--wrap=memcpy'] if name.endswith('-counts') else []
         r = subprocess.run([args.cxx, '-o', str(out), *wrap, *map(str, objs), *map(str, core), str(dxbc_lib),
                             '-Wl,--start-group', *parts, '-Wl,--end-group',

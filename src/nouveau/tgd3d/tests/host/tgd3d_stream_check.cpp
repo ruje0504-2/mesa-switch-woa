@@ -33,22 +33,9 @@
  * whether the checks would notice.
  */
 #include "host_d3d.h"
-#include "nouveau/vulkan/tests/host/stream_bindings.h"
+#include "host_stream.h"
 
 #include <array>
-#include <cinttypes>
-#include <cstdarg>
-#include <deque>
-#include <random>
-
-extern "C" {
-#include "drf.h"
-#include "clb06f.h"
-#include "clb197.h"
-#include "clb197tex.h"
-#include "clb1c0.h"
-#include "clb1c0qmd.h"
-}
 
 using namespace host;
 using namespace tgd3d;
@@ -62,11 +49,6 @@ const unsigned stage_slot[STAGES] = {1, 4, 5};
 
 /* ------------------------------------------------------------------ */
 /* The reference: what the application has and has bound                */
-
-/* Never modified once made, so a draw can keep what it should read. Every
- * word says which update it came from and where it belongs. */
-using Words = std::shared_ptr<const std::vector<uint32_t>>;
-constexpr uint32_t pattern(uint32_t serial, uint32_t index) { return serial << 14 | (index & 0x3fff); }
 
 struct BufferRef {
    Buffer object;
@@ -116,11 +98,6 @@ struct State {
 /* ------------------------------------------------------------------ */
 /* What one draw should read                                            */
 
-struct Bytes {
-   Words data;            /* null: reads zero */
-   uint32_t offset = 0, bytes = 0;
-   uint32_t total = 0;    /* size of the binding; bytes covers what is defined */
-};
 struct ExpectTexture { unsigned slot; bool present, array; TextureDesc desc; uint32_t serial; uint64_t address; };
 struct ExpectTexels { unsigned slot; Bytes range; UINT elements; };
 struct ExpectStage {
@@ -152,140 +129,25 @@ struct ExpectDraw {
    ExpectTarget color[2], zeta;
 };
 
-using Change = std::pair<uint16_t, uint32_t>; /* method, value */
-
-class Check {
+class Check : public StreamCheck {
 public:
-   Check(const char *log_path, StreamFault fault) : fault_(fault)
-   {
-      for (unsigned f = 0; f < 2; f++) {
-         log_[f] = fopen((std::string(log_path) + (f ? ".flushed" : "")).c_str(), "w");
-         HOST_CHECK(log_[f]);
-      }
-      nvk_stream_set_exec(exec, this);
-      hooks.begin = [this](VkCommandBuffer cmd) { recorded_[cmd].clear(); };
-      hooks.transfer = [this](VkCommandBuffer cmd, const Transfer &t) { record(cmd, t); };
-      hooks.submitting = [this](VkCommandBuffer cmd) {
-         submitted_.insert(submitted_.end(), recorded_[cmd].begin(), recorded_[cmd].end());
-         recorded_[cmd].clear();
-      };
-      hooks.accepted = [this](uint64_t n) { accepted(n); };
-      hooks.completing = [this](uint64_t n) { execute(n); };
-   }
-   ~Check()
-   {
-      nvk_stream_set_exec(nullptr, nullptr);
-      hooks = {};
-      for (FILE *f : log_) fclose(f);
-   }
-   void run(host::Adapter &adapter, unsigned seed, unsigned ops);
-   bool failed() const { return !error_.empty(); }
-   const std::string &message() const { return error_; }
-
-   struct {
-      uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, uploads,
-         late, events, queries, readbacks, offers, dropped, transfers;
-   } seen = {};
-   StreamCounters total;
-   uint64_t fault_points[StreamFault::KINDS] = {};
-   std::string lost;
+   Check(const char *log_path, StreamFault fault) : StreamCheck(log_path, fault) {}
+   void run(host::Adapter &adapter, unsigned seed, unsigned ops) override;
+   void report() const override;
 
 private:
    /* ---------------------------------------------------------------- */
-   /* Execution                                                          */
-
-   /* A transfer with its addresses, waiting for the dispatch which does it. */
-   struct Copy {
-      Transfer::Kind kind;
-      uint64_t src, dst, bytes;
-      uint32_t row_bytes, row_pitch, rows, value;
-      bool whole; /* starts at the first texel of the image */
-   };
-   void record(VkCommandBuffer cmd, const Transfer &t);
-   struct Exec {
-      uint64_t submission;
-      std::vector<nvk_stream_push> pushes;
-      std::vector<std::vector<uint32_t>> words;
-   };
-   static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
-   {
-      auto *self = static_cast<Check *>(data);
-      /* The kernel copies the stream when it is submitted. Only data the
-       * driver marks for a late fetch is still read from its memory. */
-      Exec e;
-      e.submission = submissions + 1;
-      e.pushes.assign(pushes, pushes + count);
-      e.words.resize(count);
-      for (uint32_t i = 0; i < count; i++) {
-         if (!pushes[i].words || pushes[i].no_prefetch)
-            continue;
-         e.words[i].assign(pushes[i].words, pushes[i].words + pushes[i].bytes / 4);
-         e.pushes[i].words = e.words[i].data();
-      }
-      self->pending_.push_back(std::move(e));
-      self->check_residency();
-   }
-   void accepted(uint64_t n)
-   {
-      if (late_)
-         seen.late++;
-      else
-         execute(n);
-   }
-   void execute(uint64_t n)
-   {
-      while (!pending_.empty() && pending_.front().submission <= n) {
-         if (!failed()) {
-            model_->exec(pending_.front().pushes.data(), pending_.front().pushes.size());
-            if (!model_->error.empty())
-               error("%s", model_->error.c_str());
-         }
-         pending_.pop_front();
-      }
-   }
-   void check_residency()
-   {
-      static const char *const backing[] = {"usable", "evicted", "offered", "destroyed"};
-      for (const Use &u : used_) {
-         const Backing b = runtime_backing(u.runtime);
-         if (b != Backing::Usable)
-            error("the submission uses %s allocation of %s", b == Backing::Evicted || b == Backing::Offered ?
-                  (std::string("an ") + backing[int(b)]).c_str() : "a destroyed", u.what);
-      }
-      used_.clear();
-   }
-
-   /* ---------------------------------------------------------------- */
    /* Observation                                                        */
 
-   void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
-   void log(const char *format, ...) __attribute__((format(printf, 2, 3)))
-   {
-      va_list args;
-      va_start(args, format);
-      vfprintf(log_[flushing_], format, args);
-      va_end(args);
-   }
-   void draw_seen(const StreamDraw &d);
-   void clear_seen(uint32_t value);
-   void dispatch_seen(const uint32_t *qmd);
-   void barrier_seen(uint32_t method, uint32_t value);
+   void draw_seen(const StreamDraw &d) override;
+   void clear_seen(uint32_t value) override;
    void check_stage(const ExpectStage &e, unsigned s);
    void check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, uint32_t format, uint64_t address);
-   bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
-   void read_linear(uint64_t address, uint64_t bytes, const char *what);
-   const uint32_t *header(uint32_t index, const char *what);
-   const uint32_t *sampler_header(uint32_t index);
    uint32_t handle(const ExpectStage &e, unsigned s, bool sampler, unsigned slot);
-   void state_seen(bool draw);
-   uint32_t reg(uint32_t m) const { return model_->reg3d(m); }
 
    /* ---------------------------------------------------------------- */
    /* Workload                                                           */
 
-   unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
-   bool chance(unsigned percent) { return pick(100) < percent; }
-   template<typename T> T *any(std::vector<std::unique_ptr<T>> &v) { return v[pick(v.size())].get(); }
    Words contents(UINT bytes);
    std::unique_ptr<BufferRef> new_buffer(UINT bytes, UINT bind, UINT usage, bool initial, UINT misc = 0);
    std::unique_ptr<TextureRef> new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group = -1);
@@ -320,8 +182,8 @@ private:
    void offer();
    void reclaim();
    void recreate();
-   void use(const BufferRef *b, const char *what) { if (b) used_.push_back({resource_runtime(R(b->object.handle)), what}); }
-   void use(const TextureRef *t, const char *what) { if (t) used_.push_back({resource_runtime(R(t->object.handle)), what}); }
+   void use(const BufferRef *b, const char *what) { if (b) StreamCheck::use(resource_runtime(R(b->object.handle)), what); }
+   void use(const TextureRef *t, const char *what) { if (t) StreamCheck::use(resource_runtime(R(t->object.handle)), what); }
    /* Of the storage which commands recorded now have to use. */
    static uint64_t address(const TextureRef *t) { return nvk_probe_image_address(R(t->object.handle)->storage.image); }
    void healthy(const char *what)
@@ -331,40 +193,17 @@ private:
       device_->errors = 0;
    }
 
-   FILE *log_[2];
-   std::string error_;
-   StreamFault fault_;
-   std::unique_ptr<StreamModel> model_;
-   std::unique_ptr<StreamBindings> bindings_;
-   std::deque<Exec> pending_;
-   std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
-   std::deque<Copy> submitted_;
-   struct Use { const RuntimeResource *runtime; const char *what; };
-   std::vector<Use> used_; /* by the commands being recorded */
-   bool late_ = false, flushing_ = false;
-   unsigned seed_ = 0;
-
-   /* Hardware side */
-   uint64_t clock_ = 1, idle_ = 1, constants_invalidated_ = 1, texels_invalidated_ = 1;
-   struct Write { uint64_t begin, end, clock; };
-   std::vector<Write> writes_;                                 /* linear, by copies, not waited for */
-   std::map<uint64_t, uint64_t> surface_written_;              /* address -> clock */
-   std::map<uint64_t, uint32_t> surface_serial_;               /* address -> contents */
+   struct {
+      uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
+         readbacks, offers, dropped;
+   } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
-   std::map<uint64_t, std::pair<uint64_t, uint32_t>> cached_constants_; /* address -> clock, first word */
-   struct Shown { uint32_t logged = 0, drawn = 0; };
-   std::vector<Shown> shown_;                 /* by method: last logged, at the last draw */
-   std::vector<std::vector<Change>> changes_[2]; /* between draws, without and with flushes */
-   uint64_t executed_ = 0;
-   uint32_t streams_read_ = 0; /* by the last draw */
 
    /* Application side */
-   std::mt19937 rng_;
    Device11 *device_ = nullptr;
    D3D *d3d_ = nullptr;
    State now_;
    uint32_t serial_ = 0, extents_ = 0, sampler_lods_ = 0;
-   unsigned draws_ = 0;
    uint64_t draws_expected_ = 0;
    std::deque<ExpectDraw> expected_;
    std::vector<std::unique_ptr<BufferRef>> constants_, vertices_, indices_, tables_;
@@ -389,21 +228,6 @@ private:
 
 /* ------------------------------------------------------------------ */
 
-void
-Check::error(const char *format, ...)
-{
-   if (!error_.empty())
-      return;
-   char text[500];
-   const int prefix = snprintf(text, sizeof(text), "seed %u%s, draw %" PRIu64 " (of %u recorded): ", seed_,
-                               flushing_ ? " flushing" : "", executed_, draws_);
-   va_list args;
-   va_start(args, format);
-   vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
-   va_end(args);
-   error_ = text;
-}
-
 /* Addresses change when tgd3d renames storage. Targets are told apart by
  * extent and format instead, which differ for every target of a run. */
 enum : uint32_t { DEPTH_BUFFER = 0x100 };
@@ -424,140 +248,8 @@ target_format(DXGI_FORMAT format)
 }
 
 void
-Check::barrier_seen(uint32_t m, uint32_t v)
-{
-   const uint64_t now = ++clock_;
-   switch (m) {
-   case NVB06F_WFI:
-   case NVB197_WAIT_FOR_IDLE:
-      idle_ = now;
-      writes_.clear();
-      break;
-   case NVB197_INVALIDATE_SHADER_CACHES: /* waits as well */
-      idle_ = now;
-      writes_.clear();
-      [[fallthrough]];
-   case NVB197_INVALIDATE_SHADER_CACHES_NO_WFI:
-   case NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI:
-      if (NVVAL_GET(v, NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT))
-         constants_invalidated_ = now;
-      break;
-   case NVB197_INVALIDATE_TEXTURE_DATA_CACHE:
-   case NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI:
-      texels_invalidated_ = now;
-      break;
-   }
-}
-
-void
-Check::record(VkCommandBuffer cmd, const Transfer &t)
-{
-   Copy c = {t.kind};
-   switch (t.kind) {
-   case Transfer::CopyBuffer:
-      c.src = nvk_probe_buffer_address(t.src) + t.range.srcOffset;
-      [[fallthrough]];
-   case Transfer::FillBuffer:
-      c.dst = nvk_probe_buffer_address(t.dst) + t.range.dstOffset;
-      c.bytes = t.range.size;
-      c.value = t.value;
-      break;
-   default: {
-      const VkBufferImageCopy &r = t.region;
-      HOST_CHECK(r.imageExtent.depth == 1 && r.imageSubresource.layerCount == 1);
-      c.src = nvk_probe_buffer_address(t.src) + r.bufferOffset;
-      c.dst = nvk_probe_image_address(t.image);
-      c.row_bytes = r.imageExtent.width * 4;
-      c.row_pitch = r.bufferRowLength ? r.bufferRowLength * 4 : c.row_bytes;
-      c.rows = r.imageExtent.height;
-      c.bytes = (uint64_t)c.row_pitch * (c.rows - 1) + c.row_bytes;
-      c.whole = !r.imageSubresource.mipLevel && !r.imageSubresource.baseArrayLayer;
-      break;
-   }
-   }
-   recorded_[cmd].push_back(c);
-}
-
-/* NVK transfers with compute shaders. Do what the shader would do now. */
-void
-Check::dispatch_seen(const uint32_t *qmd)
-{
-   if (failed())
-      return;
-   if (submitted_.empty()) {
-      error("the GPU dispatches something Direct3D did not ask for");
-      return;
-   }
-   const Copy c = submitted_.front();
-   submitted_.pop_front();
-   const uint64_t root = (uint64_t)NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_UPPER(0)) << 32 |
-                         NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_LOWER(0));
-   const auto *push = static_cast<const uint32_t *>(nvk_stream_map(root + nvk_probe_root_push(), 32));
-   if (!push) {
-      error("a dispatch without push constants");
-      return;
-   }
-   const auto address = [push](unsigned i) { return (uint64_t)push[i + 1] << 32 | push[i]; };
-   const uint64_t now = ++clock_;
-   seen.transfers++;
-   if (c.kind == Transfer::FillBuffer ? address(0) != c.dst || push[2] != c.value || push[3] != c.bytes :
-       address(0) != c.src || (c.kind == Transfer::CopyBuffer && (address(2) != c.dst || push[4] != c.bytes))) {
-      error("a transfer starts out of order or with stale constants");
-      return;
-   }
-   const auto *src = c.src ? static_cast<const uint32_t *>(nvk_stream_map(c.src, c.bytes)) : nullptr;
-   if (c.src) {
-      read_linear(c.src, c.bytes, "a transfer");
-      if (!src)
-         error("a transfer reads unmapped memory");
-   }
-   if (c.kind != Transfer::BufferToImage) {
-      auto *dst = static_cast<uint32_t *>(nvk_stream_map(c.dst, c.bytes));
-      if (!dst) {
-         error("a transfer writes unmapped memory");
-         return;
-      }
-      if (src)
-         memmove(dst, src, c.bytes);
-      else
-         std::fill_n(dst, c.bytes / 4, c.value);
-      writes_.push_back({c.dst, c.dst + c.bytes, now});
-      return;
-   }
-   surface_written_[c.dst] = now;
-   if (c.whole)
-      surface_serial_.erase(c.dst);
-   if (!src)
-      return;
-   /* All of an upload has to be one update of the application. */
-   const uint32_t serial = src[0] >> 14;
-   for (uint32_t i = 0; i < c.row_bytes / 4 * c.rows; i++) {
-      const uint32_t row = i / (c.row_bytes / 4), word = src[row * (c.row_pitch / 4) + i % (c.row_bytes / 4)];
-      if (word != pattern(serial, i)) {
-         error("a texture upload reads update %u word %u at word %u, but starts with update %u", word >> 14,
-               word & 0x3fff, i, serial);
-         return;
-      }
-   }
-   if (c.whole)
-      surface_serial_[c.dst] = serial;
-   seen.uploads++;
-}
-
-void
-Check::read_linear(uint64_t address, uint64_t bytes, const char *what)
-{
-   for (const Write &w : writes_) {
-      if (address < w.end && w.begin < address + bytes)
-         error("%s reads memory which a copy may still be writing", what);
-   }
-}
-
-void
 Check::clear_seen(uint32_t v)
 {
-   if (failed())
-      return;
    const uint64_t now = ++clock_;
    log("clear %x\n", v);
    /* Direct3D clears views as a whole, whatever else is bound. */
@@ -594,45 +286,6 @@ Check::clear_seen(uint32_t v)
    state_seen(false);
 }
 
-bool
-Check::same(uint64_t address, const Bytes &want, const char *what, unsigned slot)
-{
-   const auto *gpu = static_cast<const uint32_t *>(nvk_stream_map(address, want.bytes));
-   if (!gpu) {
-      error("%s %u: %" PRIx64 " is not mapped", what, slot, address);
-      return false;
-   }
-   const uint32_t *cpu = want.data->data() + want.offset / 4;
-   if (!memcmp(gpu, cpu, want.bytes))
-      return true;
-   uint32_t i = 0;
-   while (gpu[i] == cpu[i])
-      i++;
-   error("%s %u: word %u of %u is update %u word %u, Direct3D wrote update %u word %u", what, slot, i, want.bytes / 4,
-         gpu[i] >> 14, gpu[i] & 0x3fff, cpu[i] >> 14, cpu[i] & 0x3fff);
-   return false;
-}
-
-const uint32_t *
-Check::header(uint32_t index, const char *what)
-{
-   const uint64_t address = model_->address3d(NVB197_SET_TEX_HEADER_POOL_A) + index * 32ull;
-   const auto *h = static_cast<const uint32_t *>(nvk_stream_map(address, 32));
-   if (!h)
-      error("%s: texture header %u is not mapped", what, index);
-   return h;
-}
-
-const uint32_t *
-Check::sampler_header(uint32_t index)
-{
-   const uint64_t address = model_->address3d(NVB197_SET_TEX_SAMPLER_POOL_A) + index * 32ull;
-   const auto *h = static_cast<const uint32_t *>(nvk_stream_map(address, 32));
-   if (!h)
-      error("sampler header %u is not mapped", index);
-   return h;
-}
-
 /* The word a shader loads to address a texture or a sampler. */
 uint32_t
 Check::handle(const ExpectStage &e, unsigned s, bool sampler, unsigned slot)
@@ -658,6 +311,10 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       const Bytes &want = c.second;
       seen.constants++;
       seen.promoted += u.promoted;
+      if (!u.read) {
+         error("%s %u: the shader was compiled without its use", stage, c.first);
+         continue;
+      }
       snprintf(what, sizeof(what), "%s (%s) constant buffer", stage, u.promoted ? "slot" : "memory");
       if (!want.data) {
          if (u.size)
@@ -687,7 +344,7 @@ Check::check_stage(const ExpectStage &e, unsigned s)
             error("%s: header %u, should be %s", what, index, t.present ? "a texture" : "empty");
          continue;
       }
-      const uint32_t *h = header(index, what);
+      const uint32_t *h = texture_header(index, what);
       if (!h)
          return;
       const UINT width = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, WIDTH_MINUS_ONE) + 1;
@@ -711,9 +368,7 @@ Check::check_stage(const ExpectStage &e, unsigned s)
                                (uint64_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, ADDRESS_BITS31TO9) << 9;
       if (address != t.address)
          error("%s: at %" PRIx64 ", the image is at %" PRIx64, what, address, t.address);
-      const auto written = surface_written_.find(address);
-      if (written != surface_written_.end() && (written->second > idle_ || written->second > texels_invalidated_))
-         error("%s: sampled without waiting for the last write", what);
+      read_surface(address, what);
       if (t.serial) {
          const auto contents = surface_serial_.find(address);
          seen.surfaces++;
@@ -745,7 +400,7 @@ Check::check_stage(const ExpectStage &e, unsigned s)
             error("%s %u: header %u, should be %s", what, t.slot, index, t.range.data ? "a buffer" : "empty");
          continue;
       }
-      const uint32_t *h = header(index, what);
+      const uint32_t *h = texture_header(index, what);
       if (!h)
          return;
       const uint64_t address = (uint64_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_1D, ADDRESS_BITS47TO32) << 32 |
@@ -786,8 +441,6 @@ Check::check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, 
 void
 Check::draw_seen(const StreamDraw &d)
 {
-   if (failed())
-      return;
    if (expected_.empty()) {
       error("the GPU draws something Direct3D did not ask for");
       return;
@@ -817,9 +470,9 @@ Check::draw_seen(const StreamDraw &d)
       else if (s != STAGE_PS && NVVAL_GET(reg(NVB197_SET_PIPELINE_SHADER(stage_slot[s])), NVB197, SET_PIPELINE_SHADER, ENABLE))
          error("%s should be off", stage_name[s]);
    }
-   streams_read_ = 0;
+   uint32_t streams = 0;
    for (const auto &v : e.streams) {
-      streams_read_ |= uint32_t(v.range.data != nullptr) << v.slot;
+      streams |= uint32_t(v.range.data != nullptr) << v.slot;
       const uint32_t format = reg(NVB197_SET_VERTEX_STREAM_A_FORMAT(v.slot));
       const uint64_t begin = model_->address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(v.slot));
       const uint64_t limit = model_->address3d(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(v.slot));
@@ -878,72 +531,10 @@ Check::draw_seen(const StreamDraw &d)
       surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
-   state_seen(true);
+   state_seen(true, streams);
    expected_.pop_front();
    executed_++;
    seen.draws++;
-}
-
-/* Everything a draw or clear depends on by value. Addresses are left out:
- * what they point to has been checked, and where things lie may differ. */
-struct StateMethod { uint16_t method; bool compiler, clear; int8_t stream; };
-static const std::vector<StateMethod> &
-state_methods()
-{
-   static const std::vector<StateMethod> methods = [] {
-      std::vector<StateMethod> v;
-      for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
-         if (!stream_is_state(m) || stream_is_address(m) || stream_is_address(m - 4))
-            continue;
-         bool program = false, registers = false;
-         for (unsigned j = 0; j < 6; j++) {
-            program |= m == NVB197_SET_PIPELINE_PROGRAM(j);
-            registers |= m == NVB197_SET_PIPELINE_REGISTER_COUNT(j);
-         }
-         /* Checked at each clear. ZCULL is on only in passes which start with
-          * a clear. */
-         const bool clear = (m >= NVB197_SET_COLOR_CLEAR_VALUE(0) && m <= NVB197_SET_COLOR_CLEAR_VALUE(3)) ||
-                            m == NVB197_SET_Z_CLEAR_VALUE || m == NVB197_SET_STENCIL_CLEAR_VALUE ||
-                            m == NVB197_SET_CLEAR_RECT_HORIZONTAL || m == NVB197_SET_CLEAR_RECT_VERTICAL ||
-                            m == NVB197_SET_ACTIVE_ZCULL_REGION;
-         int stream = -1;
-         for (int j = 0; j < 32; j++) {
-            if (m == NVB197_SET_VERTEX_STREAM_A_FORMAT(j) || m == NVB197_SET_VERTEX_STREAM_A_FREQUENCY(j) ||
-                m == NVB197_SET_VERTEX_STREAM_INSTANCE_A(j))
-               stream = j;
-         }
-         if (!program)
-            v.push_back({uint16_t(m), registers, clear, int8_t(stream)});
-      }
-      return v;
-   }();
-   return methods;
-}
-
-void
-Check::state_seen(bool draw)
-{
-   std::vector<Change> changed;
-   for (const StateMethod &m : state_methods()) {
-      /* How to step through a stream without data makes no difference. */
-      if (m.stream >= 0 && !(streams_read_ & 1u << m.stream))
-         continue;
-      const uint32_t v = reg(m.method);
-      Shown &last = shown_[m.method / 4];
-      if (last.logged != v) {
-         last.logged = v;
-         log("%s%04x %s = %x\n", m.compiler ? "~" : "  ", m.method, stream_method_name(m.method), v);
-      }
-      if (draw && !m.compiler && !m.clear && last.drawn != v) {
-         last.drawn = v;
-         changed.push_back({m.method, v});
-      }
-   }
-   const std::string zcull = model_->zcull_changes();
-   if (!zcull.empty())
-      log("  ZCULL subregions %s\n", zcull.c_str());
-   if (draw)
-      changes_[flushing_].push_back(std::move(changed));
 }
 
 /* ------------------------------------------------------------------ */
@@ -2040,36 +1631,14 @@ Check::step()
 void
 Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
 {
-   seed_ = seed;
    for (const bool flushing : {false, true}) {
       if (failed())
          return;
-      flushing_ = flushing;
-      log("== seed %u\n", seed);
-      rng_.seed(seed);
-      model_ = std::make_unique<StreamModel>();
-      bindings_ = std::make_unique<StreamBindings>(*model_);
-      model_->fault = flushing ? StreamFault{} : fault_;
-      for (unsigned k = 0; k < StreamFault::KINDS; k++)
-         model_->fault_points[k] = flushing ? 0 : fault_points[k];
-      model_->on_draw = [this](const StreamDraw &d) { draw_seen(d); };
-      model_->on_clear = [this](uint32_t v) { clear_seen(v); };
-      model_->on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
-      model_->on_barrier = [this](uint32_t m, uint32_t v) { barrier_seen(m, v); };
-      shown_.assign(0x1000, {});
-      changes_[flushing].clear();
-      writes_.clear();
-      surface_written_.clear();
-      surface_serial_.clear();
+      begin_pass(seed, flushing);
       hardware_clear_.clear();
-      cached_constants_.clear();
-      serial_ = extents_ = sampler_lods_ = draws_ = 0;
-      executed_ = draws_expected_ = 0;
-      streams_read_ = 0;
-      late_ = false;
+      serial_ = extents_ = sampler_lods_ = 0;
+      draws_expected_ = 0;
       {
-         VulkanConfig config;
-         vulkan_configure(config);
          Device11 device(adapter);
          D3D d3d(device);
          device_ = &device;
@@ -2102,47 +1671,25 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
       if (!expected_.empty() && !failed())
          error("%zu draws never reached the GPU", expected_.size());
       expected_.clear();
-      used_.clear();
       forget();
       offered_buffers_.clear();
       offered_textures_.clear();
-      pending_.clear();
-      submitted_.clear();
-      recorded_.clear();
-      if (!failed() && runtime_counters.allocations != runtime_counters.destroyed)
-         error("%" PRIu64 " runtime allocations leaked", runtime_counters.allocations - runtime_counters.destroyed);
-      if (!flushing) {
-         const StreamCounters &c = model_->counters;
-         total.submissions += c.submissions;
-         total.words += c.words;
-         total.packets += c.packets;
-         total.draws += c.draws;
-         total.clears += c.clears;
-         total.dispatches += c.dispatches;
-         total.cbuf_binds += c.cbuf_binds;
-         total.validated_bytes += c.validated_bytes;
-         for (unsigned k = 0; k < StreamFault::KINDS; k++)
-            fault_points[k] = model_->fault_points[k];
-         lost += model_->fault_text;
-      }
+      end_pass();
    }
-   if (failed())
-      return;
-   if (changes_[0].size() != changes_[1].size())
-      error("%zu draws, but %zu when flushing", changes_[0].size(), changes_[1].size());
-   std::map<uint16_t, uint32_t> value[2];
-   for (size_t i = 0; i < changes_[0].size() && !failed(); i++) {
-      for (unsigned f = 0; f < 2; f++)
-         for (const Change &c : changes_[f][i]) value[f][c.first] = c.second;
-      for (unsigned f = 0; f < 2; f++) {
-         for (const Change &c : changes_[f][i]) {
-            const uint32_t plain = value[0][c.first], flushed = value[1][c.first];
-            if (plain != flushed)
-               error("%s at draw %zu is %x, but %x if commands are flushed before", stream_method_name(c.first), i, plain,
-                     flushed);
-         }
-      }
-   }
+   compare_passes();
+}
+
+void
+Check::report() const
+{
+   const auto &s = seen;
+   printf("checked with and without flushes: draws %" PRIu64 " (%" PRIu64 " no-ops), constant buffers %" PRIu64 " (%" PRIu64
+          " in hardware slots), textures %" PRIu64 " (%" PRIu64 " contents), samplers %" PRIu64 ", texel buffers %" PRIu64
+          ", vertex streams %" PRIu64 ", index buffers %" PRIu64 "\n", s.draws, s.dropped, s.constants, s.promoted, s.textures,
+          s.surfaces, s.samplers, s.texels, s.streams, s.indices);
+   printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
+          ", events %" PRIu64 ", occlusion queries %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
+          gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
 }
 
 }
@@ -2150,49 +1697,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
 int
 main(int argc, char **argv)
 {
-   if (argc < 3) {
-      fprintf(stderr, "usage: %s <driver> <log> [seeds] [operations] [bind:N|constant:N|state:N]\n", argv[0]);
-      return 2;
-   }
-   const unsigned seeds = argc > 3 ? atoi(argv[3]) : 10, operations = argc > 4 ? atoi(argv[4]) : 1000;
-   StreamFault fault;
-   if (argc > 5 && !fault.parse(argv[5])) {
-      fprintf(stderr, "unknown fault %s\n", argv[5]);
-      return 2;
-   }
-   setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
-   VulkanConfig config;
-   config.library = argv[1];
-   vulkan_configure(config);
-   host::Adapter adapter;
-   Check check(argv[2], fault);
-   for (unsigned seed = 1; seed <= seeds && !check.failed(); seed++)
-      check.run(adapter, seed, operations);
-
-   const auto &s = check.seen;
-   const StreamCounters &t = check.total;
-   printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
-          ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
-          t.words, t.cbuf_binds, t.validated_bytes);
-   printf("checked with and without flushes: draws %" PRIu64 " (%" PRIu64 " no-ops), constant buffers %" PRIu64 " (%" PRIu64
-          " in hardware slots), textures %" PRIu64 " (%" PRIu64 " contents), samplers %" PRIu64 ", texel buffers %" PRIu64
-          ", vertex streams %" PRIu64 ", index buffers %" PRIu64 "\n", s.draws, s.dropped, s.constants, s.promoted, s.textures,
-          s.surfaces, s.samplers, s.texels, s.streams, s.indices);
-   printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
-          ", events %" PRIu64 ", occlusion queries %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", s.transfers,
-          s.uploads, s.clears, s.late, s.events, s.queries, s.readbacks, s.offers);
-   printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n", check.fault_points[StreamFault::BIND],
-          check.fault_points[StreamFault::CONSTANT], check.fault_points[StreamFault::STATE]);
-   if (!check.lost.empty())
-      printf("lost: %s\n", check.lost.c_str());
-   if (check.failed()) {
-      printf("FAIL: %s\n", check.message().c_str());
-      return 1;
-   }
-   if (nvk_stream_failures()) {
-      printf("FAIL: %u shim failures\n", nvk_stream_failures());
-      return 1;
-   }
-   printf("PASS\n");
-   return 0;
+   return StreamCheck::main(argc, argv, [](const char *log, StreamFault fault) {
+      return std::unique_ptr<StreamCheck>(new Check(log, fault));
+   });
 }

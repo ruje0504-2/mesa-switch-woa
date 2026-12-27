@@ -21,6 +21,10 @@ struct Shader9Desc {
    uint32_t constants = 4;    /* float registers c0..cN-1 */
    uint32_t textures = 0;     /* pixel shader: 2D samplers s0..sN-1 */
    uint32_t salt = 0;         /* makes otherwise equal shaders differ */
+   /* vertex shader */
+   bool color = true, coordinates = true; /* reads COLOR0, TEXCOORD0 */
+   bool relative = false;     /* also reads c[a0.x + 4] */
+   bool loop = false;         /* repeats i0 times and branches on b0 */
 };
 /* Inputs are POSITION, COLOR0 and TEXCOORD0; the position is transformed by
  * c0..c3 and the other registers are added to the color. */
@@ -49,6 +53,8 @@ public:
    void stage(UINT stage, D3DDDITEXTURESTAGESTATETYPE state, UINT value);
    void bind_texture(UINT stage, HANDLE texture);
    void stream(UINT index, HANDLE buffer, UINT offset, UINT stride);
+   void user_stream(UINT index, const void *data, UINT stride);
+   void frequency(UINT index, UINT divider);
    void indices(HANDLE buffer, UINT index_size = 2);
    void vs_constants(UINT first, UINT count, const void *data);
    void ps_constants(UINT first, UINT count, const void *data);
