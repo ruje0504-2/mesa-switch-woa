@@ -24,9 +24,10 @@
  * Every seed runs a second time with a Flush before each draw. Everything is
  * then emitted anew, so the state at each draw has to be the same.
  *
- * Changes in effective hardware state go to <log>; for two trees which should
- * behave alike the logs have to be identical. Lines starting with '~' hold
- * values which may legitimately change with the compiler.
+ * Changes in effective hardware state go to <log>, those of the second runs to
+ * <log>.flushed; for two trees which should behave alike the logs have to be
+ * identical. Lines starting with '~' hold values which may legitimately change
+ * with the compiler.
  *
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
@@ -150,8 +151,10 @@ class Check {
 public:
    Check(const char *log_path, StreamFault fault) : fault_(fault)
    {
-      log_ = fopen(log_path, "w");
-      HOST_CHECK(log_);
+      for (unsigned f = 0; f < 2; f++) {
+         log_[f] = fopen((std::string(log_path) + (f ? ".flushed" : "")).c_str(), "w");
+         HOST_CHECK(log_[f]);
+      }
       nvk_stream_set_exec(exec, this);
       hooks.begin = [this](VkCommandBuffer cmd) { recorded_[cmd].clear(); };
       hooks.transfer = [this](VkCommandBuffer cmd, const Transfer &t) { record(cmd, t); };
@@ -166,7 +169,7 @@ public:
    {
       nvk_stream_set_exec(nullptr, nullptr);
       hooks = {};
-      fclose(log_);
+      for (FILE *f : log_) fclose(f);
    }
    void run(host::Adapter &adapter, unsigned seed, unsigned ops);
    bool failed() const { return !error_.empty(); }
@@ -250,11 +253,9 @@ private:
    void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
    void log(const char *format, ...) __attribute__((format(printf, 2, 3)))
    {
-      if (flushing_)
-         return;
       va_list args;
       va_start(args, format);
-      vfprintf(log_, format, args);
+      vfprintf(log_[flushing_], format, args);
       va_end(args);
    }
    void draw_seen(const StreamDraw &d);
@@ -320,7 +321,7 @@ private:
       device_->errors = 0;
    }
 
-   FILE *log_;
+   FILE *log_[2];
    std::string error_;
    StreamFault fault_;
    std::unique_ptr<StreamModel> model_;
@@ -528,7 +529,20 @@ Check::clear_seen(uint32_t v)
       return;
    const uint64_t now = ++clock_;
    log("clear %x\n", v);
+   /* Direct3D clears views as a whole, whatever else is bound. */
+   const auto covers = [this](uint32_t width, uint32_t height) {
+      const uint32_t control = reg(NVB197_SET_CLEAR_SURFACE_CONTROL);
+      const uint32_t x = reg(NVB197_SET_CLEAR_RECT_HORIZONTAL), y = reg(NVB197_SET_CLEAR_RECT_VERTICAL);
+      if (NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0) ||
+          NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_VIEWPORT_CLIP0))
+         error("a clear is cut to the %s", NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0) ?
+               "scissor" : "viewport");
+      if (NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT) &&
+          ((x & 0xffff) || (y & 0xffff) || x >> 16 < width || y >> 16 < height))
+         error("a clear of %ux%u is cut to %u..%u x %u..%u", width, height, x & 0xffff, x >> 16, y & 0xffff, y >> 16);
+   };
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE) || NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE)) {
+      covers(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B));
       auto &value = hardware_clear_[extent_key(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B))];
       if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE))
          value[0] = reg(NVB197_SET_Z_CLEAR_VALUE);
@@ -538,6 +552,7 @@ Check::clear_seen(uint32_t v)
    }
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE)) {
       const unsigned rt = NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT);
+      covers(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)));
       auto &value = hardware_clear_[extent_key(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)))];
       for (unsigned i = 0; i < 4; i++)
          value[i] = reg(NVB197_SET_COLOR_CLEAR_VALUE(i));
@@ -818,9 +833,11 @@ state_methods()
             program |= m == NVB197_SET_PIPELINE_PROGRAM(j);
             registers |= m == NVB197_SET_PIPELINE_REGISTER_COUNT(j);
          }
-         /* ZCULL is on only in passes which start with a clear. */
+         /* Checked at each clear. ZCULL is on only in passes which start with
+          * a clear. */
          const bool clear = (m >= NVB197_SET_COLOR_CLEAR_VALUE(0) && m <= NVB197_SET_COLOR_CLEAR_VALUE(3)) ||
                             m == NVB197_SET_Z_CLEAR_VALUE || m == NVB197_SET_STENCIL_CLEAR_VALUE ||
+                            m == NVB197_SET_CLEAR_RECT_HORIZONTAL || m == NVB197_SET_CLEAR_RECT_VERTICAL ||
                             m == NVB197_SET_ACTIVE_ZCULL_REGION;
          if (!program)
             v.push_back({uint16_t(m), registers, clear});
@@ -1423,13 +1440,19 @@ void
 Check::event()
 {
    auto &ddi = d3d_->ddi;
+   /* How far the GPU is must not change what the rest of the run does. */
+   const bool flush = chance(50), occlusion = chance(30);
+   if (occlusion) {
+      (occlusion_.active ? ddi.pfnQueryEnd : ddi.pfnQueryBegin)(d3d_->h, occlusion_.object.handle);
+      occlusion_.active = !occlusion_.active;
+   }
    if (!event_.pending) {
       ddi.pfnQueryEnd(d3d_->h, event_.object.handle);
       event_.pending = true;
       event_.draws = draws_expected_;
    } else {
       BOOL done = FALSE;
-      ddi.pfnQueryGetData(d3d_->h, event_.object.handle, &done, sizeof(done), chance(50) ? D3D10_DDI_GET_DATA_DO_NOT_FLUSH : 0);
+      ddi.pfnQueryGetData(d3d_->h, event_.object.handle, &done, sizeof(done), flush ? 0 : D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
       if (device_->errors) {
          if (device_->error != DXGI_DDI_ERR_WASSTILLDRAWING)
             error("event reported 0x%08x", (unsigned)device_->error);
@@ -1440,10 +1463,6 @@ Check::event()
          error("an event signalled after %" PRIu64 " of %" PRIu64 " draws", executed_, event_.draws);
       event_.pending = false;
       seen.events++;
-   }
-   if (chance(30)) {
-      (occlusion_.active ? ddi.pfnQueryEnd : ddi.pfnQueryBegin)(d3d_->h, occlusion_.object.handle);
-      occlusion_.active = !occlusion_.active;
    }
 }
 
@@ -1704,7 +1723,8 @@ Check::expect(ExpectDraw &e, bool indexed)
       for (uint32_t mask = d.constant_buffers; mask; mask &= mask - 1) {
          const unsigned slot = __builtin_ctz(mask);
          out.constants.push_back({slot, range(now.cb[slot].buffer, now.cb[slot].offset, now.cb[slot].bytes)});
-         use(now.cb[slot].buffer, "a constant buffer");
+         if (out.constants.back().second.data)
+            use(now.cb[slot].buffer, "a constant buffer");
       }
       const auto texture = [&](unsigned slot) {
          const TextureRef *t = now.srv[slot].texture;
@@ -1739,7 +1759,8 @@ Check::expect(ExpectDraw &e, bool indexed)
    for (; slots; slots &= slots - 1) {
       const unsigned slot = __builtin_ctz(slots);
       e.streams.push_back({slot, now_.vb[slot].stride, range(now_.vb[slot].buffer, now_.vb[slot].offset, UINT64_MAX)});
-      use(now_.vb[slot].buffer, "a vertex buffer");
+      if (e.streams.back().range.data)
+         use(now_.vb[slot].buffer, "a vertex buffer");
    }
    if (indexed) {
       e.index = range(now_.ib, now_.ib_offset, UINT64_MAX);
@@ -1789,10 +1810,20 @@ Check::draw()
    else
       ddi.pfnDrawInstanced(h, e.call.count, e.call.instances, e.call.first, e.start_instance);
    healthy("a draw");
-   /* Direct3D defines these as no operation. */
-   if (!now_.stage[STAGE_VS].shader || (indexed && !now_.ib) || !now_.viewports ||
-       (!now_.color[0] && !now_.color[1] && !now_.zeta)) {
+   /* Direct3D defines these as no operation. Such a state should not last. */
+   const bool shaded = now_.stage[STAGE_VS].shader, targets = now_.color[0] || now_.color[1] || now_.zeta;
+   if (!shaded || (indexed && !now_.ib) || !now_.viewports || !targets) {
       seen.dropped++;
+      if (chance(70)) {
+         if (!shaded)
+            set_shader(STAGE_VS, any(shaders_[STAGE_VS]));
+         else if (!now_.viewports)
+            set_viewports();
+         else if (!targets)
+            set_targets();
+         else
+            set_indices();
+      }
       return;
    }
    expect(e, indexed);
@@ -1940,6 +1971,8 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
          d3d.ddi.pfnIaSetInputLayout(d3d.h, now_.layout->object.handle);
          set_targets();
          set_viewports();
+         set_vertices();
+         set_indices();
          for (unsigned i = 0; i < ops && !failed(); i++) {
             for (unsigned n = pick(4); n; n--)
                step();
