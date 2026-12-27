@@ -200,6 +200,7 @@ static uint32_t pool_count;
 
 static VkCommandPool command_pool;
 static VkCommandBuffer command_buffer;
+static VkCommandBuffer secondary; /* with nothing in it */
 static struct {
    bool used;
    bool uploaded; /* since the last push */
@@ -240,7 +241,7 @@ static const char *operation_name = "";
 
 static struct {
    uint64_t sets, full, out_of_memory, resets, writes, run_over, copies, templates, foreign, pushes, flushed;
-   uint64_t binds, draws;
+   uint64_t binds, draws, executed;
 } counted;
 
 #define FAIL(...)                                                             \
@@ -1634,18 +1635,35 @@ op_template(void)
 
 /* Pushes */
 
+/* Neither a new command buffer nor one that has executed others has any
+ * bindings.
+ */
 static void
-begin_commands(void)
+forget_bindings(void)
 {
-   nvk_host_begin(&host, command_buffer);
    memset(pushed, 0, sizeof(pushed));
    memset(bound, 0, sizeof(bound));
    memset(taken, 0, sizeof(taken));
-   /* An earlier command buffer may have left anything there. */
+   /* Other command buffers may have left anything there. */
    for (uint32_t c = 0; c < 2; c++) {
       for (uint32_t i = 0; i < sizeof(taken[c].root); i++)
          ((uint8_t *)&taken[c].root)[i] = pick(256);
    }
+}
+
+static void
+begin_commands(void)
+{
+   nvk_host_begin(&host, command_buffer);
+   forget_bindings();
+}
+
+static void
+execute_commands(void)
+{
+   host.CmdExecuteCommands(command_buffer, 1, &secondary);
+   forget_bindings();
+   counted.executed++;
 }
 
 static void
@@ -2170,7 +2188,9 @@ op_bind(void)
    for (uint32_t i = 1 + pick(40); i > 0; i--) {
       const uint32_t what = pick(10);
       const struct pipeline_layout *layout = &made[pick(BIND_LAYOUTS)];
-      if (what < 6)
+      if (!pick(30))
+         execute_commands();
+      else if (what < 6)
          bind_sets(layout, little_choice);
       else if (what < 7)
          failed |= push_descriptors(layout);
@@ -2308,6 +2328,20 @@ create_objects(void)
    create_planar(&planar[1], VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 3);
    command_pool = nvk_host_command_pool(&host);
    command_buffer = nvk_host_command_buffer(&host, command_pool);
+   NVK_HOST_VK(host.AllocateCommandBuffers(host.device, &(VkCommandBufferAllocateInfo) {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = command_pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+      .commandBufferCount = 1,
+   }, &secondary));
+   NVK_HOST_VK(host.BeginCommandBuffer(secondary, &(VkCommandBufferBeginInfo) {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &(VkCommandBufferInheritanceInfo) {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      },
+   }));
+   NVK_HOST_VK(host.EndCommandBuffer(secondary));
 }
 
 static void
@@ -2472,9 +2506,9 @@ main(int argc, char **argv)
    printf("PASS: %" PRIu64 " sets, %" PRIu64 " resets, %" PRIu64 " times a full pool and %" PRIu64
           " times no memory, %" PRIu64 " writes (%" PRIu64 " into several bindings), %" PRIu64 " copies, %" PRIu64
           " updates with templates (%" PRIu64 " of another layout), %" PRIu64 " pushes, %" PRIu64 " bytes flushed, %" PRIu64
-          " binds and %" PRIu64 " draws and dispatches\n",
+          " binds, %" PRIu64 " draws and dispatches and %" PRIu64 " executed command buffers\n",
           counted.sets, counted.resets, counted.full, counted.out_of_memory, counted.writes, counted.run_over,
           counted.copies, counted.templates, counted.foreign, counted.pushes, counted.flushed, counted.binds,
-          counted.draws);
+          counted.draws, counted.executed);
    return 0;
 }

@@ -135,6 +135,7 @@ nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
 void
 nvk_cmd_invalidate_compute_state(struct nvk_cmd_buffer *cmd)
 {
+   nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
    memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
    cmd->state.cs.descriptors.reads.bits = UINT64_MAX;
 }

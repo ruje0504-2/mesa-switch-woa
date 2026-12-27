@@ -1113,6 +1113,7 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
     * We need to reset everything EXCEPT the render pass state.
     */
    struct nvk_rendering_state render_save = cmd->state.gfx.render;
+   nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    memset(&cmd->state.gfx, 0, sizeof(cmd->state.gfx));
    cmd->state.gfx.render = render_save;
 
