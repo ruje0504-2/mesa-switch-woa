@@ -402,20 +402,31 @@ state_methods()
 }
 
 void
-StreamCheck::state_seen(bool draw, uint32_t streams)
+StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
 {
    std::vector<Change> changed;
    if (draw)
       streams_ = streams;
+   /* Direct3D clips at z = 0. */
+   if (draw && reg(NVB197_SET_VIEWPORT_Z_CLIP) != NVB197_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W)
+      error("the near plane is at -w");
    for (const StateMethod &m : state_methods()) {
       /* How to step through a stream without data makes no difference. */
-      if ((m.stream >= 0 && !(streams_ & 1u << m.stream)) || !comparable(m.method))
+      if (m.stream >= 0 && !(streams_ & 1u << m.stream))
+         continue;
+      const bool leftover = model_->leftover3d(m.method);
+      if (draw && leftover && model_->matters(m.method, draw->indexed))
+         error("the draw relies on what an earlier command buffer left in %s", stream_method_name(m.method));
+      if (!comparable(m.method))
          continue;
       const uint32_t v = reg(m.method);
       Shown &last = shown_[m.method / 4];
       if (last.logged != v) {
          last.logged = v;
-         log("%s%04x %s = %x\n", m.compiler ? "~" : "  ", m.method, stream_method_name(m.method), v);
+         char text[16];
+         snprintf(text, sizeof(text), "%x", v);
+         log("%s%04x %s = %s\n", m.compiler ? "~" : "  ", m.method, stream_method_name(m.method),
+             leftover ? "leftover" : text);
       }
       if (draw && !m.compiler && !m.clear && last.drawn != v) {
          last.drawn = v;
@@ -500,7 +511,9 @@ StreamCheck::compare_passes()
       for (unsigned f = 0; f < 2; f++) {
          for (const Change &c : changes_[f][i]) {
             const uint32_t plain = value[0][c.first], flushed = value[1][c.first];
-            if (plain != flushed)
+            /* Then it does not matter for the draw, see state_seen(). */
+            const uint32_t leftover = StreamModel::leftover_value(c.first);
+            if (plain != flushed && plain != leftover && flushed != leftover)
                error("%s at draw %zu is %x, but %x if commands are flushed before", stream_method_name(c.first), i, plain,
                      flushed);
          }

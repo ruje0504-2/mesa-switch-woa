@@ -27,6 +27,14 @@ struct RuntimeResource {
 };
 static std::unordered_set<const RuntimeResource *> alive;
 
+/* build.py defines this for a tree which finds absent allocations by looking
+ * through all resources before each submission instead of being told. */
+#ifdef HOST_DRIVER_SCANS_RESIDENCY
+static void residency_changed(Device *) {}
+#else
+static void residency_changed(Device *dev) { dev->residencyChanged = true; }
+#endif
+
 HRESULT runtime_device_create(Device *dev)
 {
    dev->hContext = reinterpret_cast<HANDLE>(uintptr_t(0x3d));
@@ -72,10 +80,11 @@ HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining)
    if (remaining) *remaining = 0;
    if (!p || !p->resident || p->offered) return S_OK;
    p->resident = false;
-   p->dev->residencyChanged = true;
+   residency_changed(p->dev);
    *bytes = p->size;
    return S_OK;
 }
+#ifndef HOST_DRIVER_SCANS_RESIDENCY
 void runtime_use(Device *dev, RuntimeResource *p)
 {
    if (!p || p->used || (p->resident && !p->offered)) return;
@@ -94,9 +103,10 @@ HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore)
    }
    return S_OK;
 }
+#endif
 HRESULT runtime_offer(Device *dev, RuntimeResource *const *list, UINT count, D3DDDI_OFFER_PRIORITY)
 {
-   dev->residencyChanged |= count != 0;
+   if (count) residency_changed(dev);
    for (UINT i = 0; i < count; i++) { list[i]->offered = true; list[i]->resident = false; }
    return S_OK;
 }

@@ -46,6 +46,7 @@ public:
    std::string error; /* the first thing which could not be read */
 
 private:
+   const StreamCbuf &bound(unsigned group, unsigned slot);
    void fail(const char *format, ...) __attribute__((format(printf, 2, 3)));
    const StreamModel &model_;
 };

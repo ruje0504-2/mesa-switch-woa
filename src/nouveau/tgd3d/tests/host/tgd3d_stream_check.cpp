@@ -282,7 +282,7 @@ Check::clear_seen(uint32_t v)
       surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(rt))] = now;
    }
    seen.clears++;
-   state_seen(false);
+   state_seen(nullptr);
 }
 
 void
@@ -528,7 +528,7 @@ Check::draw_seen(const StreamDraw &d)
       surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
-   state_seen(true, streams);
+   state_seen(&d, streams);
    expected_.pop_front();
    executed_++;
    seen.draws++;

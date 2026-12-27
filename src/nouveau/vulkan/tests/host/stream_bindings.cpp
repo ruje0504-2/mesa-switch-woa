@@ -47,10 +47,19 @@ StreamBindings::fail(const char *format, ...)
    error = text;
 }
 
+const StreamCbuf &
+StreamBindings::bound(unsigned group, unsigned slot)
+{
+   const StreamCbuf &c = model_.cbuf(group, slot);
+   if (c.leftover)
+      fail("group %u slot %u still holds what an earlier command buffer bound", group, slot);
+   return c;
+}
+
 uint32_t
 StreamBindings::root_word(unsigned group, uint32_t offset)
 {
-   const StreamCbuf &root = model_.cbuf(group, 0);
+   const StreamCbuf &root = bound(group, 0);
    const auto *cpu = root.valid && offset + 4 <= root.size ?
       static_cast<const uint32_t *>(nvk_stream_map(root.address + offset, 4)) : nullptr;
    if (!cpu) {
@@ -68,7 +77,7 @@ StreamBindings::set_address(const nvk_probe_shader &shader, uint32_t set)
       const uint32_t offset = nvk_probe_root_set(set);
       return (uint64_t)root_word(shader.group, offset + 4) << 32 | root_word(shader.group, offset);
    }
-   const StreamCbuf &c = model_.cbuf(shader.group, slot);
+   const StreamCbuf &c = bound(shader.group, slot);
    if (!c.valid)
       fail("group %u slot %d for set %u is unbound", shader.group, slot, set);
    return c.address;
@@ -100,7 +109,7 @@ StreamBindings::ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout
    const int slot = nvk_probe_ubo_slot(&shader, set, offset, dynamic);
    StreamUbo u;
    if (slot >= 0) {
-      const StreamCbuf &c = model_.cbuf(shader.group, slot);
+      const StreamCbuf &c = bound(shader.group, slot);
       if (c.valid) { /* otherwise it reads zeros, like a null descriptor */
          u.address = c.address;
          u.size = c.size;
@@ -129,7 +138,7 @@ StreamBindings::check_data(const nvk_probe_shader &shader)
    const int slot = nvk_probe_data_slot(&shader, &address);
    if (slot < 0)
       return;
-   const StreamCbuf &c = model_.cbuf(shader.group, slot);
+   const StreamCbuf &c = bound(shader.group, slot);
    if (!c.valid || c.address != address)
       fail("group %u slot %d: shader constants at %llx, bound is %llx", shader.group, slot, (unsigned long long)address,
            c.valid ? (unsigned long long)c.address : 0ull);

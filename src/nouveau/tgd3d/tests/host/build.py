@@ -75,6 +75,10 @@ def main():
         here / 'sdk', here, tgd3d, source / 'include', source / 'src', args.nvk_build / 'src', dxbc_src,
         source / 'src/nouveau/headers', source / 'src/nouveau/headers/nvidia/classes')]
     defines = [*dxbc_defs, '-DNOMINMAX', '-DNVK_WDDM_STREAM=1', '-DENABLE_SHADER_CACHE', '-DHAVE_STRUCT_TIMESPEC', '-DHAVE_PTHREAD']
+    # A tree to compare with may be older than the tracking of absent
+    # allocations; its driver looks through all resources itself.
+    if 'struct ResidencyRestore' not in (tgd3d / 'tgd3d.h').read_text():
+        defines.append('-DHOST_DRIVER_SCANS_RESIDENCY')
 
     jobs = []
 

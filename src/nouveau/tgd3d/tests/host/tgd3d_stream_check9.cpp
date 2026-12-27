@@ -254,7 +254,7 @@ Check9::clear_seen(uint32_t v)
    log("clear %x\n", v);
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE))
       surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT)))] = now;
-   state_seen(false);
+   state_seen(nullptr);
 }
 
 /* Follows one attribute of all vertices the way the vertex fetch unit does. */
@@ -466,7 +466,7 @@ Check9::draw_seen(const StreamDraw &d)
    surface_written_[target] = ++clock_;
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
-   state_seen(true);
+   state_seen(&d);
    expected_.pop_front();
    executed_++;
    seen.draws++;

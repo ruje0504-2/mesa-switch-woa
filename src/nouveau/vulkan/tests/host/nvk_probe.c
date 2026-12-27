@@ -5,6 +5,7 @@
 #include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set_layout.h"
 #include "nvk_image.h"
+#include "nvk_mme.h"
 #include "nvk_shader.h"
 
 static struct nvk_probe_shader
@@ -175,4 +176,21 @@ uint32_t
 nvk_probe_root_size(void)
 {
    return sizeof(struct nvk_root_descriptor_table);
+}
+
+bool
+nvk_probe_macro_keeps_state(uint32_t macro)
+{
+   switch (macro) {
+   case NVK_MME_UPDATE_WINDOW_CLIP:
+   case NVK_MME_SET_TESS_PARAMS:
+   case NVK_MME_SET_ANTI_ALIAS:
+   case NVK_MME_SET_Z_CLAMP:
+   case NVK_MME_SET_VIEWPORT_MIN_MAX_Z:
+   case NVK_MME_SET_CONSERVATIVE_RASTER_STATE:
+   case NVK_MME_SET_STATISTICS_COUNTERS:
+      return true;
+   default:
+      return false;
+   }
 }

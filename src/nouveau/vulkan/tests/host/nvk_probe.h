@@ -49,6 +49,10 @@ int nvk_probe_set_slot(const struct nvk_probe_shader *shader, uint32_t set);
 /* Hardware slot of the shader's own constant data and where that lies, or -1. */
 int nvk_probe_data_slot(const struct nvk_probe_shader *shader, uint64_t *address);
 
+/* Does this macro remember in scratch registers what the hardware holds? Then
+ * its registers and constants stay known from one command buffer to the next. */
+bool nvk_probe_macro_keeps_state(uint32_t macro);
+
 /* Where a bound buffer or the first plane of a bound image lies. */
 uint64_t nvk_probe_buffer_address(VkBuffer buffer);
 uint64_t nvk_probe_image_address(VkImage image);

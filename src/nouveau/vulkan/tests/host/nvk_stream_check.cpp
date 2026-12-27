@@ -173,7 +173,7 @@ private:
    void learn_textures();
    void check_listing(const nvk_probe_shader &shader, const char *name);
    const nvk_probe_shader &shader(const Expected &e, unsigned stage, char *name, size_t size) const;
-   void log_state(const Expected *e);
+   void log_state(const Expected *e, const StreamDraw *d = nullptr);
    void draw_seen(const StreamDraw &d);
    void dispatch_seen(const uint32_t *qmd);
    void check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned binding, const UboState &want);
@@ -374,7 +374,7 @@ Check::check_textures(const nvk_probe_shader &shader)
 }
 
 void
-Check::log_state(const Expected *e)
+Check::log_state(const Expected *e, const StreamDraw *d)
 {
    for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
       if (!stream_is_state(m))
@@ -383,7 +383,13 @@ Check::log_state(const Expected *e)
       std::string text;
       char number[64];
       bool compiler = false;
-      if (stream_is_address(m)) {
+      if (model_.leftover3d(m)) {
+         if (d && model_.matters(m, d->indexed))
+            error("the draw relies on what an earlier command buffer left in %s", stream_method_name(m));
+         if (stream_is_address(m - 4))
+            continue;
+         text = "leftover";
+      } else if (stream_is_address(m)) {
          text = address((uint64_t)(v & 0xff) << 32 | model_.reg3d(m + 4));
       } else if (stream_is_address(m - 4)) {
          continue;
@@ -490,7 +496,7 @@ Check::draw_seen(const StreamDraw &d)
    }
    if (!bindings_.error.empty())
       error("%s", bindings_.error.c_str());
-   log_state(&e);
+   log_state(&e, &d);
    next_expected_++;
    checked_draws++;
 }
