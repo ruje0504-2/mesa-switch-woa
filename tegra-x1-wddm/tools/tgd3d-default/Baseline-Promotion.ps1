@@ -91,6 +91,38 @@ function Assert-SwitchArm64xImplementation($Evidence,$Candidate,[string]$Directo
 
 # Owner decisions bind the source, scope, qualification and original receipts.
 function Test-SwitchOwnerDesktopSelection($Evidence) {
+    if ($Evidence.source_commit -ceq 'ca2cc51f0843077bec74a40def04dfb3a27063d9') {
+        return ($Evidence.acceptance.mode -ceq 'owner-manual' -and
+            $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-desktop-165-bec0efe0' -and
+            $Evidence.acceptance.evidence_sha256 -ceq 'd42f528c677ca2bfd04ebe54e8363f83ea6a03f6549caa8882e13bb60411e6a9')
+    }
+    if ($Evidence.source_commit -ceq '418afb737ec7c8d8f9a26f2566334f468adca491') {
+        return ($Evidence.acceptance.mode -ceq 'owner-manual' -and
+            $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-desktop-165-6d35815e' -and
+            $Evidence.acceptance.evidence_sha256 -ceq 'eca7d412a12c0321393b277a1be9f66c2c9057ec369376c78661ed29d7b639f2')
+    }
+    if ($Evidence.source_commit -ceq '375d08370f994520b154bb59370d0b15eecf6428') {
+        return ($Evidence.acceptance.mode -ceq 'owner-manual' -and
+            $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-desktop-165' -and
+            $Evidence.acceptance.evidence_sha256 -ceq '922adff8cd753d71ba2290efd3766666c4ea22734bdad1620082bd964bfea655')
+    }
+    if ($Evidence.source_commit -ceq '9aaa2ca062db364651e154a2fe326d2658200f55') {
+        return ($Evidence.acceptance.mode -ceq 'owner-manual' -and
+            $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-desktop-164' -and
+            $Evidence.acceptance.evidence_sha256 -ceq '5f8c6f98224746490c1ac3e9c7662b12816e04197c66b5158046b4ce8542cce3')
+    }
+    if ($Evidence.source_commit -ceq '8c9ed60e820336858d57ee27971c866b2f132fc4') {
+        return ($Evidence.acceptance.mode -ceq 'owner-manual' -and
+            $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-desktop-163' -and
+            $Evidence.acceptance.evidence_sha256 -ceq '183a0fc1f220231b05126b297da8ddde7fb46368062e9efc0d0129c5cb3a62c5')
+    }
+
+    if ($Evidence.source_commit -ceq 'b2272ede882f46a7b159e89312625585b78f8788') {
+        return ($Evidence.acceptance.mode -ceq 'owner-manual' -and
+            $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-desktop-162' -and
+            $Evidence.acceptance.evidence_sha256 -ceq '8a7bb43ddee34dcbd1d51ebcb5fc99650288a4d5b7a580653b33642c66cb4aa8')
+    }
+
     if ($Evidence.source_commit -ceq '4f6d7dfa2a0bd4e395f7c3aede844e596adfa71f') {
         return ($Evidence.acceptance.mode -ceq 'owner-manual' -and $Evidence.acceptance.selection_scope -ceq 'owner-confirmed-closeout' -and
             $Evidence.acceptance.evidence_sha256 -ceq 'b175da90309ebd9b6cd40a824add0d5b7a4c4e4d05d41f5de47d7a25a8c95c64')
@@ -107,22 +139,66 @@ function Test-SwitchOwnerDesktopSelection($Evidence) {
         $Evidence.acceptance.evidence_sha256 -ceq '4ff156c3f9f10039dc71f986eba24e980a96c7c64f01bb7cb55eaf594f0eabd6')
 }
 
-# This exact owner decision waives the remaining workload suites, not identity,
-# Code 0, ACL, controlled-boot or retained-fault checks.
+# These exact owner desktop selections retain the same identity, Code 0,
+# ACL, controlled-boot and fault history requirements.
 function Assert-SwitchOwnerCloseoutSelection($Ledger,$Evidence,[string]$Hash,$Candidate,[string]$Directory,$Previous,[string]$Qualification) {
-    if ($Hash -cne 'ee411091ea1c35088a33334a0056f2e06fab6636767db13e4404afae075be1a7' -or !(Test-SwitchOwnerDesktopSelection $Evidence)) { throw 'Unregistered closeout selection' }
+    $desktop162=$Evidence.source_commit -ceq "b2272ede882f46a7b159e89312625585b78f8788"
+    $desktop163=$Evidence.source_commit -ceq '8c9ed60e820336858d57ee27971c866b2f132fc4'
+    $desktop164=$Evidence.source_commit -ceq '9aaa2ca062db364651e154a2fe326d2658200f55'
+    $desktop165=$Evidence.source_commit -ceq '375d08370f994520b154bb59370d0b15eecf6428'
+    $desktopDraw=$Evidence.source_commit -ceq '418afb737ec7c8d8f9a26f2566334f468adca491'
+    $desktopBec=$Evidence.source_commit -ceq 'ca2cc51f0843077bec74a40def04dfb3a27063d9'
+    if ($desktopBec) {
+        $expectedHash='f8f6254ea053b9c4a4b0adf92e3ec341f039e74f01c0362f90b9856be4369626'
+        $ownerHash='d42f528c677ca2bfd04ebe54e8363f83ea6a03f6549caa8882e13bb60411e6a9'
+        $snapshotHash='3eec999c1b4ac13ea56a41d9c4500837b2f1d68604e07d99a1656f913698e639'
+    } elseif ($desktopDraw) {
+        $expectedHash='61986bef66bdacebb1541ac06f22035f2a20ee7cdb7a45ba27fe9f7050cde1db'
+        $ownerHash='eca7d412a12c0321393b277a1be9f66c2c9057ec369376c78661ed29d7b639f2'
+        $snapshotHash='3eec999c1b4ac13ea56a41d9c4500837b2f1d68604e07d99a1656f913698e639'
+    } elseif ($desktop165) {
+        $expectedHash='63dcaf36deb8fde78fcf566a106a75eacd18b9f436b7383ad07ddded1763143e'
+        $ownerHash='922adff8cd753d71ba2290efd3766666c4ea22734bdad1620082bd964bfea655'
+        $snapshotHash='3eec999c1b4ac13ea56a41d9c4500837b2f1d68604e07d99a1656f913698e639'
+    } elseif ($desktop164) {
+        $expectedHash='c673032e969a52151c6821f7a7d743b4d7ac91fe00ef62837be5695af4c89259'
+        $ownerHash='5f8c6f98224746490c1ac3e9c7662b12816e04197c66b5158046b4ce8542cce3'
+        $snapshotHash='3eec999c1b4ac13ea56a41d9c4500837b2f1d68604e07d99a1656f913698e639'
+    } elseif ($desktop163) {
+        $expectedHash='5fe5ce9e911669626c6db4bb4e70a4c2dcfcf9368f30ce29a6f716670010206e'
+        $ownerHash='183a0fc1f220231b05126b297da8ddde7fb46368062e9efc0d0129c5cb3a62c5'
+        $snapshotHash='5437cf38374b01e513bee7bd5ea46c19de679bce76fc3c9f1420c8bae03191c9'
+    } elseif ($desktop162) {
+        $expectedHash='cacf2a394ae46ba19e4c2581cd6e235651111c63d4668b367127884a6f6f514d'
+        $ownerHash='8a7bb43ddee34dcbd1d51ebcb5fc99650288a4d5b7a580653b33642c66cb4aa8'
+        $snapshotHash='5437cf38374b01e513bee7bd5ea46c19de679bce76fc3c9f1420c8bae03191c9'
+    } else {
+        $expectedHash='ee411091ea1c35088a33334a0056f2e06fab6636767db13e4404afae075be1a7'
+        $ownerHash='b175da90309ebd9b6cd40a824add0d5b7a4c4e4d05d41f5de47d7a25a8c95c64'
+        $snapshotHash='3399ddac101a2d0466f78f98ab7819f0c435d00cf0c004939947246e43cfe211'
+    }
+    if ($Hash -cne $expectedHash -or !(Test-SwitchOwnerDesktopSelection $Evidence)) { throw 'Unregistered closeout selection' }
     $saved=Read-SwitchEvidence $Qualification
     if ($saved.Sha256 -cne $Hash -or ($saved.Data|ConvertTo-Json -Depth 50 -Compress) -cne ($Evidence|ConvertTo-Json -Depth 50 -Compress)) { throw 'Closeout qualification changed' }
     Assert-SwitchFaultLedger $Ledger
     Assert-SwitchCaseFiles $Evidence $Qualification
     $folder=Split-Path $Qualification
     $owner=Read-SwitchEvidence (Join-Path $folder 'owner-acceptance.json')
-    if ($owner.Sha256 -cne 'b175da90309ebd9b6cd40a824add0d5b7a4c4e4d05d41f5de47d7a25a8c95c64' -or
+    if ($owner.Sha256 -cne $ownerHash -or
         $owner.Data.source_commit -cne $Evidence.source_commit -or $Directory -cne $owner.Data.directory -or
         !(Test-SwitchSameProfile $Candidate $owner.Data.components) -or !(Test-SwitchSameProfile $Candidate $Evidence.components)) { throw 'Closeout owner or component identity differs' }
     $atSelection=Read-SwitchEvidence (Join-Path $folder 'selection-faults.json')
-    if ($atSelection.Sha256 -cne '3399ddac101a2d0466f78f98ab7819f0c435d00cf0c004939947246e43cfe211') { throw 'Closeout fault snapshot changed' }
+    if ($atSelection.Sha256 -cne $snapshotHash) { throw 'Closeout fault snapshot changed' }
     Assert-SwitchFaultHistory $atSelection.Data $Ledger
+    if ($desktop162 -or $desktop163 -or $desktop164 -or $desktop165 -or $desktopDraw -or $desktopBec) {
+        $incident=Read-SwitchEvidence (Join-Path $folder 'incident-159857.json')
+        $failure=@($atSelection.Data.faults|Where-Object id -ceq 'GM20B-162-WIDGETS-DPC-159857')
+        if ($failure.Count -ne 1 -or $failure[0].status -cne 'open' -or
+            $failure[0].evidence[0].sha256 -cne $incident.Sha256 -or $owner.Data.incident_sha256 -cne $incident.Sha256 -or
+            $incident.Data.fault_id -cne $Evidence.previous_incident -or $incident.Data.root_cause_confirmed -ne $false) {
+            throw 'Missing or altered prior Widgets watchdog record'
+        }
+    }
     foreach ($fault in @($Ledger.faults|Where-Object status -ceq 'open')) {
         if ($fault.id -cnotin $owner.Data.open_faults_retained) { throw 'Closeout selection omits an open fault' }
     }
@@ -135,6 +211,55 @@ function Assert-SwitchOwnerCloseoutSelection($Ledger,$Evidence,[string]$Hash,$Ca
     $a=Read-SwitchPolicyJson (Join-Path $folder 'activation.json')
     $s=$a.snapshot;$b=$s.boot.id
     $devices=@($s.units|ForEach-Object {$_.devices})
+    if ($desktopBec -and (
+        $a.power -cnotin @('Online','Offline') -or $a.power -cne $Evidence.trial.power -or
+        $b -ne 161930 -or $a.bookmark.prior_boot -ne 161838 -or $a.bookmark.first_record -ne 161913 -or
+        $a.active_policy -cne 'ad07e7e696f8e9161033c2a3ef003ef8f946321cff4844e386478747ed95a495' -or $Evidence.base_commit -cne '418afb737ec7c8d8f9a26f2566334f468adca491' -or
+        $owner.Data.decision -cne 'select-device-desktop-with-open-faults' -or
+        @($devices|Where-Object started -ne $true).Count -or @($a.acl.objects|Where-Object protected -ne $true).Count -or
+        @($a.support_acl).Count -ne 19 -or @($a.support_acl|Where-Object passed -ne $true).Count -or
+        @($a.modules).Count -ne 6 -or @($a.events).Count -ne 2 -or $a.events[0].rid -ne 161914 -or
+        $a.events[1].rid -ne 161930)) { throw 'Invalid bec0efe0 .165 desktop package activation or recovery interval' }
+    if ($desktopDraw -and (
+        $a.power -cnotin @('Online','Offline') -or $a.power -cne $Evidence.trial.power -or
+        $b -ne 161645 -or $a.bookmark.prior_boot -ne 161551 -or $a.bookmark.first_record -ne 161628 -or
+        $a.active_policy -cne 'cf958f2f264bef1026968625d57d05c5ed8f0d0e8b88e863700a84c5fa4ad02c' -or $Evidence.base_commit -cne '375d08370f994520b154bb59370d0b15eecf6428' -or
+        $owner.Data.decision -cne 'select-device-desktop-with-open-faults' -or
+        @($devices|Where-Object started -ne $true).Count -or @($a.acl.objects|Where-Object protected -ne $true).Count -or
+        @($a.support_acl).Count -ne 19 -or @($a.support_acl|Where-Object passed -ne $true).Count -or
+        @($a.modules).Count -ne 6 -or @($a.events).Count -ne 2 -or $a.events[0].rid -ne 161629 -or
+        $a.events[1].rid -ne 161645)) { throw 'Invalid .165 draw package activation or recovery interval' }
+    if ($desktop165 -and (
+        $a.power -cnotin @('Online','Offline') -or $a.power -cne $Evidence.trial.power -or
+        $b -ne 161371 -or $a.bookmark.prior_boot -ne 161279 -or $a.bookmark.first_record -ne 161349 -or
+        $a.active_policy -cne '4aa7f36b30679fb0afaf367e8ffc904501241733b1bcee7d3d8005cfb51c5620' -or $Evidence.base_commit -cne '9aaa2ca062db364651e154a2fe326d2658200f55' -or
+        $owner.Data.decision -cne 'select-device-desktop-with-open-faults' -or
+        @($devices|Where-Object started -ne $true).Count -or @($a.acl.objects|Where-Object protected -ne $true).Count -or
+        @($a.support_acl).Count -ne 19 -or @($a.support_acl|Where-Object passed -ne $true).Count -or
+        @($a.modules).Count -ne 6 -or @($a.events).Count -ne 2 -or $a.events[0].rid -ne 161354 -or
+        $a.events[1].rid -ne 161371)) { throw 'Invalid .165 activation or recovery interval' }
+    if ($desktop164 -and (
+        $a.power -cnotin @('Online','Offline') -or $a.power -cne $Evidence.trial.power -or
+        $b -ne 161085 -or $a.bookmark.prior_boot -ne 160993 -or $a.bookmark.first_record -ne 161067 -or
+        $a.active_policy -cne '64d8a7855b012e5fb5e1ce0e7044f12a6e0e87bb6dbe613ab05cfbc8a1bf86b5' -or $Evidence.base_commit -cne '8c9ed60e820336858d57ee27971c866b2f132fc4' -or
+        $owner.Data.decision -cne 'select-device-desktop-with-open-faults' -or
+        @($devices|Where-Object started -ne $true).Count -or @($a.acl.objects|Where-Object protected -ne $true).Count -or
+        @($a.support_acl).Count -ne 19 -or @($a.support_acl|Where-Object passed -ne $true).Count -or
+        @($a.modules).Count -ne 6 -or @($a.events).Count -ne 2 -or $a.events[0].rid -ne 161068 -or
+        $a.events[1].rid -ne 161085)) { throw 'Invalid .164 activation or recovery interval' }
+    if ($desktop163 -and (
+        $a.power -cnotin @('Online','Offline') -or $a.power -cne $Evidence.trial.power -or
+        $b -ne 160457 -or $a.bookmark.prior_boot -ne 160366 -or $a.bookmark.first_record -ne 160439 -or
+        $a.active_policy -cne '3f1902358572c739be7a7eb0558d95127f369551ad378a335eeb91ecb78fffb6' -or $Evidence.base_commit -cne 'b2272ede882f46a7b159e89312625585b78f8788' -or
+        $owner.Data.decision -cne 'select-device-desktop-with-open-faults' -or
+        @($devices|Where-Object started -ne $true).Count -or @($a.acl.objects|Where-Object protected -ne $true).Count -or
+        @($a.support_acl).Count -ne 19 -or @($a.support_acl|Where-Object passed -ne $true).Count -or
+        @($a.modules).Count -ne 6 -or @($a.events).Count -ne 2 -or $a.events[0].rid -ne 160440 -or
+        $a.events[1].rid -ne 160457)) { throw 'Invalid .163 activation or recovery interval' }
+    if ($desktop162 -and ($a.power -cne 'Online' -or $Evidence.trial.power -cne 'Online' -or
+        $a.bookmark.prior_boot -ne $incident.Data.post_crash.boot -or $a.bookmark.first_record -le $incident.Data.post_crash.eof -or
+        @($devices|Where-Object started -ne $true).Count -or @($a.acl.objects|Where-Object protected -ne $true).Count -or
+        @($a.support_acl|Where-Object passed -ne $true).Count)) { throw 'Invalid .162 activation or recovery interval' }
     $kernel=@($s.units|Where-Object name -ceq 'tegragpurender')
     if ($b -ne $Evidence.trial.boot_record -or !$Evidence.trial.one_time -or $Evidence.trial.gpu_code -ne 0 -or
         $s.gpu_permanent -ne $false -or $s.gpu_once -ne $true -or $a.token_word -ne 0 -or $a.token_bytes -ne 4096 -or
@@ -160,7 +285,7 @@ function Assert-SwitchOwnerCloseoutSelection($Ledger,$Evidence,[string]$Hash,$Ca
 }
 
 function Assert-SwitchOwnerDesktopSelection($Ledger,$Evidence,[string]$Hash,$Candidate,[string]$Directory,$Previous,[string]$Qualification) {
-    if ($Evidence.source_commit -ceq '4f6d7dfa2a0bd4e395f7c3aede844e596adfa71f') {
+    if ($Evidence.source_commit -cin @('4f6d7dfa2a0bd4e395f7c3aede844e596adfa71f','b2272ede882f46a7b159e89312625585b78f8788','8c9ed60e820336858d57ee27971c866b2f132fc4','9aaa2ca062db364651e154a2fe326d2658200f55','375d08370f994520b154bb59370d0b15eecf6428','418afb737ec7c8d8f9a26f2566334f468adca491','ca2cc51f0843077bec74a40def04dfb3a27063d9')) {
         Assert-SwitchOwnerCloseoutSelection $Ledger $Evidence $Hash $Candidate $Directory $Previous $Qualification
         return
     }
@@ -562,7 +687,7 @@ function Assert-SwitchOwnerApproval($Ledger, $Evidence, [string]$EvidenceSha256,
 }
 
 function Assert-SwitchPromotion($Ledger, $Evidence, [string]$EvidenceSha256, $Candidate, [string]$Directory, $Previous, [string]$PreviousQualification, [string]$Qualification) {
-    if ($EvidenceSha256 -cin @('ee411091ea1c35088a33334a0056f2e06fab6636767db13e4404afae075be1a7','bf103e058872af44299e7d7091dca958580fdabca4c40d3db154d02cf338c73c','9423e4f998cf3b3c6e0fbff87fcd61e348ce29199c5242455afdb18797b3fda6')) {
+    if ($EvidenceSha256 -cin @('f8f6254ea053b9c4a4b0adf92e3ec341f039e74f01c0362f90b9856be4369626','61986bef66bdacebb1541ac06f22035f2a20ee7cdb7a45ba27fe9f7050cde1db','63dcaf36deb8fde78fcf566a106a75eacd18b9f436b7383ad07ddded1763143e','c673032e969a52151c6821f7a7d743b4d7ac91fe00ef62837be5695af4c89259','5fe5ce9e911669626c6db4bb4e70a4c2dcfcf9368f30ce29a6f716670010206e','cacf2a394ae46ba19e4c2581cd6e235651111c63d4668b367127884a6f6f514d','ee411091ea1c35088a33334a0056f2e06fab6636767db13e4404afae075be1a7','bf103e058872af44299e7d7091dca958580fdabca4c40d3db154d02cf338c73c','9423e4f998cf3b3c6e0fbff87fcd61e348ce29199c5242455afdb18797b3fda6')) {
         Assert-SwitchOwnerDesktopSelection $Ledger $Evidence $EvidenceSha256 $Candidate $Directory $Previous $Qualification
         return
     }
