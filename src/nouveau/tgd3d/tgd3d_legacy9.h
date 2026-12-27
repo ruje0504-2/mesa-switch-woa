@@ -42,10 +42,49 @@ inline constexpr D3DDDIQUERYTYPE query_types[] = {
 };
 inline UINT query_count(const VulkanCaps &caps) { return caps.timestampValidBits ? UINT(std::size(query_types)) : 2u; }
 
+// What the previous draw handed over to the common device and the next one has
+// to hand over again. Any DDI call leaves everything stale unless it is one of
+// those which say themselves what they change, see marks_changes().
+enum : uint32_t {
+   STALE_TEXTURE = 1u, // Shifted by the sampler: a texture of the same kind, or its sampler or view.
+   STALE_TEXTURES = (STALE_TEXTURE << legacy_sampler_count) - 1,
+   STALE_VERTEX_CONSTANTS = 1u << legacy_sampler_count, // The values in any buffer of the stage.
+   STALE_PIXEL_CONSTANTS = STALE_VERTEX_CONSTANTS << 1,
+   STALE_CONSTANTS = STALE_VERTEX_CONSTANTS | STALE_PIXEL_CONSTANTS,
+   STALE_OUTPUT = STALE_PIXEL_CONSTANTS << 1, // Rasterizer, depth, stencil and blend state.
+   STALE_PARTS = STALE_TEXTURES | STALE_CONSTANTS | STALE_OUTPUT,
+   STALE_ALL = UINT32_MAX, // Also what has no part of its own: targets, shaders, layouts.
+};
+
+// The calls between the draws of a frame. Each adds to `stale` what it changes
+// for a draw, and nothing if it sets what is set already. Vertex and index
+// buffers have no part in this, every draw looks at them.
+constexpr bool marks_changes(UINT slot)
+{
+#define TGD3D_SLOT(member) (offsetof(D3DDDI_DEVICEFUNCS, member) / sizeof(void *))
+   constexpr size_t known[] = {
+      TGD3D_SLOT(pfnDrawPrimitive), TGD3D_SLOT(pfnDrawIndexedPrimitive),
+      TGD3D_SLOT(pfnDrawPrimitive2), TGD3D_SLOT(pfnDrawIndexedPrimitive2),
+      TGD3D_SLOT(pfnSetStreamSource), TGD3D_SLOT(pfnSetStreamSourceUm),
+      TGD3D_SLOT(pfnSetIndices), TGD3D_SLOT(pfnSetIndicesUm),
+      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock), // of buffers
+      TGD3D_SLOT(pfnSetVertexShaderConst), TGD3D_SLOT(pfnSetVertexShaderConstI), TGD3D_SLOT(pfnSetVertexShaderConstB),
+      TGD3D_SLOT(pfnSetPixelShaderConst), TGD3D_SLOT(pfnSetPixelShaderConstI), TGD3D_SLOT(pfnSetPixelShaderConstB),
+      TGD3D_SLOT(pfnSetVertexShaderFunc), TGD3D_SLOT(pfnSetPixelShader), TGD3D_SLOT(pfnSetVertexShaderDecl),
+      TGD3D_SLOT(pfnSetTexture), TGD3D_SLOT(pfnSetTextureStageState), TGD3D_SLOT(pfnSetRenderState),
+      TGD3D_SLOT(pfnUpdateWInfo),
+   };
+#undef TGD3D_SLOT
+   for (size_t call : known)
+      if (call == slot) return true;
+   return false;
+}
+
 struct LegacyDevice {
    DeviceSlot slot{};
    D3D10DDI_DEVICEFUNCS graphics{};
    HRESULT error = S_OK;
+   uint32_t stale = STALE_ALL;
    PFND3DDDI_PRESENTCB present = nullptr;
    Surface *surfaces = nullptr;
    HandleIndex<Surface> surfaceIndex; // Addresses of `surfaces`, for handle lookup.
@@ -107,6 +146,8 @@ template<typename Signature, Signature function, UINT slot> struct LegacyDdiEntr
 template<typename Result, typename... Args, Result (APIENTRY *function)(HANDLE, Args...), UINT slot>
 struct LegacyDdiEntry<Result (APIENTRY *)(HANDLE, Args...), function, slot> {
    static Result APIENTRY call(HANDLE device, Args... args) {
+      if constexpr (!marks_changes(slot))
+         if (device) static_cast<LegacyDevice *>(device)->stale = STALE_ALL;
       if constexpr (std::is_void_v<Result>) {
          function(device, args...);
       } else {
@@ -211,7 +252,9 @@ inline void LegacyDevice::bind_texture(UINT index, Surface *texture) {
       const auto stage = index < pixel_sampler_count ? ShaderStage::Pixel : ShaderStage::Vertex;
       samplerBindingDirty[uint32_t(stage)] |= 1u << (index - shader_sampler_base(stage));
       draw_texture_changed(this, index);
+      stale = STALE_ALL; // Fixed-function shaders and the sampler constants depend on the kind.
    }
+   stale |= STALE_TEXTURE << index;
    sampled[index] = texture;
 }
 
@@ -257,6 +300,9 @@ struct FixedShader {
 HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel,
                                     const FixedShader *fixed = nullptr, bool linePerspective = false,
                                     bool transformed = false);
+// Other values for the shaders which the call above prepared, in the stages of
+// the given STALE_CONSTANTS.
+HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,
                             uint64_t version, bool inclusive, uint32_t lastPrimitive);
 void destroy_shader_state(LegacyDevice *dev);

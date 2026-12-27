@@ -616,6 +616,7 @@ HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
    auto *dev = static_cast<LegacyDevice *>(h);
    auto *res = find_surface(dev, args->hResource);
    if (!res) return E_INVALIDARG;
+   if (!res->isBuffer()) dev->stale = STALE_ALL;
    if (res->texture) return lock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner != dev || res->locked) return E_INVALIDARG;
@@ -686,6 +687,7 @@ HRESULT APIENTRY unlock_surface(HANDLE h, const D3DDDIARG_UNLOCK *args)
    auto *dev=static_cast<LegacyDevice *>(h);
    auto *res=find_surface(dev, args->hResource);
    if (!res) return E_INVALIDARG;
+   if (!res->isBuffer()) dev->stale = STALE_ALL;
    if (res->texture) return unlock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner!=dev || !res->locked) return E_INVALIDARG;

@@ -56,6 +56,9 @@ struct Fixture {
       };
       device.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT) APIENTRY { CHECK(false); };
    }
+   // For what a test writes itself although it takes a DDI call to change it:
+   // the DDI entry of such a call has every draw look at all of its state.
+   void changed() { legacy.stale = STALE_ALL; }
    ~Fixture() {
       destroy_shader_state(&legacy);
       retire(&device, true);
@@ -1402,6 +1405,399 @@ Surface &native_texture(NativeFixture &f)
    return *texture;
 }
 
+// All that a draw hands to the common device apart from vertices and indices,
+// with the contents of what the device only points to.
+std::vector<BYTE> handed_over(const NativeFixture &f)
+{
+   std::vector<BYTE> out;
+   const auto add = [&](const auto &value) {
+      static_assert(std::is_trivially_copyable_v<std::remove_reference_t<decltype(value)>>);
+      const auto *bytes = reinterpret_cast<const BYTE *>(&value);
+      out.insert(out.end(), bytes, bytes + sizeof(value));
+   };
+   const auto &d = f.device;
+   for (UINT s : {STAGE_VS, STAGE_GS, STAGE_PS}) {
+      const auto &stage = d.stage[s];
+      add(stage.shader);
+      if (!stage.shader) continue; // What is bound beside it has no effect.
+      add(stage.srv); add(stage.sampler); add(stage.cb); add(stage.cbOffset); add(stage.cbBytes);
+      for (auto *buffer : stage.cb) {
+         if (!buffer) continue;
+         const auto &contents = f.io.memory.at(buffer);
+         out.insert(out.end(), contents.begin(), contents.end());
+      }
+   }
+   add(d.inputLayout); add(d.rasterizer); add(d.depthStencil); add(d.blend);
+   add(d.rasterizer->desc); add(d.rasterizer->legacyCenterSamples); add(d.rasterizer->legacySmoothLine);
+   add(d.rasterizer->exactUnormBias); add(d.rasterizer->depthBiasUnorm);
+   add(d.depthStencil->desc); add(d.stencilRef);
+   add(d.blend->desc); add(d.blend->equations); add(d.blendFactor); add(d.sampleMask);
+   add(d.viewports[0]); add(d.scissors[0]);
+   return out;
+}
+
+// A draw repeats only the set-up whose inputs changed since the previous one.
+// Everything else has to be in place: compare with a draw which looks at all.
+void native_state_reuse()
+{
+   NativeFixture f;
+   auto &t = f.table;
+   const HANDLE device = &f.legacy;
+   auto &caps = f.adapter.vk.caps;
+   caps.bresenhamLines = caps.geometryShader = caps.depthClamp = caps.exactUnormDepthBias = true;
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY { ++nativeIo->draws; };
+   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE, UINT, UINT, INT) APIENTRY { ++nativeIo->draws; };
+
+   // Both stages read float, integer and boolean constants and textures.
+   HANDLE vertex[2]{}, pixel[2]{};
+   for (UINT i = 0; i < 2; ++i) {
+      const UINT vs[]{0xfffe0300,
+         0x0200001f, 0x80000000, 0x900f0000,                     // dcl_position v0
+         0x0200001f, 0x80000000, 0xe00f0000,                     // dcl_position o0
+         0x0200001f, 0x80000005, 0xe00f0001,                     // dcl_texcoord o1
+         0x0200001f, 0x90000000, 0xa00f0800,                     // dcl_2d s0
+         0x0300005f, 0x800f0000, 0xa0e40000, 0xa0e40800,         // texldl r0, c0, s0
+         0x01000026, 0xf0e40000,                                 // rep i0
+         0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001,         // add r0, r0, c1
+         0x00000027,                                             // endrep
+         0x01000028, 0xe0e40800,                                 // if b0
+         0x03000002, 0x800f0000, 0x80e40000, 0xa0e40002 + i,     // add r0, r0, c2 or c3
+         0x0000002b,                                             // endif
+         0x03000005, 0xe00f0000, 0x90e40000, 0x80e40000,         // mul o0, v0, r0
+         0x02000001, 0xe00f0001, 0x80e40000, 0xffff};            // mov o1, r0
+      const UINT ps[]{0xffff0300,
+         0x0200001f, 0x80000005, 0x900f0000,                     // dcl_texcoord v0
+         0x0200001f, 0x90000000, 0xa00f0800,                     // dcl_2d s0
+         0x0200001f, 0x90000000, 0xa00f0801,                     // dcl_2d s1
+         0x03000042, 0x800f0000, 0x90e40000, 0xa0e40800,         // texld r0, v0, s0
+         0x03000042, 0x800f0001, 0x90e40000, 0xa0e40801,         // texld r1, v0, s1
+         0x03000005, 0x800f0000, 0x80e40000, 0x80e40001,         // mul r0, r0, r1
+         0x01000026, 0xf0e40000,                                 // rep i0
+         0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001,         // add r0, r0, c1
+         0x00000027,                                             // endrep
+         0x01000028, 0xe0e40800,                                 // if b0
+         0x03000002, 0x800f0000, 0x80e40000, 0xa0e40002 + i,     // add r0, r0, c2 or c3
+         0x0000002b,                                             // endif
+         0x03000005, 0x800f0800, 0x80e40000, 0xa0e40000, 0xffff}; // mul oC0, r0, c0
+      D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+      D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+      CHECK(t.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && t.pfnCreatePixelShader(device, &p, ps) == S_OK);
+      vertex[i] = v.ShaderHandle;
+      pixel[i] = p.ShaderHandle;
+   }
+   HANDLE layouts[2]{};
+   for (UINT i = 0; i < 2; ++i) {
+      const D3DDDIVERTEXELEMENT element{0, WORD(4 * i), D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+      D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+      decl.NumVertexElements = 1;
+      CHECK(t.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK);
+      layouts[i] = decl.ShaderHandle;
+   }
+   Surface *textures[3]{};
+   for (auto *&texture : textures) {
+      D3DDDI_SURFACEINFO info{};
+      info.Width = info.Height = 4;
+      D3DDDIARG_CREATERESOURCE2 create{};
+      create.Format = D3DDDIFMT_A8R8G8B8;
+      create.Pool = D3DDDIPOOL_VIDEOMEMORY;
+      create.pSurfList = &info;
+      create.SurfCount = create.MipLevels = 1;
+      create.Flags.Texture = 1;
+      CHECK(t.pfnCreateResource2(device, &create) == S_OK);
+      texture = static_cast<Surface *>(create.hResource);
+   }
+   const float vertices[2][16]{{-1, -1, .5f, 1, 1, -1, .5f, 1, 0, 1, .5f, 1}, {-1, 1, .5f, 1, 1, 1, .5f, 1, 0, -1, .5f, 1}};
+   const UINT16 numbers[2][4]{{0, 1, 2, 0}, {2, 1, 0, 0}};
+   Surface *streams[2]{}, *indices[2]{};
+   for (UINT i = 0; i < 2; ++i) {
+      streams[i] = native_buffer(f, vertices[i], sizeof(vertices[i]));
+      indices[i] = native_buffer(f, numbers[i], sizeof(numbers[i]), false, 2);
+   }
+   Surface depth{};
+   depth.owner = &f.legacy;
+   depth.depthTarget = depth.stencil = true;
+   depth.width = 96;
+   depth.height = 64;
+   depth.format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+   new (depth.view) View{};
+   depth.next = f.legacy.surfaces;
+   f.legacy.surfaces = &depth;
+
+   const auto stream = [&](Surface *buffer) {
+      const D3DDDIARG_SETSTREAMSOURCE args{0, buffer, 0, 16};
+      return t.pfnSetStreamSource(device, &args);
+   };
+   const auto index = [&](Surface *buffer) {
+      const D3DDDIARG_SETINDICES args{buffer, 2};
+      return t.pfnSetIndices(device, &args);
+   };
+   const auto state = [&](D3DRENDERSTATETYPE id, UINT value) {
+      const D3DDDIARG_RENDERSTATE args{D3DDDIRENDERSTATETYPE(id), value};
+      return t.pfnSetRenderState(device, &args);
+   };
+   const auto stage = [&](UINT sampler, D3DDDITEXTURESTAGESTATETYPE id, UINT value) {
+      const D3DDDIARG_TEXTURESTAGESTATE args{sampler, id, value};
+      return t.pfnSetTextureStageState(device, &args);
+   };
+   const auto bits = [](float value) { UINT result; std::memcpy(&result, &value, sizeof(result)); return result; };
+   const auto draw = [&](D3DPRIMITIVETYPE type = D3DPT_TRIANGLELIST) {
+      const D3DDDIARG_DRAWPRIMITIVE args{type, 0, 1};
+      return t.pfnDrawPrimitive(device, &args, nullptr);
+   };
+
+   std::vector<bool> covered(sizeof(D3DDDI_DEVICEFUNCS) / sizeof(void *));
+#define SLOT(member) (offsetof(D3DDDI_DEVICEFUNCS, member) / sizeof(void *))
+   // The state after a normal draw has to be the one after a complete draw,
+   // which in turn finds nothing left to upload or create.
+   const auto complete = [&]() {
+      CHECK(!f.legacy.stale);
+      const auto reused = handed_over(f);
+      const UINT maps = f.io.cbMapAttempts, samplers = f.io.samplerCreates, compiled = creates;
+      f.changed();
+      CHECK(draw() == S_OK && !f.legacy.stale);
+      CHECK(f.io.cbMapAttempts == maps && f.io.samplerCreates == samplers && creates == compiled);
+      return handed_over(f) == reused;
+   };
+   UINT steps = 0;
+   const auto step = [&](UINT slot, uint32_t stale, UINT dirty, auto &&call, bool visible = true) {
+      ++steps;
+      covered[slot] = true;
+      CHECK(!f.legacy.stale);
+      const auto before = handed_over(f);
+      f.device.dirty = 0;
+      CHECK(call() == S_OK);
+      if (f.legacy.stale != stale) std::fprintf(stderr, "step %u leaves %08x stale, not %08x\n", steps, f.legacy.stale, stale);
+      CHECK(f.legacy.stale == stale);
+      CHECK(draw() == S_OK && !f.legacy.stale && (f.device.dirty & dirty) == dirty);
+      if ((handed_over(f) != before) != visible) std::fprintf(stderr, "step %u: wrong effect\n", steps);
+      CHECK((handed_over(f) != before) == visible);
+      CHECK(complete());
+      if (marks_changes(slot)) CHECK(call() == S_OK && !f.legacy.stale); // Nothing changes any more.
+   };
+   const auto unseen = [&](UINT slot, uint32_t stale, auto &&call) { step(slot, stale, 0, call, false); };
+
+   CHECK(f.legacy.stale == STALE_ALL);
+   CHECK(t.pfnSetVertexShaderFunc(device, vertex[0]) == S_OK && t.pfnSetPixelShader(device, pixel[0]) == S_OK);
+   CHECK(t.pfnSetVertexShaderDecl(device, layouts[0]) == S_OK && stream(streams[0]) == S_OK && index(indices[0]) == S_OK);
+   CHECK(t.pfnSetTexture(device, 0, textures[0]) == S_OK && t.pfnSetTexture(device, 1, textures[0]) == S_OK);
+   CHECK(t.pfnSetTexture(device, D3DVERTEXTEXTURESAMPLER0, textures[0]) == S_OK);
+   const D3DDDIARG_SETDEPTHSTENCIL bindDepth{&depth};
+   const RECT scissor{8, 8, 40, 40};
+   CHECK(t.pfnSetDepthStencil(device, &bindDepth) == S_OK && t.pfnSetScissorRect(device, &scissor) == S_OK);
+   CHECK(draw() == S_OK && !f.legacy.stale && complete());
+
+   // Constants of both stages.
+   const D3DDDIARG_SETVERTEXSHADERCONST vf{1, 1};
+   const D3DDDIARG_SETVERTEXSHADERCONSTI vi{0, 1};
+   const D3DDDIARG_SETVERTEXSHADERCONSTB vb{0, 1};
+   const D3DDDIARG_SETPIXELSHADERCONST pf{1, 1};
+   const D3DDDIARG_SETPIXELSHADERCONSTI pi{0, 1};
+   const D3DDDIARG_SETPIXELSHADERCONSTB pb{0, 1};
+   const FLOAT number[]{1, 2, 3, 4};
+   const INT count[]{3, 0, 0, 0};
+   const BOOL yes = TRUE;
+   step(SLOT(pfnSetVertexShaderConst), STALE_VERTEX_CONSTANTS, 0, [&] { return t.pfnSetVertexShaderConst(device, &vf, number); });
+   step(SLOT(pfnSetVertexShaderConstI), STALE_VERTEX_CONSTANTS, 0, [&] { return t.pfnSetVertexShaderConstI(device, &vi, count); });
+   step(SLOT(pfnSetVertexShaderConstB), STALE_VERTEX_CONSTANTS, 0, [&] { return t.pfnSetVertexShaderConstB(device, &vb, &yes); });
+   step(SLOT(pfnSetPixelShaderConst), STALE_PIXEL_CONSTANTS, 0, [&] { return t.pfnSetPixelShaderConst(device, &pf, number); });
+   step(SLOT(pfnSetPixelShaderConstI), STALE_PIXEL_CONSTANTS, 0, [&] { return t.pfnSetPixelShaderConstI(device, &pi, count); });
+   step(SLOT(pfnSetPixelShaderConstB), STALE_PIXEL_CONSTANTS, 0, [&] { return t.pfnSetPixelShaderConstB(device, &pb, &yes); });
+
+   // Textures and samplers, and one sampler which no shader reads.
+   constexpr uint32_t vertexSampler = STALE_TEXTURE << pixel_sampler_count;
+   const auto texture = [&](UINT sampler, Surface *surface) {
+      return [&t, device, sampler, surface] { return t.pfnSetTexture(device, sampler, surface); };
+   };
+   step(SLOT(pfnSetTexture), STALE_TEXTURE, DIRTY_TEXTURES, texture(0, textures[1]));
+   step(SLOT(pfnSetTexture), STALE_TEXTURE << 1, DIRTY_TEXTURES, texture(1, textures[2]));
+   step(SLOT(pfnSetTexture), vertexSampler, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, textures[1]));
+   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(0, nullptr));
+   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(0, textures[0]));
+   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, nullptr));
+   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, textures[2]));
+   const UINT stages = SLOT(pfnSetTextureStageState);
+   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
+   step(stages, STALE_TEXTURE << 1, DIRTY_TEXTURES, [&] { return stage(1, D3DDDITSS_ADDRESSU, D3DTADDRESS_CLAMP); });
+   step(stages, vertexSampler, DIRTY_TEXTURES, [&] { return stage(D3DVERTEXTEXTURESAMPLER0, D3DDDITSS_ADDRESSV, D3DTADDRESS_CLAMP); });
+   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 1); });
+   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 0); });
+   step(stages, STALE_ALL, 0, [&] { return stage(1, D3DDDITSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED | D3DTTFF_COUNT4); });
+   unseen(stages, STALE_TEXTURE << 5, [&] { return stage(5, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
+   step(SLOT(pfnSetTexture), STALE_ALL, 0, texture(5, textures[0])); // The sampler constants describe it.
+
+   // Render states, by what they reach.
+   const UINT states = SLOT(pfnSetRenderState);
+   const auto render = [&](uint32_t stale, UINT dirty, D3DRENDERSTATETYPE id, UINT value) {
+      step(states, stale, dirty, [&, id, value] { return state(id, value); });
+   };
+   unseen(states, STALE_CONSTANTS, [&] { return state(D3DRS_ALPHAFUNC, D3DCMP_GREATER); }); // Until the test is on.
+   render(STALE_CONSTANTS, 0, D3DRS_ALPHATESTENABLE, TRUE);
+   render(STALE_CONSTANTS, 0, D3DRS_ALPHAREF, 0x40);
+   render(STALE_CONSTANTS, 0, D3DRS_CLIPPLANEENABLE, 1);
+   render(STALE_CONSTANTS, 0, D3DRS_POINTSIZE, bits(4));
+   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_ZENABLE, TRUE);
+   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_ZFUNC, D3DCMP_LESS);
+   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_ZWRITEENABLE, FALSE);
+   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_STENCILENABLE, TRUE);
+   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_STENCILREF, 7);
+   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_ALPHABLENDENABLE, TRUE);
+   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_DESTBLEND, D3DBLEND_ONE);
+   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_BLENDFACTOR, 0x80402010);
+   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_COLORWRITEENABLE, 7);
+   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_CULLMODE, D3DCULL_CW);
+   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_CULLMODE, D3DCULL_NONE);
+   render(STALE_OUTPUT, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, TRUE);
+   render(STALE_OUTPUT, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, FALSE);
+   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_DEPTHBIAS, bits(.125f));
+   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_SLOPESCALEDEPTHBIAS, bits(2));
+   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_MULTISAMPLEANTIALIAS, FALSE);
+   unseen(states, STALE_OUTPUT, [&] { return state(D3DRS_MULTISAMPLEMASK, 1); }); // The target has one sample.
+   unseen(states, 0, [&] { return state(D3DRS_LASTPIXEL, FALSE); });              // For lines, see below.
+   unseen(states, 0, [&] { return state(D3DRS_DITHERENABLE, TRUE); });
+
+   // Shaders and vertex layouts, and vertices, which every draw looks at.
+   step(SLOT(pfnSetVertexShaderFunc), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
+   step(SLOT(pfnSetPixelShader), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetPixelShader(device, pixel[1]); });
+   step(SLOT(pfnSetVertexShaderDecl), STALE_ALL, DIRTY_VERTEX_INPUT, [&] { return t.pfnSetVertexShaderDecl(device, layouts[1]); });
+   unseen(SLOT(pfnSetStreamSource), 0, [&] { return stream(streams[1]); });
+   CHECK(f.device.vb[0].buffer == R(streams[1]->resource()));
+   const D3DDDIARG_SETSTREAMSOURCEUM user{0, 16};
+   unseen(SLOT(pfnSetStreamSourceUm), 0, [&] { return t.pfnSetStreamSourceUm(device, &user, vertices[0]); });
+   CHECK(f.device.vb[0].buffer != R(streams[1]->resource()) && stream(streams[1]) == S_OK);
+   const D3DDDIARG_DRAWINDEXEDPRIMITIVE indexed{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
+   for (UINT i = 0; i < 2; ++i) {
+      unseen(SLOT(pfnSetIndices), 0, [&] { return index(indices[i]); });
+      unseen(SLOT(pfnDrawIndexedPrimitive), 0, [&] { return t.pfnDrawIndexedPrimitive(device, &indexed); });
+      CHECK(t.pfnDrawIndexedPrimitive(device, &indexed) == S_OK && f.device.indexBuffer == R(indices[i]->resource()));
+   }
+   unseen(SLOT(pfnSetIndicesUm), 0, [&] { return t.pfnSetIndicesUm(device, 2, numbers[1]); });
+   const D3DDDIARG_DRAWPRIMITIVE plain{D3DPT_TRIANGLELIST, 0, 1};
+   unseen(SLOT(pfnDrawPrimitive), 0, [&] { return t.pfnDrawPrimitive(device, &plain, nullptr); });
+   const D3DDDIARG_DRAWPRIMITIVE2 plain2{D3DPT_TRIANGLELIST, 0, 1};
+   unseen(SLOT(pfnDrawPrimitive2), 0, [&] { return t.pfnDrawPrimitive2(device, &plain2); });
+   D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed2{};
+   indexed2.PrimitiveType = D3DPT_TRIANGLELIST;
+   indexed2.NumVertices = 3;
+   indexed2.PrimitiveCount = 1;
+   unseen(SLOT(pfnDrawIndexedPrimitive2), 0, [&] { return t.pfnDrawIndexedPrimitive2(device, &indexed2, 2, numbers[0], nullptr); });
+   const D3DDDIARG_WINFO w{0, 1};
+   unseen(SLOT(pfnUpdateWInfo), 0, [&] { return t.pfnUpdateWInfo(device, &w); });
+
+   // Locks of buffers matter to the vertices only, others to the whole draw.
+   for (Surface *surface : {streams[1], textures[0]}) {
+      const uint32_t stale = surface->isBuffer() ? 0u : uint32_t(STALE_ALL);
+      D3DDDIARG_LOCK lock{surface};
+      const D3DDDIARG_UNLOCK unlock{surface};
+      surface->lockable = true;
+      lock.Flags.WriteOnly = 1;
+      CHECK(!f.legacy.stale && t.pfnLock(device, &lock) == S_OK && f.legacy.stale == stale);
+      f.legacy.stale = 0;
+      CHECK(t.pfnUnlock(device, &unlock) == S_OK && f.legacy.stale == stale);
+      f.changed();
+      CHECK(draw() == S_OK && complete());
+   }
+   covered[SLOT(pfnLock)] = covered[SLOT(pfnUnlock)] = true;
+
+   // Fixed-function pixels: their constants, and what selects another shader.
+   CHECK(t.pfnSetPixelShader(device, nullptr) == S_OK && f.legacy.stale == STALE_ALL);
+   CHECK(stage(0, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == S_OK && stage(0, D3DDDITSS_COLORARG1, D3DTA_TFACTOR) == S_OK);
+   CHECK(stage(0, D3DDDITSS_COLORARG2, D3DTA_CONSTANT) == S_OK && draw() == S_OK && complete());
+   render(STALE_CONSTANTS, 0, D3DRS_FOGENABLE, TRUE); // Shader model 3 does its own fog.
+   render(STALE_CONSTANTS, 0, D3DRS_FOGCOLOR, 0x102030);
+   render(STALE_PIXEL_CONSTANTS, 0, D3DRS_TEXTUREFACTOR, 0x11223344);
+   step(stages, STALE_PIXEL_CONSTANTS, 0, [&] { return stage(0, D3DDDITSS_CONSTANT, 0x55667788); });
+   unseen(stages, STALE_PIXEL_CONSTANTS, [&] { return stage(0, D3DDDITSS_BUMPENVMAT00, bits(.5f)); }); // Not read here.
+   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
+   render(STALE_ALL, DIRTY_SHADERS, D3DRS_SPECULARENABLE, TRUE);
+   unseen(stages, 0, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 1); }); // The vertex shader's business here.
+   // Going back to earlier combinations neither generates nor compiles again.
+   // Whatever comes to the same program shares its shader.
+   auto *added = f.device.stage[STAGE_PS].shader;
+   UINT known = creates;
+   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1); });
+   auto *first = f.device.stage[STAGE_PS].shader;
+   CHECK(creates > known);
+   known = creates;
+   unseen(stages, STALE_ALL, [&] { return stage(0, D3DDDITSS_COLORARG2, D3DTA_DIFFUSE); }); // Not an operand of the first.
+   unseen(stages, STALE_ALL, [&] { return stage(1, D3DDDITSS_COLORARG2, D3DTA_TFACTOR); }); // Of a stage that is off.
+   CHECK(f.device.stage[STAGE_PS].shader == first && stage(0, D3DDDITSS_COLORARG2, D3DTA_CONSTANT) == S_OK);
+   for (UINT i = 0; i < 3; ++i) {
+      CHECK(stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD) == S_OK && draw() == S_OK && f.device.stage[STAGE_PS].shader == added);
+      CHECK(stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1) == S_OK && draw() == S_OK && f.device.stage[STAGE_PS].shader == first);
+   }
+   CHECK(creates == known && complete());
+   // The same for generated vertices.
+   const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITIONT, 0};
+   D3DDDIARG_CREATEVERTEXSHADERDECL transformed{};
+   transformed.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &transformed, &element) == S_OK);
+   CHECK(t.pfnSetVertexShaderDecl(device, transformed.ShaderHandle) == S_OK && draw() == S_OK && complete());
+   CHECK(creates > known);
+   known = creates;
+   unseen(stages, STALE_ALL, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 2); }); // The layout has no coordinates.
+   CHECK(creates == known && t.pfnSetVertexShaderDecl(device, layouts[0]) == S_OK && draw() == S_OK && complete());
+   CHECK(t.pfnSetPixelShader(device, pixel[0]) == S_OK && draw() == S_OK && complete());
+   unseen(stages, 0, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_MODULATE); }); // Of no use to an application's shader.
+   for (UINT slot = 0; slot < covered.size(); ++slot) CHECK(!marks_changes(slot) || covered[slot]);
+
+   // Calls that say nothing about themselves leave everything to the next draw,
+   // those that do and are refused nothing.
+   const auto marks_all = [&](HRESULT hr) { CHECK(hr == S_OK && f.legacy.stale == STALE_ALL && draw() == S_OK && complete()); };
+   const D3DDDIARG_VIEWPORTINFO viewport{4, 4, 32, 32};
+   const D3DDDIARG_ZRANGE range{.25f, .75f};
+   const D3DDDIARG_SETCLIPPLANE plane{0, {1, 2, 3, 4}};
+   const D3DDDIARG_SETSTREAMSOURCEFREQ single{0, 1};
+   const D3DDDIARG_SETDEPTHSTENCIL noDepth{};
+   marks_all(t.pfnSetViewport(device, &viewport));
+   marks_all(t.pfnSetZRange(device, &range));
+   marks_all(t.pfnSetScissorRect(device, &scissor));
+   marks_all(t.pfnSetClipPlane(device, &plane));
+   marks_all(t.pfnSetStreamSourceFreq(device, &single));
+   marks_all(t.pfnSetDepthStencil(device, &noDepth));
+   marks_all(t.pfnSetDepthStencil(device, &bindDepth));
+   const D3DDDIARG_SETVERTEXSHADERCONST beyond{256, 1};
+   CHECK(t.pfnSetVertexShaderConst(device, &beyond, number) == E_INVALIDARG && state(D3DRS_CULLMODE, 9) == E_INVALIDARG);
+   CHECK(t.pfnSetTexture(device, 0, &t) == D3DERR_INVALIDCALL && t.pfnSetPixelShader(device, &t) == E_INVALIDARG);
+   CHECK(state(D3DRS_CLIPPLANEENABLE, 64) == E_INVALIDARG && !f.legacy.stale);
+
+   // A line has a state of its own. It must neither leave it to the triangles
+   // which follow nor take over theirs.
+   CHECK(state(D3DRS_LASTPIXEL, TRUE) == S_OK && !f.legacy.stale);
+   const auto triangles = handed_over(f);
+   for (UINT i = 0; i < 2; ++i) {
+      CHECK(draw(D3DPT_LINELIST) == S_OK && f.legacy.stale == STALE_ALL && handed_over(f) != triangles);
+      CHECK(f.device.stage[STAGE_GS].shader && draw() == S_OK && handed_over(f) == triangles && complete());
+   }
+
+   // After a failure the next draw starts over, whatever the failed one did.
+   const auto fails = [&](bool &fault, HRESULT hr) {
+      const UINT draws = f.io.draws;
+      CHECK(hr == S_OK && f.legacy.stale && !(f.legacy.stale & ~STALE_PARTS));
+      fault = true;
+      CHECK(draw() == E_OUTOFMEMORY && !fault && f.io.draws == draws && f.legacy.stale == STALE_ALL);
+      CHECK(draw() == S_OK && complete());
+   };
+   const FLOAT others[]{5, 6, 7, 8};
+   fails(f.io.failConstantMap, t.pfnSetVertexShaderConst(device, &vf, others));
+   fails(f.io.failConstantMap, t.pfnSetPixelShaderConst(device, &pf, others));
+   fails(f.io.failSamplerCreate, stage(1, D3DDDITSS_MAGFILTER, D3DTEXF_LINEAR));
+   fails(f.io.failViewCreate, stage(1, D3DDDITSS_SRGBTEXTURE, 1));
+   // Refused for its vertices after the state was handed over.
+   const D3DDDIARG_SETSTREAMSOURCE beyondEnd{0, streams[0], sizeof(vertices[0]) - 16, 16};
+   CHECK(t.pfnSetVertexShaderConst(device, &vf, number) == S_OK && t.pfnSetStreamSource(device, &beyondEnd) == S_OK);
+   CHECK(draw() == E_INVALIDARG && stream(streams[0]) == S_OK && draw() == S_OK && complete());
+#undef SLOT
+
+   CHECK(t.pfnSetDepthStencil(device, &noDepth) == S_OK);
+   f.legacy.surfaces = f.legacy.surfaces == &depth ? depth.next : f.legacy.surfaces;
+   for (auto *surface = f.legacy.surfaces; surface; surface = surface->next)
+      if (surface->next == &depth) surface->next = depth.next;
+   reinterpret_cast<View *>(depth.view)->~View();
+   std::printf("draws after %u single changes equal complete draws\n", steps);
+}
+
 void native_texture_controls()
 {
    NativeFixture f;
@@ -1490,10 +1886,14 @@ void native_texture_controls()
    filter.Value = D3DTEXF_LINEAR;
    CHECK(t.pfnSetTextureStageState(device, &filter) == S_OK && t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK);
    CHECK(f.device.stage[STAGE_PS].sampler[0] == linear && f.io.samplerCreates == 2);
-   texture.lockedLevels = 1;
+   texture.lockable = true;
+   D3DDDIARG_LOCK lock{&texture};
+   lock.Flags.ReadOnly = 1;
+   const D3DDDIARG_UNLOCK unlock{&texture};
+   CHECK(t.pfnLock(device, &lock) == S_OK && texture.lockedLevels == 1);
    const UINT beforeLocked = f.io.draws;
    CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == D3DERR_INVALIDCALL && f.io.draws == beforeLocked);
-   texture.lockedLevels = 0;
+   CHECK(t.pfnUnlock(device, &unlock) == S_OK && !texture.lockedLevels);
    CHECK(t.pfnSetTexture(device, 0, nullptr) == S_OK && t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK);
    CHECK(samplerWord(3) == 1 && !f.device.stage[STAGE_PS].srv[0] && f.io.cbMapAttempts == maps + 1);
    CHECK(creates == compiled && !std::memcmp(f.io.memory.at(color).data(), tint, sizeof(tint)));
@@ -2168,6 +2568,7 @@ void native_diffuse_input()
    dither.Value = 2;
    CHECK(t.pfnSetRenderState(dev,&dither)==D3DERR_NOTAVAILABLE);
    f.target.format = DXGI_FORMAT_B5G6R5_UNORM;
+   f.changed();
    CHECK(draw()==S_OK); // Changing targets does not create a new draw failure.
    dither.Value = 0;
    CHECK(t.pfnSetRenderState(dev,&dither)==S_OK && draw()==S_OK);
@@ -3358,7 +3759,7 @@ void native_depth_states()
    CHECK(set(D3DRS_STENCILREF,0x123)==S_OK && render()==S_OK && f.device.stencilRef==0x23);
    f.device.dirty=DIRTY_TEXTURES;CHECK(set(D3DRS_STENCILREF,0x223)==S_OK && f.device.dirty==DIRTY_TEXTURES);
    CHECK(set(D3DRS_STENCILPASS,9)==E_INVALIDARG && f.device.dirty==DIRTY_TEXTURES);
-   depth.locked=true;const UINT before=f.io.draws;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==before);depth.locked=false;
+   depth.locked=true;f.changed();const UINT before=f.io.draws;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==before);depth.locked=false;
    depth.width=95;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==before);depth.width=96;
    bind.hZBuffer=nullptr;CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK && render()==S_OK && !state->desc.DepthEnable && !state->desc.StencilEnable);
    bind.hZBuffer=&depth;depth.stencil=false;CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK && render()==S_OK && state->desc.DepthEnable && !state->desc.StencilEnable);
@@ -3394,15 +3795,15 @@ void native_depth_states()
    f.device.dirty=DIRTY_TEXTURES;
    CHECK(set(D3DRS_DEPTHBIAS,0)==S_OK && set(D3DRS_SLOPESCALEDEPTHBIAS,0)==S_OK && f.device.dirty==DIRTY_TEXTURES);
    Surface extra{};extra.owner=&f.legacy;extra.target=true;extra.width=96;extra.height=64;extra.format=DXGI_FORMAT_B8G8R8A8_UNORM;
-   f.legacy.targets[3]=&extra;extra.shadowCurrent=f.target.shadowCurrent=true;
+   f.legacy.targets[3]=&extra;extra.shadowCurrent=f.target.shadowCurrent=true;f.changed();
    CHECK(render()==S_OK && !extra.shadowCurrent && !f.target.shadowCurrent);
    const UINT beforeMrt=f.io.draws;
-   extra.locked=true;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.locked=false;
+   extra.locked=true;f.changed();CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.locked=false;
    extra.width=95;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.width=96;
    extra.height=63;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.height=64;
    extra.samples=4;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.samples=1;
    depth.samples=4;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);
-   f.target.samples=extra.samples=4;
+   f.target.samples=extra.samples=4;f.changed();
    CHECK(set(D3DRS_MULTISAMPLEMASK,5)==S_OK && render()==S_OK && f.device.sampleMask==5);
    f.device.dirty=DIRTY_TEXTURES;
    CHECK(set(D3DRS_MULTISAMPLEMASK,5)==S_OK && f.device.dirty==DIRTY_TEXTURES);
@@ -3411,10 +3812,10 @@ void native_depth_states()
    CHECK(set(D3DRS_MULTISAMPLEANTIALIAS,FALSE)==S_OK && f.device.dirty==DIRTY_TEXTURES);
    CHECK(set(D3DRS_MULTISAMPLEANTIALIAS,17)==S_OK && render()==S_OK && !f.device.rasterizer->legacyCenterSamples);
    CHECK(set(D3DRS_MULTISAMPLEMASK,0)==S_OK && render()==S_OK && f.device.sampleMask==0);
-   f.target.samples=extra.samples=depth.samples=1;
+   f.target.samples=extra.samples=depth.samples=1;f.changed();
    CHECK(render()==S_OK && f.device.sampleMask==UINT_MAX); // D3D9 ignores the mask on single-sample targets.
    CHECK(set(D3DRS_MULTISAMPLEMASK,UINT_MAX)==S_OK);
-   CHECK(render()==S_OK);f.legacy.targets[3]=nullptr;
+   CHECK(render()==S_OK);f.legacy.targets[3]=nullptr;f.changed();
    bind.hZBuffer=nullptr;CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK);
    f.legacy.surfaces=depth.next;reinterpret_cast<View *>(depth.view)->~View();
 }
@@ -4403,6 +4804,7 @@ void legacy9_shader_ddi_contracts()
    CHECK(destroys == creates);
    native_draw_controls();
    native_constant_ranges();
+   native_state_reuse();
    native_resident_buffers();
    native_buffer_reuse();
    shader_storage_rebind();
