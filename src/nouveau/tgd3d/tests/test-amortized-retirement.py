@@ -31,6 +31,7 @@ h_mutex_slice = slice_between(tgd3d_h, "struct DeviceDdiMutex {", "struct FrameS
 h_scope_slice = slice_between(tgd3d_h, "struct DeviceDdiScope {", "static inline Resource *R(")
 h_deferred_slice = slice_between(tgd3d_h, "enum class DeferredType : uint8_t {", "/* Trim notifications can enter from a runtime worker")
 h_reserve_scope = slice_between(tgd3d_h, "struct DeferredReserveScope {", "void defer(")
+h_textures_changed = slice_between(tgd3d_h, "static inline void textures_changed(", "\n}\n", include_end=True)
 
 dev_flush = slice_between(device_cpp, "static void APIENTRY Flush(", "static void APIENTRY RelocateDeviceFuncs(")
 dev_amortized = slice_between(device_cpp, "void mark_amortized_processing(", "static void APIENTRY DestroyDevice(")
@@ -50,7 +51,7 @@ upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.r
 
 res_image_storage = slice_between(resource_cpp, "HRESULT image_create(Device *dev, Resource *res)\n{", "/* ------------------------------------------------------------------ */\n/* Texel transfer helpers")
 res_retire_image = slice_between(resource_cpp, "static void retire_resource_image(", "static void resource_fail(")
-res_view_get = slice_between(resource_cpp, "VkImageView view_get(", "static View *view_init(")
+res_view_get = slice_between(resource_cpp, "static const View::Entry *view_entry(", "static View *view_init(")
 res_view_destroy = slice_between(resource_cpp, "static void view_destroy(", "   view->~View();\n}", include_end=True)
 
 dxgi_present = slice_between(dxgi_cpp, "static HRESULT present_result(", "static bool inside(")
@@ -500,11 +501,12 @@ struct View {
    Resource *res = nullptr;
    View *next = nullptr;
    ViewType type = ViewType::SRV;
-   struct Entry { VkImage image = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; bool arrayed = false; };
+   struct Entry { VkImage image = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; bool arrayed = false; uint32_t handle = 0; };
    Entry cache[4]{};
    VkImageViewCreateInfo info{};
    VkBufferView bufferView = VK_NULL_HANDLE;
    VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
+   uint32_t bufferHandle = 0;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 64;
    VkFormat bufferFormat = VK_FORMAT_R8G8B8A8_UNORM;
    Slice counter;
@@ -521,6 +523,12 @@ struct Adapter {
    Device *undrainedDevices = nullptr;
 };
 struct VkDeviceApi {
+   struct {
+      VkDevice owner = VK_NULL_HANDLE;
+      uint64_t (*get_buffer_address)(VkBuffer) = nullptr;
+      uint32_t (*get_image_handle)(VkImageView) = nullptr;
+      uint32_t (*get_texel_buffer_handle)(VkBufferView) = nullptr;
+   } Binding;
    VkResult (*CreateBuffer)(VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *) = nullptr;
    void (*GetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements *) = nullptr;
    void (*DestroyBuffer)(VkDevice, VkBuffer, const VkAllocationCallbacks *) = nullptr;
@@ -629,7 +637,12 @@ struct Device : DeviceSlot {
    Resource *resources = nullptr;
    RuntimeResource *parkedImages = nullptr;
    std::vector<VkImage> sharedImages;
-   struct { View *srv[16]{}; } stage[1]{};
+   uint32_t directSrvs = 0;
+   struct {
+      View *srv[16]{};
+      uint32_t srvDirty = 0;
+      void textures_changed() { srvDirty = ~0u; }
+   } stage[1]{};
    View *computeUav[4]{}, *graphicsUav[4]{}, *rtv[4]{}, *dsv = nullptr;
    uint32_t dirty = 0;
    uint32_t dirtyUavs = 0;
@@ -662,6 +675,7 @@ static inline bool trace_timing_enabled() { return timingEnabled; }
 static inline uint64_t qpc_now() { return 1; }
 static inline uint64_t qpc_nanoseconds(uint64_t dt) { return dt; }
 #define TG_ERROR(dev, hr) ((dev)->setError((hr), __FILE__, __LINE__))
+''' + h_textures_changed + r'''
 static inline Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 static inline Device *DD(DXGI_DDI_HDEVICE h) { return static_cast<Device *>(h); }
 static inline Resource *DR(DXGI_DDI_HRESOURCE h) { return reinterpret_cast<Resource *>(h); }
@@ -1103,7 +1117,10 @@ int main() {
          *req = {capacity, 4096, 1};
       };
       Slice a, b;
+      dev.vk.Binding.owner = dev.vkdev;
+      dev.vk.Binding.get_buffer_address = [](VkBuffer b) { return uint64_t(b) << 32; };
       CHECK(slice_alloc(&dev, 17u<<20, 16, &a) == S_OK && a.chunk->size == (20u<<20));
+      CHECK(a.chunk->address == uint64_t(a.buffer()) << 32);
       CHECK(slice_alloc(&dev, 32u<<20, 16, &b) == S_OK && b.chunk != a.chunk);
       slice_release(&dev, a, 1); // Current recording still owns it.
       slice_release(&dev, b, 0);
@@ -1186,12 +1203,21 @@ int main() {
       Chunk chunk{}; chunk.buffer = 0x555;
       Resource buf{}; buf.dev = &dev; buf.slice = {&chunk, 0, 64};
       View bv{}; bv.dev = &dev; bv.res = &buf;
+      dev.directSrvs = 32;
+      dev.vk.Binding.owner = dev.vkdev;
+      dev.vk.Binding.get_texel_buffer_handle = [](VkBufferView view) { return uint32_t(view); };
       g_fail_stage = 0;
       CHECK(view_get_buffer(&bv) != VK_NULL_HANDLE && dev.deferredReserved == 3 && g_bvs_live == 1);
+      const uint32_t firstHandle = view_get_handle(&bv, false);
+      CHECK(firstHandle && firstHandle == bv.bufferView);
       buf.slice.offset = 64;
       g_fail_stage = 5;
       CHECK(view_get_buffer(&bv) == VK_NULL_HANDLE && dev.deferredReserved == 3 && g_bvs_live == 1);
+      CHECK(!view_get_handle(&bv, false) && bv.bufferHandle == firstHandle);
       g_fail_stage = 0;
+      CHECK(view_get_handle(&bv, false) && bv.bufferHandle != firstHandle && g_bvs_live == 2);
+      retire(&dev, false);
+      CHECK(g_bvs_live == 1 && dev.deferredReserved == 3);
 
       /* Compute layout failures (set fails, then pipeline fails after set succeeds). */
       std::vector<ShaderBinding> bindings{{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER}};
@@ -1216,7 +1242,9 @@ int main() {
       alignas(View) uint8_t bv_bytes[sizeof(View)]{};
       View *bv_ptr = new (bv_bytes) View(bv);
       bv_ptr->next = nullptr; buf.views = bv_ptr; dev.views.push_back(bv_ptr);
+      dev.stage[0].srv[0] = bv_ptr;
       view_destroy(&dev, bv_ptr);
+      CHECK(!dev.stage[0].srv[0] && dev.stage[0].srvDirty == ~0u);
       retire(&dev, false);
       CHECK(dev.deferredReserved == 0 && !g_images_live && !g_mems_live && !g_bvs_live && dev.deferred.empty());
 
