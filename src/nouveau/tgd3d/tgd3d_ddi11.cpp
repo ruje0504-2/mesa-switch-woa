@@ -509,7 +509,7 @@ static void APIENTRY Discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type,
       }
       res = view->res;
    } else { TG_ERROR(dev, DXGI_ERROR_UNSUPPORTED); return; }
-   if (!res || res->dev != dev || runtime_is_offered(resource_runtime(res))) {
+   if (!res || res->dev != dev || resource_is_offered(res)) {
       TG_ERROR(dev, E_INVALIDARG); return;
    }
    for (UINT i = 0; rects && i < count; ++i) {

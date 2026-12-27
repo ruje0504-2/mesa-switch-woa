@@ -387,8 +387,6 @@ HRESULT APIENTRY set_priority(HANDLE h, const D3DDDIARG_SETPRIORITY *args)
    const D3DKMT_HANDLE allocation = runtime_allocation(owner);
    if (!allocation) return D3DDDIERR_DEVICEREMOVED;
    if (!dev->kt.pfnSetPriorityCb) return D3DERR_NOTAVAILABLE;
-   resource_slice_detach(res);
-   if (FAILED(dev->lost)) return dev->lost;
    D3DDDICB_SETPRIORITY priority{};
    priority.NumAllocations = 1; priority.HandleList = &allocation; priority.pPriorities = &args->Priority;
    return dev->kt.pfnSetPriorityCb(dev->hRTDevice.handle, &priority);

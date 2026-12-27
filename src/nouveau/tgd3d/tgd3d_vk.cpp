@@ -589,6 +589,17 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       additional_query.pNext = info.pNext;
       info.pNext = &additional_query;
    }
+   nvk_tgd3d_binding_api binding_api = {};
+   nvk_tgd3d_binding_query binding_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA};
+   wchar_t binding_setting[2] = {};
+   if (nvk && !(GetEnvironmentVariableW(L"TGD3D_DIRECT_BINDINGS", binding_setting, 2) == 1 &&
+                binding_setting[0] == L'0')) {
+      binding_api.version = NVK_TGD3D_BINDING_VERSION;
+      binding_api.size = sizeof(binding_api);
+      binding_query.api = &binding_api;
+      binding_query.pNext = info.pNext;
+      info.pNext = &binding_query;
+   }
    bool accepted = false;
    wsi_win32_runtime_device_info owner = {VK_STRUCTURE_TYPE_WSI_WIN32_RUNTIME_DEVICE_INFO_MESA};
    if (runtime) {
@@ -641,6 +652,10 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       if (!blend_disabled && (additional_api.groups & NVK_TGD3D_STATE_SINGLE_BLEND_BIT))
          api->SetSingleBlendState = additional_api.set_single_blend;
    }
+   static_assert(NVK_TGD3D_MAX_CONSTANT_BUFFERS >= GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS);
+   if (binding_api.version == NVK_TGD3D_BINDING_VERSION && binding_api.size == sizeof(binding_api) &&
+       binding_api.owner == *device)
+      api->Binding = binding_api;
    return VK_SUCCESS;
 }
 

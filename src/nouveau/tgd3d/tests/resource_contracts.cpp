@@ -64,7 +64,7 @@ static void dynamic_unmap_failure_contract()
       chunk->memory = (VkDeviceMemory)(uintptr_t)4;
       chunk->cpu = &mappedByte;
       chunk->size = chunk->used = 512;
-      chunk->dedicated = dedicated;
+      chunk->kind = dedicated ? ChunkKind::Dedicated : ChunkKind::Linear;
       chunk->live = dedicated ? 1 : 2; /* pooled case has an unrelated live slice */
       liveBuffers = liveMemory = 1;
       dev.chunks.push_back(chunk);
@@ -83,7 +83,7 @@ static void dynamic_unmap_failure_contract()
        * its CPU-only upload. No command or completion is fabricated. */
       dev.lost = DXGI_ERROR_DEVICE_REMOVED;
       table.pfnDynamicResourceUnmap({&dev}, {&res}, 0);
-      CHECK(!res.maps[0].mapped && !res.maps[0].upload && dev.deferredSlices.empty());
+      CHECK(!res.maps[0].mapped && !res.maps[0].upload && (dedicated || !chunk->retiring));
       CHECK(dev.cmd == VK_NULL_HANDLE && !dev.cmdHasWork && !notifications);
       table.pfnDynamicResourceUnmap({&dev}, {&res}, 0); /* no double release */
       if (dedicated) {

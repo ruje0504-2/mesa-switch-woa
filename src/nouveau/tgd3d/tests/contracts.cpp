@@ -167,6 +167,15 @@ static void reset_device(Device &dev, Adapter *adapter)
    init_device(dev, adapter);
 }
 
+/* Released slices and chunks which wait for the completion of their last use. */
+static size_t waiting_slices(const Device &dev)
+{
+   size_t count = 0;
+   for (const auto &bucket : dev.retirements)
+      for (const Retirement *entry = bucket.first; entry; entry = entry->next) ++count;
+   return count;
+}
+
 static void reset()
 {
    completedValue = 0;
@@ -1261,17 +1270,17 @@ static void retirement_oom_contract()
       program_fail_new_after(-1);
       CHECK(!escaped && SUCCEEDED(dev.lost));
       CHECK(!viewsDestroyed && !imagesDestroyed && !memoriesDestroyed && !samplersDestroyed && !poolsDestroyed);
-      CHECK(bufChunk->live == 1 && dev.deferred.size() == 5 && dev.deferredSlices.size() == 1);
+      CHECK(!bufChunk->live && bufChunk->used && dev.deferred.size() == 5 && waiting_slices(dev) == 1);
 
       retire(&dev);
-      CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 5 && dev.deferredSlices.size() == 1);
+      CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 5 && waiting_slices(dev) == 1 && bufChunk->used);
 
       completedValue = 3;
       events.clear();
       retire(&dev);
       CHECK(viewsDestroyed == 1 && imagesDestroyed == 1 && memoriesDestroyed == 1 &&
             samplersDestroyed == 1 && poolsDestroyed == 1);
-      CHECK(dev.deferred.empty() && dev.deferredSlices.empty() && !bufChunk->live);
+      CHECK(dev.deferred.empty() && !waiting_slices(dev) && !bufChunk->used);
       CHECK(events == std::vector<unsigned>({4, 5, 6}));
       upload_destroy(&dev);
       cmd_destroy(&dev);
@@ -1361,48 +1370,56 @@ static void retirement_oom_contract()
       CHECK(SUCCEEDED(dev.lost) && !dev.unqueuedDeferredHandles && viewsDestroyed == 2 && dev.deferred.empty());
    }
 
-   /* 4. Direct/unreserved slice_release() OOM retains Chunk::live & unqueuedSeq,
-    * does not escape DDI or retire prematurely, and cleans up on idle teardown. */
-   {
+   /* 4. A released slice needs no memory for its retirement. It does not
+    * retire before its last use completes, not at all on a lost device before
+    * the teardown has proven it idle, and other slices keep their chunk. */
+   for (bool lost : {false, true}) {
       reset();
       Adapter adapter;
       Device dev;
       init_device(dev, &adapter);
       D3D10DDI_DEVICEFUNCS t10{};
       resource_fill_table(&t10);
+      static unsigned buffersDestroyed;
+      buffersDestroyed = 0;
+      dev.vk.DestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks *) VKAPI_CALL { ++buffersDestroyed; };
       Chunk *chunk = new Chunk();
+      chunk->kind = ChunkKind::Dedicated;
       chunk->live = 2;
-      chunk->reuseOwner = reinterpret_cast<Resource *>(0x1234);
       dev.chunks.push_back(chunk);
-      dev.submitted = 4;
+      dev.submitted = 5;
       completedValue = 3;
 
-      alignas(Resource) unsigned char bufBytes[sizeof(Resource)]{};
-      Resource *buf = new (bufBytes) Resource();
-      buf->dev = &dev; buf->kind = ResKind::Buffer; buf->size = 64;
-      buf->slice = {chunk, 0, 64}; buf->sliceLastUse = 4;
-      dev.resources = buf;
-      chunk->reuseOwner = buf;
-
+      alignas(Resource) unsigned char bufBytes[2][sizeof(Resource)]{};
+      Resource *buf[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         buf[i] = new (bufBytes[i]) Resource();
+         buf[i]->dev = &dev; buf[i]->kind = ResKind::Buffer; buf[i]->size = 64;
+         buf[i]->slice = {chunk, i * 256, 64}; buf[i]->sliceLastUse = 5 - i;
+         buf[i]->next = dev.resources; dev.resources = buf[i];
+      }
       bool escaped = false;
       program_fail_new_after(0);
       try {
-         t10.pfnDestroyResource({&dev}, {buf});
+         t10.pfnDestroyResource({&dev}, {buf[0]});
+         CHECK(chunk->live == 1 && !waiting_slices(dev));
+         t10.pfnDestroyResource({&dev}, {buf[1]});
       } catch (const std::bad_alloc &) {
          escaped = true;
       }
       program_fail_new_after(-1);
-      CHECK(!escaped && !dev.resources && dev.deferredSlices.empty());
-      CHECK(chunk->live == 2 && chunk->unqueuedDeferred == 1 && chunk->unqueuedSeq == 4);
-      CHECK(!chunk->reuseOwner);
-      CHECK(dev.lost == D3DDDIERR_DEVICEREMOVED && lastError == D3DDDIERR_DEVICEREMOVED);
+      CHECK(!escaped && !dev.resources && SUCCEEDED(dev.lost) && lastError == S_OK);
+      CHECK(!chunk->live && waiting_slices(dev) == 1 && !buffersDestroyed);
 
-      completedValue = 4;
+      completedValue = 4; // The first released slice is in use until 5.
       retire(&dev, false);
-      CHECK(chunk->live == 2 && chunk->unqueuedDeferred == 1);
-
+      CHECK(waiting_slices(dev) == 1 && !buffersDestroyed);
+      if (lost) dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+      completedValue = 5;
+      retire(&dev, false);
+      CHECK(waiting_slices(dev) == (lost ? 1 : 0) && buffersDestroyed == (lost ? 0 : 1));
       retire(&dev, true);
-      CHECK(chunk->live == 1 && !chunk->unqueuedDeferred);
+      CHECK(!waiting_slices(dev) && buffersDestroyed == 1 && dev.chunks.empty());
       upload_destroy(&dev);
    }
 
@@ -2469,6 +2486,159 @@ static void descriptor_scratch_contract()
    std::puts("PASS: bounded scratch reuse for full image, texel and mixed descriptors; payloads and new set ownership preserved; allocation failure contained (CPU control)");
 }
 
+/* The paired NVK takes textures and samplers as handles in the command buffer
+ * instead of descriptor sets. The numbering is written out again here. */
+static std::vector<std::pair<uint32_t, std::vector<uint32_t>>> handleWrites;
+static std::vector<std::pair<uint32_t, VkDescriptorType>> indirectWrites;
+static uint32_t handleBindings;
+static unsigned directDraws;
+static bool directViewFails;
+static void direct_binding_contract()
+{
+   for (const bool legacy : {false, true}) {
+      reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+      adapter.vk.caps.tessellationShader = true;
+      dev.interfaceVersion = legacy ? D3D9_RUNTIME_INTERFACE : D3D11_1_DDI_INTERFACE_VERSION;
+      handleWrites.clear(); indirectWrites.clear(); handleBindings = 0; directDraws = 0; directViewFails = false;
+      auto &binding = dev.vk.Binding;
+      binding.owner = dev.vkdev;
+      binding.set_handles = [](VkCommandBuffer cmd, uint32_t first, uint32_t count, const uint32_t *handles) VKAPI_CALL {
+         CHECK(cmd && count && first + count <= NVK_TGD3D_MAX_HANDLES);
+         handleWrites.push_back({first, {handles, handles + count}});
+      };
+      binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL { CHECK(false); };
+      binding.get_sampler_handle = [](VkSampler s) VKAPI_CALL { return uint32_t(uintptr_t(s)) << 20; };
+      binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+      binding.get_texel_buffer_handle = [](VkBufferView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL {
+         *out = handle<VkSampler>(0x55); return VK_SUCCESS;
+      };
+      dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *, VkImageView *out) VKAPI_CALL {
+         *out = VK_NULL_HANDLE;
+         if (directViewFails) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         const bool arrayed = info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+         *out = handle<VkImageView>(uintptr_t(info->image) + (arrayed ? 0x1000 : 0)); return VK_SUCCESS;
+      };
+      static unsigned layouts; layouts = 0;
+      dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *info, const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+         const auto *next = static_cast<const VkBaseInStructure *>(info->pNext);
+         std::vector<bool> seen;
+         for (uint32_t i = 0; i < info->bindingCount; ++i) {
+            const auto &b = info->pBindings[i];
+            if (b.binding >= seen.size()) seen.resize(b.binding + 1);
+            CHECK(!seen[b.binding] && b.descriptorCount == 1 && b.stageFlags);
+            seen[b.binding] = true;
+         }
+         if (layouts == SET_CB) CHECK(info->flags == VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR && !next);
+         if (layouts == SET_TEX) {
+            CHECK(!info->flags && next && next->sType == VK_STRUCTURE_TYPE_NVK_TGD3D_HANDLE_SET_INFO_MESA && !next->pNext);
+            handleBindings = info->bindingCount;
+            CHECK(seen.size() == handleBindings); // no gaps
+            const uint32_t stage = handleBindings == 256 ? 64 : 48;
+            for (uint32_t i = 0; i < info->bindingCount; ++i)
+               CHECK(info->pBindings[i].descriptorType == (info->pBindings[i].binding % stage < 16 ?
+                     VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE));
+         }
+         if (layouts == SET_TBUF) {
+            CHECK(!info->flags && !next);
+            const uint32_t direct = handleBindings == 256 ? 48 : 32;
+            for (uint32_t i = 0; i < info->bindingCount; ++i)
+               CHECK(info->pBindings[i].binding % 128 >= direct &&
+                     info->pBindings[i].descriptorType == (info->pBindings[i].binding % 256 < 128 ?
+                     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE));
+         }
+         *out = handle<VkDescriptorSetLayout>(100 + layouts++); return VK_SUCCESS;
+      };
+      dev.framePools.push_back(handle<VkDescriptorPool>(200));
+      dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *out) VKAPI_CALL {
+         CHECK(*info->pSetLayouts == handle<VkDescriptorSetLayout>(100 + SET_TBUF)); // the only kind of set left
+         ++descriptorSets; *out = handle<VkDescriptorSet>(300); return VK_SUCCESS;
+      };
+      dev.vk.UpdateDescriptorSets = [](VkDevice, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t, const VkCopyDescriptorSet *) VKAPI_CALL {
+         indirectWrites.clear();
+         for (uint32_t i = 0; i < count; ++i) indirectWrites.push_back({writes[i].dstBinding, writes[i].descriptorType});
+      };
+      dev.vk.CmdDraw = [](VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) VKAPI_CALL { ++directDraws; };
+      CHECK(device_layouts_create(&dev) == S_OK && handleBindings == (legacy ? 256u : 240u));
+      CHECK(dev.defaultSamplerHandle == 0x55u << 20);
+
+      const uint32_t per_stage = legacy ? 64 : 48, first = STAGE_PS * per_stage; // samplers 15..0, then the SRVs
+      D3D10DDI_DEVICEFUNCS table = {}; draw_fill_table(&table); state_fill_table(&table); shader_fill_table(&table);
+      Shader vs, ps, arrays;
+      for (Shader *s : {&vs, &ps, &arrays}) {
+         s->dev = &dev; s->stage = s == &vs ? STAGE_VS : STAGE_PS;
+         s->variants.push_back({0, handle<VkShaderEXT>(600 + (s == &vs) + 2 * (s == &ps))});
+      }
+      ps.samplerMask = 5; ps.srvMask[0] = 1u << 0 | 1u << 1 | 1u << 9;
+      ps.srvKind[0] = ps.srvKind[1] = ps.srvKind[9] = 5; // Texture2D
+      arrays.srvMask[0] = 1; arrays.srvKind[0] = 6; // Texture2DArray
+      Resource target, images[3]; View rtv, views[3]; Sampler sampler{&dev, handle<VkSampler>(7), 7u << 20};
+      auto image = [&](Resource &res, View &view, uint32_t id, ViewType type) {
+         res.dev = &dev; res.kind = ResKind::Image; res.storage.image = handle<VkImage>(id); res.storage.layoutReady = true;
+         res.samples = VK_SAMPLE_COUNT_1_BIT;
+         view.dev = &dev; view.res = &res; view.type = type; view.width = view.height = 32; view.layers = 1;
+         view.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      };
+      image(target, rtv, 0x70, ViewType::RTV);
+      for (unsigned i = 0; i < 3; ++i) image(images[i], views[i], 0x80 + i, ViewType::SRV);
+      dev.rtv[0] = &rtv; dev.viewportCount = 1; dev.viewports[0].Width = dev.viewports[0].Height = 32;
+      dev.stage[STAGE_VS].shader = &vs; dev.stage[STAGE_PS].shader = &ps;
+      auto draw = [&] { handleWrites.clear(); directDraws = 0; table.pfnDraw({&dev}, 3, 0); return directDraws == 1; };
+      auto clean = [&] { return !(dev.dirty & ~DIRTY_INDEX_BUFFER); };
+      auto srv = [&](UINT slot, View *view) { D3D10DDI_HSHADERRESOURCEVIEW h{view}; table.pfnPsSetShaderResources({&dev}, slot, 1, &h); };
+      auto wrote = [&](std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> want) {
+         return handleWrites == std::vector<std::pair<uint32_t, std::vector<uint32_t>>>(want);
+      };
+      /* Samplers 2 and 0 and SRVs 0 and 1 are neighbours, SRV 9 is not. What
+       * lies between them is not known and not used. */
+      D3D10DDI_HSAMPLER bound{&sampler}; table.pfnPsSetSamplers({&dev}, 2, 1, &bound);
+      srv(1, &views[1]);
+      CHECK(draw() && wrote({{first + 13, {7u << 20, UINT32_MAX, 0x55u << 20, 0, 0x81}}, {first + 25, {0}}}));
+      CHECK(draw() && wrote({}));                                       // nothing changed
+      srv(3, &views[2]); CHECK(clean() && draw() && wrote({}));      // no shader reads it
+      srv(1, &views[1]); CHECK(clean());                                // the same view
+      srv(9, &views[2]); CHECK(draw() && wrote({{first + 25, {0x82}}}));
+      srv(9, &views[1]); srv(9, &views[2]); CHECK(draw() && wrote({})); // back before the draw
+      srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x80}}}));
+      images[1].samples = VK_SAMPLE_COUNT_4_BIT;                        // not what the shader declares
+      srv(1, &views[0]); srv(1, &views[1]); CHECK(draw() && wrote({{first + 17, {0}}}));
+      images[1].samples = VK_SAMPLE_COUNT_1_BIT;
+      /* The same view in the same slot, but the shader wants an array. */
+      table.pfnPsSetShader({&dev}, {&arrays});
+      CHECK(draw() && wrote({{first + 16, {0x1080}}}));
+      table.pfnPsSetShader({&dev}, {&ps}); CHECK(draw() && wrote({{first + 16, {0x80, 0x81}}}));
+      CHECK(!descriptorSets && !setErrorCalls);
+
+      if (!legacy) {
+         /* Slots without handles are in one set, whatever they hold. */
+         ps.srvMask[1] = 1u << 8 | 1u << 9; ps.srvMask[3] = 1u << 31; ps.srvBufferMask[1] = 1u << 9;
+         ps.srvKind[40] = ps.srvKind[127] = 5; ps.usesTexelBuffers = true;
+         srv(40, &views[0]); CHECK(draw() && wrote({}) && descriptorSets == 1);
+         const uint32_t base = STAGE_PS * 256;
+         CHECK((indirectWrites == std::vector<std::pair<uint32_t, VkDescriptorType>>{
+            {base + 128 + 40, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {base + 41, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER},
+            {base + 128 + 127, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}}));
+         CHECK(draw() && descriptorSets == 1);
+         srv(0, &views[2]); CHECK(draw() && wrote({{first + 16, {0x82}}}) && descriptorSets == 1);
+         srv(0, &views[0]); CHECK(draw());
+         ps.srvMask[1] = ps.srvMask[3] = ps.srvBufferMask[1] = 0; ps.usesTexelBuffers = false;
+      }
+      /* A new command buffer knows no handles. */
+      CHECK(SUCCEEDED(flush(&dev, false)) && !dev.cmd);
+      CHECK(draw() && wrote({{first + 13, {7u << 20, UINT32_MAX, 0x55u << 20, 0x80, 0x81}}, {first + 25, {0x82}}}));
+      /* A slot which lost its sampler reads through the default one. */
+      bound = {}; table.pfnPsSetSamplers({&dev}, 2, 1, &bound);
+      CHECK(draw() && wrote({{first + 13, {0x55u << 20}}}));
+      /* A draw without its textures must not happen. */
+      for (auto &entry : views[0].cache) entry = {};
+      srv(9, &views[0]); directViewFails = true;
+      CHECK(!draw() && wrote({}) && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
+      cmd_destroy(&dev);
+   }
+   std::puts("PASS: handles of 5 x (16 + 32) or 4 x (16 + 48) slots; only changed slots that shaders read are written, in ascending ranges; "
+             "arrays, mismatches, empty slots, slots without handles, new command buffers and failures (CPU control)");
+}
+
 static VkResult drawFailure;
 static unsigned drawFailureAt, poolCreates, setAllocates, imageViews, drawCalls;
 
@@ -3252,9 +3422,9 @@ static void indirect_draw_contract()
       CHECK(drawCalls == 1 && !setErrorCalls && !cpuWaits && !cpuSignals && args.sliceLastUse == 1);
       CHECK(dev.barrierSerial >= dev.bufferWriteSerial);
       slice_release(&dev, args.slice, args.sliceLastUse); args.slice = {};
-      retire(&dev); CHECK(chunk.live == 1 && dev.deferredSlices.size() == 1);
+      retire(&dev); CHECK(!chunk.live && waiting_slices(dev) == 1 && !dev.idleChunks);
       dev.submitted = completedValue = 1;
-      retire(&dev); CHECK(!chunk.live && dev.deferredSlices.empty() && !cpuWaits);
+      retire(&dev); CHECK(dev.idleChunks == &chunk && !waiting_slices(dev) && !cpuWaits);
    }
    for (unsigned invalid = 0; invalid < 8; ++invalid) {
       reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
@@ -3387,7 +3557,7 @@ static void empty_box_contract()
          table.pfnResourceUpdateSubresourceUP({&dev}, {&dst}, 0, &box, upload.data(), 260, 4420);
          CHECK(!regionCopies && !dev.cmd && !setErrorCalls && !cpuWaits && !submissions);
          CHECK(destination == std::vector<uint8_t>(9216, 0xa5));
-         CHECK(dev.submitted == 1 && !completedValue && dev.deferredSlices.empty());
+         CHECK(dev.submitted == 1 && !completedValue && !waiting_slices(dev));
          CHECK(!dev.stats.copyBytes && !dev.stats.uploadBytes);
       }
       /* NULL still means the full nonempty source, not an empty box. */
@@ -4531,7 +4701,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();

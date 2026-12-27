@@ -117,22 +117,58 @@ uint32_t format_numeric_class(DXGI_FORMAT format); /* 0 float/norm, 1 uint, 2 si
 /* Host-visible suballocation                                           */
 
 struct Resource;
+struct Chunk;
+
+/* Storage nobody holds any more, but which commands may still use: one slot
+ * of a slab, or another chunk as a whole. */
+struct Retirement {
+   Retirement *next = nullptr;
+   Chunk *chunk = nullptr;
+};
+enum { RETIREMENT_BUCKETS = 64 };
+struct RetirementBucket {
+   uint64_t seq = 0; /* latest use of any entry */
+   Retirement *first = nullptr;
+};
+
+enum class ChunkKind : uint8_t {
+   Linear,    /* filled once, starts over when every slice is back */
+   Dedicated, /* one slice */
+   Slab,      /* slots of one size, each reused on its own */
+};
+
 struct Chunk {
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceMemory memory = VK_NULL_HANDLE;
    RuntimeResource *runtime = nullptr; // dedicated application backing, modern DDI only
    uint8_t *cpu = nullptr;
+   uint64_t address = 0;       /* on the GPU, with direct bindings only */
    VkDeviceSize size = 0;
-   VkDeviceSize used = 0;
-   uint32_t live = 0;       /* slices held by a resource or by unfinished GPU work */
-   uint32_t videoWrites = 0; /* decoder Begin/End holds CPU mapping and residency */
-   uint32_t unqueuedDeferred = 0; /* deferred-slice OOM fallback while still in flight */
-   uint64_t unqueuedSeq = 0;
-   bool dedicated = false;
-   Resource *reuseOwner = nullptr; /* never transfer application backing to another owner */
-   Chunk *reuseNext = nullptr;
-   VkDeviceSize reuseCharge = 0;
-   bool cached = false;
+   VkDeviceSize used = 0;      /* everything behind is free */
+   VkDeviceSize charge = 0;    /* what it counts against the limits of idle storage */
+   uint32_t index = 0;         /* in Device::chunks */
+   uint32_t live = 0;          /* slices held; in a slab also slots which wait for the GPU */
+   uint32_t videoWrites = 0;   /* decoder Begin/End holds CPU mapping and residency */
+   ChunkKind kind = ChunkKind::Linear;
+   uint8_t slabClass = 0;
+   uint32_t slotSize = 0;
+   std::unique_ptr<Retirement[]> slots;
+   Retirement *freeSlots = nullptr; /* below `used` */
+   uint64_t idleSince = 0;     /* submission after which a slab had no live slot */
+   /* The last use of the slices given back so far, unless this is a slab.
+    * `retirement` is queued while `retiring`, for that or an earlier use. */
+   uint64_t lastUse = 0;
+   Retirement retirement;
+   bool retiring = false;
+   Chunk *prev = nullptr, *next = nullptr; /* idle chunks, or slabs with free slots */
+};
+
+struct SlabList { Chunk *first = nullptr, *last = nullptr; };
+/* All slabs with slots of one size. */
+struct SlabClass {
+   SlabList partial;   /* some slots are live, others free */
+   SlabList idle;      /* no slot is live, latest first */
+   uint32_t count = 0; /* including full ones */
 };
 
 struct Slice {
@@ -142,6 +178,7 @@ struct Slice {
    explicit operator bool() const { return chunk != nullptr; }
    uint8_t *cpu() const { return chunk->cpu + offset; }
    VkBuffer buffer() const { return chunk->buffer; }
+   uint64_t address() const { return chunk->address + offset; }
 };
 
 /* ------------------------------------------------------------------ */
@@ -214,8 +251,8 @@ struct Resource {
    VkDeviceSize size = 0;
    uint64_t sliceLastUse = 0;
    uint64_t sliceLastWrite = 0;   /* last GPU write into the slice (staging readback) */
-   Chunk *idleSlices = nullptr; /* completed private dynamic-buffer backing, same hRT owner */
-   uint32_t idleSliceCount = 0;
+   bool offered = false;          /* pooled storage; the runtime tracks its own allocations */
+   uint16_t cbSlots[STAGE_COUNT] = {}; /* constant-buffer slots which bind this buffer */
 
    /* Image storage. */
    ImageStorage storage;
@@ -248,11 +285,12 @@ struct View {
    VkImageViewCreateInfo info = {};
    /* One Vulkan view per backing image: a flip chain settles after one
     * rotation of every buffer and then creates nothing per frame. */
-   struct Entry { VkImage image; VkImageView view; bool arrayed; } cache[6] = {};
+   struct Entry { VkImage image; VkImageView view; bool arrayed; uint32_t handle; } cache[6] = {};
    /* Buffer SRV. Recreated when the buffer is renamed. */
    Slice counter;                    /* structured UAV's optional append/consume counter */
    VkBufferView bufferView = VK_NULL_HANDLE;
    VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
+   uint32_t bufferHandle = 0;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 0;
    VkFormat bufferFormat = VK_FORMAT_UNDEFINED;
    uint32_t width = 0, height = 0, layers = 1, mip = 0;
@@ -341,6 +379,7 @@ struct RasterizerState {
 struct Sampler {
    Device *dev;
    VkSampler sampler;
+   uint32_t handle;
 };
 
 struct ElementLayout {
@@ -456,6 +495,7 @@ struct Shader {
    uint64_t uavMask = 0, uavBufferMask = 0;
    uint32_t inputRegisters = 0;     /* VS: v# registers read */
    uint32_t outputRegisters = 0;    /* PS: o# registers written */
+   bool reads_srv(UINT slot) const { return srvMask[slot / 32] >> (slot % 32) & 1; }
    bool reflected = false;
    bool usesTexelBuffers = false;
    UINT groupSize = 0;
@@ -496,7 +536,12 @@ struct StageBindings {
    View *srv[D3D_SRV_SLOTS] = {};
    Sampler *sampler[D3D_SAMPLER_SLOTS] = {};
    uint32_t cbDirty = 0;
+   /* With direct bindings: slots whose handle in the command buffer may not
+    * be the one the current shader has to see. */
+   uint32_t samplerDirty = ~0u, srvDirty[D3D_SRV_SLOTS / 32] = {~0u, ~0u, ~0u, ~0u};
    VkShaderEXT bound = VK_NULL_HANDLE;
+
+   void textures_changed() { samplerDirty = ~0u; for (auto &word : srvDirty) word = ~0u; }
 };
 
 struct VertexBinding {
@@ -509,8 +554,6 @@ struct PendingClear {
    VkClearValue value;
    VkImageAspectFlags aspects;
 };
-
-struct DeferredSlice { Slice slice; uint64_t seq; };
 
 enum class DeferredType : uint8_t {
    Image, Memory, ImageView, BufferView, Sampler, Shader, QueryPool, Runtime, PipelineLayout, SetLayout,
@@ -623,7 +666,12 @@ struct Device : DeviceSlot {
    std::vector<VkBufferView> descriptorBuffers;
    VkDescriptorSetLayout setLayouts[SET_GRAPHICS_UAV + 1] = {};
    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+   /* SRV slots of each stage whose view shaders find through a handle in the
+    * root table, like all samplers. Zero if only descriptor sets are used. */
+   uint32_t directSrvs = 0;
+   uint32_t handles[NVK_TGD3D_MAX_HANDLES] = {}; /* of the current command buffer; ~0 is unknown */
    VkShaderEXT blitVertex[4] = {}, blitFragment = VK_NULL_HANDLE;
+   VkDescriptorSetLayout blitSetLayout = VK_NULL_HANDLE; /* with direct bindings only */
    VkPipelineLayout blitPipelineLayout = VK_NULL_HANDLE;
    VkSampler blitPointSampler = VK_NULL_HANDLE;
 
@@ -650,16 +698,12 @@ struct Device : DeviceSlot {
    uint32_t idleChunkCount = 0; // Free pooled chunks, excluding the current reserve.
    Chunk *idleDedicated[29]{}; // Four size classes per doubling, 256 KiB through 32 MiB
    VkDeviceSize idleDedicatedBytes = 0;
+   SlabClass slabs[36]; // By slot size, four per doubling, 256 bytes through 256 KiB
+   VkDeviceSize slabBytes = 0, idleSlabBytes = 0, peakSlabBytes = 0;
    int resourceSliceReusePolicy = -1; /* process-scoped A/B control, read once */
-   VkDeviceSize idleResourceSliceBytes = 0, peakResourceSliceBytes = 0;
-   uint32_t idleResourceSliceCount = 0, peakResourceSliceCount = 0;
-   uint64_t resourceSliceAllocations = 0, resourceSliceReuses = 0;
-   std::list<DeferredSlice> deferredSlices;
-   std::list<DeferredSlice> freeDeferredSlices;
-   size_t liveSlices = 0;
-   /* Chunks whose unqueuedDeferred is nonzero. retire() scans dev->chunks only
-    * while this is nonzero; otherwise it would visit every chunk per call. */
-   size_t unqueuedDeferredChunks = 0;
+   uint64_t renames = 0, renameAllocations = 0; /* new storage for buffers; slabs created for it */
+   RetirementBucket retirements[RETIREMENT_BUCKETS]; /* by sequence */
+   uint64_t retiredSeq = 0; /* the buckets of all sequences up to here were visited */
    std::list<Deferred> deferred;
    std::list<Deferred> freeDeferred;
    size_t deferredReserved = 0;
@@ -709,6 +753,7 @@ struct Device : DeviceSlot {
    Query *queriesWithSpares = nullptr;
    size_t querySparePools = 0; /* Query::spare entries across all queries */
    VkSampler defaultSampler = VK_NULL_HANDLE;
+   uint32_t defaultSamplerHandle = 0;
    uint64_t writeSerial = 1, barrierSerial = 0, bufferWriteSerial = 0;
 
    FrameStats stats;
@@ -818,6 +863,34 @@ static inline bool runtime_private_allocations(const Device *dev)
    return dev->nvk && dev->interfaceVersion >= D3D11_1_DDI_INTERFACE_VERSION;
 }
 
+/* How graphics shaders find their resources, a part of their identity. */
+static inline uint32_t binding_model(const Device *dev)
+{
+   return dev->vk.Binding.owner ? 1 + dev->directSrvs : 0;
+}
+/* Handles of a stage: the samplers, last one first, then the SRVs, so that
+ * the slots used most are neighbours and get written together. */
+static inline uint32_t direct_sampler_binding(const Device *dev, uint32_t stage, uint32_t slot)
+{
+   return stage * (D3D_SAMPLER_SLOTS + dev->directSrvs) + D3D_SAMPLER_SLOTS - 1 - slot;
+}
+static inline uint32_t direct_srv_binding(const Device *dev, uint32_t stage, uint32_t slot)
+{
+   return stage * (D3D_SAMPLER_SLOTS + dev->directSrvs) + D3D_SAMPLER_SLOTS + slot;
+}
+/* Binding of an SRV slot without a handle in SET_TBUF. */
+static inline uint32_t indirect_srv_binding(uint32_t stage, uint32_t slot, bool buffer)
+{
+   return (2 * stage + !buffer) * D3D_SRV_SLOTS + slot;
+}
+/* All views and samplers have to be looked at again before the next draw. */
+static inline void textures_changed(Device *dev)
+{
+   for (auto &stage : dev->stage)
+      stage.textures_changed();
+   dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+}
+
 /* tgd3d_device.cpp */
 void device_fill_table(D3D10DDI_DEVICEFUNCS *table);
 /* Typed bridge under development; not advertised until all required modern
@@ -881,10 +954,11 @@ void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
-void resource_slice_detach(Resource *res);
 HRESULT slice_map(Device *dev, Slice slice);
 void slice_unmap(Device *dev, Slice slice);
+void slice_hold(Slice slice); /* one more owner; each releases it */
 void slice_release(Device *dev, Slice slice, uint64_t lastUse);
+void slices_retire(Device *dev, uint64_t done);
 void upload_destroy(Device *dev);
 void upload_trim(Device *dev);
 
@@ -896,10 +970,12 @@ void create_resource_with_stride(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATERESOU
 void resource_creation_error(Device *dev, HRESULT hr, DXGI_DDI_PRIMARY_DESC *primary = nullptr);
 VkImageView view_get(View *view, bool arrayed = false);
 VkBufferView view_get_buffer(View *view);
+uint32_t view_get_handle(View *view, bool arrayed); /* of an SRV, for direct bindings; zero on failure */
 void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args,
                                void *memory, UINT flags);
 void resource_unbind(Device *dev, Resource *res);
 RuntimeResource *resource_runtime(const Resource *res);
+bool resource_is_offered(const Resource *res);
 HRESULT image_create(Device *dev, Resource *res);
 void storage_destroy(Device *dev, ImageStorage &storage, bool immediate);
 

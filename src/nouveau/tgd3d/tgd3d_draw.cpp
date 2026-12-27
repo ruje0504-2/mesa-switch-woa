@@ -12,14 +12,44 @@
 
 namespace tgd3d {
 
+/* Fills the bindings of SET_TEX and SET_TBUF for direct bindings. */
+static void direct_texture_bindings(const Device *dev, std::vector<VkDescriptorSetLayoutBinding> *bindings)
+{
+   for (uint32_t stage = 0; stage < GRAPHICS_STAGE_COUNT; stage++) {
+      const VkShaderStageFlags flags = graphics_stage_flag(stage);
+      if (direct_srv_binding(dev, stage, dev->directSrvs) > NVK_TGD3D_MAX_HANDLES)
+         break;
+      /* Handles are found by position, so no stage may leave a gap. */
+      for (uint32_t i = D3D_SAMPLER_SLOTS; i-- > 0;)
+         bindings[SET_TEX].push_back({direct_sampler_binding(dev, stage, i), VK_DESCRIPTOR_TYPE_SAMPLER,
+                                      1, flags, nullptr});
+      for (uint32_t i = 0; i < dev->directSrvs; i++)
+         bindings[SET_TEX].push_back({direct_srv_binding(dev, stage, i), VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                      1, flags, nullptr});
+      if (!dev->caps->graphicsStageSupported(stage))
+         continue;
+      for (const bool buffer : {true, false})
+         for (uint32_t i = dev->directSrvs; i < D3D_SRV_SLOTS; i++)
+            bindings[SET_TBUF].push_back({indirect_srv_binding(stage, i, buffer),
+                                          buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER :
+                                                   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                          1, flags, nullptr});
+   }
+}
+
 HRESULT device_layouts_create(Device *dev)
 {
    const VulkanCaps &caps = *dev->caps;
+   /* Five stages with 16 samplers and 32 SRVs fit, or, without domain shaders,
+    * all 16 textures of three kinds which a Direct3D 9 shader may name. The
+    * application has to use more than 32 SRVs in a stage to leave this path. */
+   if (dev->vk.Binding.owner)
+      dev->directSrvs = dev->interfaceVersion == D3D9_RUNTIME_INTERFACE ? 48 : 32;
    std::vector<VkDescriptorSetLayoutBinding> bindings[SET_GRAPHICS_UAV + 1];
    try {
       bindings[SET_CB].reserve(GRAPHICS_STAGE_COUNT * caps.cbSlots);
       bindings[SET_TEX].reserve(GRAPHICS_STAGE_COUNT * SET1_STRIDE);
-      bindings[SET_TBUF].reserve(GRAPHICS_STAGE_COUNT * D3D_SRV_SLOTS);
+      bindings[SET_TBUF].reserve(2 * GRAPHICS_STAGE_COUNT * D3D_SRV_SLOTS);
       bindings[SET_GRAPHICS_UAV].reserve((2 + __builtin_popcount(caps.graphicsUavStages)) * caps.graphicsUavSlots);
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
    for (uint32_t slot = 0; slot < caps.graphicsUavSlots; ++slot) {
@@ -39,6 +69,8 @@ HRESULT device_layouts_create(Device *dev)
       for (uint32_t i = 0; i < caps.cbSlots; i++)
          bindings[SET_CB].push_back({stage * caps.cbSlots + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                      1, flags, nullptr});
+      if (dev->directSrvs)
+         continue;
       for (uint32_t i = 0; i < D3D_SAMPLER_SLOTS; i++)
          bindings[SET_TEX].push_back({stage * SET1_STRIDE + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, flags,
                                       nullptr});
@@ -49,10 +81,18 @@ HRESULT device_layouts_create(Device *dev)
                                        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, flags, nullptr});
       }
    }
+   if (dev->directSrvs)
+      direct_texture_bindings(dev, bindings);
+   const nvk_tgd3d_handle_set_info handles = {VK_STRUCTURE_TYPE_NVK_TGD3D_HANDLE_SET_INFO_MESA};
    for (uint32_t set = 0; set < caps.graphicsSetCount(); set++) {
       VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
       /* An immutable set snapshot fits all 3 x 14 D3D10 constant buffers.
-       * NVK's push descriptor limit is 32, below that DDI requirement. */
+       * NVK's push descriptor limit is 32, below that DDI requirement, but
+       * its private interface takes all of them. */
+      if (set == SET_CB && dev->vk.Binding.owner)
+         info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+      if (set == SET_TEX && dev->directSrvs)
+         info.pNext = &handles;
       info.bindingCount = (uint32_t)bindings[set].size();
       info.pBindings = bindings[set].data();
       const VkResult result = dev->vk.CreateDescriptorSetLayout(dev->vkdev, &info, nullptr, &dev->setLayouts[set]);
@@ -75,6 +115,8 @@ HRESULT device_layouts_create(Device *dev)
    sampler.compareOp = VK_COMPARE_OP_NEVER;
    if (dev->vk.CreateSampler(dev->vkdev, &sampler, nullptr, &dev->defaultSampler) != VK_SUCCESS)
       return E_OUTOFMEMORY;
+   if (dev->directSrvs)
+      dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
    return S_OK;
 }
 
@@ -197,10 +239,152 @@ static void prepare_reads(Device *dev)
    }
 }
 
+static bool srv_arrayed(uint8_t kind)
+{
+   return kind == 4 || kind == 6 || kind == 8 || kind == 10;
+}
+
+/* Brings Device::handles and its copy in the command buffer up to date. Only
+ * what differs gets written, in ascending order and in few packets. */
+class HandleWriter {
+public:
+   HandleWriter(Device *device, VkCommandBuffer command) : dev(device), cmd(command) { }
+   ~HandleWriter() { flush(); }
+   void set(uint32_t n, uint32_t handle)
+   {
+      if (dev->handles[n] == handle)
+         return;
+      dev->handles[n] = handle;
+      if (n > end + 2) { /* as long as the start of another packet */
+         flush();
+         first = n;
+      }
+      end = n + 1;
+   }
+
+private:
+   void flush()
+   {
+      if (first < end)
+         dev->vk.Binding.set_handles(cmd, first, end - first, dev->handles + first);
+   }
+   Device *dev;
+   VkCommandBuffer cmd;
+   uint32_t first = 0, end = 0;
+};
+
+/* The SRV slots beyond the reach of handles, in an ordinary set. */
+static bool bind_indirect_srvs(Device *dev, VkCommandBuffer cmd)
+{
+   constexpr uint32_t max = GRAPHICS_STAGE_COUNT * D3D_SRV_SLOTS;
+   auto &writes = dev->descriptorWrites;
+   auto &images = dev->descriptorImages;
+   auto &buffers = dev->descriptorBuffers;
+   writes.clear(); images.clear(); buffers.clear();
+   try {
+      writes.reserve(max); images.reserve(max); buffers.reserve(max); /* never reallocated below */
+   } catch (const std::bad_alloc &) {
+      TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+      return false;
+   }
+   VkDescriptorSet set = descriptor_set_alloc(dev, SET_TBUF);
+   if (!set)
+      return false;
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      const StageBindings &stage = dev->stage[s];
+      const Shader *shader = stage.shader;
+      for (uint32_t slot = dev->directSrvs; shader && slot < D3D_SRV_SLOTS; slot++) {
+         if (!shader->reads_srv(slot))
+            continue;
+         const uint8_t kind = shader->srvKind[slot];
+         const bool buffer = shader->srvBufferMask[slot / 32] >> (slot % 32) & 1;
+         View *view = stage.srv[slot];
+         if (view && !srv_matches(kind, view))
+            view = nullptr;
+         VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+         write.dstSet = set;
+         write.dstBinding = indirect_srv_binding(s, slot, buffer);
+         write.descriptorCount = 1;
+         if (buffer) {
+            buffers.push_back(view ? view_get_buffer(view) : VK_NULL_HANDLE);
+            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            write.pTexelBufferView = &buffers.back();
+            if (view && !buffers.back())
+               return false;
+         } else {
+            images.push_back({VK_NULL_HANDLE, view ? view_get(view, srv_arrayed(kind)) : VK_NULL_HANDLE,
+                              VK_IMAGE_LAYOUT_GENERAL});
+            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            write.pImageInfo = &images.back();
+            if (view && !images.back().imageView)
+               return false;
+         }
+         writes.push_back(write);
+      }
+   }
+   dev->vk.UpdateDescriptorSets(dev->vkdev, (uint32_t)writes.size(), writes.data(), 0, nullptr);
+   dev->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dev->pipelineLayout,
+                                 SET_TBUF, 1, &set, 0, nullptr);
+   dev->texelBufferSet = set;
+   return true;
+}
+
+/* A handle stays in the command buffer until another one takes its place, so
+ * a draw only has to look at the slots which changed since the last draw with
+ * the same shader. */
+static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
+{
+   const uint32_t direct = dev->directSrvs;
+   bool indirect = false;
+   {
+      HandleWriter out(dev, cmd);
+      for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+         StageBindings &stage = dev->stage[s];
+         const Shader *shader = stage.shader;
+         if (!shader)
+            continue;
+         for (uint32_t mask = stage.samplerDirty & shader->samplerMask; mask;) {
+            const uint32_t slot = 31 - __builtin_clz(mask); /* in ascending order of bindings */
+            const Sampler *sampler = stage.sampler[slot];
+            mask &= ~(1u << slot);
+            out.set(direct_sampler_binding(dev, s, slot), sampler ? sampler->handle : dev->defaultSamplerHandle);
+         }
+         stage.samplerDirty &= ~shader->samplerMask;
+         for (uint32_t word = 0; word < std::size(stage.srvDirty); word++) {
+            for (uint32_t mask = stage.srvDirty[word] & shader->srvMask[word]; mask; mask &= mask - 1) {
+               const uint32_t slot = word * 32 + __builtin_ctz(mask);
+               if (slot >= direct) {
+                  indirect = true;
+                  break;
+               }
+               View *view = stage.srv[slot];
+               uint32_t handle = 0;
+               /* An empty or mismatched slot reads zero, as Direct3D defines. */
+               if (view && srv_matches(shader->srvKind[slot], view)) {
+                  handle = view_get_handle(view, srv_arrayed(shader->srvKind[slot]));
+                  if (!handle)
+                     return false;
+               }
+               out.set(direct_srv_binding(dev, s, slot), handle);
+            }
+         }
+      }
+   }
+   if (indirect && !bind_indirect_srvs(dev, cmd))
+      return false;
+   for (auto &stage : dev->stage)
+      if (stage.shader)
+         for (uint32_t word = 0; word < std::size(stage.srvDirty); word++)
+            stage.srvDirty[word] &= ~stage.shader->srvMask[word];
+   return true;
+}
+
 static bool bind_textures(Device *dev, VkCommandBuffer cmd)
 {
    if (!(dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
       return true;
+   if (dev->directSrvs)
+      return bind_textures_direct(dev, cmd);
    bool any = false, any_buffers = false;
    for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       const Shader *shader = dev->stage[s].shader;
@@ -265,7 +449,7 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
                VkImageView handle = VK_NULL_HANDLE;
                /* An empty or mismatched slot reads zero, as Direct3D defines. */
                if (view && srv_matches(kind, view)) {
-                  handle = view_get(view, kind == 4 || kind == 6 || kind == 8 || kind == 10);
+                  handle = view_get(view, srv_arrayed(kind));
                   if (!handle)
                      return false;
                }
@@ -325,8 +509,43 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
    return true;
 }
 
+/* A slot keeps its buffer until the end of the command buffer, whichever
+ * shaders get bound, and all slots are dirty in a new one. So the first draw
+ * which reads a slot is the only one that has to set it and to extend the
+ * lifetime of the buffer. */
+static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
+{
+   nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
+   uint32_t count = 0;
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      StageBindings &stage = dev->stage[s];
+      if (!stage.shader)
+         continue;
+      uint32_t mask = stage.cbDirty & stage.shader->cbMask;
+      stage.cbDirty &= ~mask;
+      for (; mask; mask &= mask - 1) {
+         const uint32_t slot = __builtin_ctz(mask);
+         Resource *res = stage.cb[slot];
+         const VkDeviceSize offset = stage.cbOffset[slot], bytes = stage.cbBytes[slot];
+         auto &buffer = buffers[count++];
+         buffer = {0, 0, s * dev->caps->cbSlots + slot}; /* reads zero */
+         if (res && res->slice && offset < res->size && bytes) {
+            buffer.address = res->slice.address() + offset;
+            buffer.size = uint32_t(std::min(bytes, res->size - offset));
+            res->sliceLastUse = dev->recordingSeq();
+         }
+      }
+   }
+   if (count)
+      dev->vk.Binding.set_constant_buffers(cmd, SET_CB, count, buffers);
+}
+
 static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
 {
+   if (dev->vk.Binding.owner) {
+      set_constant_buffers_direct(dev, cmd);
+      return true;
+   }
    bool dirty = false;
    for (UINT s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       auto &stage = dev->stage[s];
@@ -1100,7 +1319,7 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
        !(args->misc & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS) ||
        (offset & 3) || offset > args->size || bytes > args->size - offset ||
        offset > args->slice.size || bytes > args->slice.size - offset ||
-       runtime_is_offered(resource_runtime(args))) {
+       resource_is_offered(args)) {
       TG_ERROR(dev, E_INVALIDARG);
       return;
    }

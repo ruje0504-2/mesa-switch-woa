@@ -9,6 +9,8 @@
 
 #include "stream_model.h"
 
+#include <functional>
+
 extern "C" {
 #include "nvk_probe.h"
 }
@@ -19,6 +21,10 @@ struct StreamUbo {
    bool promoted = false; /* read through a hardware slot */
    bool read = true;      /* false: the compiled shader does not look at it */
 };
+
+/* Goes through all reads of the root table in NAK's listing, which is what the
+ * hardware will do. False if the shader was compiled without keeping one. */
+bool stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read);
 
 class StreamBindings {
 public:

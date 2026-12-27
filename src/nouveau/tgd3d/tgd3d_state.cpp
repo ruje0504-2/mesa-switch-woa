@@ -246,6 +246,7 @@ static void APIENTRY CreateSampler(D3D10DDI_HDEVICE hDevice, const D3D10_DDI_SAM
    Sampler *sampler = new (handle.pDrvPrivate) Sampler();
    sampler->dev = dev;
    sampler->sampler = VK_NULL_HANDLE;
+   sampler->handle = dev->defaultSamplerHandle; /* in case of failure */
    const bool nonSeamlessCube = (UINT(desc->Filter) & sampler_non_seamless_cube_bit) != 0;
    if (nonSeamlessCube && !dev->caps->nonSeamlessCubeMap) {
       TG_ERROR(dev, DXGI_ERROR_UNSUPPORTED);
@@ -307,6 +308,8 @@ static void APIENTRY CreateSampler(D3D10DDI_HDEVICE hDevice, const D3D10_DDI_SAM
       TG_ERROR(dev, E_OUTOFMEMORY);
       return;
    }
+   if (dev->directSrvs)
+      sampler->handle = dev->vk.Binding.get_sampler_handle(sampler->sampler);
    deferredReserve.commit();
 }
 
@@ -318,7 +321,7 @@ static void APIENTRY DestroySampler(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSAMPLER 
       for (auto &bound : stage.sampler)
          if (bound == sampler) {
             bound = nullptr;
-            dev->dirty |= DIRTY_TEXTURES;
+            textures_changed(dev);
          }
    defer(dev, DeferredType::Sampler, (uint64_t)sampler->sampler, dev->lastSeq());
 }
@@ -443,6 +446,8 @@ void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
       const VkDeviceSize bytes = sizes ? VkDeviceSize(sizes[i]) * 16 : 65536;
       if (s.cb[start + i] != buffer || s.cbOffset[start + i] != offset ||
           s.cbBytes[start + i] != bytes) {
+         if (Resource *previous = s.cb[start + i]) previous->cbSlots[stage] &= ~(1u << (start + i));
+         if (buffer) buffer->cbSlots[stage] |= 1u << (start + i);
          s.cb[start + i] = buffer;
          s.cbOffset[start + i] = offset;
          s.cbBytes[start + i] = bytes;
@@ -464,7 +469,10 @@ void set_shader_resources(Device *dev, Stage stage, UINT start, UINT count,
       View *view = static_cast<View *>(views[i].pDrvPrivate);
       if (s.srv[start + i] != view) {
          s.srv[start + i] = view;
-         dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+         s.srvDirty[(start + i) / 32] |= 1u << ((start + i) % 32);
+         /* Other slots matter once a shader which reads them gets bound. */
+         if (s.shader && s.shader->reads_srv(start + i))
+            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
       }
    }
 }
@@ -482,7 +490,9 @@ void set_samplers(Device *dev, Stage stage, UINT start, UINT count,
       Sampler *sampler = obj<Sampler>(samplers[i]);
       if (s.sampler[start + i] != sampler) {
          s.sampler[start + i] = sampler;
-         dev->dirty |= DIRTY_TEXTURES;
+         s.samplerDirty |= 1u << (start + i);
+         if (s.shader && s.shader->samplerMask >> (start + i) & 1)
+            dev->dirty |= DIRTY_TEXTURES;
       }
    }
 }
@@ -570,7 +580,7 @@ static void APIENTRY SoSetTargets(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
       if (!res) continue;
       if (!dev->caps || !dev->caps->transformFeedback) { TG_ERROR(dev, E_NOTIMPL); return; }
       if (res->dev != dev || !(res->bind & D3D10_DDI_BIND_STREAM_OUTPUT) || !res->soCounter || !res->slice || !offsets ||
-          runtime_is_offered(resource_runtime(res)) || res->size > dev->caps->maxFeedbackBuffer ||
+          resource_is_offered(res) || res->size > dev->caps->maxFeedbackBuffer ||
           (offsets[i] != UINT_MAX && ((offsets[i] & 3) || offsets[i] > res->size))) {
          TG_ERROR(dev, E_INVALIDARG); return;
       }
