@@ -1,0 +1,106 @@
+/* SPDX-License-Identifier: MIT */
+#include "stream_bindings.h"
+
+#include <cstdarg>
+#include <cstdio>
+
+void
+StreamBindings::fail(const char *format, ...)
+{
+   if (!error.empty())
+      return;
+   char text[200];
+   va_list args;
+   va_start(args, format);
+   vsnprintf(text, sizeof(text), format, args);
+   va_end(args);
+   error = text;
+}
+
+uint32_t
+StreamBindings::root_word(unsigned group, uint32_t offset)
+{
+   const StreamCbuf &root = model_.cbuf(group, 0);
+   const auto *cpu = root.valid && offset + 4 <= root.size ?
+      static_cast<const uint32_t *>(nvk_stream_map(root.address + offset, 4)) : nullptr;
+   if (!cpu) {
+      fail("root table is not readable for group %u", group);
+      return 0;
+   }
+   return *cpu;
+}
+
+uint64_t
+StreamBindings::set_address(const nvk_probe_shader &shader, uint32_t set)
+{
+   const int slot = nvk_probe_set_slot(&shader, set);
+   if (slot < 0) {
+      const uint32_t offset = nvk_probe_root_set(set);
+      return (uint64_t)root_word(shader.group, offset + 4) << 32 | root_word(shader.group, offset);
+   }
+   const StreamCbuf &c = model_.cbuf(shader.group, slot);
+   if (!c.valid)
+      fail("group %u slot %d for set %u is unbound", shader.group, slot, set);
+   return c.address;
+}
+
+bool
+StreamBindings::reads_set(const nvk_probe_shader &shader, uint32_t set) const
+{
+   return nvk_probe_set_slot(&shader, set) >= 0 || nvk_probe_root_read_known(&shader, nvk_probe_root_set(set), 8);
+}
+
+uint32_t
+StreamBindings::set_word(const nvk_probe_shader &shader, uint32_t set, uint32_t offset)
+{
+   const uint64_t memory = set_address(shader, set);
+   const auto *cpu = static_cast<const uint32_t *>(nvk_stream_map(memory + offset, 4));
+   if (!cpu) {
+      fail("set %u: descriptor memory is not mapped at offset %x", set, offset);
+      return 0;
+   }
+   return *cpu;
+}
+
+StreamUbo
+StreamBindings::ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout, uint32_t set, uint32_t binding)
+{
+   const uint32_t offset = nvk_probe_binding_offset(layout, binding, 0);
+   const int dynamic = nvk_probe_binding_dynamic(layout, binding, 0);
+   const int slot = nvk_probe_ubo_slot(&shader, set, offset, dynamic);
+   StreamUbo u;
+   if (slot >= 0) {
+      const StreamCbuf &c = model_.cbuf(shader.group, slot);
+      if (c.valid) { /* otherwise it reads zeros, like a null descriptor */
+         u.address = c.address;
+         u.size = c.size;
+      }
+      u.promoted = true;
+   } else if (dynamic >= 0 ? !nvk_probe_root_read_known(&shader, nvk_probe_root_dynamic_buffer(0, 0), 4) :
+                             !reads_set(shader, set)) {
+      u.read = false;
+   } else if (dynamic >= 0) {
+      const uint32_t start = nvk_probe_root_dynamic_start(set);
+      const uint32_t index = (root_word(shader.group, start & ~3u) >> (8 * (start & 3)) & 0xff) + dynamic;
+      u.address = (uint64_t)root_word(shader.group, nvk_probe_root_dynamic_buffer(1, index)) << 32 |
+                  root_word(shader.group, nvk_probe_root_dynamic_buffer(0, index));
+      u.size = root_word(shader.group, nvk_probe_root_dynamic_buffer(2, index));
+   } else {
+      u.address = (uint64_t)set_word(shader, set, offset + 4) << 32 | set_word(shader, set, offset);
+      u.size = set_word(shader, set, offset + 8);
+   }
+   return u;
+}
+
+void
+StreamBindings::check_data(const nvk_probe_shader &shader)
+{
+   uint64_t address;
+   const int slot = nvk_probe_data_slot(&shader, &address);
+   if (slot < 0)
+      return;
+   const StreamCbuf &c = model_.cbuf(shader.group, slot);
+   if (!c.valid || c.address != address)
+      fail("group %u slot %d: shader constants at %llx, bound is %llx", shader.group, slot, (unsigned long long)address,
+           c.valid ? (unsigned long long)c.address : 0ull);
+}

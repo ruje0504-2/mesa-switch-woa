@@ -4,6 +4,7 @@
  */
 #include "nvk_descriptor_set_layout.h"
 
+#include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set.h"
 #include "nvk_descriptor_types.h"
 #include "nvk_device.h"
@@ -11,9 +12,11 @@
 #include "nvk_physical_device.h"
 #include "nvk_sampler.h"
 
+#include "vk_internal_exts.h"
 #include "vk_pipeline_layout.h"
 
 #include "clb097.h"
+#include "clc597.h"
 
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
@@ -128,6 +131,34 @@ nvk_descriptor_stride_align_for_type(const struct nvk_physical_device *pdev,
    assert(*stride <= NVK_MAX_DESCRIPTOR_SIZE);
 }
 
+/** Whether sets keep a copy of a uniform buffer binding in cached memory
+ *
+ * Before Turing a uniform buffer is only fast when it is bound as a cbuf, and
+ * that takes its address in the command stream.  Descriptor memory is not
+ * readable at a reasonable cost (it is write combined on Windows), so sets
+ * remember what was written.
+ *
+ * The contents are consumed while recording the draw or dispatch.  That is
+ * not allowed if the client may update the descriptor later, and we must not
+ * look at descriptors which are allowed to be stale.
+ */
+static bool
+nvk_binding_wants_ubo_copy(const struct nvk_physical_device *pdev,
+                           const struct nvk_descriptor_set_layout *layout,
+                           const struct nvk_descriptor_set_binding_layout *binding)
+{
+   return pdev->info.cls_eng3d < TURING_A &&
+          binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+          !(layout->flags &
+            (VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT |
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT)) &&
+          !(binding->flags &
+            (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+             VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
+}
+
 static const VkMutableDescriptorTypeListEXT *
 nvk_descriptor_get_type_list(VkDescriptorType type,
                              const VkMutableDescriptorTypeCreateInfoEXT *info,
@@ -157,6 +188,33 @@ nvk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
    }
 
    vk_object_free(&dev->vk, NULL, layout);
+}
+
+/** Checks that every binding is one 32-bit handle and all of them fit */
+static bool
+nvk_descriptor_set_layout_is_handles(const struct nvk_physical_device *pdev,
+                                     const struct nvk_descriptor_set_layout *layout)
+{
+   const struct nvk_root_descriptor_table *root = NULL;
+
+   if (nvk_use_hw_root_table(&pdev->info, true) ||
+       nvk_use_edb_buffer_views(pdev) || layout->flags != 0 ||
+       layout->vk.dynamic_descriptor_count > 0 ||
+       layout->max_buffer_size > sizeof(root->dynamic_buffers))
+      return false;
+
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      const struct nvk_descriptor_set_binding_layout *binding =
+         &layout->binding[b];
+      if (binding->array_size != 1 || binding->flags != 0 ||
+          binding->offset != b * sizeof(uint32_t) ||
+          binding->immutable_samplers != NULL ||
+          (binding->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+           binding->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE))
+         return false;
+   }
+
+   return true;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -332,10 +390,38 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
    layout->max_buffer_size = buffer_size + max_variable_descriptor_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
 
+   layout->root_handles =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           NVK_TGD3D_HANDLE_SET_INFO_MESA) != NULL;
+   if (layout->root_handles &&
+       !nvk_descriptor_set_layout_is_handles(pdev, layout)) {
+      nvk_descriptor_set_layout_destroy(&dev->vk, &layout->vk);
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
+
+   /* The copies have to be addressable by nvk_cbuf::dynamic_idx.  Leave large
+    * arrays alone, it is not worth remembering all of them.
+    */
+   STATIC_ASSERT(NVK_MAX_DYNAMIC_BUFFERS + NVK_MAX_CBUF_DESCRIPTORS <= UINT8_MAX);
+   for (uint32_t b = 0; b < num_bindings; b++) {
+      struct nvk_descriptor_set_binding_layout *binding = &layout->binding[b];
+      if (binding->array_size == 0 ||
+          !nvk_binding_wants_ubo_copy(pdev, layout, binding) ||
+          binding->array_size > NVK_MAX_CBUF_DESCRIPTORS - layout->ubo_copy_count)
+         continue;
+
+      binding->ubo_copy_index =
+         1 + dynamic_buffer_count + layout->ubo_copy_count;
+      layout->ubo_copy_count += binding->array_size;
+   }
+
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
 
 #define BLAKE3_UPDATE_VALUE(x) _mesa_blake3_update(&blake3_ctx, &(x), sizeof(x));
+   /* Shaders find descriptors in different places depending on these */
+   BLAKE3_UPDATE_VALUE(layout->flags);
+   BLAKE3_UPDATE_VALUE(layout->root_handles);
    BLAKE3_UPDATE_VALUE(layout->non_variable_descriptor_buffer_size);
    BLAKE3_UPDATE_VALUE(layout->vk.dynamic_descriptor_count);
    BLAKE3_UPDATE_VALUE(layout->binding_count);
@@ -347,6 +433,7 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
       BLAKE3_UPDATE_VALUE(layout->binding[b].offset);
       BLAKE3_UPDATE_VALUE(layout->binding[b].stride);
       BLAKE3_UPDATE_VALUE(layout->binding[b].dynamic_buffer_index);
+      BLAKE3_UPDATE_VALUE(layout->binding[b].ubo_copy_index);
 
       if (layout->binding[b].immutable_samplers != NULL) {
          for (uint32_t i = 0; i < layout->binding[b].array_size; i++) {

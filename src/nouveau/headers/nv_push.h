@@ -22,8 +22,14 @@ struct nv_push {
    /* A pointer to the last method header */
    uint32_t *last_hdr;
 
-   /* The value in the last method header, used to avoid read-back */
-   uint32_t last_hdr_dw;
+   /* The value in the last method header, used to avoid read-back
+    *
+    * This is always a 32-bit value.  The type differs from the one of the
+    * pushed words on purpose: They cannot alias then, so compilers keep the
+    * writer state in registers and store each header once instead of going
+    * through memory (which may be write-combined) for every single word.
+    */
+   unsigned long last_hdr_dw;
 
 #ifndef NDEBUG
    /* A mask of valid subchannels */
@@ -127,7 +133,11 @@ __push_verify(struct nv_push *push)
    assert(last_count);
 }
 
-static inline void
+/* The writers below are only a handful of instructions once the header of the
+ * current method is known at compile time.  Compilers judge by their size
+ * before that, so don't leave the decision to them.
+ */
+static ALWAYS_INLINE void
 __push_hdr(struct nv_push *push, uint32_t hdr)
 {
    __push_verify(push);
@@ -234,7 +244,7 @@ __push_0inc(struct nv_push *push, int subc, uint32_t mthd)
 
 #define NV_PUSH_MAX_COUNT DRF_MASK(NV906F_DMA_METHOD_COUNT)
 
-static inline bool
+static ALWAYS_INLINE bool
 nv_push_update_count(struct nv_push *push, uint16_t count)
 {
    assert(push->last_hdr != NULL);
@@ -259,7 +269,7 @@ nv_push_update_count(struct nv_push *push, uint16_t count)
    return true;
 }
 
-static inline void
+static ALWAYS_INLINE void
 P_INLINE_DATA(struct nv_push *push, uint32_t value)
 {
    assert(push->end < push->limit);
@@ -270,7 +280,7 @@ P_INLINE_DATA(struct nv_push *push, uint32_t value)
    }
 }
 
-static inline void
+static ALWAYS_INLINE void
 P_INLINE_FLOAT(struct nv_push *push, float value)
 {
    assert(push->end < push->limit);
@@ -281,7 +291,7 @@ P_INLINE_FLOAT(struct nv_push *push, float value)
    }
 }
 
-static inline void
+static ALWAYS_INLINE void
 P_INLINE_ARRAY(struct nv_push *push, const uint32_t *data, int num_dw)
 {
    assert(push->end + num_dw <= push->limit);
@@ -293,7 +303,7 @@ P_INLINE_ARRAY(struct nv_push *push, const uint32_t *data, int num_dw)
 }
 
 /* internally used by generated inlines. */
-static inline void
+static ALWAYS_INLINE void
 nv_push_val(struct nv_push *push, uint32_t idx, uint32_t val)
 {
    ASSERTED uint32_t last_hdr_dw = push->last_hdr_dw;

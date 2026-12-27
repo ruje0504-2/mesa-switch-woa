@@ -72,7 +72,7 @@ nvk_tgd3d_negotiate_additional_state(struct vk_device *dev,
    /* A fixed-clock comparison did not establish a win for I386, nor for
     * general MRT blending. Advertise only the measured admission subsets. */
    (void)dev;
-#ifdef _WIN64
+#if defined(_WIN64) || !defined(_WIN32)
    query->api->groups = NVK_TGD3D_STATE_DEPTH_STENCIL_BIT;
    query->api->owner = vk_device_to_handle(dev);
    query->api->set_depth_stencil = vk_cmd_set_tgd3d_depth_stencil_state;

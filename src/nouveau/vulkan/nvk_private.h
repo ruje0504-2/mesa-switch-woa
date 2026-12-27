@@ -7,8 +7,17 @@
 
 #include <assert.h>
 
+#include "util/detect_os.h"
 #include "vk_log.h"
 #include "vk_util.h"
+
+/* The GM20B WDDM KMD validates every push word against a fixed grammar, so the
+ * Windows driver emits slightly different packets.  Host tests select the same
+ * shapes to run the KMD validator on real driver output without a device.
+ */
+#ifndef NVK_WDDM_STREAM
+#define NVK_WDDM_STREAM DETECT_OS_WINDOWS
+#endif
 
 #define NVK_MAX_SETS 32
 #define NVK_MAX_PUSH_SIZE 256
@@ -25,8 +34,15 @@
 #define NVK_MAX_DESCRIPTOR_SET_SIZE (1u << 30)
 #define NVK_MAX_INLINE_UNIFORM_BLOCK_SIZE (1u << 16)
 #define NVK_MAX_DESCRIPTORS (1 << 20)
-#define NVK_PUSH_DESCRIPTOR_SET_SIZE \
-   (NVK_MAX_PUSH_DESCRIPTORS * NVK_MAX_DESCRIPTOR_SIZE)
+/* Room for the pushed descriptors of any client, and for the constant buffers
+ * of all graphics stages of the tgd3d frontend (5 stages with 14 slots).
+ */
+#define NVK_PUSH_DESCRIPTOR_SET_SIZE 1280
+static_assert(NVK_PUSH_DESCRIPTOR_SET_SIZE >=
+              NVK_MAX_PUSH_DESCRIPTORS * NVK_MAX_DESCRIPTOR_SIZE,
+              "Push descriptor sets must fit");
+/* Uniform buffer descriptors which a set keeps a CPU copy of */
+#define NVK_MAX_CBUF_DESCRIPTORS 128
 #define NVK_SSBO_BOUNDS_CHECK_ALIGNMENT 4
 #define NVK_MAX_MULTIVIEW_VIEW_COUNT 32
 #define NVK_MAX_DISCARD_RECTANGLES 8

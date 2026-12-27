@@ -1,0 +1,289 @@
+/* SPDX-License-Identifier: MIT */
+#include "host_d3d9.h"
+
+#include "tgd3d_legacy9.h"
+
+namespace host {
+
+/* ------------------------------------------------------------------ */
+/* Shader assembler: Shader Model 2 tokens                              */
+
+namespace {
+
+enum : UINT {
+   MOV = 0x02000001, ADD = 0x03000002, MUL = 0x03000005, DP4 = 0x03000009, DCL = 0x0200001f, TEXLD = 0x03000042,
+   DEF = 0x05000051, END = 0x0000ffff, MOVA = 0x0200002e, ADD_RELATIVE = 0x04000002,
+   REP = 0x01000026, ENDREP = 0x00000027, IF = 0x01000028, ENDIF = 0x0000002b,
+   /* destination registers with a full write mask, and as sources */
+   D_TEMP = 0x800f0000, D_INPUT = 0x900f0000, D_CONST = 0xa00f0000, D_TEXCOORD = 0xb00f0000,
+   D_POSITION = 0xc0000000, D_COLOR = 0xd00f0000, D_COORD = 0xe00f0000, D_TARGET = 0x800f0800, D_SAMPLER = 0xa00f0800,
+   S_TEMP = 0x80e40000, S_INPUT = 0x90e40000, S_CONST = 0xa0e40000, S_TEXCOORD = 0xb0e40000, S_SAMPLER = 0xa0e40800,
+   S_INTEGER = 0xf0e40000, S_BOOLEAN = 0xe0e40800, D_ADDRESS_X = 0xb0010000, S_ADDRESS_X = 0xb0000000, RELATIVE = 0x2000,
+};
+
+void append(std::vector<UINT> &code, std::initializer_list<UINT> tokens) { code.insert(code.end(), tokens); }
+
+/* A constant of the shader's own, out of reach of the application's. */
+void define_salt(std::vector<UINT> &code, UINT reg, uint32_t salt)
+{
+   const float value = 1.0f + salt;
+   UINT bits;
+   memcpy(&bits, &value, sizeof(bits));
+   append(code, {DEF, D_CONST | reg, bits, bits, bits, bits});
+}
+
+}
+
+std::vector<UINT> assemble9_vertex(const Shader9Desc &d)
+{
+   HOST_CHECK(d.constants >= 4 && d.constants < 255);
+   std::vector<UINT> code = {0xfffe0200};
+   define_salt(code, 255, d.salt);
+   append(code, {DCL, 0x80000000u | D3DDECLUSAGE_POSITION, D_INPUT | 0});
+   if (d.color) append(code, {DCL, 0x80000000u | D3DDECLUSAGE_COLOR, D_INPUT | 1});
+   if (d.coordinates) append(code, {DCL, 0x80000000u | D3DDECLUSAGE_TEXCOORD, D_INPUT | 2});
+   for (UINT i = 0; i < 4; i++) append(code, {DP4, D_POSITION | 0x10000u << i, S_INPUT | 0, S_CONST | i});
+   append(code, {MUL, D_TEMP | 0, S_INPUT | (d.color ? 1u : 0u), S_CONST | 255});
+   for (UINT i = 4; i < d.constants; i++) append(code, {ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | i});
+   if (d.relative) append(code, {MOVA, D_ADDRESS_X, S_INPUT | 0, ADD_RELATIVE, D_TEMP | 0, S_TEMP | 0, S_CONST | 4 | RELATIVE, S_ADDRESS_X});
+   if (d.loop) append(code, {REP, S_INTEGER | 0, ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | 0, ENDREP,
+                             IF, S_BOOLEAN | 0, ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | 1, ENDIF});
+   append(code, {MOV, D_COLOR | 0, S_TEMP | 0, MOV, D_COORD | 0, S_INPUT | (d.coordinates ? 2u : 0u), END});
+   return code;
+}
+
+std::vector<UINT> assemble9_pixel(const Shader9Desc &d)
+{
+   HOST_CHECK(d.constants < 31 && d.textures <= 16);
+   std::vector<UINT> code = {0xffff0200};
+   define_salt(code, 31, d.salt);
+   append(code, {DCL, 0x80000000u, D_INPUT | 0});
+   if (d.textures) append(code, {DCL, 0x80000000u, D_TEXCOORD | 0});
+   for (UINT i = 0; i < d.textures; i++) append(code, {DCL, 0x90000000u, D_SAMPLER | i});
+   append(code, {MUL, D_TEMP | 0, S_INPUT | 0, S_CONST | 31});
+   for (UINT i = 0; i < d.textures; i++)
+      append(code, {TEXLD, D_TEMP | 1, S_TEXCOORD | 0, S_SAMPLER | i, MUL, D_TEMP | 0, S_TEMP | 0, S_TEMP | 1});
+   for (UINT i = 0; i < d.constants; i++) append(code, {ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | i});
+   append(code, {MOV, D_TARGET, S_TEMP | 0, END});
+   return code;
+}
+
+/* ------------------------------------------------------------------ */
+
+void Device9::check(HRESULT hr, const char *what) const
+{
+   if (SUCCEEDED(hr)) return;
+   fprintf(stderr, "Direct3D 9 %s: 0x%08x\n", what, (unsigned)hr);
+   abort();
+}
+
+Device9::Device9(Adapter &adapter)
+{
+   fill_callbacks(&callbacks);
+   D3DDDIARG_CREATEDEVICE args = {};
+   args.hDevice = this;
+   args.Interface = tgd3d::D3D9_RUNTIME_INTERFACE;
+   args.Version = D3D_UMD_INTERFACE_VERSION_WDDM2_0;
+   args.pCallbacks = &callbacks;
+   args.pDeviceFuncs = &ddi;
+   check(tgd3d::legacy9_create_device(&adapter.state, &args), "CreateDevice");
+   handle = args.hDevice;
+   initialize();
+}
+Device9::~Device9() { check(ddi.pfnDestroyDevice(handle), "DestroyDevice"); }
+
+HANDLE Device9::surface(UINT width, UINT height, D3DDDIFORMAT format, bool target)
+{
+   D3DDDI_SURFACEINFO info = {width, height, 1};
+   D3DDDIARG_CREATERESOURCE2 d = {};
+   d.Format = format;
+   d.Pool = D3DDDIPOOL_VIDEOMEMORY;
+   d.pSurfList = &info;
+   d.SurfCount = d.MipLevels = 1;
+   if (target) d.Flags.RenderTarget = 1;
+   else d.Flags.ZBuffer = 1;
+   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(surface)");
+   return d.hResource;
+}
+
+HANDLE Device9::texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, const void *data)
+{
+   std::vector<D3DDDI_SURFACEINFO> info;
+   for (UINT l = 0; l < levels; l++) {
+      const UINT w = std::max(1u, width >> l), h = std::max(1u, height >> l);
+      info.push_back({w, h, 1, data, w * 4, 0});
+   }
+   D3DDDIARG_CREATERESOURCE2 d = {};
+   d.Format = format;
+   d.Pool = D3DDDIPOOL_VIDEOMEMORY;
+   d.pSurfList = info.data();
+   d.SurfCount = d.MipLevels = levels;
+   d.Flags.Texture = 1;
+   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(texture)");
+   return d.hResource;
+}
+
+HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
+{
+   D3DDDI_SURFACEINFO info = {bytes, 1, 1, data, bytes, bytes};
+   D3DDDIARG_CREATERESOURCE2 d = {};
+   d.Format = index_size == 2 ? D3DDDIFMT_INDEX16 : index_size == 4 ? D3DDDIFMT_INDEX32 : D3DDDIFMT_VERTEXDATA;
+   d.Pool = D3DDDIPOOL_VIDEOMEMORY;
+   d.pSurfList = &info;
+   d.SurfCount = d.MipLevels = 1;
+   d.Flags.VertexBuffer = !index_size;
+   d.Flags.IndexBuffer = index_size != 0;
+   d.Flags.Dynamic = dynamic;
+   d.Flags.WriteOnly = 1;
+   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(buffer)");
+   return d.hResource;
+}
+HANDLE Device9::vertex_buffer(UINT bytes, bool dynamic, const void *data) { return buffer(bytes, dynamic, data, 0); }
+HANDLE Device9::index_buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
+{
+   return buffer(bytes, dynamic, data, index_size);
+}
+
+HANDLE Device9::declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements)
+{
+   D3DDDIARG_CREATEVERTEXSHADERDECL d = {};
+   d.NumVertexElements = elements.size();
+   check(ddi.pfnCreateVertexShaderDecl(handle, &d, elements.begin()), "CreateVertexShaderDecl");
+   return d.ShaderHandle;
+}
+HANDLE Device9::vertex_shader(const std::vector<UINT> &code)
+{
+   D3DDDIARG_CREATEVERTEXSHADERFUNC d = {UINT(code.size() * 4)};
+   check(ddi.pfnCreateVertexShaderFunc(handle, &d, code.data()), "CreateVertexShaderFunc");
+   return d.ShaderHandle;
+}
+HANDLE Device9::pixel_shader(const std::vector<UINT> &code)
+{
+   D3DDDIARG_CREATEPIXELSHADER d = {UINT(code.size() * 4)};
+   check(ddi.pfnCreatePixelShader(handle, &d, code.data()), "CreatePixelShader");
+   return d.ShaderHandle;
+}
+
+void Device9::state(D3DRENDERSTATETYPE state, UINT value)
+{
+   const D3DDDIARG_RENDERSTATE d = {D3DDDIRENDERSTATETYPE(state), value};
+   check(ddi.pfnSetRenderState(handle, &d), "SetRenderState");
+}
+void Device9::stage(UINT stage, D3DDDITEXTURESTAGESTATETYPE state, UINT value)
+{
+   const D3DDDIARG_TEXTURESTAGESTATE d = {stage, state, value};
+   check(ddi.pfnSetTextureStageState(handle, &d), "SetTextureStageState");
+}
+void Device9::bind_texture(UINT stage, HANDLE texture) { check(ddi.pfnSetTexture(handle, stage, texture), "SetTexture"); }
+void Device9::stream(UINT index, HANDLE buffer, UINT offset, UINT stride)
+{
+   const D3DDDIARG_SETSTREAMSOURCE d = {index, buffer, offset, stride};
+   check(ddi.pfnSetStreamSource(handle, &d), "SetStreamSource");
+}
+void Device9::user_stream(UINT index, const void *data, UINT stride)
+{
+   const D3DDDIARG_SETSTREAMSOURCEUM d = {index, stride};
+   check(ddi.pfnSetStreamSourceUm(handle, &d, data), "SetStreamSourceUm");
+}
+void Device9::frequency(UINT index, UINT divider)
+{
+   const D3DDDIARG_SETSTREAMSOURCEFREQ d = {index, divider};
+   check(ddi.pfnSetStreamSourceFreq(handle, &d), "SetStreamSourceFreq");
+}
+void Device9::indices(HANDLE buffer, UINT index_size)
+{
+   const D3DDDIARG_SETINDICES d = {buffer, index_size};
+   check(ddi.pfnSetIndices(handle, &d), "SetIndices");
+}
+void Device9::vs_constants(UINT first, UINT count, const void *data)
+{
+   const D3DDDIARG_SETVERTEXSHADERCONST d = {first, count};
+   check(ddi.pfnSetVertexShaderConst(handle, &d, data), "SetVertexShaderConst");
+}
+void Device9::ps_constants(UINT first, UINT count, const void *data)
+{
+   const D3DDDIARG_SETPIXELSHADERCONST d = {first, count};
+   check(ddi.pfnSetPixelShaderConst(handle, &d, static_cast<const FLOAT *>(data)), "SetPixelShaderConst");
+}
+void Device9::target(HANDLE color, HANDLE depth)
+{
+   const D3DDDIARG_SETRENDERTARGET c = {0, color, 0};
+   check(ddi.pfnSetRenderTarget(handle, &c), "SetRenderTarget");
+   const D3DDDIARG_SETDEPTHSTENCIL z = {depth};
+   check(ddi.pfnSetDepthStencil(handle, &z), "SetDepthStencil");
+}
+void Device9::viewport(UINT width, UINT height, UINT x, UINT y)
+{
+   const D3DDDIARG_VIEWPORTINFO v = {x, y, width, height};
+   check(ddi.pfnSetViewport(handle, &v), "SetViewport");
+   const D3DDDIARG_ZRANGE z = {0.0f, 1.0f};
+   check(ddi.pfnSetZRange(handle, &z), "SetZRange");
+}
+void Device9::clear(UINT color, bool depth)
+{
+   const D3DDDIARG_CLEAR d = {D3DCLEAR_TARGET | (depth ? D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL : 0u) | 8u, color, 1.0f, 0};
+   check(ddi.pfnClear(handle, &d, 0, nullptr), "Clear");
+}
+
+void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind)
+{
+   D3DDDIARG_LOCK d = {};
+   d.hResource = buffer;
+   d.Range = {offset, bytes};
+   d.Flags.RangeValid = bytes != 0;
+   d.Flags.NoOverwrite = kind == NoOverwrite;
+   d.Flags.Discard = kind == Discard;
+   d.Flags.ReadOnly = kind == ReadOnly;
+   d.Flags.WriteOnly = kind == NoOverwrite || kind == Discard;
+   check(ddi.pfnLock(handle, &d), "Lock");
+   return d.pSurfData;
+}
+void Device9::unlock(HANDLE buffer)
+{
+   D3DDDIARG_UNLOCK d = {};
+   d.hResource = buffer;
+   check(ddi.pfnUnlock(handle, &d), "Unlock");
+}
+
+void Device9::draw(UINT first_vertex, UINT triangles)
+{
+   const D3DDDIARG_DRAWPRIMITIVE d = {D3DPT_TRIANGLELIST, first_vertex, triangles};
+   check(ddi.pfnDrawPrimitive(handle, &d, nullptr), "DrawPrimitive");
+}
+void Device9::draw_indexed(INT base, UINT minimum, UINT vertices, UINT start, UINT triangles)
+{
+   const D3DDDIARG_DRAWINDEXEDPRIMITIVE d = {D3DPT_TRIANGLELIST, base, minimum, vertices, start, triangles};
+   check(ddi.pfnDrawIndexedPrimitive(handle, &d), "DrawIndexedPrimitive");
+}
+void Device9::flush() { check(ddi.pfnFlush1(handle, 0), "Flush"); }
+
+void Device9::initialize()
+{
+   const struct { D3DRENDERSTATETYPE state; UINT value; } states[] = {
+      {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_SHADEMODE, D3DSHADE_GOURAUD},
+      {D3DRS_ZWRITEENABLE, TRUE}, {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_LASTPIXEL, TRUE},
+      {D3DRS_SRCBLEND, D3DBLEND_ONE}, {D3DRS_DESTBLEND, D3DBLEND_ZERO}, {D3DRS_CULLMODE, D3DCULL_CCW},
+      {D3DRS_ZFUNC, D3DCMP_LESSEQUAL}, {D3DRS_ALPHAREF, 0}, {D3DRS_ALPHAFUNC, D3DCMP_ALWAYS},
+      {D3DRS_DITHERENABLE, FALSE}, {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_FOGENABLE, FALSE},
+      {D3DRS_SPECULARENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE}, {D3DRS_TEXTUREFACTOR, 0xffffffff},
+      {D3DRS_COLORWRITEENABLE, 15}, {D3DRS_BLENDOP, D3DBLENDOP_ADD}, {D3DRS_SCISSORTESTENABLE, FALSE},
+      {D3DRS_MULTISAMPLEANTIALIAS, TRUE}, {D3DRS_MULTISAMPLEMASK, 0xffffffff},
+   };
+   for (const auto &s : states) state(s.state, s.value);
+   for (UINT i = 0; i < 8; i++) {
+      stage(i, D3DDDITSS_COLOROP, i ? D3DTOP_DISABLE : D3DTOP_MODULATE);
+      stage(i, D3DDDITSS_COLORARG1, D3DTA_TEXTURE);
+      stage(i, D3DDDITSS_COLORARG2, D3DTA_CURRENT);
+      stage(i, D3DDDITSS_ALPHAOP, i ? D3DTOP_DISABLE : D3DTOP_SELECTARG1);
+      stage(i, D3DDDITSS_ALPHAARG1, D3DTA_TEXTURE);
+      stage(i, D3DDDITSS_ALPHAARG2, D3DTA_CURRENT);
+      stage(i, D3DDDITSS_TEXCOORDINDEX, i);
+      stage(i, D3DDDITSS_ADDRESSU, D3DTADDRESS_WRAP);
+      stage(i, D3DDDITSS_ADDRESSV, D3DTADDRESS_WRAP);
+      stage(i, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR);
+      stage(i, D3DDDITSS_MAGFILTER, D3DTEXF_LINEAR);
+      stage(i, D3DDDITSS_MIPFILTER, D3DTEXF_POINT);
+   }
+}
+
+}

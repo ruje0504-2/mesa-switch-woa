@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Read-only access to the few NVK internals a stream check needs: where a
+ * compiled shader expects to find each uniform buffer.
+ */
+#ifndef NVK_PROBE_H
+#define NVK_PROBE_H
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct nvk_probe_shader {
+   const void *shader;
+   uint32_t group;     /* constant-buffer group of its stage */
+   uint32_t program;   /* offset programmed into SET_PIPELINE_PROGRAM */
+   uint32_t bindings;  /* hardware constant-buffer slots in use */
+};
+
+struct nvk_probe_shader nvk_probe_shader_object(VkShaderEXT handle);
+/* What a command buffer being recorded would draw or dispatch with.  Used to
+ * find the shaders inside pipelines. */
+struct nvk_probe_shader nvk_probe_bound_shader(VkCommandBuffer cmd, VkShaderStageFlagBits stage);
+
+/* NAK's listing, NULL unless the shader was created with
+ * VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA. */
+const char *nvk_probe_shader_asm(const struct nvk_probe_shader *shader);
+/* Does the driver know that the shader reads these bytes of the root table?
+ * True as well if the driver always keeps them current. */
+bool nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset, uint32_t bytes);
+
+/* Offset of a binding's descriptor within its set's memory. */
+uint32_t nvk_probe_binding_offset(VkDescriptorSetLayout layout, uint32_t binding, uint32_t index);
+/* Index among the set's dynamic buffers, or -1. */
+int nvk_probe_binding_dynamic(VkDescriptorSetLayout layout, uint32_t binding, uint32_t index);
+
+/* Hardware slot which holds the whole buffer for this binding, or -1 when
+ * the shader loads the descriptor and reads the buffer through memory. */
+int nvk_probe_ubo_slot(const struct nvk_probe_shader *shader, uint32_t set,
+                       uint32_t desc_offset, int dynamic_index);
+/* Hardware slot which holds the memory of a descriptor set, or -1. */
+int nvk_probe_set_slot(const struct nvk_probe_shader *shader, uint32_t set);
+/* Hardware slot of the shader's own constant data and where that lies, or -1. */
+int nvk_probe_data_slot(const struct nvk_probe_shader *shader, uint64_t *address);
+
+/* Where a bound buffer or the first plane of a bound image lies. */
+uint64_t nvk_probe_buffer_address(VkBuffer buffer);
+uint64_t nvk_probe_image_address(VkImage image);
+
+/* Byte offsets inside the root table bound to slot 0. */
+uint32_t nvk_probe_root_set(uint32_t set);
+uint32_t nvk_probe_root_dynamic_start(uint32_t set);
+uint32_t nvk_probe_root_dynamic_buffer(uint32_t component, uint32_t index);
+uint32_t nvk_probe_root_push(void);
+/* Written by the driver's draw macros. */
+uint32_t nvk_probe_root_base_vertex(void);
+uint32_t nvk_probe_root_base_instance(void);
+uint32_t nvk_probe_root_size(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

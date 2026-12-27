@@ -4,9 +4,11 @@
 #include <cwchar>
 #include <cstring>
 
+#ifdef _WIN32 /* a host build has a wider WCHAR and no ETW consumer */
 static_assert(sizeof(tgd3d_trace_data) == 96, "ETW numeric payload layout");
 static_assert(sizeof(tgd3d_trace_timing) == 184, "ETW timing payload layout");
 static_assert(sizeof(tgd3d_trace_shader_source) == 120, "ETW shader source header layout");
+#endif
 
 namespace tgd3d {
 

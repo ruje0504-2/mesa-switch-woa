@@ -96,6 +96,8 @@ if with_platform_switch
   )
 elif with_platform_windows
   nvk_files += files(
+    'nvk_tgd3d_binding.c',
+    'nvk_tgd3d_binding.h',
     'nvk_tgd3d_state.c',
     'nvkmd/windows/nvkmd_windows.c',
     'nvkmd/windows/nvkmd_windows_queue.c',
@@ -110,6 +112,10 @@ else
     'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
     'nvkmd/nouveau/nvkmd_nouveau_va.c',
   )
+  if with_tests and with_tools.contains('drm-shim')
+    # tests/host drives the interface of the tgd3d frontend as well
+    nvk_files += files('nvk_tgd3d_binding.c', 'nvk_tgd3d_state.c')
+  endif
 endif
 
 nvkcl_files = files(
@@ -451,6 +457,10 @@ if with_tests and with_platform_windows
     dependencies : nvk_deps,
     link_with : libnvk,
     link_args : ld_args_gc_sections), suite : ['nouveau'])
+endif
+
+if with_tests and with_tools.contains('drm-shim') and not with_platform_windows
+  subdir('tests/host')
 endif
 
 if with_tests and not with_platform_android

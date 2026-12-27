@@ -1,0 +1,1213 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Usage: nvk-stream-check <libvulkan_nouveau.so> <spirv-dir> <log> [seeds]
+ *                         [draws] [bind:N|constant:N|state:N]
+ *
+ * Records randomized but reproducible Vulkan workloads with the production
+ * driver, sends every submission through the KMD's admission code and then
+ * through a front-end model, and at each draw
+ *
+ *  - checks uniform buffers, textures, push constants, vertex and index
+ *    buffers against what the API calls asked for, and
+ *  - appends the change in effective hardware state to <log>.
+ *
+ * Two driver builds are equivalent for these workloads when both runs pass
+ * and their logs are identical.  Lines starting with '~' hold values which
+ * may legitimately change with the compiler and are ignored by compare.py.
+ *
+ * If the driver has the private binding interface for tgd3d, half as many
+ * additional seeds use it.  Their log goes to <log>.private because there may
+ * be nothing to compare it with.
+ *
+ * The last argument makes the model lose the Nth write of a kind, to see
+ * whether the checks would notice.
+ */
+#include "stream_bindings.h"
+
+#include <cinttypes>
+#include <cstdarg>
+#include <cstring>
+#include <random>
+
+extern "C" {
+#include "nvk_scene.h"
+#include "drf.h"
+#include "clb197.h"
+#include "clb1c0.h"
+#include "clb1c0qmd.h"
+}
+
+namespace {
+
+struct Range {
+   uint64_t base, end;
+   std::string name;
+};
+
+struct UboState {
+   uint64_t address = 0;
+   uint32_t size = 0;
+};
+
+/* What the application asked for, tracked from the API calls alone. */
+struct Expected {
+   scene_ubo_mode mode = SCENE_UBO_SET;
+   bool many = false; /* the shader which uses SCENE_MANY_UBOS buffers */
+   UboState ubo[SCENE_MANY_UBOS];
+   uint32_t handles[SCENE_HANDLES] = {}; /* by binding of the texture set */
+   int variant[2] = {0, 0};
+   bool pipeline = false;
+   uint64_t vb = 0, vb_size = 0, ib = 0, ib_size = 0;
+   uint32_t vb_stride = 0;
+   float push[16] = {};
+   UboState compute_ubo;
+};
+
+/* One command buffer's draws in order; submission replays them. */
+struct ExpectedDraw {
+   Expected state;
+   bool indexed;
+   uint32_t first, count, instances;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+};
+
+class Check {
+public:
+   Check(const char *driver, const char *spirv, const char *log_path, StreamFault fault)
+   {
+      log_ = fopen(log_path, "w");
+      NVK_HOST_CHECK(log_);
+      /* First: device creation submits the context setup. */
+      nvk_stream_set_exec(exec, this);
+      nvk_host_open(&vk_, driver, nullptr);
+      scene_create(&s_, &vk_, spirv);
+      name(s_.constants, "constants");
+      name(s_.geometry, "geometry");
+      name(s_.storage, "storage");
+      model_.on_draw = [this](const StreamDraw &d) { draw_seen(d); };
+      model_.on_clear = [this](uint32_t v) { log("clear %x\n", v); log_state(nullptr); };
+      model_.on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
+      for (unsigned i = 0; i < SCENE_SETS; i++) {
+         for (unsigned b = 0; b < SCENE_UBOS; b++)
+            sets_[i][b] = {constant((i + b) * SCENE_STEP), SCENE_STEP};
+      }
+      learn_shaders();
+      learn_textures();
+      model_.fault = fault;
+      for (uint64_t &n : model_.fault_points)
+         n = 0;
+   }
+
+   ~Check()
+   {
+      nvk_stream_set_exec(nullptr, nullptr);
+      scene_destroy(&s_);
+      nvk_host_close(&vk_);
+      fclose(log_);
+   }
+
+   bool has_private() const { return s_.modes > SCENE_UBO_DIRECT; }
+   void run(unsigned seed, unsigned ops, bool use_private);
+   void open_log(const std::string &path)
+   {
+      fclose(log_);
+      log_ = fopen(path.c_str(), "w");
+      NVK_HOST_CHECK(log_);
+      last_state_.clear();
+   }
+   bool failed() const { return !error_.empty() || !model_.error.empty(); }
+   std::string message() const { return error_.empty() ? model_.error : error_; }
+   const StreamCounters &counters() const { return model_.counters; }
+   const uint64_t *fault_points() const { return model_.fault_points; }
+   const std::string &lost() const { return model_.fault_text; }
+   uint64_t checked_ubos = 0, promoted_ubos = 0, checked_draws = 0, checked_root_reads = 0;
+   uint64_t set_updates = 0, secondaries = 0;
+
+private:
+   static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
+   {
+      auto *self = static_cast<Check *>(data);
+      if (!self->failed())
+         self->model_.exec(pushes, count);
+   }
+
+   void log(const char *format, ...) __attribute__((format(printf, 2, 3)))
+   {
+      va_list args;
+      va_start(args, format);
+      vfprintf(log_, format, args);
+      va_end(args);
+   }
+   void error(const char *format, ...) __attribute__((format(printf, 2, 3)))
+   {
+      if (!error_.empty())
+         return;
+      char text[400];
+      va_list args;
+      va_start(args, format);
+      const int prefix = snprintf(text, sizeof(text), "draw %zu: ", (size_t)checked_draws);
+      vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
+      va_end(args);
+      error_ = text;
+   }
+
+   void name(const nvk_host_buffer &b, const char *text)
+   {
+      ranges_.push_back({b.address, b.address + b.size, text});
+   }
+   std::string address(uint64_t va) const
+   {
+      char text[96];
+      for (const Range &r : ranges_) {
+         if (va >= r.base && va <= r.end) {
+            snprintf(text, sizeof(text), "%s+%" PRIx64, r.name.c_str(), va - r.base);
+            return text;
+         }
+      }
+      return va ? "internal" : "0";
+   }
+   uint64_t constant(uint32_t offset) const { return s_.constants.address + offset; }
+
+   void learn_shaders();
+   void learn_textures();
+   void check_listing(const nvk_probe_shader &shader, const char *name);
+   const nvk_probe_shader &shader(const Expected &e, unsigned stage, char *name, size_t size) const;
+   void log_state(const Expected *e);
+   void draw_seen(const StreamDraw &d);
+   void dispatch_seen(const uint32_t *qmd);
+   void check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned binding, const UboState &want);
+   void check_textures(const nvk_probe_shader &shader);
+   uint32_t handle_word(const nvk_probe_shader &shader, unsigned binding);
+
+   /* Workload */
+   unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
+   void begin();
+   void start_state();
+   void bind_all();
+   void bind_ubos();
+   void bind_textures();
+   void bind_many();
+   void leave_pipeline();
+   void step();
+   void draw();
+   void execute_secondary();
+   VkDescriptorBufferInfo random_buffer(UboState &want);
+   unsigned push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip);
+   void write_set(unsigned set, bool all);
+   void change_sets();
+   VkCommandBuffer secondary();
+
+   nvk_host vk_;
+   scene s_;
+   FILE *log_;
+   StreamModel model_;
+   StreamBindings bindings_{model_};
+   std::string error_;
+   std::vector<Range> ranges_;
+   nvk_probe_shader shaders_[SCENE_UBO_MODES][2][2] = {};
+   nvk_probe_shader pipelines_[SCENE_UBO_MODES][2][2] = {};
+   nvk_probe_shader many_[2][2] = {};
+   nvk_probe_shader compute_ = {};
+   std::map<uint32_t, std::string> last_state_;
+   uint32_t texture_handles_[SCENE_TEXTURES][2] = {};
+
+   std::mt19937 rng_;
+   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+   Expected now_;
+   bool private_ = false;            /* may use the interface for tgd3d */
+   bool fresh_ = true;               /* nothing was pushed to set 0 yet */
+   bool handles_known_ = false;      /* set_handles() was used for all */
+   uint32_t direct_handles_[SCENE_HANDLES] = {};
+   UboState sets_[SCENE_SETS][SCENE_UBOS]; /* contents of the scene's ubo_sets */
+   bool bound_[SCENE_SETS] = {};     /* by the command buffer in progress */
+   UboState many_set_[SCENE_MANY_UBOS];
+   bool many_set_bound_ = false;
+   bool in_secondary_ = false;
+   std::vector<VkCommandBuffer> secondaries_;
+   std::vector<ExpectedDraw> expected_;
+   size_t next_expected_ = 0;
+   std::vector<Expected> expected_dispatches_;
+   size_t next_dispatch_ = 0;
+   unsigned target_ = 0;
+};
+
+/* The constant buffer reads in NAK's listing are what the hardware will do.
+ * All of them have to be known to the driver, or it would not keep that part
+ * of the root table up to date for the shader. */
+void
+Check::check_listing(const nvk_probe_shader &shader, const char *name)
+{
+   const char *text = nvk_probe_shader_asm(&shader);
+   if (!text) {
+      error("%s has no listing", name);
+      return;
+   }
+   static const char root[] = "c[0x0][";
+   for (const char *p = text; (p = strstr(p, root)) != nullptr;) {
+      const char *line = p;
+      while (line > text && line[-1] != '\n')
+         line--;
+      const std::string op(line, p - line);
+      p += sizeof(root) - 1;
+      const std::string operand(p, strcspn(p, "]"));
+      const size_t hex = operand.find("0x");
+      const uint32_t offset = hex == std::string::npos ? 0 : strtoul(operand.c_str() + hex, nullptr, 16);
+      uint32_t bytes = 4;
+      for (uint32_t bits = 64; bits <= 128; bits += 32) {
+         if (op.find("ldc") != std::string::npos && op.find(".b" + std::to_string(bits)) != std::string::npos)
+            bytes = bits / 8;
+      }
+      if (operand.find('r') != std::string::npos) /* indexed: any array it may reach into */
+         bytes = nvk_probe_root_size() - offset;
+      if (!nvk_probe_root_read_known(&shader, offset, bytes))
+         error("%s reads %u bytes at %x of the root table behind the driver's back", name, bytes, offset);
+      checked_root_reads++;
+   }
+}
+
+void
+Check::learn_shaders()
+{
+   char text[64];
+   for (unsigned m = 0; m < s_.modes; m++) {
+      for (unsigned i = 0; i < 4; i++) {
+         snprintf(text, sizeof(text), "mode %u shader %u.%u", m, i / 2, i % 2);
+         shaders_[m][i / 2][i % 2] = nvk_probe_shader_object(s_.layouts[m].shaders[i / 2][i % 2]);
+         check_listing(shaders_[m][i / 2][i % 2], text);
+      }
+   }
+   for (unsigned i = 0; i < 4; i++) {
+      snprintf(text, sizeof(text), "many %u.%u", i / 2, i % 2);
+      many_[i / 2][i % 2] = nvk_probe_shader_object(s_.many[i / 2].shaders[i % 2]);
+      check_listing(many_[i / 2][i % 2], text);
+   }
+
+   VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_.commands);
+   nvk_host_begin(&vk_, cmd);
+   for (unsigned m = 0; m < s_.modes; m++) {
+      for (unsigned v = 0; v < 2; v++) {
+         vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[m].pipelines[v]);
+         pipelines_[m][v][0] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_VERTEX_BIT);
+         pipelines_[m][v][1] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_FRAGMENT_BIT);
+      }
+   }
+   vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
+   compute_ = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_COMPUTE_BIT);
+   NVK_HOST_VK(vk_.EndCommandBuffer(cmd));
+   vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd);
+}
+
+const nvk_probe_shader &
+Check::shader(const Expected &e, unsigned stage, char *name, size_t size) const
+{
+   if (e.many) {
+      const bool push = e.mode != SCENE_UBO_SET;
+      snprintf(name, size, "many %u.%u", push, stage);
+      return many_[push][stage];
+   }
+   snprintf(name, size, "mode %u %s %u.%u", e.mode, e.pipeline ? "pipeline" : "shader", e.variant[stage], stage);
+   return (e.pipeline ? pipelines_ : shaders_)[e.mode][e.variant[stage]][stage];
+}
+
+/* Descriptor memory holds opaque handles.  Learn each set's handles from the
+ * ordinary path: bind it, draw, and read the memory the shader would read. */
+void
+Check::learn_textures()
+{
+   VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_.commands);
+   const auto hook = model_.on_draw;
+   for (unsigned t = 0; t < SCENE_TEXTURES; t++) {
+      model_.on_draw = [&, t](const StreamDraw &) {
+         const nvk_probe_shader &fs = shaders_[SCENE_UBO_SET][0][1];
+         for (unsigned b = 0; b < 2; b++) {
+            const uint32_t offset = nvk_probe_binding_offset(s_.layouts[0].texture, b, 0);
+            texture_handles_[t][b] = bindings_.set_word(fs, 1, offset);
+         }
+      };
+      nvk_host_begin(&vk_, cmd);
+      scene_begin_rendering(&s_, cmd, 0);
+      scene_default_state(&s_, cmd);
+      scene_bind(&s_, cmd, SCENE_UBO_SET);
+      vk_.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[0].pipeline, 1, 1,
+                                &s_.texture_sets[t], 0, nullptr);
+      vk_.CmdDraw(cmd, 3, 1, 0, 0);
+      vk_.CmdEndRendering(cmd);
+      NVK_HOST_VK(vk_.EndCommandBuffer(cmd));
+      nvk_host_submit(&vk_, cmd);
+   }
+   vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd);
+   model_.on_draw = hook;
+   for (unsigned t = 0; t < SCENE_TEXTURES && !failed(); t++) {
+      for (unsigned o = 0; o < t; o++) {
+         if (texture_handles_[t][0] == texture_handles_[o][0])
+            error("texture sets %u and %u look alike; the check would prove nothing", o, t);
+      }
+      /* The private interface splits the same handles in two. */
+      if (has_private()) {
+         uint32_t handles[SCENE_HANDLES];
+         scene_handles(&s_, t, handles);
+         if ((handles[0] | handles[2]) != texture_handles_[t][0] || (handles[1] | handles[3]) != texture_handles_[t][1])
+            error("texture set %u: private handles differ from descriptor memory", t);
+      }
+   }
+}
+
+void
+Check::check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned binding, const UboState &want)
+{
+   const Expected &e = expected_[next_expected_].state;
+   const StreamUbo u = bindings_.ubo(shader, e.many ? s_.many[e.mode != SCENE_UBO_SET].ubo : s_.layouts[e.mode].ubo, 0,
+                                     binding);
+   checked_ubos++;
+   promoted_ubos += u.promoted;
+   if (!u.read) {
+      error("%s binding %u: the shader was compiled without its use", stage, binding);
+      return;
+   }
+   if (u.address != want.address || u.size != want.size) {
+      error("%s binding %u (%s): shader sees %s size %x, API bound %s size %x", stage, binding,
+            u.promoted ? "slot" : "memory", address(u.address).c_str(), u.size,
+            address(want.address).c_str(), want.size);
+   }
+}
+
+uint32_t
+Check::handle_word(const nvk_probe_shader &shader, unsigned binding)
+{
+   const Expected &e = expected_[next_expected_].state;
+   const uint32_t offset = nvk_probe_binding_offset(s_.layouts[e.mode].texture, binding, 0);
+   if (e.mode == SCENE_UBO_DIRECT)
+      return bindings_.root_word(shader.group, nvk_probe_root_dynamic_buffer(0, 0) + offset);
+   return bindings_.set_word(shader, 1, offset);
+}
+
+void
+Check::check_textures(const nvk_probe_shader &shader)
+{
+   const Expected &e = expected_[next_expected_].state;
+   for (unsigned b = 0; b < (e.mode == SCENE_UBO_DIRECT ? SCENE_HANDLES : 2); b++) {
+      const uint32_t handle = handle_word(shader, b);
+      if (handle != e.handles[b])
+         error("texture binding %u: shader sees %x, API bound %x", b, handle, e.handles[b]);
+   }
+}
+
+void
+Check::log_state(const Expected *e)
+{
+   for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
+      if (!stream_is_state(m))
+         continue;
+      const uint32_t v = model_.reg3d(m);
+      std::string text;
+      char number[64];
+      bool compiler = false;
+      if (stream_is_address(m)) {
+         text = address((uint64_t)(v & 0xff) << 32 | model_.reg3d(m + 4));
+      } else if (stream_is_address(m - 4)) {
+         continue;
+      } else {
+         snprintf(number, sizeof(number), "%x", v);
+         text = number;
+      }
+      bool skip = false;
+      for (unsigned j = 0; j < 6; j++) {
+         if (m == NVB197_SET_PIPELINE_PROGRAM(j)) {
+            /* draw_seen() has checked these, and unused stages do not matter */
+            skip = !e || (j != 1 && j != 5);
+            if (!skip) {
+               shader(*e, j == 5, number, sizeof(number));
+               text = number;
+            }
+         }
+         compiler |= m == NVB197_SET_PIPELINE_REGISTER_COUNT(j);
+      }
+      if (skip)
+         continue;
+      std::string &last = last_state_[m];
+      if (last != text) {
+         last = text;
+         log("%s%04x %s = %s\n", compiler ? "~" : "  ", m, stream_method_name(m), text.c_str());
+      }
+   }
+   const std::string zcull = model_.zcull_changes();
+   if (!zcull.empty())
+      log("  ZCULL subregions %s\n", zcull.c_str());
+}
+
+void
+Check::draw_seen(const StreamDraw &d)
+{
+   if (failed())
+      return;
+   if (next_expected_ >= expected_.size()) {
+      error("unexpected draw");
+      return;
+   }
+   for (const std::string &e : model_.events)
+      log("event %s\n", e.c_str());
+   const ExpectedDraw &want = expected_[next_expected_];
+   log("draw indexed %d first %u count %u instances %u topology %x\n", d.indexed, d.first, d.count,
+       d.instances, d.topology);
+   if (d.indexed != want.indexed || d.first != want.first || d.count != want.count ||
+       d.instances != want.instances)
+      error("draw parameters differ from the API call");
+   if (model_.reg3d(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX) != (uint32_t)(want.indexed ? want.vertex_offset : 0) ||
+       model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX) != want.first_instance)
+      error("base vertex/instance %x/%x, API %x/%x", model_.reg3d(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX),
+            model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX), want.vertex_offset, want.first_instance);
+   if (model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL) != 1280u << 16 ||
+       model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL) != 720u << 16)
+      error("surface clip %x %x does not fit the render area", model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL),
+            model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL));
+
+   const Expected &e = want.state;
+   char vs_name[64], fs_name[64];
+   const nvk_probe_shader &vs = shader(e, 0, vs_name, sizeof(vs_name)), &fs = shader(e, 1, fs_name, sizeof(fs_name));
+   if (model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(1)) != vs.program ||
+       model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(5)) != fs.program)
+      error("%s and %s are not bound", vs_name, fs_name);
+   bindings_.check_data(vs);
+   bindings_.check_data(fs);
+   if (bindings_.base_vertex(vs.group) != (want.indexed ? (uint32_t)want.vertex_offset : want.first) ||
+       bindings_.base_instance(vs.group) != want.first_instance)
+      error("shaders see base vertex/instance %x/%x", bindings_.base_vertex(vs.group), bindings_.base_instance(vs.group));
+   check_ubo(vs, vs_name, 0, e.ubo[0]);
+   check_ubo(vs, vs_name, 1, e.ubo[1]);
+   if (e.many) {
+      for (unsigned b = 0; b < SCENE_MANY_UBOS; b++)
+         check_ubo(fs, fs_name, b, e.ubo[b]);
+   } else {
+      check_ubo(fs, fs_name, 2, e.ubo[2]);
+      check_textures(fs);
+   }
+   if (!e.many && e.variant[0]) {
+      for (unsigned i = 0; i < 4; i++) {
+         uint32_t bits;
+         memcpy(&bits, &e.push[i], 4);
+         if (bindings_.root_word(vs.group, nvk_probe_root_push() + i * 4) != bits)
+            error("push constant %u is stale", i);
+      }
+   }
+
+   const uint32_t format = model_.reg3d(NVB197_SET_VERTEX_STREAM_A_FORMAT(0));
+   const uint64_t vb = model_.address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(0));
+   const uint64_t limit = model_.address3d(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(0));
+   if (!NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, ENABLE) ||
+       NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE) != e.vb_stride ||
+       vb != e.vb || limit != e.vb + e.vb_size - 1)
+      error("vertex buffer %s..%s stride %u, API %s size %" PRIx64 " stride %u", address(vb).c_str(),
+            address(limit).c_str(), (unsigned)NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE),
+            address(e.vb).c_str(), e.vb_size, e.vb_stride);
+   if (want.indexed) {
+      const uint64_t ib = model_.address3d(NVB197_SET_INDEX_BUFFER_A);
+      const uint64_t end = model_.address3d(NVB197_SET_INDEX_BUFFER_C);
+      if (ib != e.ib || end != e.ib + e.ib_size - 1 ||
+          model_.reg3d(NVB197_SET_INDEX_BUFFER_E) != NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES)
+         error("index buffer %s..%s, API %s size %" PRIx64, address(ib).c_str(), address(end).c_str(),
+               address(e.ib).c_str(), e.ib_size);
+   }
+   if (!bindings_.error.empty())
+      error("%s", bindings_.error.c_str());
+   log_state(&e);
+   next_expected_++;
+   checked_draws++;
+}
+
+void
+Check::dispatch_seen(const uint32_t *qmd)
+{
+   if (failed())
+      return;
+   for (const std::string &e : model_.events)
+      log("event %s\n", e.c_str());
+   if (next_dispatch_ >= expected_dispatches_.size()) {
+      error("unexpected dispatch");
+      return;
+   }
+   const Expected &e = expected_dispatches_[next_dispatch_++];
+   const uint32_t groups[3] = {
+      uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_WIDTH)),
+      uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_HEIGHT)),
+      uint32_t(NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CTA_RASTER_DEPTH)),
+   };
+   log("dispatch %u %u %u\n", groups[0], groups[1], groups[2]);
+   if (groups[0] != 8 || groups[1] != 8 || groups[2] != 1)
+      error("wrong dispatch size");
+   const auto cbuf = [qmd](unsigned slot) {
+      StreamCbuf c;
+      c.valid = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_VALID(slot));
+      c.address = (uint64_t)NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_UPPER(slot)) << 32 |
+                  NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_LOWER(slot));
+      c.size = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_SIZE(slot));
+      return c;
+   };
+   const uint32_t offset = nvk_probe_binding_offset(s_.compute_set, 0, 0);
+   const int slot = nvk_probe_ubo_slot(&compute_, 0, offset, -1);
+   UboState got;
+   checked_ubos++;
+   if (slot >= 0) {
+      const StreamCbuf c = cbuf(slot);
+      if (c.valid)
+         got = {c.address, c.size};
+      promoted_ubos++;
+   } else {
+      /* Root table in slot 0 and set 0 through its published address. */
+      const StreamCbuf root = cbuf(0);
+      const auto *table = static_cast<const uint32_t *>(nvk_stream_map(root.address + nvk_probe_root_set(0), 8));
+      if (!root.valid || !table) {
+         error("compute root table is not mapped");
+         return;
+      }
+      const uint64_t set = (uint64_t)table[1] << 32 | table[0];
+      const auto *desc = static_cast<const uint32_t *>(nvk_stream_map(set + offset, 16));
+      if (desc)
+         got = {(uint64_t)desc[1] << 32 | desc[0], desc[2]};
+   }
+   if (got.address != e.compute_ubo.address || got.size != e.compute_ubo.size)
+      error("compute uniform buffer (%s): shader sees %s size %x, API bound %s size %x", slot >= 0 ? "slot" : "memory",
+            address(got.address).c_str(), got.size, address(e.compute_ubo.address).c_str(), e.compute_ubo.size);
+}
+
+VkDescriptorBufferInfo
+Check::random_buffer(UboState &want)
+{
+   switch (pick(8)) {
+   case 0: /* null descriptor */
+      want = {};
+      return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+   case 1: { /* whatever is left of the buffer */
+      const uint32_t range = (1 + pick(60)) * SCENE_STEP, offset = s_.constants.size - range;
+      want = {constant(offset), range};
+      return {s_.constants.handle, offset, VK_WHOLE_SIZE};
+   }
+   case 2: { /* a size which is not a multiple of the 256-byte bind granularity */
+      const uint32_t range = 16 + 16 * pick(63), offset = pick(4 * SCENE_SETS) * 256;
+      want = {constant(offset), (range + 255) & ~255u};
+      return {s_.constants.handle, offset, range};
+   }
+   default: {
+      const uint32_t offset = pick(SCENE_SETS) * SCENE_STEP;
+      want = {constant(offset), SCENE_STEP};
+      return {s_.constants.handle, offset, SCENE_STEP};
+   }
+   }
+}
+
+/* All ways to change the uniform buffers of a set. */
+void
+Check::write_set(unsigned set, bool all)
+{
+   VkDescriptorBufferInfo infos[SCENE_UBOS];
+   VkWriteDescriptorSet writes[SCENE_UBOS] = {};
+   for (unsigned b = 0; b < SCENE_UBOS; b++) {
+      writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[b].dstSet = s_.ubo_sets[set];
+      writes[b].descriptorCount = 1;
+      writes[b].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+   }
+   UboState (&want)[SCENE_UBOS] = sets_[set];
+   set_updates++;
+   switch (pick(all ? 3 : 5)) {
+   case 0: { /* one write per binding */
+      unsigned n = 0;
+      for (unsigned b = 0; b < SCENE_UBOS; b++) {
+         if (!all && pick(2))
+            continue;
+         infos[n] = random_buffer(want[b]);
+         writes[n].dstBinding = b;
+         writes[n].pBufferInfo = &infos[n];
+         n++;
+      }
+      vk_.UpdateDescriptorSets(vk_.device, n, writes, 0, nullptr);
+      break;
+   }
+   case 1: { /* one write which runs over into the following bindings */
+      const unsigned first = all ? 0 : pick(SCENE_UBOS), count = all ? SCENE_UBOS : 1 + pick(SCENE_UBOS - first);
+      for (unsigned i = 0; i < count; i++)
+         infos[i] = random_buffer(want[first + i]);
+      writes[0].dstBinding = first;
+      writes[0].descriptorCount = count;
+      writes[0].pBufferInfo = infos;
+      vk_.UpdateDescriptorSets(vk_.device, 1, writes, 0, nullptr);
+      break;
+   }
+   case 2:
+      for (unsigned b = 0; b < SCENE_UBOS; b++)
+         infos[b] = random_buffer(want[b]);
+      vk_.UpdateDescriptorSetWithTemplate(vk_.device, s_.ubo_sets[set], s_.ubo_template, infos);
+      break;
+   default: { /* copy, possibly to another binding and over several */
+      const unsigned count = 1 + pick(SCENE_UBOS), from = pick(SCENE_SETS);
+      const unsigned src = pick(SCENE_UBOS + 1 - count), dst = pick(SCENE_UBOS + 1 - count);
+      if (from == set)
+         break; /* the ranges could overlap */
+      VkCopyDescriptorSet copy = {};
+      copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+      copy.srcSet = s_.ubo_sets[from];
+      copy.srcBinding = src;
+      copy.dstSet = s_.ubo_sets[set];
+      copy.dstBinding = dst;
+      copy.descriptorCount = count;
+      vk_.UpdateDescriptorSets(vk_.device, 0, nullptr, 1, &copy);
+      for (unsigned i = 0; i < count; i++)
+         want[dst + i] = sets_[from][src + i];
+      break;
+   }
+   }
+}
+
+/* Between command buffers, when no set is in use. */
+void
+Check::change_sets()
+{
+   for (unsigned n = pick(4); n; n--) {
+      const unsigned set = pick(SCENE_SETS);
+      const VkDescriptorPool pool = scene_ubo_set_pool(&s_, set);
+      if (pool == s_.reset_pool) {
+         NVK_HOST_VK(vk_.ResetDescriptorPool(vk_.device, pool, 0));
+         for (unsigned i = 0; i < SCENE_RESET_SETS; i++) {
+            scene_allocate_ubo_set(&s_, i);
+            write_set(i, true);
+         }
+      } else if (pool == s_.free_pool && pick(2)) {
+         NVK_HOST_VK(vk_.FreeDescriptorSets(vk_.device, pool, 1, &s_.ubo_sets[set]));
+         scene_allocate_ubo_set(&s_, set);
+         write_set(set, true);
+      } else {
+         write_set(set, false);
+      }
+   }
+}
+
+unsigned
+Check::push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip)
+{
+   VkDescriptorBufferInfo infos[SCENE_MANY_UBOS];
+   VkWriteDescriptorSet writes[SCENE_MANY_UBOS];
+#ifdef NVK_TGD3D_BINDING_VERSION
+   nvk_tgd3d_constant_buffer buffers[SCENE_MANY_UBOS];
+#endif
+   unsigned n = 0;
+   for (unsigned b = 0; b < bindings; b++) {
+      if (skip && pick(skip))
+         continue;
+      infos[n] = random_buffer(now_.ubo[b]);
+      writes[n] = {};
+      writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[n].dstBinding = b;
+      writes[n].descriptorCount = 1;
+      writes[n].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      writes[n].pBufferInfo = &infos[n];
+#ifdef NVK_TGD3D_BINDING_VERSION
+      buffers[n] = {now_.ubo[b].address, now_.ubo[b].size, b};
+#endif
+      n++;
+   }
+   if (!n)
+      return 0;
+   if (now_.mode == SCENE_UBO_DIRECT) {
+#ifdef NVK_TGD3D_BINDING_VERSION
+      vk_.binding.set_constant_buffers(cmd_, 0, n, buffers);
+#endif
+   } else {
+      vk_.CmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, n, writes);
+   }
+   return n;
+}
+
+void
+Check::bind_ubos()
+{
+   const VkPipelineLayout layout = s_.layouts[now_.mode].pipeline;
+   switch (now_.mode) {
+   case SCENE_UBO_SET: {
+      const unsigned i = pick(SCENE_SETS);
+      if (!bound_[i] && !pick(4))
+         write_set(i, false);
+      bound_[i] = true;
+      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s_.ubo_sets[i], 0, nullptr);
+      for (unsigned b = 0; b < SCENE_UBOS; b++)
+         now_.ubo[b] = sets_[i][b];
+      break;
+   }
+   case SCENE_UBO_DYNAMIC: {
+      uint32_t offsets[SCENE_UBOS];
+      for (unsigned b = 0; b < SCENE_UBOS; b++) {
+         /* Often leave some offsets alone: that is what a driver can skip. */
+         offsets[b] = pick(2) && now_.ubo[b].address ? now_.ubo[b].address - constant(0) : pick(SCENE_SETS) * SCENE_STEP;
+         now_.ubo[b] = {constant(offsets[b]), SCENE_STEP};
+      }
+      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s_.dynamic_set,
+                                SCENE_UBOS, offsets);
+      break;
+   }
+   default:
+      push_ubos(layout, SCENE_UBOS, 2);
+      break;
+   }
+}
+
+void
+Check::bind_textures()
+{
+   if (now_.mode != SCENE_UBO_DIRECT) {
+      const unsigned set = pick(SCENE_TEXTURES);
+      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[now_.mode].pipeline, 1, 1,
+                                &s_.texture_sets[set], 0, nullptr);
+      now_.handles[0] = texture_handles_[set][0];
+      now_.handles[1] = texture_handles_[set][1];
+      return;
+   }
+#ifdef NVK_TGD3D_BINDING_VERSION
+   const unsigned first = handles_known_ ? pick(SCENE_HANDLES) : 0;
+   const unsigned count = handles_known_ ? 1 + pick(SCENE_HANDLES - first) : +SCENE_HANDLES;
+   for (unsigned b = first; b < first + count; b++) {
+      uint32_t handles[SCENE_HANDLES];
+      scene_handles(&s_, pick(SCENE_TEXTURES), handles);
+      direct_handles_[b] = pick(8) ? handles[b] : 0;
+   }
+   vk_.binding.set_handles(cmd_, first, count, direct_handles_ + first);
+   handles_known_ = true;
+#endif
+   memcpy(now_.handles, direct_handles_, sizeof(now_.handles));
+}
+
+/* Shader objects need all state to be dynamic. */
+void
+Check::leave_pipeline()
+{
+   if (!now_.pipeline)
+      return;
+   scene_default_state(&s_, cmd_);
+   now_.vb_stride = 32; /* also set by CmdSetVertexInputEXT */
+   now_.pipeline = false;
+}
+
+/* A few draws with a shader which has to read some of its uniform buffers
+ * through descriptors in memory. */
+void
+Check::bind_many()
+{
+   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+   const scene_many &many = s_.many[now_.mode != SCENE_UBO_SET];
+   if (now_.mode == SCENE_UBO_DYNAMIC)
+      now_.mode = SCENE_UBO_PUSH;
+   leave_pipeline();
+   now_.many = true;
+   vk_.CmdBindShadersEXT(cmd_, 2, stages, many.shaders);
+   if (now_.mode == SCENE_UBO_SET) {
+      if (!many_set_bound_) {
+         VkDescriptorBufferInfo infos[SCENE_MANY_UBOS];
+         for (unsigned b = 0; b < SCENE_MANY_UBOS; b++)
+            infos[b] = random_buffer(many_set_[b]);
+         VkWriteDescriptorSet write = {};
+         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+         write.dstSet = s_.many_set;
+         write.descriptorCount = SCENE_MANY_UBOS;
+         write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+         write.pBufferInfo = infos;
+         vk_.UpdateDescriptorSets(vk_.device, 1, &write, 0, nullptr);
+         many_set_bound_ = true;
+      }
+      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, many.pipeline, 0, 1, &s_.many_set, 0, nullptr);
+      memcpy(now_.ubo, many_set_, sizeof(now_.ubo));
+      draw();
+   } else {
+      push_ubos(many.pipeline, SCENE_MANY_UBOS, 0);
+      draw();
+      for (unsigned n = pick(4); n; n--) {
+         push_ubos(many.pipeline, SCENE_MANY_UBOS, 8);
+         draw();
+      }
+      fresh_ = false;
+   }
+   now_.many = false;
+   bind_all();
+}
+
+void
+Check::bind_all()
+{
+   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+   leave_pipeline();
+   if (private_) {
+      /* A tgd3d device has no dynamic buffers: handles use their place. */
+      static const scene_ubo_mode modes[4] = {SCENE_UBO_DIRECT, SCENE_UBO_DIRECT, SCENE_UBO_PUSH, SCENE_UBO_SET};
+      now_.mode = modes[pick(4)];
+   } else {
+      now_.mode = scene_ubo_mode(pick(SCENE_UBO_VULKAN_MODES));
+   }
+   for (auto &u : now_.ubo)
+      u = {};
+   scene_layout &layout = s_.layouts[now_.mode];
+   vk_.CmdBindShadersEXT(cmd_, 2, stages, layout.shaders[0]);
+   now_.variant[0] = now_.variant[1] = 0;
+   const VkShaderStageFlagBits unused[3] = {
+      VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+      VK_SHADER_STAGE_GEOMETRY_BIT,
+   };
+   const VkShaderEXT none[3] = {};
+   vk_.CmdBindShadersEXT(cmd_, 3, unused, none);
+   if (now_.mode == SCENE_UBO_PUSH || now_.mode == SCENE_UBO_DIRECT) {
+      /* tgd3d relies on constant buffers it never set to read as zeros */
+      push_ubos(layout.pipeline, SCENE_UBOS, now_.mode == SCENE_UBO_DIRECT && fresh_ ? 2 : 0);
+      fresh_ = false;
+   } else {
+      bind_ubos();
+   }
+   bind_textures();
+   for (auto &f : now_.push)
+      f = pick(1000);
+   vk_.CmdPushConstants(cmd_, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, now_.push);
+}
+
+/* Everything a command buffer has to set because it starts with nothing. */
+void
+Check::start_state()
+{
+   now_ = {};
+   fresh_ = true;
+   handles_known_ = false;
+   scene_default_state(&s_, cmd_);
+   bind_all();
+   const VkDeviceSize offset = 0, size = 65536, stride = 32;
+   vk_.CmdBindVertexBuffers2(cmd_, 0, 1, &s_.geometry.handle, &offset, &size, &stride);
+   vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, 65536, 65536, VK_INDEX_TYPE_UINT16);
+   now_.vb = s_.geometry.address;
+   now_.vb_size = 65536;
+   now_.vb_stride = 32;
+   now_.ib = s_.geometry.address + 65536;
+   now_.ib_size = 65536;
+}
+
+void
+Check::begin()
+{
+   change_sets();
+   memset(bound_, 0, sizeof(bound_));
+   many_set_bound_ = false;
+   nvk_host_begin(&vk_, cmd_);
+   target_ = pick(2);
+   scene_begin_rendering(&s_, cmd_, target_);
+   start_state();
+}
+
+/* Replaces the render pass with one which is recorded in a secondary command
+ * buffer.  Neither of the two inherits any state from the other. */
+void
+Check::execute_secondary()
+{
+   VkCommandBuffer primary = cmd_, inner;
+   VkCommandBufferAllocateInfo info = {};
+   info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+   info.commandPool = s_.commands;
+   info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   info.commandBufferCount = 1;
+   NVK_HOST_VK(vk_.AllocateCommandBuffers(vk_.device, &info, &inner));
+   secondaries_.push_back(inner);
+   secondaries++;
+
+   cmd_ = inner;
+   in_secondary_ = true;
+   scene_begin_secondary(&s_, cmd_);
+   start_state();
+   for (unsigned i = 1 + pick(8); i; i--) {
+      for (unsigned n = pick(3); n; n--)
+         step();
+      draw();
+   }
+   NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
+   in_secondary_ = false;
+   cmd_ = primary;
+
+   vk_.CmdEndRendering(cmd_);
+   scene_begin_rendering_secondary(&s_, cmd_, target_);
+   vk_.CmdExecuteCommands(cmd_, 1, &inner);
+   vk_.CmdEndRendering(cmd_);
+   target_ = pick(2);
+   scene_begin_rendering(&s_, cmd_, target_);
+   start_state();
+}
+
+void
+Check::draw()
+{
+   ExpectedDraw d = {now_, pick(3) != 0, pick(4), 3 + 3 * pick(8), pick(4) ? 1u : 2u, 0, pick(4) ? 0u : 5u};
+   if (d.indexed) {
+      d.vertex_offset = pick(4) ? 0 : 7;
+      vk_.CmdDrawIndexed(cmd_, d.count, d.instances, d.first, d.vertex_offset, d.first_instance);
+   } else {
+      vk_.CmdDraw(cmd_, d.count, d.instances, d.first, d.first_instance);
+   }
+   expected_.push_back(d);
+}
+
+void
+Check::step()
+{
+   const VkPipelineLayout layout = s_.layouts[now_.mode].pipeline;
+   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+   unsigned op = pick(30);
+   if (in_secondary_ && (op == 23 || op == 24 || op == 28))
+      op = 0; /* it is inside a render pass */
+   switch (op) {
+   case 0: case 1: case 2: case 3: bind_ubos(); break;
+   case 4: case 5: bind_textures(); break;
+   case 6: { /* same or different vertex buffer */
+      const VkDeviceSize offset = pick(3) * 256, size = 32768, stride = pick(4) ? 32 : 48;
+      vk_.CmdBindVertexBuffers2(cmd_, 0, 1, &s_.geometry.handle, &offset, &size, &stride);
+      now_.vb = s_.geometry.address + offset;
+      now_.vb_size = size;
+      now_.vb_stride = stride;
+      break;
+   }
+   case 7: {
+      const VkDeviceSize offset = 65536 + pick(3) * 256, size = 32768;
+      vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, offset, size, VK_INDEX_TYPE_UINT16);
+      now_.ib = s_.geometry.address + offset;
+      now_.ib_size = size;
+      break;
+   }
+   case 8:
+      if (now_.pipeline)
+         break;
+      now_.variant[0] = pick(2);
+      vk_.CmdBindShadersEXT(cmd_, 1, &stages[0], &s_.layouts[now_.mode].shaders[now_.variant[0]][0]);
+      break;
+   case 9:
+      if (now_.pipeline)
+         break;
+      now_.variant[1] = pick(2);
+      vk_.CmdBindShadersEXT(cmd_, 1, &stages[1], &s_.layouts[now_.mode].shaders[now_.variant[1]][1]);
+      break;
+   case 10: bind_all(); break;
+   case 11:
+      now_.variant[0] = now_.variant[1] = pick(2);
+      vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[now_.mode].pipelines[now_.variant[0]]);
+      now_.pipeline = true;
+      break;
+   case 12:
+      if (now_.pipeline) {
+         leave_pipeline();
+         vk_.CmdBindShadersEXT(cmd_, 2, stages, s_.layouts[now_.mode].shaders[0]);
+         now_.variant[0] = now_.variant[1] = 0;
+      }
+      break;
+   case 13: {
+      for (unsigned i = 0; i < 4; i++)
+         now_.push[i] = pick(3);
+      vk_.CmdPushConstants(cmd_, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, now_.push);
+      break;
+   }
+   case 14: {
+      const VkViewport vp = {float(pick(3)), 720, 1280, -720, 0, pick(2) ? 1.0f : 0.5f};
+      vk_.CmdSetViewportWithCount(cmd_, 1, &vp);
+      break;
+   }
+   case 15: {
+      const VkRect2D sc = {{int32_t(pick(3)), 0}, {640u + pick(2) * 640u, 720}};
+      vk_.CmdSetScissorWithCount(cmd_, 1, &sc);
+      break;
+   }
+   case 16: if (!now_.pipeline) vk_.CmdSetCullMode(cmd_, pick(4)); break;
+   case 17: if (!now_.pipeline) vk_.CmdSetFrontFace(cmd_, VkFrontFace(pick(2))); break;
+   case 18:
+      if (!now_.pipeline) {
+         vk_.CmdSetDepthTestEnable(cmd_, pick(2));
+         vk_.CmdSetDepthWriteEnable(cmd_, pick(2));
+         vk_.CmdSetDepthCompareOp(cmd_, VkCompareOp(pick(8)));
+      }
+      break;
+   case 19:
+      if (!now_.pipeline) {
+         const VkBool32 enable = pick(2);
+         vk_.CmdSetColorBlendEnableEXT(cmd_, 0, 1, &enable);
+         const VkColorBlendEquationEXT eq = {
+            VkBlendFactor(pick(8)), VkBlendFactor(pick(8)), VkBlendOp(pick(3)),
+            VkBlendFactor(pick(2)), VkBlendFactor(pick(2)), VK_BLEND_OP_ADD,
+         };
+         vk_.CmdSetColorBlendEquationEXT(cmd_, 0, 1, &eq);
+      }
+      break;
+   case 20:
+      if (!now_.pipeline) {
+         const VkColorComponentFlags mask = pick(16);
+         vk_.CmdSetColorWriteMaskEXT(cmd_, 0, 1, &mask);
+         vk_.CmdSetStencilTestEnable(cmd_, pick(2));
+      }
+      vk_.CmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, pick(3));
+      break;
+   case 21:
+      if (!now_.pipeline) {
+         vk_.CmdSetDepthBiasEnable(cmd_, pick(2));
+         vk_.CmdSetDepthBias(cmd_, pick(3), 0, pick(2));
+         vk_.CmdSetPolygonModeEXT(cmd_, pick(2) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE);
+      }
+      break;
+   case 22:
+      if (!now_.pipeline)
+         vk_.CmdSetPrimitiveTopology(cmd_, pick(2) ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST :
+                                                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+      break;
+   case 23:
+      vk_.CmdEndRendering(cmd_);
+      if (pick(2)) {
+         vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
+         const unsigned set = pick(2);
+         vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute_layout, 0, 1,
+                                   &s_.compute_sets[set], 0, nullptr);
+         vk_.CmdDispatch(cmd_, 8, 8, 1);
+         Expected e;
+         e.compute_ubo = {constant(set * SCENE_STEP), SCENE_STEP};
+         expected_dispatches_.push_back(e);
+      }
+      target_ = pick(2);
+      scene_begin_rendering(&s_, cmd_, target_);
+      break;
+   case 24: {
+      VkMemoryBarrier2 barrier = {};
+      barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+      barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      barrier.srcAccessMask = pick(2) ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      barrier.dstAccessMask = pick(2) ? VK_ACCESS_2_MEMORY_READ_BIT : VK_ACCESS_2_SHADER_READ_BIT;
+      VkDependencyInfo dep = {};
+      dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+      dep.memoryBarrierCount = 1;
+      dep.pMemoryBarriers = &barrier;
+      vk_.CmdEndRendering(cmd_);
+      vk_.CmdPipelineBarrier2(cmd_, &dep);
+      scene_begin_rendering(&s_, cmd_, target_);
+      break;
+   }
+   case 25: {
+      VkClearAttachment clear = {};
+      clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      clear.clearValue.color.float32[0] = pick(3) / 2.0f;
+      const VkClearRect rect = {{{0, 0}, {64u + 64u * pick(2), 64}}, 0, 1};
+      vk_.CmdClearAttachments(cmd_, 1, &clear, 1, &rect);
+      break;
+   }
+   case 26: { /* vertex formats and offsets */
+      VkVertexInputBindingDescription2EXT binding = {};
+      binding.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+      binding.stride = now_.vb_stride;
+      binding.divisor = 1;
+      VkVertexInputAttributeDescription2EXT attributes[2] = {};
+      for (unsigned i = 0; i < 2; i++) {
+         attributes[i].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+         attributes[i].location = i;
+         attributes[i].format = pick(2) ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SNORM;
+         attributes[i].offset = i * 16 + pick(2) * 4;
+      }
+      if (!now_.pipeline)
+         vk_.CmdSetVertexInputEXT(cmd_, 1, &binding, 1 + pick(2), attributes);
+      break;
+   }
+   case 27:
+      if (!pick(4))
+         bind_many();
+      break;
+   case 28:
+      if (!pick(4))
+         execute_secondary();
+      break;
+   default: /* redundant state */
+      if (!now_.pipeline) {
+         vk_.CmdSetPrimitiveRestartEnable(cmd_, VK_FALSE);
+         vk_.CmdBindShadersEXT(cmd_, 1, &stages[0], &s_.layouts[now_.mode].shaders[now_.variant[0]][0]);
+      }
+#ifdef NVK_TGD3D_BINDING_VERSION
+      if (now_.mode == SCENE_UBO_DIRECT)
+         vk_.binding.set_handles(cmd_, 0, SCENE_HANDLES, now_.handles);
+#endif
+      break;
+   }
+}
+
+void
+Check::run(unsigned seed, unsigned ops, bool use_private)
+{
+   rng_.seed(seed);
+   private_ = use_private;
+   log("== seed %u\n", seed);
+   cmd_ = nvk_host_command_buffer(&vk_, s_.commands);
+   for (unsigned done = 0; done < ops && !failed();) {
+      expected_.clear();
+      expected_dispatches_.clear();
+      next_expected_ = next_dispatch_ = 0;
+      begin();
+      const unsigned length = 1 + pick(400);
+      for (unsigned i = 0; i < length && done < ops; i++, done++) {
+         for (unsigned n = pick(4); n; n--)
+            step();
+         draw();
+      }
+      vk_.CmdEndRendering(cmd_);
+      NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
+      nvk_host_submit(&vk_, cmd_);
+      NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
+      if (!secondaries_.empty())
+         vk_.FreeCommandBuffers(vk_.device, s_.commands, secondaries_.size(), secondaries_.data());
+      secondaries_.clear();
+      if (!failed() && next_expected_ != expected_.size())
+         error("%zu of %zu draws reached the hardware", next_expected_, expected_.size());
+      if (!failed() && next_dispatch_ != expected_dispatches_.size())
+         error("%zu of %zu dispatches reached the hardware", next_dispatch_, expected_dispatches_.size());
+   }
+   vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd_);
+}
+
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc < 4) {
+      fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n", argv[0]);
+      return 2;
+   }
+   const unsigned seeds = argc > 4 ? atoi(argv[4]) : 20;
+   const unsigned draws = argc > 5 ? atoi(argv[5]) : 2000;
+   StreamFault fault;
+   if (argc > 6 && !fault.parse(argv[6])) {
+      fprintf(stderr, "unknown fault %s\n", argv[6]);
+      return 2;
+   }
+   Check check(argv[1], argv[2], argv[3], fault);
+   for (unsigned seed = 1; seed <= seeds && !check.failed(); seed++)
+      check.run(seed, draws, false);
+   const auto report = [&](const char *what) {
+      const StreamCounters &c = check.counters();
+      printf("%s: draws %" PRIu64 ", dispatches %" PRIu64 ", clears %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
+             ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", what, c.draws, c.dispatches, c.clears,
+             c.submissions, c.words, c.cbuf_binds, c.validated_bytes);
+   };
+   report("Vulkan");
+   if (check.has_private() && !check.failed()) {
+      check.open_log(std::string(argv[3]) + ".private");
+      for (unsigned seed = 1; seed <= (seeds + 1) / 2 && !check.failed(); seed++)
+         check.run(1000 + seed, draws, true);
+      report("with the private interface");
+   }
+   printf("uniform buffers checked %" PRIu64 ", read through hardware slots %" PRIu64 ", root table reads in listings %"
+          PRIu64 ", set updates %" PRIu64 ", secondary command buffers %" PRIu64 "\n",
+          check.checked_ubos, check.promoted_ubos, check.checked_root_reads, check.set_updates, check.secondaries);
+   printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
+          check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
+          check.fault_points()[StreamFault::STATE]);
+   if (!check.lost().empty())
+      printf("lost: %s\n", check.lost().c_str());
+   if (check.failed()) {
+      printf("FAIL: %s\n", check.message().c_str());
+      return 1;
+   }
+   if (nvk_stream_failures()) {
+      printf("FAIL: %u shim failures\n", nvk_stream_failures());
+      return 1;
+   }
+   printf("PASS\n");
+   return 0;
+}
