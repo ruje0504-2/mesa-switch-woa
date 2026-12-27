@@ -285,11 +285,12 @@ struct View {
    VkImageViewCreateInfo info = {};
    /* One Vulkan view per backing image: a flip chain settles after one
     * rotation of every buffer and then creates nothing per frame. */
-   struct Entry { VkImage image; VkImageView view; bool arrayed; } cache[6] = {};
+   struct Entry { VkImage image; VkImageView view; bool arrayed; uint32_t handle; } cache[6] = {};
    /* Buffer SRV. Recreated when the buffer is renamed. */
    Slice counter;                    /* structured UAV's optional append/consume counter */
    VkBufferView bufferView = VK_NULL_HANDLE;
    VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
+   uint32_t bufferHandle = 0;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 0;
    VkFormat bufferFormat = VK_FORMAT_UNDEFINED;
    uint32_t width = 0, height = 0, layers = 1, mip = 0;
@@ -378,6 +379,7 @@ struct RasterizerState {
 struct Sampler {
    Device *dev;
    VkSampler sampler;
+   uint32_t handle;
 };
 
 struct ElementLayout {
@@ -493,6 +495,7 @@ struct Shader {
    uint64_t uavMask = 0, uavBufferMask = 0;
    uint32_t inputRegisters = 0;     /* VS: v# registers read */
    uint32_t outputRegisters = 0;    /* PS: o# registers written */
+   bool reads_srv(UINT slot) const { return srvMask[slot / 32] >> (slot % 32) & 1; }
    bool reflected = false;
    bool usesTexelBuffers = false;
    UINT groupSize = 0;
@@ -533,7 +536,12 @@ struct StageBindings {
    View *srv[D3D_SRV_SLOTS] = {};
    Sampler *sampler[D3D_SAMPLER_SLOTS] = {};
    uint32_t cbDirty = 0;
+   /* With direct bindings: slots whose handle in the command buffer may not
+    * be the one the current shader has to see. */
+   uint32_t samplerDirty = ~0u, srvDirty[D3D_SRV_SLOTS / 32] = {~0u, ~0u, ~0u, ~0u};
    VkShaderEXT bound = VK_NULL_HANDLE;
+
+   void textures_changed() { samplerDirty = ~0u; for (auto &word : srvDirty) word = ~0u; }
 };
 
 struct VertexBinding {
@@ -658,7 +666,12 @@ struct Device : DeviceSlot {
    std::vector<VkBufferView> descriptorBuffers;
    VkDescriptorSetLayout setLayouts[SET_GRAPHICS_UAV + 1] = {};
    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+   /* SRV slots of each stage whose view shaders find through a handle in the
+    * root table, like all samplers. Zero if only descriptor sets are used. */
+   uint32_t directSrvs = 0;
+   uint32_t handles[NVK_TGD3D_MAX_HANDLES] = {}; /* of the current command buffer; ~0 is unknown */
    VkShaderEXT blitVertex[4] = {}, blitFragment = VK_NULL_HANDLE;
+   VkDescriptorSetLayout blitSetLayout = VK_NULL_HANDLE; /* with direct bindings only */
    VkPipelineLayout blitPipelineLayout = VK_NULL_HANDLE;
    VkSampler blitPointSampler = VK_NULL_HANDLE;
 
@@ -740,6 +753,7 @@ struct Device : DeviceSlot {
    Query *queriesWithSpares = nullptr;
    size_t querySparePools = 0; /* Query::spare entries across all queries */
    VkSampler defaultSampler = VK_NULL_HANDLE;
+   uint32_t defaultSamplerHandle = 0;
    uint64_t writeSerial = 1, barrierSerial = 0, bufferWriteSerial = 0;
 
    FrameStats stats;
@@ -852,7 +866,29 @@ static inline bool runtime_private_allocations(const Device *dev)
 /* How graphics shaders find their resources, a part of their identity. */
 static inline uint32_t binding_model(const Device *dev)
 {
-   return dev->vk.Binding.owner ? 1 : 0;
+   return dev->vk.Binding.owner ? 1 + dev->directSrvs : 0;
+}
+/* Handles of a stage: the samplers, last one first, then the SRVs, so that
+ * the slots used most are neighbours and get written together. */
+static inline uint32_t direct_sampler_binding(const Device *dev, uint32_t stage, uint32_t slot)
+{
+   return stage * (D3D_SAMPLER_SLOTS + dev->directSrvs) + D3D_SAMPLER_SLOTS - 1 - slot;
+}
+static inline uint32_t direct_srv_binding(const Device *dev, uint32_t stage, uint32_t slot)
+{
+   return stage * (D3D_SAMPLER_SLOTS + dev->directSrvs) + D3D_SAMPLER_SLOTS + slot;
+}
+/* Binding of an SRV slot without a handle in SET_TBUF. */
+static inline uint32_t indirect_srv_binding(uint32_t stage, uint32_t slot, bool buffer)
+{
+   return (2 * stage + !buffer) * D3D_SRV_SLOTS + slot;
+}
+/* All views and samplers have to be looked at again before the next draw. */
+static inline void textures_changed(Device *dev)
+{
+   for (auto &stage : dev->stage)
+      stage.textures_changed();
+   dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
 }
 
 /* tgd3d_device.cpp */
@@ -934,6 +970,7 @@ void create_resource_with_stride(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATERESOU
 void resource_creation_error(Device *dev, HRESULT hr, DXGI_DDI_PRIMARY_DESC *primary = nullptr);
 VkImageView view_get(View *view, bool arrayed = false);
 VkBufferView view_get_buffer(View *view);
+uint32_t view_get_handle(View *view, bool arrayed); /* of an SRV, for direct bindings; zero on failure */
 void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args,
                                void *memory, UINT flags);
 void resource_unbind(Device *dev, Resource *res);

@@ -88,6 +88,8 @@ protected:
    /* Does this state have to be the same whenever Direct3D asks for the same? */
    virtual bool comparable(uint32_t) const { return true; }
 
+   /* How many submissions the GPU is behind. */
+   static void set_latency(unsigned submissions);
    void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
    void log(const char *format, ...) __attribute__((format(printf, 2, 3)));
    bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
@@ -95,6 +97,15 @@ protected:
    void read_linear(uint64_t address, uint64_t bytes, const char *what);
    /* Has the last write to a surface been waited for before sampling it? */
    void read_surface(uint64_t address, const char *what);
+   /* What a shader loads to address a texture, a texel buffer or a sampler. */
+   enum class Slot { Sampler, Image, Buffer };
+   struct SlotWord {
+      uint32_t index; /* of the header */
+      bool read;      /* does the compiled shader look at it? */
+   };
+   SlotWord slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader, unsigned stage, Slot kind, unsigned slot);
+   /* After slot_word() for all slots: does the shader read any other handle? */
+   void slots_done(const nvk_probe_shader &shader, const char *name);
    const uint32_t *texture_header(uint32_t index, const char *what);
    const uint32_t *sampler_header(uint32_t index);
    /* Writes down changed state. After a draw, `streams` has the vertex streams
@@ -120,7 +131,7 @@ protected:
    std::mt19937 rng_;
    uint64_t executed_ = 0;           /* draws the GPU has run */
    unsigned draws_ = 0;              /* draws the application has issued */
-   struct { uint64_t late, transfers, uploads; } gpu_ = {};
+   struct { uint64_t late, transfers, uploads, handles, descriptors; } gpu_ = {};
 
 private:
    using Change = std::pair<uint16_t, uint32_t>; /* method, value */
@@ -138,6 +149,7 @@ private:
 
    FILE *log_[2];
    std::string error_, lost_;
+   std::vector<uint32_t> handles_;               /* offsets in the root table, since slots_done() */
    StreamFault fault_;
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_;

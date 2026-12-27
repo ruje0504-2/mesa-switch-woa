@@ -797,7 +797,7 @@ void resource_unbind(Device *dev, Resource *res)
       for (auto &srv : stage.srv)
          if (srv && srv->res == res) {
             srv = nullptr;
-            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+            textures_changed(dev);
          }
    for (auto &rtv : dev->rtv)
       if (rtv && rtv->res == res) {
@@ -860,7 +860,8 @@ static VkImageViewType arrayed_type(VkImageViewType type, bool arrayed)
    }
 }
 
-VkImageView view_get(View *view, bool arrayed)
+/* The Vulkan view of the current backing image, null on failure. */
+static const View::Entry *view_entry(View *view, bool arrayed)
 {
    Resource *res = view->res;
    const VkImage image = res->storage.image;
@@ -871,14 +872,14 @@ VkImageView view_get(View *view, bool arrayed)
    View::Entry *slot = nullptr;
    for (auto &entry : view->cache) {
       if (entry.view && entry.image == image && entry.arrayed == key)
-         return entry.view;
+         return &entry;
       if (!entry.view && !slot)
          slot = &entry;
    }
    DeferredReserveScope deferredReserve(dev, 1);
    if (!deferredReserve.ok()) {
       TG_ERROR(dev, E_OUTOFMEMORY);
-      return VK_NULL_HANDLE;
+      return nullptr;
    }
    VkImageViewCreateInfo info = view->info;
    info.image = image;
@@ -892,7 +893,7 @@ VkImageView view_get(View *view, bool arrayed)
    const VkResult result = dev->vk.CreateImageView(dev->vkdev, &info, nullptr, &handle);
    if (result != VK_SUCCESS) {
       TG_ERROR(dev, resource_result(result));
-      return VK_NULL_HANDLE;
+      return nullptr;
    }
    if (!slot) {
       /* More backings than slots: drop the oldest entry once the queue has
@@ -905,8 +906,16 @@ VkImageView view_get(View *view, bool arrayed)
       *slot = {};
    }
    deferredReserve.commit();
-   *slot = {image, handle, key};
-   return handle;
+   *slot = {image, handle, key, 0};
+   if (dev->directSrvs && view->type == ViewType::SRV)
+      slot->handle = dev->vk.Binding.get_image_handle(handle);
+   return slot;
+}
+
+VkImageView view_get(View *view, bool arrayed)
+{
+   const View::Entry *entry = view_entry(view, arrayed);
+   return entry ? entry->view : VK_NULL_HANDLE;
 }
 
 VkBufferView view_get_buffer(View *view)
@@ -938,7 +947,17 @@ VkBufferView view_get_buffer(View *view)
    view->bufferView = nextView;
    view->bufferViewBuffer = buffer;
    view->bufferViewOffset = offset;
+   if (dev->directSrvs && view->type == ViewType::SRV)
+      view->bufferHandle = dev->vk.Binding.get_texel_buffer_handle(nextView);
    return view->bufferView;
+}
+
+uint32_t view_get_handle(View *view, bool arrayed)
+{
+   if (view->res->kind == ResKind::Buffer)
+      return view_get_buffer(view) ? view->bufferHandle : 0;
+   const View::Entry *entry = view_entry(view, arrayed);
+   return entry ? entry->handle : 0;
 }
 
 static View *view_init(Device *dev, void *memory, Resource *res, ViewType type, DXGI_FORMAT format)
@@ -969,7 +988,7 @@ static void view_destroy(Device *dev, View *view)
       for (auto &srv : stage.srv)
          if (srv == view) {
             srv = nullptr;
-            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+            textures_changed(dev);
          }
    for (auto &rtv : dev->rtv) {
       if (rtv == view) {
@@ -1325,8 +1344,12 @@ static void buffer_renamed(Device *dev, Resource *res)
       dev->dirty |= DIRTY_INDEX_BUFFER;
    for (unsigned s = 0; s < STAGE_COUNT; ++s)
       dev->stage[s].cbDirty |= res->cbSlots[s];
-   if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE)
+   if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE) {
       dev->dirty |= DIRTY_TEXEL_BUFFERS;
+      for (auto &stage : dev->stage)
+         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); ++word)
+            stage.srvDirty[word] |= stage.shader->srvBufferMask[word];
+   }
    if (res->bind & D3D11_DDI_BIND_UNORDERED_ACCESS)
       dev->dirty |= DIRTY_GRAPHICS_UAVS;
 }

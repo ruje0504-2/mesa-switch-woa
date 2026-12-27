@@ -7,6 +7,12 @@
 
 namespace tgd3d {
 
+/* As in shaders/blit.frag, within SET_TEX. */
+static constexpr uint32_t blit_binding(bool image)
+{
+   return STAGE_PS * SET1_STRIDE + (image ? D3D_SAMPLER_SLOTS : 0);
+}
+
 static HRESULT blit_error(Device *dev, VkResult result)
 {
    const HRESULT hr = resource_result(result);
@@ -18,10 +24,26 @@ static HRESULT blit_error(Device *dev, VkResult result)
 static HRESULT blit_shaders(Device *dev, UINT rotation)
 {
    const VkPushConstantRange region = {VK_SHADER_STAGE_VERTEX_BIT, 0, 4 * sizeof(float)};
+   if (dev->directSrvs && !dev->blitSetLayout) {
+      /* The compiled shaders expect the bindings of a set, not handles. */
+      const VkDescriptorSetLayoutBinding bindings[] = {
+         {blit_binding(false), VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+         {blit_binding(true), VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+      };
+      VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      info.bindingCount = 2;
+      info.pBindings = bindings;
+      HRESULT hr = blit_error(dev, dev->vk.CreateDescriptorSetLayout(dev->vkdev, &info, nullptr,
+                                                                      &dev->blitSetLayout));
+      if (FAILED(hr)) return hr;
+   }
+   const VkDescriptorSetLayout layouts[SET_COUNT] = {
+      dev->setLayouts[SET_CB], dev->directSrvs ? dev->blitSetLayout : dev->setLayouts[SET_TEX],
+      dev->setLayouts[SET_TBUF]};
    if (!dev->blitPipelineLayout) {
       VkPipelineLayoutCreateInfo layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
       layout.setLayoutCount = SET_COUNT;
-      layout.pSetLayouts = dev->setLayouts;
+      layout.pSetLayouts = layouts;
       layout.pushConstantRangeCount = 1;
       layout.pPushConstantRanges = &region;
       HRESULT hr = blit_error(dev, dev->vk.CreatePipelineLayout(dev->vkdev, &layout, nullptr,
@@ -39,7 +61,7 @@ static HRESULT blit_shaders(Device *dev, UINT rotation)
       info.pCode = tgd3d_blit_vert;
       info.pName = "main";
       info.setLayoutCount = SET_COUNT;
-      info.pSetLayouts = dev->setLayouts;
+      info.pSetLayouts = layouts;
       info.pushConstantRangeCount = 1;
       info.pPushConstantRanges = &region;
       info.pSpecializationInfo = &constants;
@@ -55,7 +77,7 @@ static HRESULT blit_shaders(Device *dev, UINT rotation)
       info.pCode = tgd3d_blit_frag;
       info.pName = "main";
       info.setLayoutCount = SET_COUNT;
-      info.pSetLayouts = dev->setLayouts;
+      info.pSetLayouts = layouts;
       info.pushConstantRangeCount = 1;
       info.pPushConstantRanges = &region;
       HRESULT hr = blit_error(dev, dev->vk.CreateShadersEXT(dev->vkdev, 1, &info, nullptr,
@@ -85,9 +107,11 @@ void blit_destroy(Device *dev)
    if (dev->blitFragment) dev->vk.DestroyShaderEXT(dev->vkdev, dev->blitFragment, nullptr);
    if (dev->blitPointSampler) dev->vk.DestroySampler(dev->vkdev, dev->blitPointSampler, nullptr);
    if (dev->blitPipelineLayout) dev->vk.DestroyPipelineLayout(dev->vkdev, dev->blitPipelineLayout, nullptr);
+   if (dev->blitSetLayout) dev->vk.DestroyDescriptorSetLayout(dev->vkdev, dev->blitSetLayout, nullptr);
    dev->blitFragment = VK_NULL_HANDLE;
    dev->blitPointSampler = VK_NULL_HANDLE;
    dev->blitPipelineLayout = VK_NULL_HANDLE;
+   dev->blitSetLayout = VK_NULL_HANDLE;
 }
 
 /* DXGI presentation copies preserve encoded sRGB values when the destination
@@ -222,7 +246,8 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
    /* Split before allocating descriptors: a split retires the old pools. */
    VkCommandBuffer cmd = cmd_begin(dev, &dst->storage);
    if (!cmd) return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
-   VkDescriptorSet set = descriptor_set_alloc(dev, SET_TEX);
+   VkDescriptorSet set = alloc_descriptor_snapshot(dev, dev->directSrvs ? dev->blitSetLayout :
+                                                                          dev->setLayouts[SET_TEX]);
    if (!set) return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
 
    const UINT imageWidth = src->mipWidth(srcSub % src->mips);
@@ -243,7 +268,7 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
    for (UINT i = 0; i < 2; i++) {
       writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[i].dstSet = set;
-      writes[i].dstBinding = STAGE_PS * SET1_STRIDE + (i ? D3D_SAMPLER_SLOTS : 0);
+      writes[i].dstBinding = blit_binding(i != 0);
       writes[i].descriptorCount = 1;
       writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
       writes[i].pImageInfo = &images[i];
@@ -319,7 +344,7 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
    vk.CmdEndRendering(cmd);
    // The internal copy is outside D3D queries and must not leak dynamic state.
    dev->dirty = DIRTY_ALL;
-   for (auto &stage : dev->stage) { stage.bound = VK_NULL_HANDLE; stage.cbDirty = ~0u; }
+   for (auto &stage : dev->stage) { stage.bound = VK_NULL_HANDLE; stage.cbDirty = ~0u; stage.textures_changed(); }
    dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
    if (trace_timing_enabled()) ++dev->stats.renderPasses;
    dev->stats.copyBytes += (uint64_t)dw * dh * format_info(dst->format)->bytes;

@@ -190,10 +190,15 @@ enum : uint32_t {
    D3D_SAMPLER_SLOTS = 16,
    D3D_SRV_SLOTS = 128,
    D3D_UAV_SLOTS = 64,
-   /* Set 0: uniform buffers, binding = stage * cbSlots + slot. The paired NVK
-    *        takes them by address and binding instead of a set object.
+   /* Set 0: uniform buffers, binding = stage * cbSlots + slot.
     * Set 1: stage * SET1_STRIDE + [0,16) samplers, + 16 + [0,128) sampled images.
-    * Set 2: stage * 128 + slot, uniform texel buffers (Buffer<> SRVs). */
+    * Set 2: stage * 128 + slot, uniform texel buffers (Buffer<> SRVs).
+    *
+    * The paired NVK takes most bindings directly, see nvk_tgd3d_binding_api:
+    * Set 0: the same uniform buffers, by address and binding.
+    * Set 1: handles, see direct_sampler_binding() and direct_srv_binding().
+    * Set 2: stage * 256 + slot, texel buffers, and + 128 + slot, images, for
+    *        the remaining SRV slots. The only one of these with set objects. */
    SET_CB = 0,
    SET_TEX = 1,
    SET_TBUF = 2,

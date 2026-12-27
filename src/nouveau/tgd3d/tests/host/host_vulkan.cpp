@@ -229,6 +229,16 @@ void VKAPI_PTR upload(VkCommandBuffer cmd, VkBuffer src, VkImage dst, VkImageLay
    driver_upload(cmd, src, dst, layout, count, regions);
 }
 
+PFN_vkCreateShadersEXT driver_create_shaders;
+VkResult VKAPI_PTR create_shaders(VkDevice device, uint32_t count, const VkShaderCreateInfoEXT *infos,
+                                  const VkAllocationCallbacks *a, VkShaderEXT *out)
+{
+   std::vector<VkShaderCreateInfoEXT> kept(infos, infos + count);
+   for (auto &info : kept)
+      if (config.listings) info.flags |= VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+   return driver_create_shaders(device, count, kept.data(), a, out);
+}
+
 /* ------------------------------------------------------------------ */
 /* Counting                                                             */
 
@@ -294,6 +304,7 @@ PFN_vkVoidFunction VKAPI_PTR get_device_proc_addr(VkDevice device, const char *n
    FOLLOW(CmdCopyBuffer, copy_buffer, driver_copy_buffer);
    FOLLOW(CmdFillBuffer, fill_buffer, driver_fill_buffer);
    FOLLOW(CmdCopyBufferToImage, upload, driver_upload);
+   FOLLOW(CreateShadersEXT, create_shaders, driver_create_shaders);
 #undef FOLLOW
 #undef REPLACE
    return counted(name, driver_gdpa(device, name));

@@ -259,8 +259,11 @@ static VkCommandBuffer ensure_cmd(Device *dev)
    dev->workSinceBarrier = true;
    for (auto &stage : dev->stage) {
       stage.cbDirty = ~0u;
+      stage.textures_changed();
       stage.bound = VK_NULL_HANDLE;
    }
+   if (dev->directSrvs)
+      memset(dev->handles, 0xff, sizeof(dev->handles));
    dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
    /* Each submit waits for the preceding completion timeline value. */
    dev->barrierSerial = dev->writeSerial;

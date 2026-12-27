@@ -387,17 +387,16 @@ Check9::check_stage(const ExpectStage &e, unsigned s)
          error("%s %u: the constant cache may still hold older contents", what, c.slot);
       cached = {clock_, contents};
    }
-   const auto handle = [&](unsigned binding) {
-      return bindings_->set_word(e.shader, SET_TEX, nvk_probe_binding_offset(dev->setLayouts[SET_TEX], binding, 0));
-   };
    for (const ExpectTexture &t : e.textures) {
-      if (!bindings_->reads_set(e.shader, SET_TEX)) {
+      const auto image = slot_word(dev, e.shader, s, Slot::Image, legacy9::shader_texture_slot(t.sampler, 0));
+      const auto state = slot_word(dev, e.shader, s, Slot::Sampler, t.sampler);
+      if (!image.read || !state.read) {
          log("  sampler %u unread\n", t.sampler);
          if (t.address) log("  texture %u unread\n", t.sampler);
          continue;
       }
-      const uint32_t index = handle(s * SET1_STRIDE + D3D_SAMPLER_SLOTS + legacy9::shader_texture_slot(t.sampler, 0)) & 0xfffff;
-      const uint32_t *sampler = sampler_header(handle(s * SET1_STRIDE + t.sampler) >> 20);
+      const uint32_t index = image.index;
+      const uint32_t *sampler = sampler_header(state.index);
       if (!sampler)
          return;
       seen.samplers++;
@@ -436,6 +435,7 @@ Check9::check_stage(const ExpectStage &e, unsigned s)
          }
       }
    }
+   slots_done(e.shader, stage_name[s]);
 }
 
 void
@@ -996,9 +996,7 @@ Check9::step()
    case 22: if (chance(30)) d3d_->flush(); break;
    default:
       if (chance(25)) {
-         VulkanConfig config;
-         config.latency = pick(4);
-         vulkan_configure(config);
+         set_latency(pick(4));
          late_ = chance(80);
       }
       break;
@@ -1319,6 +1317,8 @@ Check9::report() const
           s.user, s.instanced, s.fixed, s.attributes, s.vertices);
    printf("constant buffers %" PRIu64 " (%" PRIu64 " in hardware slots, %" PRIu64 " not read), textures %" PRIu64 ", samplers %" PRIu64
           ", texture uploads %" PRIu64 "\n", s.constants, s.promoted, s.unread, s.textures, s.samplers, gpu_.uploads);
+   printf("textures and samplers found through handles %" PRIu64 ", through descriptor sets %" PRIu64 "\n",
+          gpu_.handles, gpu_.descriptors);
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), late submissions %" PRIu64 "\n",
           s.moved, s.promises, s.discards, gpu_.late);
 }

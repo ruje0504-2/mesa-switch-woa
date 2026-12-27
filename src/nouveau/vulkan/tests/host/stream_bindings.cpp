@@ -3,6 +3,36 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+bool
+stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read)
+{
+   const char *text = nvk_probe_shader_asm(&shader);
+   if (!text)
+      return false;
+   static const char root[] = "c[0x0][";
+   for (const char *p = text; (p = strstr(p, root)) != nullptr;) {
+      const char *line = p;
+      while (line > text && line[-1] != '\n')
+         line--;
+      const std::string op(line, p - line);
+      p += sizeof(root) - 1;
+      const std::string operand(p, strcspn(p, "]"));
+      const size_t hex = operand.find("0x");
+      const uint32_t offset = hex == std::string::npos ? 0 : strtoul(operand.c_str() + hex, nullptr, 16);
+      uint32_t bytes = 4;
+      for (uint32_t bits = 64; bits <= 128; bits += 32) {
+         if (op.find("ldc") != std::string::npos && op.find(".b" + std::to_string(bits)) != std::string::npos)
+            bytes = bits / 8;
+      }
+      if (operand.find('r') != std::string::npos) /* indexed: any array it may reach into */
+         bytes = nvk_probe_root_size() - offset;
+      read(offset, bytes);
+   }
+   return true;
+}
 
 void
 StreamBindings::fail(const char *format, ...)

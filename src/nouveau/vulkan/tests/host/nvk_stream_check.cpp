@@ -232,38 +232,18 @@ private:
    unsigned target_ = 0;
 };
 
-/* The constant buffer reads in NAK's listing are what the hardware will do.
- * All of them have to be known to the driver, or it would not keep that part
- * of the root table up to date for the shader. */
+/* The driver has to know all reads of the root table, or it would not keep
+ * that part of it up to date for the shader. */
 void
 Check::check_listing(const nvk_probe_shader &shader, const char *name)
 {
-   const char *text = nvk_probe_shader_asm(&shader);
-   if (!text) {
-      error("%s has no listing", name);
-      return;
-   }
-   static const char root[] = "c[0x0][";
-   for (const char *p = text; (p = strstr(p, root)) != nullptr;) {
-      const char *line = p;
-      while (line > text && line[-1] != '\n')
-         line--;
-      const std::string op(line, p - line);
-      p += sizeof(root) - 1;
-      const std::string operand(p, strcspn(p, "]"));
-      const size_t hex = operand.find("0x");
-      const uint32_t offset = hex == std::string::npos ? 0 : strtoul(operand.c_str() + hex, nullptr, 16);
-      uint32_t bytes = 4;
-      for (uint32_t bits = 64; bits <= 128; bits += 32) {
-         if (op.find("ldc") != std::string::npos && op.find(".b" + std::to_string(bits)) != std::string::npos)
-            bytes = bits / 8;
-      }
-      if (operand.find('r') != std::string::npos) /* indexed: any array it may reach into */
-         bytes = nvk_probe_root_size() - offset;
+   const bool listed = stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
       if (!nvk_probe_root_read_known(&shader, offset, bytes))
          error("%s reads %u bytes at %x of the root table behind the driver's back", name, bytes, offset);
       checked_root_reads++;
-   }
+   });
+   if (!listed)
+      error("%s has no listing", name);
 }
 
 void

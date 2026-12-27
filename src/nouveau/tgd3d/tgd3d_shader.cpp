@@ -119,7 +119,7 @@ static HRESULT reflect_bindings(Shader *shader, const ir::Builder &builder)
 class Mapping : public spirv::ResourceMapping {
 public:
    Mapping(const Shader &shader, uint32_t cb_slots)
-   : m_stage(shader.stage), m_cbSlots(cb_slots), m_bufferMask(shader.srvBufferMask),
+   : m_dev(shader.dev), m_stage(shader.stage), m_cbSlots(cb_slots), m_bufferMask(shader.srvBufferMask),
      m_uavBufferMask(shader.uavBufferMask) { }
 
    spirv::DescriptorBinding mapDescriptor(ir::ScalarType type, uint32_t space,
@@ -143,10 +143,18 @@ public:
          failed |= index >= D3D_SAMPLER_SLOTS;
          binding.set = SET_TEX;
          binding.binding = m_stage * SET1_STRIDE + index;
+         if (m_dev->directSrvs)
+            binding.binding = direct_sampler_binding(m_dev, m_stage, index);
          break;
       case ir::ScalarType::eSrv:
          failed |= index >= D3D_SRV_SLOTS;
-         if (index < D3D_SRV_SLOTS && (m_bufferMask[index / 32] & (1u << (index % 32)))) {
+         if (index < m_dev->directSrvs) {
+            binding.set = SET_TEX;
+            binding.binding = direct_srv_binding(m_dev, m_stage, index);
+         } else if (m_dev->directSrvs && index < D3D_SRV_SLOTS) {
+            binding.set = SET_TBUF;
+            binding.binding = indirect_srv_binding(m_stage, index, m_bufferMask[index / 32] >> (index % 32) & 1);
+         } else if (index < D3D_SRV_SLOTS && (m_bufferMask[index / 32] & (1u << (index % 32)))) {
             binding.set = SET_TBUF;
             binding.binding = m_stage * D3D_SRV_SLOTS + index;
          } else {
@@ -176,6 +184,7 @@ public:
    bool failed = false;
 
 private:
+   const Device *m_dev;
    Stage m_stage;
    uint32_t m_cbSlots;
    const uint32_t *m_bufferMask;
@@ -868,9 +877,11 @@ void set_shader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle, Stage stage)
       return;
    dev->stage[stage].shader = shader;
    /* A different shader reads a different set of slots. The last descriptor
-    * set may lack them, while directly bound slots are independent of it. */
+    * set may lack them, while directly bound slots are independent of it. But
+    * the handle of a view depends on the shader, see srv_arrayed(). */
    if (!dev->vk.Binding.owner)
       dev->stage[stage].cbDirty = ~0u;
+   dev->stage[stage].textures_changed();
    dev->dirty |= DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
 }
 
@@ -893,6 +904,7 @@ HRESULT create_legacy9_shader(Device *dev, const std::shared_ptr<const legacy9::
       if (binding.shader != storage) continue;
       binding.bound = VK_NULL_HANDLE;
       binding.cbDirty = ~0u;
+      binding.textures_changed();
       dev->dirty |= DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
    }
    shader->dev = dev;

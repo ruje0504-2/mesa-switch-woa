@@ -3,6 +3,7 @@
 
 #include "nouveau/vulkan/tests/host/stream_shim.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -35,6 +36,15 @@ StreamCheck::~StreamCheck()
    nvk_stream_set_exec(nullptr, nullptr);
    hooks = {};
    for (FILE *f : log_) fclose(f);
+}
+
+void
+StreamCheck::set_latency(unsigned submissions)
+{
+   VulkanConfig config;
+   config.latency = submissions;
+   config.listings = true;
+   vulkan_configure(config);
 }
 
 void
@@ -279,6 +289,62 @@ StreamCheck::same(uint64_t address, const Bytes &want, const char *what, unsigne
    return false;
 }
 
+/* SRV slots of a stage which a shader finds through a handle in the root
+ * table. A tree without direct bindings has none. */
+template<typename D, typename = void> struct DirectSrvs {
+   static uint32_t of(const D *) { return 0; }
+};
+template<typename D> struct DirectSrvs<D, std::void_t<decltype(D::directSrvs)>> {
+   static uint32_t of(const D *dev) { return dev->directSrvs; }
+};
+
+/* The numbering is written out once more instead of using the driver's. */
+StreamCheck::SlotWord
+StreamCheck::slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader, unsigned stage, Slot kind, unsigned slot)
+{
+   const uint32_t direct = DirectSrvs<tgd3d::Device>::of(dev);
+   uint32_t word, set = 1, binding;
+   bool read = false;
+   if (direct && (kind == Slot::Sampler || slot < direct)) {
+      const uint32_t handle = stage * (16 + direct) + (kind == Slot::Sampler ? 15 - slot : 16 + slot);
+      const uint32_t at = nvk_probe_root_dynamic_buffer(0, 0) + 4 * handle;
+      word = bindings_->root_word(shader.group, at);
+      if (!stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { read |= at >= offset && at < offset + bytes; }))
+         error("a shader has no listing");
+      if (read && !nvk_probe_root_read_known(&shader, at, 4))
+         error("a shader reads handle %u behind the driver's back", handle);
+      handles_.push_back(at);
+      gpu_.handles++;
+   } else {
+      if (kind == Slot::Sampler)
+         binding = stage * 144 + slot;
+      else if (direct)
+         set = 2, binding = stage * 256 + (kind == Slot::Image ? 128 : 0) + slot;
+      else if (kind == Slot::Image)
+         binding = stage * 144 + 16 + slot;
+      else
+         set = 2, binding = stage * 128 + slot;
+      word = bindings_->set_word(shader, set, nvk_probe_binding_offset(dev->setLayouts[set], binding, 0));
+      read = bindings_->reads_set(shader, set);
+      gpu_.descriptors++;
+   }
+   return {kind == Slot::Sampler ? word >> 20 : word & 0xfffff, read};
+}
+
+void
+StreamCheck::slots_done(const nvk_probe_shader &shader, const char *name)
+{
+   const uint32_t begin = nvk_probe_root_dynamic_buffer(0, 0), end = begin + 4 * 256;
+   if (!handles_.empty()) {
+      stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
+         for (uint32_t at = std::max(offset, begin); at < std::min(offset + bytes, end); at += 4)
+            if (std::find(handles_.begin(), handles_.end(), at) == handles_.end())
+               error("%s reads handle %u, which belongs to none of its slots", name, (at - begin) / 4);
+      });
+   }
+   handles_.clear();
+}
+
 const uint32_t *
 StreamCheck::texture_header(uint32_t index, const char *what)
 {
@@ -392,7 +458,7 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    executed_ = draws_ = 0;
    streams_ = 0;
    late_ = false;
-   vulkan_configure(VulkanConfig());
+   set_latency(0);
 }
 
 void
