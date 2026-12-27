@@ -1764,8 +1764,8 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
 
 }
 
-int
-main(int argc, char **argv)
+static int
+run_checks(int argc, char **argv)
 {
    if (argc < 4) {
       fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n", argv[0]);
@@ -1812,8 +1812,22 @@ main(int argc, char **argv)
       printf("FAIL: %s\n", check.message().c_str());
       return 1;
    }
-   if (nvk_stream_failures()) {
-      printf("FAIL: %u shim failures\n", nvk_stream_failures());
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   /* Destroy Check first. Closing the device can report outstanding work
+    * or leaked allocations to the Windows kernel model.
+    */
+   const int result = run_checks(argc, argv);
+   if (result != 0)
+      return result;
+
+   const uint32_t failures = nvk_stream_failures();
+   if (failures) {
+      printf("FAIL: %u shim failures\n", failures);
       return 1;
    }
    printf("PASS\n");
