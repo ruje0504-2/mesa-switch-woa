@@ -12,6 +12,12 @@
  * Some pools pretend that the GPU does not see what the CPU writes.  Then what
  * the driver flushes has to be all that has changed.
  *
+ * Sets are also bound, several at a time and with pipeline layouts which have
+ * only some sets in common.  That has to leave the right root table, both the
+ * CPU's copy and what draws send to the GPU, the right constant buffers for
+ * anything a shader can ask for, and a mark for each set where the next draw
+ * gets other buffers than the last one.
+ *
  * Allocations fail on purpose, both for lack of space in the pool and of host
  * memory, and nothing may be left over in the end.
  *
@@ -26,6 +32,8 @@
 #include "nvk_sampler.h"
 
 #include "nvk_host.h"
+
+#include "nv_push_cl9097.h"
 
 #include <inttypes.h>
 #include <string.h>
@@ -42,7 +50,8 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);
    X(DestroyPrivateDataSlot)                                                  \
    X(SetPrivateData)                                                          \
    X(GetPrivateData)                                                          \
-   X(SetDebugUtilsObjectNameEXT)
+   X(SetDebugUtilsObjectNameEXT)                                              \
+   X(CmdBindDescriptorSets2KHR)
 
 enum {
    BUFFERS = 4,
@@ -57,7 +66,11 @@ enum {
    ENTRIES = 10,
    POOLS = 4,
    PLAN = 160,
-   LAYOUT_SETS = 4, /* in pipeline layouts */
+   LAYOUT_SETS = 4, /* in pipeline layouts for pushes */
+   BIND_SETS = 6, /* in those which sets are bound with */
+   BIND_LAYOUTS = 4,
+   PALETTE = 4,
+   MAX_BUFFERS = NVK_PUSH_BUFFERS_START + NVK_PUSH_DESCRIPTOR_SET_SIZE / 16, /* indices in nvk_cbuf::dynamic_idx */
    BATCH = 6,
    PUSH_DESCRIPTORS = 32, /* which any implementation takes */
 
@@ -189,9 +202,35 @@ static VkCommandPool command_pool;
 static VkCommandBuffer command_buffer;
 static struct {
    bool used;
+   bool uploaded; /* since the last push */
    uint32_t size;
    uint8_t bytes[NVK_PUSH_DESCRIPTOR_SET_SIZE];
-} pushed[2][LAYOUT_SETS];
+} pushed[2][BIND_SETS];
+
+struct pipeline_layout {
+   VkPipelineLayout handle;
+   uint32_t set_count;
+   const struct layout *sets[BIND_SETS]; /* NULL where it says nothing about the set */
+   uint32_t starts[BIND_SETS + 1]; /* of the dynamic buffers of each set */
+};
+
+/* What is bound to graphics and compute */
+static struct bound {
+   const struct pipeline_layout *layout; /* NULL if there is nothing one may use */
+   const struct set *set; /* NULL if that has been bound or pushed */
+   struct nvk_buffer_address dynamic[NVK_MAX_DYNAMIC_BUFFERS]; /* with the offsets */
+} bound[2][BIND_SETS];
+
+/* What the last draw or dispatch has left behind */
+static struct taken {
+   bool any;
+   struct nvk_root_reads reads;
+   uint32_t memory_sets;
+   struct nvk_root_descriptor_table root; /* which the GPU has */
+   struct nvk_buffer_address sets[BIND_SETS];
+   struct nvk_buffer_address dynamic[BIND_SETS][NVK_MAX_DYNAMIC_BUFFERS];
+   struct nvk_buffer_address buffers[BIND_SETS][MAX_BUFFERS];
+} taken[2];
 
 static VkPrivateDataSlot private_slot;
 static bool use_names;
@@ -201,6 +240,7 @@ static const char *operation_name = "";
 
 static struct {
    uint64_t sets, full, out_of_memory, resets, writes, run_over, copies, templates, foreign, pushes, flushed;
+   uint64_t binds, draws;
 } counted;
 
 #define FAIL(...)                                                             \
@@ -818,11 +858,11 @@ check_everything(void)
    for (uint32_t c = 0; c < 2; c++) {
       VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command_buffer);
       const struct nvk_descriptor_state *desc = c ? &cmd->state.cs.descriptors : &cmd->state.gfx.descriptors;
-      for (uint32_t s = 0; s < LAYOUT_SETS; s++) {
+      for (uint32_t s = 0; s < BIND_SETS; s++) {
          if (!pushed[c][s].used)
             continue;
          CHECK(desc->sets[s].type == NVK_DESCRIPTOR_SET_TYPE_PUSH && !desc->sets[s].set);
-         CHECK(desc->push_dirty & (1u << s));
+         CHECK(!(desc->push_dirty & (1u << s)) == pushed[c][s].uploaded);
          CHECK(desc->sets[s].push->size_B == pushed[c][s].size);
          for (uint32_t i = 0; i < NVK_PUSH_DESCRIPTOR_SET_SIZE; i++) {
             if (desc->sets[s].push->data[i] != pushed[c][s].bytes[i])
@@ -1599,6 +1639,13 @@ begin_commands(void)
 {
    nvk_host_begin(&host, command_buffer);
    memset(pushed, 0, sizeof(pushed));
+   memset(bound, 0, sizeof(bound));
+   memset(taken, 0, sizeof(taken));
+   /* An earlier command buffer may have left anything there. */
+   for (uint32_t c = 0; c < 2; c++) {
+      for (uint32_t i = 0; i < sizeof(taken[c].root); i++)
+         ((uint8_t *)&taken[c].root)[i] = pick(256);
+   }
 }
 
 static void
@@ -1655,6 +1702,488 @@ op_push(void)
    pushed[bind_point == VK_PIPELINE_BIND_POINT_COMPUTE][l->set].used = true;
    pushed[bind_point == VK_PIPELINE_BIND_POINT_COMPUTE][l->set].size = l->driver->non_variable_descriptor_buffer_size;
    counted.pushes++;
+}
+
+/* Binding sets */
+
+static struct nvk_descriptor_state *
+descriptor_state(uint32_t c)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command_buffer);
+   return c ? &cmd->state.cs.descriptors : &cmd->state.gfx.descriptors;
+}
+
+static uint32_t
+dynamic_count(const struct layout *l, VkDescriptorType type)
+{
+   uint32_t count = 0;
+   for (uint32_t b = 0; l && b < l->binding_count; b++) {
+      if (l->bindings[b].type == type)
+         count += l->bindings[b].count;
+   }
+   return count;
+}
+
+/* The layouts come from the palette, so the same sets fit into different
+ * places.  Often the first ones are those of another pipeline layout. */
+static void
+random_pipeline_layout(struct pipeline_layout *p, const struct pipeline_layout *like,
+                       const struct layout *const *palette)
+{
+   *p = (struct pipeline_layout) {.set_count = 1 + pick(BIND_SETS)};
+   const uint32_t common = like ? pick(like->set_count + 1) : 0;
+   uint32_t uniform = 0, storage = 0;
+   bool push = false;
+   for (uint32_t s = 0; s < p->set_count; s++) {
+      const struct layout *l = s < common ? like->sets[s] : pick(8) ? palette[pick(PALETTE)] : NULL;
+      const uint32_t uniforms = dynamic_count(l, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+      const uint32_t storages = dynamic_count(l, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+      if (uniform + uniforms > host.properties.limits.maxDescriptorSetUniformBuffersDynamic ||
+          storage + storages > host.properties.limits.maxDescriptorSetStorageBuffersDynamic ||
+          (l && is_push(l) && push)) {
+         p->starts[s + 1] = p->starts[s];
+         continue;
+      }
+      push |= l && is_push(l);
+      uniform += uniforms;
+      storage += storages;
+      p->sets[s] = l;
+      p->starts[s + 1] = uniform + storage;
+   }
+   VkDescriptorSetLayout handles[BIND_SETS];
+   for (uint32_t s = 0; s < p->set_count; s++)
+      handles[s] = p->sets[s] ? p->sets[s]->handle : VK_NULL_HANDLE;
+   NVK_HOST_VK(host.CreatePipelineLayout(host.device, &(VkPipelineLayoutCreateInfo) {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = p->set_count,
+      .pSetLayouts = handles,
+   }, NULL, &p->handle));
+}
+
+/* Pipeline layouts are compatible for a set if they are the same up to there. */
+static bool
+compatible(const struct pipeline_layout *a, const struct pipeline_layout *b, uint32_t set)
+{
+   for (uint32_t s = 0; s <= set; s++) {
+      if (s >= a->set_count || s >= b->set_count || a->sets[s] != b->sets[s])
+         return false;
+   }
+   return true;
+}
+
+static void
+bound_with(uint32_t c, uint32_t set, const struct pipeline_layout *layout)
+{
+   for (uint32_t s = 0; s < BIND_SETS; s++) {
+      if (bound[c][s].layout && !compatible(bound[c][s].layout, layout, MIN2(s, set)))
+         bound[c][s].layout = NULL;
+   }
+   bound[c][set] = (struct bound) {.layout = layout};
+}
+
+/* An offset which leaves the buffer within the one it is in: at least first
+ * times the alignment, and at most last times */
+static uint32_t
+random_offset(VkDescriptorType type, const struct nvk_buffer_address *address, uint32_t first, uint32_t last)
+{
+   const uint32_t steps = first + pick(last - first + 1);
+   const VkPhysicalDeviceLimits *limits = &host.properties.limits;
+   const uint32_t alignment = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ?
+                              limits->minUniformBufferOffsetAlignment : limits->minStorageBufferOffsetAlignment;
+   for (uint32_t i = 0; i < BUFFERS; i++) {
+      const uint64_t start = address->base_addr - buffers[i].address, end = start + address->size;
+      if (address->base_addr < buffers[i].address || end > buffers[i].size)
+         continue;
+      return alignment * MIN2(steps, (buffers[i].size - end) / alignment);
+   }
+   return alignment * steps; /* no buffer */
+}
+
+static const struct set *
+random_set_with(const struct layout *l, bool any)
+{
+   const struct set *found = NULL;
+   uint32_t count = 0;
+   for (uint32_t i = 0; i < pool_count; i++) {
+      if (pools[i].flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)
+         continue;
+      for (uint32_t s = 0; s < pools[i].set_count; s++) {
+         if (pools[i].sets[s]->layout == l && (!count++ || (any && !pick(count))))
+            found = pools[i].sets[s];
+      }
+   }
+   return found;
+}
+
+/* With little choice, sets often take the place of others with just the same
+ * buffers. */
+static void
+bind_sets(const struct pipeline_layout *layout, bool little_choice)
+{
+   /* Neither is possible for sets which are pushed. */
+   uint32_t first = pick(layout->set_count), end = first;
+   const uint32_t wanted = first + 1 + pick(layout->set_count - first);
+   while (end < wanted && !(layout->sets[end] && is_push(layout->sets[end])))
+      end++;
+   if (first == end)
+      return;
+
+   const bool both = !pick(4);
+   const uint32_t points = both ? 3 : 1 << pick(2);
+   VkDescriptorSet handles[BIND_SETS];
+   const struct set *sets[BIND_SETS];
+   uint32_t offsets[NVK_MAX_DYNAMIC_BUFFERS], offset_count = 0;
+   const uint32_t first_step = little_choice ? pick(2) : 0;
+   const uint32_t last_step = little_choice ? first_step : pick(2) ? 2 : 1000;
+   for (uint32_t s = first; s < end; s++) {
+      sets[s] = layout->sets[s] && pick(8) ? random_set_with(layout->sets[s], !little_choice) : NULL;
+      handles[s] = sets[s] ? sets[s]->handle : VK_NULL_HANDLE;
+      struct bound b = {.layout = layout, .set = sets[s]};
+      const struct layout *l = sets[s] ? sets[s]->layout : NULL;
+      for (uint32_t i = 0, d = 0; l && i < l->binding_count; i++) {
+         if (!is_dynamic(l->bindings[i].type))
+            continue;
+         for (uint32_t e = 0; e < l->bindings[i].count; e++, d++) {
+            const uint32_t offset = random_offset(l->bindings[i].type, &sets[s]->buffers[d], first_step, last_step);
+            offsets[offset_count++] = offset;
+            b.dynamic[d] = sets[s]->buffers[d];
+            b.dynamic[d].base_addr += offset;
+         }
+      }
+      for (uint32_t c = 0; c < 2; c++) {
+         if (!(points & (1u << c)))
+            continue;
+         bound_with(c, s, layout);
+         bound[c][s] = b;
+         pushed[c][s].used = false;
+      }
+   }
+
+   if (both || pick(2)) {
+      vk.CmdBindDescriptorSets2KHR(command_buffer, &(VkBindDescriptorSetsInfoKHR) {
+         .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR,
+         .stageFlags = (points & 1 ? VK_SHADER_STAGE_FRAGMENT_BIT : 0) | (points & 2 ? VK_SHADER_STAGE_COMPUTE_BIT : 0),
+         .layout = layout->handle,
+         .firstSet = first,
+         .descriptorSetCount = end - first,
+         .pDescriptorSets = handles + first,
+         .dynamicOffsetCount = offset_count,
+         .pDynamicOffsets = offset_count ? offsets : IGNORED,
+      });
+   } else {
+      host.CmdBindDescriptorSets(command_buffer,
+                                 points & 1 ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 layout->handle, first, end - first, handles + first, offset_count,
+                                 offset_count ? offsets : IGNORED);
+   }
+   counted.binds += end - first;
+}
+
+/* Returns whether the command buffer has run out of memory. */
+static bool
+push_descriptors(const struct pipeline_layout *layout)
+{
+   for (uint32_t s = 0; s < layout->set_count; s++) {
+      if (!layout->sets[s] || !is_push(layout->sets[s]))
+         continue;
+      const uint32_t c = pick(2);
+      const struct target t = {.layout = layout->sets[s], .bytes = pushed[c][s].bytes, .pushed = true};
+      static struct update update;
+      if (!random_write(&t, VK_NULL_HANDLE, &update))
+         return false;
+      /* The first push needs memory.  Without it nothing changes. */
+      const bool fails = !descriptor_state(c)->sets[s].push && !pick(8);
+      memory_left = fails ? 0 : INT64_MAX;
+      host.CmdPushDescriptorSetKHR(command_buffer, c ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   layout->handle, s, 1, &update.write);
+      memory_left = INT64_MAX;
+      if (fails) {
+         memset(pushed[c][s].bytes, 0, sizeof(pushed[c][s].bytes));
+         counted.out_of_memory++;
+         return true;
+      }
+      bound_with(c, s, layout);
+      pushed[c][s].used = true;
+      pushed[c][s].uploaded = false;
+      pushed[c][s].size = t.layout->driver->non_variable_descriptor_buffer_size;
+      counted.pushes++;
+      return false;
+   }
+   return false;
+}
+
+/* The buffer in a slot of a shader */
+static struct nvk_buffer_address
+slot_buffer(uint32_t c, enum nvk_cbuf_type type, uint32_t set, uint32_t index)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command_buffer);
+   const struct nvk_cbuf slot = {
+      .type = type,
+      .desc_set = set,
+      .dynamic_idx = index,
+      .desc_offset = type == NVK_CBUF_TYPE_UBO_DESC && index >= NVK_PUSH_BUFFERS_START ?
+                     (index - NVK_PUSH_BUFFERS_START) * 16 : 0,
+   };
+   return nvk_cmd_buffer_get_cbuf_addr(nvk_device_physical(nvk_cmd_buffer_device(cmd)), descriptor_state(c), NULL,
+                                       &slot);
+}
+
+/* A buffer has to be the right one, and if the last draw had another, the set
+ * has to be marked. */
+static void
+check_slot(uint32_t c, enum nvk_cbuf_type type, uint32_t set, uint32_t index,
+           const struct nvk_buffer_address *should, const struct nvk_buffer_address *before)
+{
+   const struct nvk_descriptor_state *desc = descriptor_state(c);
+   const struct nvk_buffer_address is = slot_buffer(c, type, set, index);
+   if (is.base_addr != should->base_addr || is.size != should->size)
+      FAIL("%s: slot of type %u for set %u index %u is %" PRIx64 "+%x instead of %" PRIx64 "+%x",
+           c ? "compute" : "graphics", type, set, index, is.base_addr, is.size, should->base_addr, should->size);
+   if (!c && taken[c].any && (before->base_addr != is.base_addr || before->size != is.size) &&
+       (!(desc->sets_dirty & (1u << set)) || !(desc->flush & NVK_DESCRIPTOR_FLUSH_CBUFS)))
+      FAIL("nothing tells the next draw that the slot of type %u for set %u index %u is %" PRIx64 "+%x now, not %"
+           PRIx64 "+%x", type, set, index, is.base_addr, is.size, before->base_addr, before->size);
+}
+
+static void
+check_root_words(uint32_t c, const char *what, uint32_t set, const void *is, const void *should, uint32_t bytes)
+{
+   for (uint32_t i = 0; i < bytes / 4; i++) {
+      uint32_t a, b;
+      memcpy(&a, (const uint8_t *)is + 4 * i, sizeof(a));
+      memcpy(&b, (const uint8_t *)should + 4 * i, sizeof(b));
+      if (a != b)
+         FAIL("%s: root table: %s of set %u, word %u is %x instead of %x", c ? "compute" : "graphics", what, set, i,
+              a, b);
+   }
+}
+
+/* Compares a root table with everything that is bound, or with those parts of
+ * it which shaders read. */
+static void
+check_root(uint32_t c, const struct nvk_root_descriptor_table *root, const struct nvk_root_reads *reads)
+{
+   for (uint32_t s = 0; s < BIND_SETS; s++) {
+      const struct bound *b = &bound[c][s];
+      if (!b->layout)
+         continue;
+      if ((!reads || reads->sets & (1u << s)) && !pushed[c][s].used) {
+         struct nvk_buffer_address address = {.size = 0};
+         if (b->set) {
+            address.base_addr = b->set->driver->addr;
+            address.size = b->set->driver->size_B;
+         }
+         check_root_words(c, "address", s, &root->sets[s], &address, sizeof(address));
+      }
+      const uint32_t start = b->layout->starts[s], end = b->layout->starts[s + 1];
+      if (start == end)
+         continue;
+      if ((!reads || reads->dynamic_starts) && root->set_dynamic_buffer_start[s] != start)
+         FAIL("%s: root table: dynamic buffers of set %u start at %u instead of %u", c ? "compute" : "graphics", s,
+              root->set_dynamic_buffer_start[s], start);
+      for (uint32_t d = start; (!reads || reads->dynamic_buffers) && d < end; d++) {
+         uint32_t words[4];
+         for (uint32_t k = 0; k < 4; k++)
+            words[k] = root->dynamic_buffers[k][d];
+         check_root_words(c, "dynamic buffers", s, words, &b->dynamic[d - start], sizeof(words));
+      }
+   }
+}
+
+static void
+check_bound(uint32_t c)
+{
+   const struct taken *t = &taken[c];
+   check_root(c, nvk_descriptor_state_root(descriptor_state(c)), NULL);
+   for (uint32_t s = 0; s < BIND_SETS; s++) {
+      const struct bound *b = &bound[c][s];
+      if (!b->layout)
+         continue;
+      const struct layout *l = b->layout->sets[s];
+      for (uint32_t i = 0, d = 0; l && i < l->binding_count; i++) {
+         for (uint32_t e = 0; is_dynamic(l->bindings[i].type) && e < l->bindings[i].count; e++, d++) {
+            if (l->bindings[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+               check_slot(c, NVK_CBUF_TYPE_DYNAMIC_UBO, s, d, &b->dynamic[d], &t->dynamic[s][d]);
+         }
+      }
+
+      const struct nvk_buffer_address none = {.size = 0};
+      if (pushed[c][s].used) {
+         for (uint32_t i = 0; i < l->binding_count; i++) {
+            if (l->bindings[i].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+               continue;
+            for (uint32_t e = 0; e < l->bindings[i].count; e++) {
+               const uint32_t offset = l->driver->binding[l->bindings[i].number].offset + 16 * e;
+               const uint32_t index = NVK_PUSH_BUFFERS_START + offset / 16;
+               struct nvk_buffer_address address;
+               memcpy(&address, pushed[c][s].bytes + offset, sizeof(address));
+               check_slot(c, NVK_CBUF_TYPE_UBO_DESC, s, index, &address, &t->buffers[s][index]);
+            }
+         }
+         check_slot(c, NVK_CBUF_TYPE_UBO_DESC, s, NVK_SET_BUFFERS_START, &none, &t->buffers[s][NVK_SET_BUFFERS_START]);
+         continue;
+      }
+
+      /* The size of a set is a multiple of the alignment. */
+      check_slot(c, NVK_CBUF_TYPE_DESC_SET, s, 0, &nvk_descriptor_state_root(descriptor_state(c))->sets[s],
+                 &t->sets[s]);
+      const uint32_t count = b->set ? b->set->buffer_count : 0;
+      for (uint32_t i = count ? b->layout->starts[s + 1] - b->layout->starts[s] : 0; i < count; i++) {
+         const uint32_t index = NVK_SET_BUFFERS_START + i;
+         check_slot(c, NVK_CBUF_TYPE_UBO_DESC, s, index, &b->set->buffers[i], &t->buffers[s][index]);
+      }
+      const uint32_t end = NVK_SET_BUFFERS_START + count;
+      check_slot(c, NVK_CBUF_TYPE_UBO_DESC, s, end, &none, &t->buffers[s][end]);
+      check_slot(c, NVK_CBUF_TYPE_UBO_DESC, s, NVK_PUSH_BUFFERS_START, &none, &t->buffers[s][NVK_PUSH_BUFFERS_START]);
+   }
+}
+
+/* What has been pushed has to be where the root table says. */
+static void
+check_uploads(uint32_t c, uint32_t sets)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command_buffer);
+   for (uint32_t s = 0; s < BIND_SETS; s++) {
+      if (!pushed[c][s].used || !(sets & (1u << s)))
+         continue;
+      const struct nvk_buffer_address address = nvk_descriptor_state_root(descriptor_state(c))->sets[s];
+      const uint8_t *found = NULL;
+      list_for_each_entry(struct nvk_cmd_mem, mem, &cmd->owned_mem, link) {
+         const uint64_t offset = address.base_addr - mem->mem->va->addr;
+         if (address.base_addr >= mem->mem->va->addr && offset + address.size <= mem->mem->size_B)
+            found = (const uint8_t *)mem->map + offset;
+      }
+      CHECK(found && address.size >= pushed[c][s].size && address.base_addr % ALIGNMENT == 0);
+      CHECK(!memcmp(found, pushed[c][s].bytes, pushed[c][s].size));
+      pushed[c][s].uploaded = true;
+   }
+}
+
+/* Does with the descriptors what a draw or dispatch does.  Instead of shaders
+ * there are random numbers for what they read. */
+static void
+draw_or_dispatch(uint32_t c)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command_buffer);
+   struct nvk_descriptor_state *desc = descriptor_state(c);
+   struct nvk_root_tracking *tracking = &desc->tracking;
+   const struct nvk_root_descriptor_table *root = nvk_descriptor_state_root(desc);
+   struct taken *t = &taken[c];
+
+   if (!t->any || !pick(3)) {
+      t->reads = (struct nvk_root_reads) {
+         .sets = pick(1 << BIND_SETS), .dynamic_starts = pick(2), .dynamic_buffers = pick(2),
+      };
+      t->memory_sets = pick(1 << BIND_SETS);
+      if (!c) {
+         /* See nvk_descriptor_state_check_flush() */
+         desc->reads = t->reads;
+         if (tracking->sets_stale & t->reads.sets || (tracking->starts_stale && t->reads.dynamic_starts) ||
+             (tracking->dynamic_stale && t->reads.dynamic_buffers))
+            desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+         if (desc->push_dirty & (t->reads.sets | t->memory_sets))
+            desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
+      }
+   }
+
+   const uint32_t memory_sets = t->reads.sets | t->memory_sets;
+   if (c || desc->flush & NVK_DESCRIPTOR_FLUSH_PUSH_SETS) {
+      desc->flush &= ~NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
+      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, memory_sets);
+   }
+   check_uploads(c, memory_sets);
+
+   if (desc->flush & NVK_DESCRIPTOR_FLUSH_ROOT) {
+      if (c) {
+         /* See nvk_cmd_flush_compute_root() */
+         u_foreach_bit(s, tracking->sets_stale)
+            t->root.sets[s] = root->sets[s];
+         if (tracking->starts_stale)
+            memcpy(t->root.set_dynamic_buffer_start, root->set_dynamic_buffer_start, NVK_MAX_SETS);
+         if (tracking->dynamic_stale)
+            memcpy(t->root.dynamic_buffers, root->dynamic_buffers, sizeof(root->dynamic_buffers));
+         tracking->sets_stale = 0;
+         tracking->starts_stale = false;
+         tracking->dynamic_stale = 0;
+         desc->flush &= ~NVK_DESCRIPTOR_FLUSH_ROOT;
+      } else {
+         const uint32_t *word = nvk_cmd_buffer_push(cmd, NVK_CMD_BUFFER_MAX_PUSH)->end;
+         nvk_cmd_flush_gfx_root(cmd, &desc->reads);
+         while (word < cmd->push.end) {
+            const uint32_t count = word[0] >> 16 & 0x1fff;
+            CHECK(word[0] >> 29 == 5 && (word[0] & 0xfff) * 4 == NV9097_LOAD_CONSTANT_BUFFER_OFFSET && count > 1);
+            CHECK(word[1] + 4 * (count - 1) <= sizeof(t->root));
+            memcpy((uint8_t *)&t->root + word[1], word + 2, 4 * (count - 1));
+            word += 1 + count;
+         }
+         CHECK(word == cmd->push.end);
+      }
+   }
+   check_root(c, &t->root, &t->reads);
+   for (uint32_t s = 0; s < BIND_SETS; s++) {
+      if (pushed[c][s].used && t->reads.sets & (1u << s))
+         check_root_words(c, "address", s, &t->root.sets[s], &root->sets[s], sizeof(root->sets[s]));
+   }
+
+   t->any = true;
+   counted.draws++;
+   if (c)
+      return; /* It looks at all slots every time. */
+   for (uint32_t s = 0; s < BIND_SETS; s++) {
+      t->sets[s] = slot_buffer(c, NVK_CBUF_TYPE_DESC_SET, s, 0);
+      for (uint32_t d = 0; d + root->set_dynamic_buffer_start[s] < NVK_MAX_DYNAMIC_BUFFERS; d++)
+         t->dynamic[s][d] = slot_buffer(c, NVK_CBUF_TYPE_DYNAMIC_UBO, s, d);
+      for (uint32_t i = 1; i < MAX_BUFFERS; i++)
+         t->buffers[s][i] = slot_buffer(c, NVK_CBUF_TYPE_UBO_DESC, s, i);
+   }
+   /* See nvk_cmd_flush_gfx_cbufs() */
+   desc->sets_dirty = 0;
+   desc->dynamic_dirty = 0;
+   desc->flush &= ~NVK_DESCRIPTOR_FLUSH_CBUFS;
+}
+
+static void
+op_bind(void)
+{
+   const bool little_choice = pick(2);
+   const struct layout *palette[PALETTE];
+   for (uint32_t i = 0; i < PALETTE; i++) {
+      if (little_choice && i >= 2) {
+         palette[i] = palette[i - 2];
+         continue;
+      }
+      for (uint32_t tries = 0; tries < 6; tries++) {
+         const struct set *set = pick(8) ? random_set() : NULL;
+         palette[i] = set ? set->layout : &layouts[pick(LAYOUTS)];
+         if (dynamic_count(palette[i], VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC))
+            break;
+      }
+   }
+   static struct pipeline_layout made[BIND_LAYOUTS];
+   for (uint32_t i = 0; i < BIND_LAYOUTS; i++)
+      random_pipeline_layout(&made[i], i ? &made[pick(i)] : NULL, palette);
+
+   /* What is bound must not change until the end, so it starts and ends here. */
+   NVK_HOST_VK(host.EndCommandBuffer(command_buffer));
+   begin_commands();
+   bool failed = false;
+   for (uint32_t i = 1 + pick(40); i > 0; i--) {
+      const uint32_t what = pick(10);
+      const struct pipeline_layout *layout = &made[pick(BIND_LAYOUTS)];
+      if (what < 6)
+         bind_sets(layout, little_choice);
+      else if (what < 7)
+         failed |= push_descriptors(layout);
+      else
+         draw_or_dispatch(pick(3) == 0);
+      check_bound(0);
+      check_bound(1);
+   }
+   check_everything();
+   CHECK(host.EndCommandBuffer(command_buffer) == (failed ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS));
+   begin_commands();
+   for (uint32_t i = 0; i < BIND_LAYOUTS; i++)
+      host.DestroyPipelineLayout(host.device, made[i].handle, NULL);
 }
 
 /* What an application can attach to a set, which goes away with it */
@@ -1849,7 +2378,7 @@ run_seed(uint32_t operations)
    begin_commands();
 
    for (operation_number = 0; operation_number < operations; operation_number++) {
-      const uint32_t what = pick(100);
+      const uint32_t what = pick(110);
       struct pool *pool = &pools[pick(POOLS)];
       if (what < 30) {
          operation_name = "update";
@@ -1869,6 +2398,9 @@ run_seed(uint32_t operations)
       } else if (what < 99) {
          operation_name = "attach";
          op_attach();
+      } else if (what < 109) {
+         operation_name = "bind";
+         op_bind();
       } else {
          operation_name = "pool";
          end_pool(pool);
@@ -1939,8 +2471,10 @@ main(int argc, char **argv)
 
    printf("PASS: %" PRIu64 " sets, %" PRIu64 " resets, %" PRIu64 " times a full pool and %" PRIu64
           " times no memory, %" PRIu64 " writes (%" PRIu64 " into several bindings), %" PRIu64 " copies, %" PRIu64
-          " updates with templates (%" PRIu64 " of another layout), %" PRIu64 " pushes, %" PRIu64 " bytes flushed\n",
+          " updates with templates (%" PRIu64 " of another layout), %" PRIu64 " pushes, %" PRIu64 " bytes flushed, %" PRIu64
+          " binds and %" PRIu64 " draws and dispatches\n",
           counted.sets, counted.resets, counted.full, counted.out_of_memory, counted.writes, counted.run_over,
-          counted.copies, counted.templates, counted.foreign, counted.pushes, counted.flushed);
+          counted.copies, counted.templates, counted.foreign, counted.pushes, counted.flushed, counted.binds,
+          counted.draws);
    return 0;
 }
