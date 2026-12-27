@@ -472,7 +472,10 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
       if (result != VK_SUCCESS)
          goto fail;
 
-      if (upload_time_point > 0) {
+      /* The context runs everything in order, so that one wait covers all
+       * later submissions as well.
+       */
+      if (upload_time_point > queue->upload_time_point) {
          struct vk_sync_wait wait = {
             .sync = dev->upload.stream.sync,
             .stage_mask = ~0,
@@ -481,6 +484,8 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base, 1, &wait);
          if (result != VK_SUCCESS)
             goto fail;
+
+         queue->upload_time_point = upload_time_point;
       }
    }
 

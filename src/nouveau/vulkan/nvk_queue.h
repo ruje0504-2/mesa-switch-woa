@@ -56,6 +56,9 @@ struct nvk_queue {
    /* CB0 for all draw commands on this queue */
    struct nvkmd_mem *draw_cb0;
 
+   /* Time point of the device's upload queue which exec_ctx has waited for */
+   uint64_t upload_time_point;
+
 #ifdef HAVE_SWITCH_PLATFORM
    /* Reused submission scratch sized to libnx's hardware GPFIFO ring. */
    struct nvkmd_ctx_exec *submit_execs;
