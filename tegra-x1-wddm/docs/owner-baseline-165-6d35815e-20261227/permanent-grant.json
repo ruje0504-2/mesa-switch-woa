@@ -1,0 +1,12 @@
+{
+  "output": [
+    "PASS policy, .165 rollback, signatures, ten components, DWM, Explorer, power=Online and trial 161645 through record 161728",
+    "{\"entry\":\"C:\\\\Program Files\\\\SwitchWOA-GpuBoot\\\\Native-Boot.ps1\",\"revision\":\"2cfe217807977f23e78a94eb1ee9c0588e57a3cb90b4452455f6caf6004bb1e6\",\"open_faults\":82,\"gpu_permission_modified\":false}",
+    "{\"Mode\":\"Accept\",\"Approval\":\"QualifiedPromotion\",\"Directory\":\"C:\\\\ProgramData\\\\SwitchWOA\\\\GpuUpdate\\\\woa-6d35815e-165\",\"Images\":\"FDE144735FB9C3B5E154A4792D9C127D04E243B57B3BDF530D041AB345779123/AF55BEA59A0DEAFF6E917982C62F800189A08ACF2CC9A2FC4473CE96CB0C7DC2/3CA2D9EB0FDFD6AFF8A7B667CB364F605629CB3E97DD7A4FE9AC924B10A6A8AB\",\"PersistentNativeBoot\":true,\"OneUsePermit\":false}",
+    "Grant approved and checked. Fallback C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-375d0837-165",
+    "Verified .165 rollback record for C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-375d0837-165"
+  ],
+  "previous_receipt": "c2bc37b307955ce5ae06ac2fdebac2379c434a58ac89d5b7eb08d01982b35d81",
+  "receipt": "2dc2a32b1479ee92786f40a716f454b0de4d5814aad957f8caae50798d8cba93",
+  "scope": "Local graphics desktop owner selection. The earlier DWM PID change and EMC telemetry loss have not been attributed or cleared. Hardware WebGL still open. Software rendering recommended."
+}

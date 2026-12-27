@@ -1,0 +1,234 @@
+{
+  "before": {
+    "utc": "2026-12-27T07:38:07.6190437Z",
+    "prior_boot": 161551,
+    "start_boot": 161645,
+    "end_boot": 161645,
+    "code": 0,
+    "version": "0.1.0.165",
+    "driver": "Running",
+    "inf": "oem3.inf",
+    "dir": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165",
+    "signature": "Valid",
+    "once": 0,
+    "permanent": false,
+    "pending": false,
+    "trial_path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165",
+    "first_record": 161628,
+    "trial_matches": true,
+    "baseline": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-375d0837-165",
+    "baseline_matches": true,
+    "modules": [
+      {
+        "name": "dwm",
+        "pid": 1260,
+        "responding": true,
+        "modules": [
+          {
+            "name": "TegraGpuD3DVk.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll",
+            "sha256": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2"
+          },
+          {
+            "name": "libvulkan_nouveau.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll",
+            "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+          },
+          {
+            "name": "tg_nvk_arm64.DLL",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL",
+            "sha256": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad"
+          }
+        ]
+      },
+      {
+        "name": "explorer",
+        "pid": 5548,
+        "responding": true,
+        "modules": [
+          {
+            "name": "TegraGpuD3DVk.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll",
+            "sha256": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2"
+          },
+          {
+            "name": "libvulkan_nouveau.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll",
+            "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+          },
+          {
+            "name": "tg_nvk_arm64.DLL",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL",
+            "sha256": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad"
+          }
+        ]
+      }
+    ],
+    "events": [
+      {
+        "id": 12,
+        "rid": 161645,
+        "provider": "Microsoft-Windows-Kernel-General"
+      },
+      {
+        "id": 1074,
+        "rid": 161629,
+        "provider": "User32"
+      }
+    ],
+    "policy": "cf958f2f264bef1026968625d57d05c5ed8f0d0e8b88e863700a84c5fa4ad02c",
+    "components": {
+      "tegragpurender.sys": "fde144735fb9c3b5e154a4792d9c127d04e243b57b3bdf530d041ab345779123",
+      "TegraGpuD3DVk.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+      "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+      "tg_d3d_arm64.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+      "tg_d3d_x64.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+      "tg_nvk_arm64.dll": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad",
+      "tg_nvk_x64.dll": "750db6b2a301e4891f7d177f566f270d85de5ed7cb44ff02847c7de3ac79127b",
+      "private-x86/TegraGpuD3DVk.dll": "f99529e7b7b6c10afdfdc13c24dcc301eca25dff8940b79f5cc30fec01bfbb59",
+      "private-x86/libvulkan_nouveau.dll": "0f9a5ffa4e10071f8a5510d162b4a15eadefcbc60ebc81b128199355315b511a",
+      "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+    },
+    "recovery": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\recovery-165-6d35815e\\Restore-165-6d35815e.ps1",
+    "cpu_free_mib": 1784,
+    "last_record": 161713
+  },
+  "after": {
+    "utc": "2026-12-27T07:39:15.4181694Z",
+    "prior_boot": 161551,
+    "start_boot": 161645,
+    "end_boot": 161645,
+    "code": 0,
+    "version": "0.1.0.165",
+    "driver": "Running",
+    "inf": "oem3.inf",
+    "dir": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165",
+    "signature": "Valid",
+    "once": 0,
+    "permanent": false,
+    "pending": false,
+    "trial_path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165",
+    "first_record": 161628,
+    "trial_matches": true,
+    "baseline": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-375d0837-165",
+    "baseline_matches": true,
+    "modules": [
+      {
+        "name": "dwm",
+        "pid": 1260,
+        "responding": true,
+        "modules": [
+          {
+            "name": "TegraGpuD3DVk.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll",
+            "sha256": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2"
+          },
+          {
+            "name": "libvulkan_nouveau.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll",
+            "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+          },
+          {
+            "name": "tg_nvk_arm64.DLL",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL",
+            "sha256": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad"
+          }
+        ]
+      },
+      {
+        "name": "explorer",
+        "pid": 5548,
+        "responding": true,
+        "modules": [
+          {
+            "name": "TegraGpuD3DVk.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll",
+            "sha256": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2"
+          },
+          {
+            "name": "libvulkan_nouveau.dll",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll",
+            "sha256": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab"
+          },
+          {
+            "name": "tg_nvk_arm64.DLL",
+            "path": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL",
+            "sha256": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad"
+          }
+        ]
+      }
+    ],
+    "events": [
+      {
+        "id": 12,
+        "rid": 161645,
+        "provider": "Microsoft-Windows-Kernel-General"
+      },
+      {
+        "id": 1074,
+        "rid": 161629,
+        "provider": "User32"
+      }
+    ],
+    "policy": "cf958f2f264bef1026968625d57d05c5ed8f0d0e8b88e863700a84c5fa4ad02c",
+    "components": {
+      "tegragpurender.sys": "fde144735fb9c3b5e154a4792d9c127d04e243b57b3bdf530d041ab345779123",
+      "TegraGpuD3DVk.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+      "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+      "tg_d3d_arm64.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+      "tg_d3d_x64.dll": "af55bea59a0deaff6e917982c62f800189a08acf2cc9a2fc4473ce96cb0c7dc2",
+      "tg_nvk_arm64.dll": "f50f8600529cf18ee454194b09c0d7659f56bb4481078b7f8a05907f515311ad",
+      "tg_nvk_x64.dll": "750db6b2a301e4891f7d177f566f270d85de5ed7cb44ff02847c7de3ac79127b",
+      "private-x86/TegraGpuD3DVk.dll": "f99529e7b7b6c10afdfdc13c24dcc301eca25dff8940b79f5cc30fec01bfbb59",
+      "private-x86/libvulkan_nouveau.dll": "0f9a5ffa4e10071f8a5510d162b4a15eadefcbc60ebc81b128199355315b511a",
+      "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+    },
+    "recovery": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\recovery-165-6d35815e\\Restore-165-6d35815e.ps1",
+    "cpu_free_mib": 1735,
+    "last_record": 161717
+  },
+  "client_sha256": "ae6cd15d6e49abb32edd2635d45c8030957240bebab29dd2f3bb4029e6656261",
+  "probe": "#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n#include <stdio.h>\n#include <stdint.h>\n#include <wchar.h>\nstatic HMODULE check_module(const wchar_t *path, const char *const *names) {\n    HMODULE m=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);\n    if (!m) { printf(\"load error %lu\\n\",GetLastError()); return 0; }\n    wchar_t resolved[1024];\n    DWORD n=GetModuleFileNameW(m,resolved,1024);\n    if(n==0||n>=1024||_wcsicmp(path,resolved)){puts(\"path differs\"); return 0;}\n    for(;*names;names++){\n        if (!GetProcAddress(m,*names)) { printf(\"missing export %s\\n\",*names);return 0; }\n    }\n    wprintf(L\"loaded %ls\\n\",resolved);return m;\n}\nint wmain(int argc,wchar_t **argv) {\n    if (argc!=3 && argc!=4) return 3;\n    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);\n    static const char *const d3d[]={\"OpenAdapter\",\"OpenAdapter10\",\"OpenAdapter10_2\",NULL};\n    static const char *const icd[]={\"vk_icdGetInstanceProcAddr\",\"vk_icdNegotiateLoaderICDInterfaceVersion\",NULL};\n    if(!check_module(argv[1],d3d))return 11;\n    HMODULE loader=check_module(argv[2],icd);if(!loader)return 12;\n    typedef int32_t (WINAPI *negotiate_fn)(uint32_t*);\n    negotiate_fn negotiate=(negotiate_fn)GetProcAddress(loader,icd[1]);\n    uint32_t ver=5;\n    if(negotiate(&ver) != 0 || ver<1 || ver>5) return 14;\n    if(argc==4){\n        HMODULE nvk=GetModuleHandleW(wcsrchr(argv[3],L'\\\\')+1);\n        if(!nvk) { puts(\"No implicit forwarder load, checking implementation directly\"); }\n        else {\n           wchar_t active[1024]; DWORD len=GetModuleFileNameW(nvk,active,1024);\n           if(!len||len>=1024||_wcsicmp(active,argv[3])) return 15;\n        }\n        if(!check_module(argv[3],icd))return 16;\n    }\n    printf(\"PASS Vulkan ICD interface version %u, no instances or devices\\n\",(unsigned)ver);\n    return 0;\n}\n",
+  "output": "aarch64 exit=0 loaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll\nloaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll\nloaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_arm64.DLL\nPASS Vulkan ICD interface version 5, no instances or devices\nx86_64 exit=0 loaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\TegraGpuD3DVk.dll\nloaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\libvulkan_nouveau.dll\nloaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\app\\tg_nvk_x64.DLL\nPASS Vulkan ICD interface version 5, no instances or devices\ni686 exit=0 loaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\private-x86\\TegraGpuD3DVk.dll\nloaded C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-6d35815e-165\\private-x86\\libvulkan_nouveau.dll\nPASS Vulkan ICD interface version 5, no instances or devices\nabi=3 failed=0\n",
+  "scope": "Private DLL load, D3D exports and Vulkan interface negotiation only. Separate D3D11 creation failed, no x86 hardware draw claimed.",
+  "failed_fl110": {
+    "abi": "x86",
+    "client": "76d07e147dc08954ced78b0c368758a064d8fb5a7eb33bbfc97d930df0d838d0",
+    "stdout": "hardware-adapter\t00000000000065ac\t10de\t12e\t53\r\napi-error\tD3D11CreateDevice\t887a0004\r\n",
+    "stderr": "",
+    "exit": 3,
+    "modules": {},
+    "before": {
+      "boot": 161645,
+      "dwm": 2268,
+      "explorer": 5548,
+      "at": "2026-12-27T08:22:35.8391641Z"
+    },
+    "after": {
+      "boot": 161645,
+      "dwm": 2268,
+      "explorer": 5548,
+      "at": "2026-12-27T08:22:39.9278517Z"
+    }
+  },
+  "failed_arm64_fl111": {
+    "abi": "arm64",
+    "client": "74b89a3563f938adacf5762eb8cc6541b6e4d800c3d3085d369c840d9de94faf",
+    "stdout": "hardware-adapter\t00000000000065ac\t10de\t12e\t53\r\napi-error\tD3D11CreateDevice\t887a0004\r\n",
+    "stderr": "WARNING: NVK is not a conformant Vulkan implementation, testing use only.\r\n",
+    "exit": 3,
+    "modules": {},
+    "before": {
+      "boot": 161645,
+      "dwm": 2268,
+      "explorer": 5548,
+      "at": "2026-12-27T08:21:41.9146572Z"
+    },
+    "after": {
+      "boot": 161645,
+      "dwm": 2268,
+      "explorer": 5548,
+      "at": "2026-12-27T08:21:46.8912650Z"
+    }
+  }
+}
