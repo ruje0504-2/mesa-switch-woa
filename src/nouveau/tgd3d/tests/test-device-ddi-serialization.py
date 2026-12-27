@@ -33,6 +33,7 @@ source = r'''
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cassert>
 #include <cstdio>
@@ -104,7 +105,15 @@ Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 struct Args { Device *hDevice; };
 Device *DD(Device *h) { return h; }
 
-''' + scope + '\nnamespace legacy9 { struct LegacyDevice { DeviceSlot slot; };\n' + legacy_resolver + '\n}\n' + amortized + r'''
+''' + scope + '\nnamespace legacy9 { struct LegacyDevice { DeviceSlot slot; };\n' + legacy_resolver + r'''
+static struct { unsigned calls = 0, slot = 0; HRESULT result = S_OK; } refused;
+void report_failure(HANDLE h, UINT slot, HRESULT result, uint64_t) {
+ Device *d = legacy_scope_device(h);
+ assert(!d || d->ddiMutex.depth == 1);
+ refused = {refused.calls + 1, slot, result};
+}
+}
+''' + amortized + r'''
 } // namespace tgd3d
 using namespace tgd3d;
 template<class T> concept RuntimeHandle = requires(T h) { ddi_scope_device(h); };
@@ -168,6 +177,7 @@ static void LegacyMarked(HANDLE h) {
  TGD3D_COMMON_ENTRY(&raw, pfnDraw, Inner, CommonDdi::InsideLegacy9);
  for (int i = 0; i < 20; ++i) raw.pfnDraw({d}, 1);
 }
+static int LegacyResult(HANDLE, int value) { return value; }
 int main() {
  Adapter adapter;
  {
@@ -184,6 +194,13 @@ int main() {
   TGD3D_LEGACY9_ENTRY(&table, pfnSet, LegacyMarked);
   table.pfnSet(&slot);
   assert(d.value == 21 && d.ddiRefs == 1 && !d.ddiMutex.amortizedPending && !d.ddiMutex.inAmortized);
+  // Only a failure is reported: inside the scope, with its slot, result kept.
+  struct { void (*pfnSet)(HANDLE); int (*pfnResult)(HANDLE, int); } results{};
+  TGD3D_LEGACY9_ENTRY(&results, pfnResult, LegacyResult);
+  auto &refused = legacy9::refused;
+  assert(results.pfnResult(&slot, S_OK) == S_OK && results.pfnResult(&slot, 1) == 1 && !refused.calls);
+  assert(results.pfnResult(&slot, -5) == -5 && refused.calls == 1 && refused.slot == 1 && refused.result == -5);
+  assert(results.pfnResult(nullptr, -6) == -6 && refused.calls == 2 && refused.result == -6);
  }
  {
   Device a, b;
@@ -282,7 +299,7 @@ int main() {
  adapter.undrainedDevices = nullptr;
  delete d;
  assert(device_destructions == 2);
- std::puts("PASS draw/trim exclusion, independent devices, recursive shim entry, amortized unlocked/reentrant/nested/lifetime, null DXGI arguments and 1000 repeated calls");
+ std::puts("PASS draw/trim exclusion, independent devices, recursive shim entry, amortized unlocked/reentrant/nested/lifetime, null DXGI arguments, legacy9 failure reports and 1000 repeated calls");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="tgd3d-ddi-serialization-") as temp:
