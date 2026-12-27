@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "fault_id": "GM20B-163-LIVE-PNP-QUERY-REMOVE-160704",
+  "boot": 160704,
+  "previous_source": "8c9ed60e820336858d57ee27971c866b2f132fc4",
+  "proposed_source": "9aaa2ca062db364651e154a2fe326d2658200f55",
+  "owner_observation": "Display went black before reboot. The running system was reachable over SSH.",
+  "phase": "Live driver replacement and attempted rollback",
+  "pnp_operation": "UpdateDriverForPlugAndPlayDevicesW",
+  "error": 480,
+  "setupapi": "Timed out waiting for the PnP query-remove request.",
+  "attempts": [
+    ".164 selection timed out",
+    ".163 recovery timed out"
+  ],
+  "after_timeout": {
+    "service": "Running",
+    "registered_version": "0.1.0.164",
+    "disk_sys": "f21e7775c4f07f0b71c999be4caf5dc08d1f491935e0e4797e01d20e03f721a1",
+    "trial_164_armed": false
+  },
+  "recovery": {
+    "reboot_request_record": 160790,
+    "shell_hang_event": 10002,
+    "closed_boot": 160795,
+    "code": 43,
+    "stopped_rebind": ".163",
+    "restored_boot": 160900,
+    "code_after_restore": 0,
+    "permanent": true,
+    "accepted_receipt_matched": true
+  },
+  "related": "LITE-BASELINE-PNP-STOP-BLACK-130334",
+  "bugcheck": null,
+  "root_cause_confirmed": false
+}

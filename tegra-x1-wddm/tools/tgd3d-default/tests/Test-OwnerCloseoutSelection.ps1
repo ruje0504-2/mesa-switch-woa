@@ -25,8 +25,8 @@ $missing=Clone $ledger;$missing.faults=@($missing.faults|Select-Object -Skip 1)
 MustBlock {Assert-SwitchPromotion $missing $e.Data $e.Sha256 $e.Data.components $e.Data.directory $previous '' $path}
 'PASS exact owner closeout; changed qualification, code, components, scope and fault history rejected'
 
-# Both desktop selections retain the previous accepted profile and the open incident.
-foreach ($version in 162,163) {
+# These desktop selections retain the previous accepted profile and the open incident.
+foreach ($version in 162,163,164) {
     $d=Join-Path $PSScriptRoot "../../../docs/owner-baseline-$version-20261227"
     $path=Join-Path $d 'qualification.json'
     $e=Read-SwitchEvidence $path

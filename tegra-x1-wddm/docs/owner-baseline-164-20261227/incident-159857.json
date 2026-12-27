@@ -1,0 +1,106 @@
+{
+  "schema": 1,
+  "fault_id": "GM20B-162-WIDGETS-DPC-159857",
+  "status": "open",
+  "source_commit": "b2272ede882f46a7b159e89312625585b78f8788",
+  "device": "Switch Lite HDH-001",
+  "boot": 159857,
+  "driver": "0.1.0.162",
+  "pre_crash_readback": [
+    "Boot 159857 at 2026-12-27T00:36:41 now=2026-12-27T00:38:25 previous 159713 Code=0 INF=oem0.inf Version=0.1.0.162 Service=Running",
+    "Driver hash A443E71C2C50E00F44D4D95973EF74CCC5AC46697287F3A5716A0B82B3370AD0 Sign Valid",
+    "Trial True native permanent=False permit=0",
+    "{\"InitializeStatus\":0,\"HardwareStatus\":0,\"PanelStatus\":0,\"BootPermitStatus\":0,\"StartGateStatus\":0,\"ResourceStatus\":0,\"TraceStatus\":0}",
+    "Current: C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162",
+    "DWM 1324 session 1 started 12/27/2026 00:37:32",
+    "DWM module C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162\\app\\TegraGpuD3DVk.dll",
+    "DWM module C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162\\app\\libvulkan_nouveau.dll",
+    "DWM module C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162\\app\\tg_nvk_arm64.DLL",
+    "Event 159857 Microsoft-Windows-Kernel-General 12 12/27/2026 00:36:41",
+    "Event 159839 User32 1074 12/27/2026 00:36:16",
+    "BatteryStatus 2 charge 60"
+  ],
+  "owner_observation": "左下角点了就蓝屏",
+  "target": "任务栏最左侧的小组件或天气",
+  "photo_sha256": "973985cb8dbbd2b306a83618a1036feb82acdc1a01dc4c4c7f98b6ca461ca9d1",
+  "stop": "DPC_WATCHDOG_VIOLATION",
+  "bugcheck": "0x133",
+  "first_three_photo_parameters": [
+    "0",
+    "0x501",
+    "0x500"
+  ],
+  "post_crash": {
+    "boot": 159931,
+    "time": "2026-12-27T00:47:49.2201967+08:00",
+    "eof": 160007,
+    "events": [
+      {
+        "rid": 159949,
+        "id": 41,
+        "provider": "Microsoft-Windows-Kernel-Power",
+        "at": "2026-12-27T00:37:36.4735374+08:00",
+        "code": 0
+      },
+      {
+        "rid": 159940,
+        "id": 6008,
+        "provider": "EventLog",
+        "at": "2026-12-27T00:46:37.4839502+08:00",
+        "code": null
+      },
+      {
+        "rid": 159931,
+        "id": 12,
+        "provider": "Microsoft-Windows-Kernel-General",
+        "at": "2026-12-27T00:37:31.9428512+08:00",
+        "code": null
+      },
+      {
+        "rid": 159857,
+        "id": 12,
+        "provider": "Microsoft-Windows-Kernel-General",
+        "at": "2026-12-27T00:36:41.4725370+08:00",
+        "code": null
+      },
+      {
+        "rid": 159839,
+        "id": 1074,
+        "provider": "User32",
+        "at": "2026-12-27T00:36:16.0212918+08:00",
+        "code": null
+      }
+    ],
+    "trial": {
+      "schema": 1,
+      "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-b2272ed-162",
+      "components": {
+        "tegragpurender.sys": "a443e71c2c50e00f44d4d95973ef74ccc5ac46697287f3a5716a0b82b3370ad0",
+        "TegraGpuD3DVk.dll": "20d97bc83ab1718f5cca7f78844be3fee7bbe00fbede4bd4234c06c6a03e2141",
+        "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+        "tg_d3d_arm64.dll": "20d97bc83ab1718f5cca7f78844be3fee7bbe00fbede4bd4234c06c6a03e2141",
+        "tg_d3d_x64.dll": "20d97bc83ab1718f5cca7f78844be3fee7bbe00fbede4bd4234c06c6a03e2141",
+        "tg_nvk_arm64.dll": "c890a346311e8027f3fe3406e8729f7b37e4e6762104577ffd599f771da91847",
+        "tg_nvk_x64.dll": "eaf5ce44ea5e312f0d42fa595ba7a5802f1dacffd8e64fba3a98d5e276f09934",
+        "private-x86/TegraGpuD3DVk.dll": "8c76944f797316947b9e8d3eda452b613572c92b480b3408b057b8b580823d96",
+        "private-x86/libvulkan_nouveau.dll": "5bf82fea4defc247787f8c25692bf218892fa41ca181a6f2e9c3d8026b981190",
+        "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+      },
+      "first_record": 159838,
+      "prior_boot": 159713
+    },
+    "minidumps": [],
+    "WER": [],
+    "code": 43,
+    "version": "0.1.0.162",
+    "remaining_permission": 0,
+    "registered": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\q35-kmd161-tgd3d435-owner",
+    "policy": "56317779761a10442fac625914a615b77926036faccdfa1ffdd70d362dc7795a",
+    "package": "FB740048EA6FF42B6129F86BD40C15FF8802E8D54B475BDD4196EB913943BEAF",
+    "past_receipt": "FACF402A0757BAB4601757C54ACB3F883833B214D5543AF8FB08567979201FF8",
+    "loaded": "Stopped"
+  },
+  "limits": "Stop code and arguments from the photo. Event 41 recorded code zero. No usable dump or stack. Event record order takes precedence over adjusted clock. Code 43 on the next boot occurred with a spent permit. No repeat trigger requested.",
+  "similar_prior_event": "MODERN-DDI-WEBVIEW-DPC-134176",
+  "root_cause_confirmed": false
+}
