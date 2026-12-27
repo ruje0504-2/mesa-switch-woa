@@ -1,0 +1,134 @@
+{
+  "browser": "Switch Chromium 0.4.0",
+  "runtime": "Electron 45.4.1 ARM64",
+  "engine": "Chromium 156.0.8078.100",
+  "device": "Switch Lite",
+  "driver": "0.1.0.164",
+  "verified_payload_files": 14,
+  "release_sha256": "475aa8c18812bba26fd9f8a37ae301309cd84f3f3a121143f8e9d17f3e525411",
+  "nvdec_sha256": "622d354271cb78a0c8f7a206670a419bb41958783ead219d0f5686f349c59392",
+  "scope": "Isolated acceptance runs. The live test added local counters and autoplay in a separate window. No media, user profile, site URL or diagnostic code is included in the release.",
+  "bilibili": {
+    "backend": "NVDEC/KMT",
+    "output": [
+      360,
+      488
+    ],
+    "decoded": 400,
+    "drawn": 378,
+    "late": 3,
+    "catchUp": 2,
+    "opened": 5,
+    "reused": 3,
+    "discarded": 2,
+    "swBefore": 304,
+    "browserDecoded": 304,
+    "selected": false,
+    "audibleSamples": 33,
+    "audible": true,
+    "badge": true,
+    "webgl": "disabled_off",
+    "compositing": "disabled_software",
+    "at": 22.678142,
+    "last": 22.666688,
+    "display": [
+      "visible",
+      668,
+      376,
+      "visible"
+    ],
+    "codec": "avc1",
+    "audio": "mp4a",
+    "reported_display_size": [
+      360,
+      489
+    ],
+    "first_hardware_sample_seconds": 10.024388,
+    "samples_columns": [
+      "media_seconds",
+      "hardware_decoded",
+      "drawn",
+      "browser_decoded",
+      "web_video_track_selected",
+      "backend",
+      "audible"
+    ],
+    "samples": [
+      [
+        10.024388,
+        14,
+        1,
+        304,
+        false,
+        "NVDEC/KMT",
+        true
+      ],
+      [
+        12.271912,
+        88,
+        69,
+        304,
+        false,
+        "NVDEC/KMT",
+        true
+      ],
+      [
+        14.66764,
+        155,
+        139,
+        304,
+        false,
+        "NVDEC/KMT",
+        true
+      ],
+      [
+        17.065332,
+        232,
+        210,
+        304,
+        false,
+        "NVDEC/KMT",
+        true
+      ],
+      [
+        19.065348,
+        292,
+        270,
+        304,
+        false,
+        "NVDEC/KMT",
+        true
+      ],
+      [
+        21.066153,
+        351,
+        330,
+        304,
+        false,
+        "NVDEC/KMT",
+        true
+      ]
+    ],
+    "limits": "One public portrait clip. The initial seconds used software. Audibility is the Chromium signal, not a speaker-level measurement. The test did not cover YouTube, HEVC, VP9, AV1 or 4K hardware decode."
+  },
+  "synthetic_720p": {
+    "backend": "D3D11VA",
+    "output": [
+      1280,
+      720
+    ],
+    "decoded": 48,
+    "drawn": 48,
+    "late": 0,
+    "catchUp": 0,
+    "opened": 2,
+    "reused": 1,
+    "swBefore": 4,
+    "browserDecoded": 4,
+    "selected": false,
+    "webgl": "disabled_off",
+    "compositing": "disabled_software",
+    "at": 2.083332,
+    "last": 2.041667
+  }
+}

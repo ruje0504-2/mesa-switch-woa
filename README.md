@@ -2,6 +2,12 @@
 
 This repository contains the GM20B WDDM kernel driver, the `tgd3d` Direct3D user-mode driver and the Mesa NVK Vulkan driver for Windows 11 ARM64 on Nintendo Switch. On the tested Switch Lite configuration, DWM uses `tgd3d` from the `tgd3d-vulkan` branch to render through NVK on the Tegra X1 GPU. This configuration uses WinX firmware and ACPI tables. The companion Windows driver project supplies its board drivers and NVDEC clocks. [WinX firmware](https://github.com/ruje0504-2/winx) · [Windows board drivers](https://github.com/ruje0504-2/Windows-for-Switch-Drivers)
 
+## Switch Chromium for Windows ARM64
+
+[Browser source and installation](tegra-x1-wddm/tools/switch-chromium/README.md) · [Download the ARM64 installer](tegra-x1-wddm/tools/switch-chromium/release/Switch-Chromium-ARM64.zip)
+
+Switch Chromium can use NVDEC for clear H.264 web video while keeping WebGL and page compositing on software. [On-device results](tegra-x1-wddm/tools/switch-chromium/tests/acceptance.json) cover Bilibili playback on driver .164 and a synthetic 720p test. This optional browser does not install a driver or change the selected baseline.
+
 ## Game progress
 
 **PAL4 (Chinese Paladin 4 / 仙剑奇侠传四)** now starts and reaches a game scene

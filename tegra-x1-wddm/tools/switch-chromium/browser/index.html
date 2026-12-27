@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Switch Chromium</title>
+<link rel="stylesheet" href="ui.css">
+<script defer src="ui.js"></script>
+</head>
+<body>
+<header>
+ <div class="top"><div id="tabs"></div><button data-action="new" title="新建标签页 (Ctrl+T)" aria-label="新建标签页" data-icon="plus"></button></div>
+ <nav>
+  <button id="back" data-action="back" title="后退 (Alt+←)" data-icon="back"></button>
+  <button id="next" data-action="next" title="前进 (Alt+→)" data-icon="next"></button>
+  <button id="refresh" data-action="reload" title="重新加载 (Ctrl+R)" data-icon="reload"></button>
+  <button data-action="new" class="optional" title="打开新标签页" data-icon="home"></button>
+  <form id="bar"><span id="site" data-icon="search"></span><input id="address" autocomplete="off" spellcheck="false" aria-label="地址栏" placeholder="搜索或输入网址"><small hidden id="decode" title="正在使用 Tegra 硬件解码">NVDEC</small><button type="button" id="star" data-action="star" title="收藏此页 (Ctrl+D)" data-icon="star"></button></form>
+  <button data-action="downloads" title="下载 (Ctrl+J)" data-icon="download"></button>
+  <button data-action="menu" title="浏览器菜单" data-icon="menu"></button>
+ </nav>
+ <form hidden id="find"><input id="query" type="search" placeholder="在页面中查找" aria-label="在页面中查找" autocomplete="off"><output id="matches"></output><button title="上一个" data-icon="up" type="button" data-action="prevMatch"></button><button title="下一个" data-icon="down" type="submit"></button><button title="关闭查找" data-action="hideFind" type="button" data-icon="x"></button></form>
+</header>
+<main hidden>
+ <section id="newpage">
+  <h1><img src="mark.svg" alt="">Chromium</h1>
+  <form id="search"><span data-icon="search"></span><input id="words" type="search" placeholder="搜索或输入网址" autocomplete="off" aria-label="搜索"><button data-icon="next" title="前往"></button></form>
+  <div id="links"></div>
+ </section>
+ <section hidden id="failure"><h2>网页无法打开</h2><p></p><button data-action="reload">重新加载</button></section>
+</main>
+</body></html>
