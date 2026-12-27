@@ -6,6 +6,14 @@ mesa_python_path = [
   join_paths(dir_source_root, 'src/vulkan/util/'),
 ]
 
+# Rust reads C structures as bindgen lays them out, and that knows only GCC's
+# way to pack bit-fields. MinGW compilers do it like MSVC by default.
+if (host_machine.system() == 'windows' and cc.get_argument_syntax() == 'gcc' and
+    cc.has_argument('-mno-ms-bitfields'))
+  pre_args += '-mno-ms-bitfields'
+  add_project_arguments('-mno-ms-bitfields', language : ['c', 'cpp'])
+endif
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')
