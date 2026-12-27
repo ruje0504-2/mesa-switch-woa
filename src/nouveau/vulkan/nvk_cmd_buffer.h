@@ -401,6 +401,11 @@ struct nvk_graphics_state {
 
    struct nvk_pass_shadow pass;
 
+   /** Dynamic states which have been emitted since the last internal operation
+    * began, for nvk_meta_end_gfx()
+    */
+   uint64_t emitted_states;
+
    /* Used for meta save/restore */
    VkDeviceAddressRangeKHR vb0;
 

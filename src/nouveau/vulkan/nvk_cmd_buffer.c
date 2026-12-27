@@ -1429,21 +1429,53 @@ nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
       (struct nvk_root_descriptor_table *)desc->root;
    const uint32_t end = offset + size;
    assert(end <= sizeof(root->push));
+   if (unlikely(size == 0))
+      return;
 
-   uint32_t stale = 0;
-   for (uint32_t o = offset; o < end;) {
-      const uint32_t block = o / NVK_ROOT_PUSH_BLOCK_SIZE;
-      const uint32_t block_end = MIN2((block + 1) * NVK_ROOT_PUSH_BLOCK_SIZE, end);
-      const void *src = (const char *)data + (o - offset);
+   const uint32_t first = offset / NVK_ROOT_PUSH_BLOCK_SIZE;
+   const uint32_t last = (end - 1) / NVK_ROOT_PUSH_BLOCK_SIZE;
+   const uint32_t blocks = BITFIELD_RANGE(first, last - first + 1);
+   uint32_t changed = 0;
 
-      if (!(desc->tracking.push_known & BITFIELD_BIT(block)) ||
-          memcmp(&root->push[o], src, block_end - o) != 0) {
-         memcpy(&root->push[o], src, block_end - o);
-         stale |= BITFIELD_BIT(block);
+   /* Applications push a few words for nearly every draw, so this has to be
+    * short.  Storing what is there already costs less than asking first.
+    */
+   if (likely((offset | size) % 4 == 0)) {
+      const uint8_t *src = data;
+      for (uint32_t o = offset; o < end;) {
+         const uint32_t block = o / NVK_ROOT_PUSH_BLOCK_SIZE;
+         uint8_t *dst = &root->push[o];
+         uint64_t diff;
+
+         if (o % NVK_ROOT_PUSH_BLOCK_SIZE == 0 &&
+             end - o >= NVK_ROOT_PUSH_BLOCK_SIZE) {
+            uint64_t from[2], to[2];
+            STATIC_ASSERT(sizeof(from) == NVK_ROOT_PUSH_BLOCK_SIZE);
+            memcpy(from, src, sizeof(from));
+            memcpy(to, dst, sizeof(to));
+            diff = (from[0] ^ to[0]) | (from[1] ^ to[1]);
+            memcpy(dst, from, sizeof(from));
+            src += sizeof(from);
+            o += sizeof(from);
+         } else {
+            uint32_t from, to;
+            memcpy(&from, src, sizeof(from));
+            memcpy(&to, dst, sizeof(to));
+            diff = from ^ to;
+            memcpy(dst, &from, sizeof(from));
+            src += sizeof(from);
+            o += sizeof(from);
+         }
+
+         changed |= (uint32_t)(diff != 0) << block;
       }
-      o = block_end;
+   } else {
+      /* Not valid, but it has always worked */
+      memcpy(&root->push[offset], data, size);
+      changed = blocks;
    }
 
+   const uint32_t stale = changed | (blocks & ~desc->tracking.push_known);
    if (stale) {
       desc->tracking.push_known |= stale;
       desc->tracking.push_stale |= stale;
@@ -1454,12 +1486,16 @@ nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
 static void
 nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
                          struct nvk_descriptor_state *desc,
-                         const VkBindDescriptorSetsInfoKHR *info)
+                         VkPipelineLayout layout,
+                         uint32_t first_set, uint32_t set_count,
+                         const VkDescriptorSet *sets,
+                         uint32_t dynamic_offset_count,
+                         const uint32_t *dynamic_offsets)
 {
-   if (info->descriptorSetCount == 0)
+   if (set_count == 0)
       return;
 
-   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, layout);
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_root_descriptor_table *root =
@@ -1480,16 +1516,16 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
     * invalidated.
     */
    uint8_t dyn_buffer_end =
-      pipeline_layout->dynamic_descriptor_offset[info->firstSet];
+      pipeline_layout->dynamic_descriptor_offset[first_set];
 
    /* Sets which resolve to other buffers than before */
    uint32_t sets_changed = 0;
    bool starts_changed = !desc->tracking.starts_known;
 
    uint32_t next_dyn_offset = 0;
-   for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
-      unsigned s = i + info->firstSet;
-      VK_FROM_HANDLE(nvk_descriptor_set, set, info->pDescriptorSets[i]);
+   for (uint32_t i = 0; i < set_count; ++i) {
+      unsigned s = i + first_set;
+      VK_FROM_HANDLE(nvk_descriptor_set, set, sets[i]);
 
       if (desc->sets[s].type != NVK_DESCRIPTOR_SET_TYPE_SET ||
           desc->sets[s].set != set) {
@@ -1526,7 +1562,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
                union nvk_buffer_descriptor db = { };
                if (set != NULL) {
                   db = set->dynamic_buffers[j];
-                  uint32_t offset = info->pDynamicOffsets[next_dyn_offset + j];
+                  uint32_t offset = dynamic_offsets[next_dyn_offset + j];
                   if (BITSET_TEST(set_layout->dynamic_ubos, j) &&
                       nvk_use_bindless_cbuf(&pdev->info)) {
                      assert((offset & 0xf) == 0);
@@ -1569,7 +1605,7 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
       }
    }
    assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
-   assert(next_dyn_offset <= info->dynamicOffsetCount);
+   assert(next_dyn_offset <= dynamic_offset_count);
 
    if (starts_changed) {
       desc->tracking.starts_known = true;
@@ -1581,20 +1617,51 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
       nvk_cmd_dirty_cbufs_for_sets(cmd, sets_changed);
 }
 
+/* The common runtime can turn older commands into newer ones, but that costs
+ * as much as the rest for some which applications use for nearly every draw.
+ */
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                          VkPipelineBindPoint pipelineBindPoint,
+                          VkPipelineLayout layout,
+                          uint32_t firstSet,
+                          uint32_t descriptorSetCount,
+                          const VkDescriptorSet *pDescriptorSets,
+                          uint32_t dynamicOffsetCount,
+                          const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   struct nvk_descriptor_state *desc =
+      pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ?
+      &cmd->state.cs.descriptors : &cmd->state.gfx.descriptors;
+
+   nvk_bind_descriptor_sets(cmd, desc, layout, firstSet, descriptorSetCount,
+                            pDescriptorSets, dynamicOffsetCount,
+                            pDynamicOffsets);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
-                              const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
+                              const VkBindDescriptorSetsInfoKHR *pInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
-   if (pBindDescriptorSetsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
+   if (pInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
       nvk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors,
-                               pBindDescriptorSetsInfo);
+                               pInfo->layout, pInfo->firstSet,
+                               pInfo->descriptorSetCount,
+                               pInfo->pDescriptorSets,
+                               pInfo->dynamicOffsetCount,
+                               pInfo->pDynamicOffsets);
    }
 
-   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+   if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       nvk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors,
-                               pBindDescriptorSetsInfo);
+                               pInfo->layout, pInfo->firstSet,
+                               pInfo->descriptorSetCount,
+                               pInfo->pDescriptorSets,
+                               pInfo->dynamicOffsetCount,
+                               pInfo->pDynamicOffsets);
    }
 }
 
@@ -1704,25 +1771,38 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    }
 }
 
+/* See nvk_CmdBindDescriptorSets() */
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdPushConstants(VkCommandBuffer commandBuffer,
+                     UNUSED VkPipelineLayout layout,
+                     VkShaderStageFlags stageFlags,
+                     uint32_t offset,
+                     uint32_t size,
+                     const void *pValues)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
+   if (stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
+      nvk_descriptor_state_set_push(&cmd->state.gfx.descriptors,
+                                    offset, size, pValues);
+   }
+
+   if (stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      nvk_descriptor_state_set_push(&cmd->state.cs.descriptors,
+                                    offset, size, pValues);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                          const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
-   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
-
-   if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
-      nvk_descriptor_state_set_push(&cmd->state.gfx.descriptors,
-                                    pPushConstantsInfo->offset,
-                                    pPushConstantsInfo->size,
-                                    pPushConstantsInfo->pValues);
-   }
-
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-      nvk_descriptor_state_set_push(&cmd->state.cs.descriptors,
-                                    pPushConstantsInfo->offset,
-                                    pPushConstantsInfo->size,
-                                    pPushConstantsInfo->pValues);
-   }
+   nvk_CmdPushConstants(commandBuffer,
+                        pPushConstantsInfo->layout,
+                        pPushConstantsInfo->stageFlags,
+                        pPushConstantsInfo->offset,
+                        pPushConstantsInfo->size,
+                        pPushConstantsInfo->pValues);
 }
 
 struct nvk_push_descriptor_set *

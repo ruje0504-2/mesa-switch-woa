@@ -4744,6 +4744,7 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
                 NVK_DYNAMIC_STATES(COLOR_ATTACHMENT_MAP, COLOR_ATTACHMENT_MAP)))
       nvk_flush_cb_state(cmd);
 
+   cmd->state.gfx.emitted_states |= dirty;
    vk_dynamic_graphics_state_clear_dirty(dyn);
 }
 
@@ -5094,21 +5095,20 @@ nvk_push_vertex_binding(struct nvk_cmd_buffer *cmd, VkDeviceAddressRangeKHR rang
    return p;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
-                           const VkBindIndexBuffer3InfoKHR* pInfo)
+static void
+nvk_cmd_bind_index_buffer(struct nvk_cmd_buffer *cmd,
+                          VkDeviceAddressRangeKHR addr_range,
+                          VkIndexType index_type)
 {
-   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_vertex_fetch *vf = &cmd->state.gfx.vertex_fetch;
-   const VkDeviceAddressRangeKHR addr_range = pInfo->addressRange;
 
    if (vf->ib_known && vf->ib.address == addr_range.address &&
-       vf->ib.size == addr_range.size && vf->ib_type == pInfo->indexType)
+       vf->ib.size == addr_range.size && vf->ib_type == index_type)
       return;
 
    vf->ib_known = true;
    vf->ib = addr_range;
-   vf->ib_type = pInfo->indexType;
+   vf->ib_type = index_type;
 
    struct nv_push *p = nvk_push_vertex_binding(cmd, addr_range);
    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_BIND_IB));
@@ -5116,7 +5116,46 @@ nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
    P_INLINE_DATA(p, addr_range.address);
    assert(addr_range.size <= UINT32_MAX);
    P_INLINE_DATA(p, addr_range.size);
-   P_INLINE_DATA(p, pInfo->indexType);
+   P_INLINE_DATA(p, index_type);
+}
+
+/* See nvk_CmdBindDescriptorSets() */
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindIndexBuffer(VkCommandBuffer commandBuffer,
+                       VkBuffer _buffer,
+                       VkDeviceSize offset,
+                       VkIndexType indexType)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
+
+   nvk_cmd_bind_index_buffer(cmd,
+                             vk_device_address_range(buffer, offset,
+                                                     VK_WHOLE_SIZE),
+                             indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
+                           VkBuffer _buffer,
+                           VkDeviceSize offset,
+                           VkDeviceSize size,
+                           VkIndexType indexType)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
+
+   nvk_cmd_bind_index_buffer(cmd, vk_device_address_range(buffer, offset, size),
+                             indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+                           const VkBindIndexBuffer3InfoKHR* pInfo)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
+   nvk_cmd_bind_index_buffer(cmd, pInfo->addressRange, pInfo->indexType);
 }
 
 void
@@ -5247,6 +5286,46 @@ nvk_cmd_bind_vertex_buffer(struct nvk_cmd_buffer *cmd, uint32_t vb_idx,
    P_INLINE_DATA(p, addr_range.address);
    assert(addr_range.size <= UINT32_MAX);
    P_INLINE_DATA(p, addr_range.size);
+}
+
+/* See nvk_CmdBindDescriptorSets() */
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
+                          uint32_t firstBinding,
+                          uint32_t bindingCount,
+                          const VkBuffer *pBuffers,
+                          const VkDeviceSize *pOffsets,
+                          const VkDeviceSize *pSizes,
+                          const VkDeviceSize *pStrides)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(vk_buffer, buffer, pBuffers[i]);
+      const uint32_t idx = firstBinding + i;
+
+      if (pStrides != NULL) {
+         /* A null descriptor has no stride either */
+         const VkDeviceSize stride = buffer != NULL ? pStrides[i] : 0;
+         vk_cmd_set_vertex_binding_strides(&cmd->vk, idx, 1, &stride);
+      }
+
+      const VkDeviceAddressRangeKHR addr_range =
+         vk_device_address_range(buffer, pOffsets[i],
+                                 pSizes != NULL ? pSizes[i] : VK_WHOLE_SIZE);
+      nvk_cmd_bind_vertex_buffer(cmd, idx, addr_range);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindVertexBuffers(VkCommandBuffer commandBuffer,
+                         uint32_t firstBinding,
+                         uint32_t bindingCount,
+                         const VkBuffer *pBuffers,
+                         const VkDeviceSize *pOffsets)
+{
+   nvk_CmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount,
+                             pBuffers, pOffsets, NULL, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
