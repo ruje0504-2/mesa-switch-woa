@@ -20,6 +20,7 @@ struct nvk_probe_shader {
    const void *shader;
    uint32_t group;     /* constant-buffer group of its stage */
    uint32_t program;   /* offset programmed into SET_PIPELINE_PROGRAM */
+   uint32_t registers; /* which each thread needs */
    uint32_t bindings;  /* hardware constant-buffer slots in use */
 };
 

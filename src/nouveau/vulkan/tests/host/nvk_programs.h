@@ -22,14 +22,22 @@ enum { STAGE_VERTEX, STAGE_CONTROL, STAGE_EVALUATION, STAGE_GEOMETRY, STAGE_FRAG
 
 extern const VkShaderStageFlagBits stage_bits[STAGES];
 
+/* What sources do, apart from reading uniform buffers in set 0 */
+enum {
+   READS_TEXTURES = 1, /* set 1 */
+   READS_PUSH = 2,
+   READS_ARRAY = 4,    /* set 2, as the next one */
+   READS_IMAGE = 8,
+   SETS_LAYER = 16,
+};
+
 struct StageShader {
    std::string name;
    unsigned stage = STAGE_VERTEX;
    VkShaderEXT object = VK_NULL_HANDLE; /* NULL if only a pipeline has it */
    nvk_probe_shader probe = {};
    uint32_t ubos = 0; /* bindings of set 0 which the source reads */
-   bool textures = false, push = false;
-   bool layer = false; /* chooses the layer it renders to */
+   unsigned flags = 0;
 };
 
 /* NULL for stages which are not used */
@@ -150,10 +158,26 @@ struct Pipeline {
    GraphicsState state = {}; /* what is not dynamic */
 };
 
+/* The scene's two sets come with a third one which only some shaders read.  It
+ * has an array of uniform buffers with an index unknown to the compiler, and a
+ * texture.  They are push descriptors if set 0 is an ordinary set, and have
+ * dynamic offsets if set 0 has them. */
+enum { EXTRA_SET = 2, EXTRA_UBOS = 2, EXTRA_SETS = 4, LAYOUT_SETS = 3 };
+
+struct ProgramLayout {
+   VkDescriptorSetLayout sets[LAYOUT_SETS]; /* the scene owns the first two */
+   VkPipelineLayout pipeline;
+   VkPipelineLayout partial[1 << LAYOUT_SETS]; /* with some of the sets, for pipeline libraries */
+};
+
+constexpr VkShaderStageFlags push_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
 class Programs {
 public:
    Programs(scene *s, const char *spirv_dir, const Passes &passes);
    ~Programs();
+
+   const ProgramLayout &layout(scene_ubo_mode mode) const { return layouts_[mode]; }
 
    /* Choose among those for a mode.  The shader is an object. */
    const StageShader *shader(scene_ubo_mode mode, unsigned stage, std::mt19937 &rng) const;
@@ -165,9 +189,11 @@ private:
    struct Source;
    static const Source sources[];
 
+   void create_layouts(scene_ubo_mode mode);
    void create_objects(scene_ubo_mode mode);
    void create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng);
-   VkPipeline create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule modules[STAGES], bool libraries);
+   VkPipeline create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule modules[STAGES],
+                     const unsigned library_sets[2]);
    VkShaderModule load(const std::string &name, std::vector<uint32_t> &code);
    std::string file(const Source &source, scene_ubo_mode mode) const;
 
@@ -176,6 +202,7 @@ private:
    const Passes &passes_;
    std::string directory_;
    std::map<std::string, std::pair<VkShaderModule, std::vector<uint32_t>>> modules_;
+   ProgramLayout layouts_[SCENE_UBO_MODES] = {};
    std::deque<StageShader> shaders_;
    std::vector<const StageShader *> objects_[SCENE_UBO_MODES][STAGES];
    std::deque<Pipeline> pipelines_[SCENE_UBO_MODES][PASS_KINDS];

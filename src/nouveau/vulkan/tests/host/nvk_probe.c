@@ -16,6 +16,7 @@ probe(const struct nvk_shader *shader)
       .shader = shader,
       .group = compute ? 0 : nvk_cbuf_binding_for_stage(shader->info.stage, false),
       .program = shader->hdr_addr,
+      .registers = shader->info.num_gprs,
       .bindings = shader->cbuf_map.cbuf_count,
    };
 }

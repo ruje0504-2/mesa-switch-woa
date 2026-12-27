@@ -16,6 +16,9 @@ layout(set = 0, binding = 1, std140) uniform Object { vec4 c[64]; } object;
 #ifdef MATERIAL
 layout(set = 0, binding = 2, std140) uniform Material { vec4 c[32]; } material;
 #endif
+#ifdef IMAGE
+layout(set = 2, binding = 1) uniform sampler2D image;
+#endif
 
 #ifdef STREAM_OUT
 layout(xfb_buffer = 1, xfb_stride = 48) out;
@@ -33,6 +36,13 @@ out gl_PerVertex {
 };
 #endif
 
+#ifdef TABLE /* constant data, which the driver puts into a buffer */
+const float t = TABLE;
+const vec4 table[8] = vec4[8](vec4(t, 1.37, 2.21, 3.93), vec4(t, 5.61, 6.02, 7.49), vec4(t, 9.83, 8.17, 7.71),
+                              vec4(t, 5.29, 4.43, 3.07), vec4(1.91, t, 2.77, 3.53), vec4(5.03, t, 6.67, 7.13),
+                              vec4(9.41, t, 8.59, 7.31), vec4(5.87, t, 4.19, 3.79));
+#endif
+
 void main()
 {
    vec4 world = vec4(dot(object.c[0], in_pos), dot(object.c[1], in_pos),
@@ -44,9 +54,15 @@ void main()
 #ifdef PUSH_CONSTANTS
    out_color += pc.c[0];
 #endif
+#ifdef IMAGE
+   out_color *= textureLod(image, in_uv.xy, 0.0);
+#endif
 #ifdef MATERIAL /* more often than the other two */
    for (int i = 0; i < 12; i++)
       out_color = out_color * material.c[2 * i] + material.c[2 * i + 1];
+#endif
+#ifdef TABLE
+   out_color += table[int(in_uv.z) & 7];
 #endif
 #ifdef PLANES
    gl_ClipDistance[0] = dot(frame.c[4], world);

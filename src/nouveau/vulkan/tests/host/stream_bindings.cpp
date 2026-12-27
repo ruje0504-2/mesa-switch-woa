@@ -73,6 +73,7 @@ uint64_t
 StreamBindings::set_address(const nvk_probe_shader &shader, uint32_t set)
 {
    const int slot = nvk_probe_set_slot(&shader, set);
+   (slot < 0 ? set_addresses : set_slots)++;
    if (slot < 0) {
       const uint32_t offset = nvk_probe_root_set(set);
       return (uint64_t)root_word(shader.group, offset + 4) << 32 | root_word(shader.group, offset);
@@ -102,10 +103,11 @@ StreamBindings::set_word(const nvk_probe_shader &shader, uint32_t set, uint32_t 
 }
 
 StreamUbo
-StreamBindings::ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout, uint32_t set, uint32_t binding)
+StreamBindings::ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout, uint32_t set, uint32_t binding,
+                    uint32_t element, uint32_t dynamic_before)
 {
-   const uint32_t offset = nvk_probe_binding_offset(layout, binding, 0);
-   const int dynamic = nvk_probe_binding_dynamic(layout, binding, 0);
+   const uint32_t offset = nvk_probe_binding_offset(layout, binding, element);
+   const int dynamic = nvk_probe_binding_dynamic(layout, binding, element);
    const int slot = nvk_probe_ubo_slot(&shader, set, offset, dynamic);
    StreamUbo u;
    if (slot >= 0) {
@@ -120,7 +122,12 @@ StreamBindings::ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout
       u.read = false;
    } else if (dynamic >= 0) {
       const uint32_t start = nvk_probe_root_dynamic_start(set);
-      const uint32_t index = (root_word(shader.group, start & ~3u) >> (8 * (start & 3)) & 0xff) + dynamic;
+      dynamic_buffers++;
+      if (nvk_probe_root_read_known(&shader, start, 1)) {
+         dynamic_before = root_word(shader.group, start & ~3u) >> (8 * (start & 3)) & 0xff;
+         dynamic_starts++;
+      }
+      const uint32_t index = dynamic_before + dynamic;
       u.address = (uint64_t)root_word(shader.group, nvk_probe_root_dynamic_buffer(1, index)) << 32 |
                   root_word(shader.group, nvk_probe_root_dynamic_buffer(0, index));
       u.size = root_word(shader.group, nvk_probe_root_dynamic_buffer(2, index));

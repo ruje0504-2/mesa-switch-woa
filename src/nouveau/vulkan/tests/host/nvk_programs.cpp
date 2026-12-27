@@ -156,26 +156,36 @@ struct Programs::Source {
    const char *name;
    unsigned stage;
    uint32_t ubos;
-   bool textures, push, layer;
+   unsigned flags;
+
+   /* Sets which the layout has to have */
+   unsigned sets() const
+   {
+      return (ubos != 0) | !!(flags & READS_TEXTURES) << 1 | !!(flags & (READS_ARRAY | READS_IMAGE)) << EXTRA_SET;
+   }
 };
 
 const Programs::Source Programs::sources[] = {
    {"scene.vert", STAGE_VERTEX, 3},
-   {"scene_pc.vert", STAGE_VERTEX, 3, false, true},
+   {"scene_pc.vert", STAGE_VERTEX, 3, READS_PUSH},
    {"scene_planes.vert", STAGE_VERTEX, 3},
-   {"scene_layer.vert", STAGE_VERTEX, 3, false, false, true},
+   {"scene_layer.vert", STAGE_VERTEX, 3, SETS_LAYER},
    {"scene_stream.vert", STAGE_VERTEX, 3},
    {"scene_material.vert", STAGE_VERTEX, 7},
+   {"scene_image.vert", STAGE_VERTEX, 3, READS_IMAGE},
    {"scene.tesc", STAGE_CONTROL, 4},
    {"scene.tese", STAGE_EVALUATION, 1},
    {"scene_odd.tese", STAGE_EVALUATION, 1},
    {"scene.geom", STAGE_GEOMETRY, 2},
-   {"scene_layer.geom", STAGE_GEOMETRY, 2, false, false, true},
-   {"scene.frag", STAGE_FRAGMENT, 4, true},
-   {"scene_early.frag", STAGE_FRAGMENT, 4, true},
-   {"scene_samples.frag", STAGE_FRAGMENT, 4, true},
-   {"scene_depth.frag", STAGE_FRAGMENT, 4, true},
-   {"scene_frame.frag", STAGE_FRAGMENT, 7, true},
+   {"scene_layer.geom", STAGE_GEOMETRY, 2, SETS_LAYER},
+   {"scene.frag", STAGE_FRAGMENT, 4, READS_TEXTURES},
+   {"scene_early.frag", STAGE_FRAGMENT, 4, READS_TEXTURES},
+   {"scene_samples.frag", STAGE_FRAGMENT, 4, READS_TEXTURES},
+   {"scene_depth.frag", STAGE_FRAGMENT, 4, READS_TEXTURES},
+   {"scene_frame.frag", STAGE_FRAGMENT, 7, READS_TEXTURES},
+   {"flat.frag", STAGE_FRAGMENT},
+   {"array.frag", STAGE_FRAGMENT, 0, READS_ARRAY | READS_PUSH},
+   {"image.frag", STAGE_FRAGMENT, 0, READS_IMAGE},
 };
 
 /* SCENE_UBO_DIRECT has samplers and images in bindings of their own. */
@@ -183,7 +193,7 @@ std::string
 Programs::file(const Source &source, scene_ubo_mode mode) const
 {
    std::string name = source.name;
-   if (source.textures && mode == SCENE_UBO_DIRECT)
+   if ((source.flags & READS_TEXTURES) && mode == SCENE_UBO_DIRECT)
       name.insert(name.find('.'), "_separate");
    return name;
 }
@@ -215,6 +225,7 @@ Programs::Programs(scene *s, const char *spirv_dir, const Passes &passes)
 {
    for (unsigned m = 0; m < s->modes; m++) {
       const scene_ubo_mode mode = scene_ubo_mode(m);
+      create_layouts(mode);
       create_objects(mode);
       std::mt19937 rng(100 + m);
       for (unsigned i = 0; i < 20; i++)
@@ -238,14 +249,53 @@ Programs::~Programs()
    }
    for (const auto &m : modules_)
       vk_.DestroyShaderModule(vk_.device, m.second.first, nullptr);
+   for (const ProgramLayout &layout : layouts_) {
+      for (VkPipelineLayout partial : layout.partial)
+         vk_.DestroyPipelineLayout(vk_.device, partial, nullptr);
+      vk_.DestroyDescriptorSetLayout(vk_.device, layout.sets[EXTRA_SET], nullptr);
+   }
+}
+
+constexpr VkPushConstantRange push_range = {push_stages, 0, 64};
+
+void
+Programs::create_layouts(scene_ubo_mode mode)
+{
+   ProgramLayout &layout = layouts_[mode];
+   layout.sets[0] = s_->layouts[mode].ubo;
+   layout.sets[1] = s_->layouts[mode].texture;
+   const VkDescriptorSetLayoutBinding bindings[2] = {
+      {0, mode == SCENE_UBO_DYNAMIC ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       EXTRA_UBOS, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr},
+   };
+   VkDescriptorSetLayoutCreateInfo set = {};
+   set.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+   set.flags = mode == SCENE_UBO_SET ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
+   set.bindingCount = 2;
+   set.pBindings = bindings;
+   NVK_HOST_VK(vk_.CreateDescriptorSetLayout(vk_.device, &set, nullptr, &layout.sets[EXTRA_SET]));
+
+   const unsigned all = (1 << LAYOUT_SETS) - 1;
+   for (unsigned mask = 0; mask <= all; mask++) {
+      VkDescriptorSetLayout sets[LAYOUT_SETS];
+      for (unsigned i = 0; i < LAYOUT_SETS; i++)
+         sets[i] = mask >> i & 1 ? layout.sets[i] : VK_NULL_HANDLE;
+      VkPipelineLayoutCreateInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+      info.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+      info.setLayoutCount = LAYOUT_SETS;
+      info.pSetLayouts = sets;
+      info.pushConstantRangeCount = 1;
+      info.pPushConstantRanges = &push_range;
+      NVK_HOST_VK(vk_.CreatePipelineLayout(vk_.device, &info, nullptr, &layout.partial[mask]));
+   }
+   layout.pipeline = layout.partial[all];
 }
 
 void
 Programs::create_objects(scene_ubo_mode mode)
 {
-   const scene_layout &layout = s_->layouts[mode];
-   const VkDescriptorSetLayout sets[2] = {layout.ubo, layout.texture};
-   const VkPushConstantRange range = {VK_SHADER_STAGE_VERTEX_BIT, 0, 64};
    for (const Source &source : sources) {
       std::vector<uint32_t> code;
       load(file(source, mode), code);
@@ -258,19 +308,17 @@ Programs::create_objects(scene_ubo_mode mode)
       info.codeSize = code.size() * 4;
       info.pCode = code.data();
       info.pName = "main";
-      info.setLayoutCount = 2;
-      info.pSetLayouts = sets;
+      info.setLayoutCount = LAYOUT_SETS;
+      info.pSetLayouts = layouts_[mode].sets;
       info.pushConstantRangeCount = 1;
-      info.pPushConstantRanges = &range;
+      info.pPushConstantRanges = &push_range;
       StageShader shader;
       NVK_HOST_VK(vk_.CreateShadersEXT(vk_.device, 1, &info, nullptr, &shader.object));
       shader.name = "mode " + std::to_string(mode) + " " + source.name;
       shader.stage = source.stage;
       shader.probe = nvk_probe_shader_object(shader.object);
       shader.ubos = source.ubos;
-      shader.textures = source.textures;
-      shader.push = source.push;
-      shader.layer = source.layer;
+      shader.flags = source.flags;
       shaders_.push_back(shader);
       objects_[mode][source.stage].push_back(&shaders_.back());
    }
@@ -299,7 +347,7 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
       std::vector<const Source *> candidates;
       for (const Source &source : sources) {
          /* With views the layer is not the shader's to choose. */
-         if (source.stage == stage && !(source.layer && kind == PASS_MULTIVIEW))
+         if (source.stage == stage && !((source.flags & SETS_LAYER) && kind == PASS_MULTIVIEW))
             candidates.push_back(&source);
       }
       chosen[stage] = candidates[pick(candidates.size())];
@@ -328,13 +376,14 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
       shader.name = "mode " + std::to_string(mode) + " pipeline " + chosen[stage]->name;
       shader.stage = stage;
       shader.ubos = chosen[stage]->ubos;
-      shader.textures = chosen[stage]->textures;
-      shader.push = chosen[stage]->push;
-      shader.layer = chosen[stage]->layer;
+      shader.flags = chosen[stage]->flags;
       shaders_.push_back(shader);
       p.stages[stage] = &shaders_.back();
    }
-   p.handle = create(p, mode, modules, pick(3) == 0);
+   unsigned sets[2] = {}; /* before and in fragment shaders */
+   for (unsigned stage = 0; stage < STAGES; stage++)
+      sets[stage == STAGE_FRAGMENT] |= chosen[stage] ? chosen[stage]->sets() : 0;
+   p.handle = create(p, mode, modules, pick(3) == 0 ? sets : nullptr);
 
    VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_->commands);
    nvk_host_begin(&vk_, cmd);
@@ -347,9 +396,11 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng)
    pipelines_[mode][kind].push_back(p);
 }
 
-/* In one go, or as four libraries which get linked */
+/* In one go, or as four libraries which get linked.  The two with shaders then
+ * only know those sets which they need. */
 VkPipeline
-Programs::create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule modules[STAGES], bool libraries)
+Programs::create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule modules[STAGES],
+                 const unsigned library_sets[2])
 {
    const GraphicsState &s = p.state;
    const RenderPass pass = passes_.example(p.kind);
@@ -522,10 +573,10 @@ Programs::create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule mo
    info.pDepthStencilState = &depth_stencil;
    info.pColorBlendState = &blend;
    info.pDynamicState = &dynamic;
-   info.layout = s_->layouts[mode].pipeline;
+   info.layout = layouts_[mode].pipeline;
 
    VkPipeline pipeline;
-   if (!libraries) {
+   if (!library_sets) {
       NVK_HOST_VK(vk_.CreateGraphicsPipelines(vk_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
       return pipeline;
    }
@@ -548,6 +599,8 @@ Programs::create(const Pipeline &p, scene_ubo_mode mode, const VkShaderModule mo
       part.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
       part.stageCount = i == 1 ? before_fragments : i == 2 ? stage_count - before_fragments : 0;
       part.pStages = i == 2 ? stages + before_fragments : stages;
+      if (i == 1 || i == 2)
+         part.layout = layouts_[mode].partial[library_sets[i - 1]];
       NVK_HOST_VK(vk_.CreateGraphicsPipelines(vk_.device, VK_NULL_HANDLE, 1, &part, nullptr, &part_pipelines[i]));
    }
    VkPipelineLibraryCreateInfoKHR link = {};

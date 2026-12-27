@@ -349,6 +349,8 @@ Check9::check_stage(const ExpectStage &e, unsigned s)
    char what[64];
    if (reg(NVB197_SET_PIPELINE_PROGRAM(stage_slot[s])) != e.shader.program)
       error("%s is not the one bound", stage_name[s]);
+   if (reg(NVB197_SET_PIPELINE_REGISTER_COUNT(stage_slot[s])) != e.shader.registers)
+      error("%s does not have %u registers", stage_name[s], e.shader.registers);
    log("%s %08x\n", stage_name[s], e.identity);
    bindings_->check_data(e.shader);
    for (const ExpectConstants &c : e.constants) {

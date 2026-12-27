@@ -1098,6 +1098,12 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
    memset(&cmd->state.gfx, 0, sizeof(cmd->state.gfx));
    cmd->state.gfx.render = render_save;
 
+   /* The runtime's vertex input and sample locations were in there, too.  They
+    * are no longer what the last pipeline had.
+    */
+   memset(cmd->vk.dynamic_graphics_state.static_ids, 0,
+          sizeof(cmd->vk.dynamic_graphics_state.static_ids));
+
    /* We need to keep the flush_root callback */
    cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
 
