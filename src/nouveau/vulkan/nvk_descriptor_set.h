@@ -15,18 +15,44 @@
 
 #include "util/vma.h"
 #include "util/list.h"
+#include "util/u_dynarray.h"
 
 struct nvk_descriptor_set_layout;
 struct nvkmd_mem;
 
+/** Host memory for the sets of a linear pool */
+struct nvk_descriptor_pool_block {
+   struct nvk_descriptor_pool_block *next;
+   uint32_t size_B;
+   uint32_t used_B;
+   alignas(16) char data[];
+};
+
 struct nvk_descriptor_pool {
    struct vk_object_base base;
-
-   struct list_head sets;
 
    uint64_t mem_size_B;
    struct nvkmd_mem *mem;
    void *host_mem;
+
+   /** Whether sets only ever go away all at once
+    *
+    * Clients which never free single sets typically allocate them for one
+    * draw and reset the pool every frame.  Such a pool hands out descriptor
+    * memory from start to end, takes the sets from a few host allocations
+    * which survive vkResetDescriptorPool() and references a layout once
+    * instead of once per set.
+    */
+   bool linear;
+
+   /* Only if linear */
+   uint64_t linear_used_B;
+   struct nvk_descriptor_pool_block *first_block;
+   struct nvk_descriptor_pool_block *block;
+   struct util_dynarray layouts;
+
+   /* Only if !linear */
+   struct list_head sets;
    struct util_vma_heap heap;
 };
 
@@ -38,14 +64,19 @@ struct nvk_descriptor_set {
 
    struct nvk_descriptor_pool *pool;
 
-   /* Link in nvk_descriptor_pool::sets */
+   /* Link in nvk_descriptor_pool::sets unless the pool is linear */
    struct list_head link;
 
    struct nvk_descriptor_set_layout *layout;
    void *map;
+   uint64_t addr;
    uint64_t mem_offset_B;
    uint32_t size_B;
 
+   /* Dynamic buffers, then copies of the uniform buffer descriptors for which
+    * nvk_descriptor_set_binding_layout::ubo_copy_index is not zero.
+    */
+   uint32_t buffer_count;
    union nvk_buffer_descriptor dynamic_buffers[];
 };
 
@@ -56,7 +87,7 @@ static inline struct nvk_buffer_address
 nvk_descriptor_set_addr(const struct nvk_descriptor_set *set)
 {
    return (struct nvk_buffer_address) {
-      .base_addr = set->pool->mem->va->addr + set->mem_offset_B,
+      .base_addr = set->addr,
       .size = set->size_B,
    };
 }
@@ -67,6 +98,41 @@ struct nvk_push_descriptor_set {
    /* Bytes the bound layout actually occupies in data[] */
    uint32_t size_B;
 };
+
+/** Makes a uniform buffer descriptor
+ *
+ * The range has to be aligned to nvk_min_cbuf_alignment().  Its size is
+ * rounded up, which robustUniformBufferAccessSizeAlignment allows.
+ */
+static inline union nvk_buffer_descriptor
+nvk_ubo_descriptor(const struct nvk_physical_device *pdev,
+                   VkDeviceAddressRangeKHR addr_range)
+{
+   const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
+
+   assert(addr_range.address % min_cbuf_alignment == 0);
+   assert(addr_range.size <= NVK_MAX_CBUF_SIZE);
+
+   addr_range.address = ROUND_DOWN_TO(addr_range.address, min_cbuf_alignment);
+   addr_range.size = align(addr_range.size, min_cbuf_alignment);
+
+   if (nvk_use_bindless_cbuf_2(&pdev->info)) {
+      return (union nvk_buffer_descriptor) { .cbuf2 = {
+         .base_addr_shift_6 = addr_range.address >> 6,
+         .size_shift_4 = addr_range.size >> 4,
+      }};
+   } else if (nvk_use_bindless_cbuf(&pdev->info)) {
+      return (union nvk_buffer_descriptor) { .cbuf = {
+         .base_addr_shift_4 = addr_range.address >> 4,
+         .size_shift_4 = addr_range.size >> 4,
+      }};
+   } else {
+      return (union nvk_buffer_descriptor) { .addr = {
+         .base_addr = addr_range.address,
+         .size = addr_range.size,
+      }};
+   }
+}
 
 void
 nvk_push_descriptor_set_update(struct nvk_device *dev,

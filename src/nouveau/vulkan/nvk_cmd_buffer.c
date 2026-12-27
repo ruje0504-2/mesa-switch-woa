@@ -7,7 +7,6 @@
 #include "nvk_buffer.h"
 #include "nvk_cmd_pool.h"
 #include "nvk_descriptor_set_layout.h"
-#include "nvk_descriptor_delta.h"
 #include "nvk_device.h"
 #include "nvk_device_memory.h"
 #include "nvk_entrypoints.h"
@@ -43,7 +42,7 @@ nvk_cmd_buffer_subchannel_mask(struct nvk_cmd_buffer *cmd);
 void
 nvk_push_legacy_host_wfi(struct nv_push *p, uint32_t subchannel)
 {
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
    /* The GM20B KMD owns USERD.Reference for submission retirement.  A user
     * barrier must wait without overwriting that completion marker.
     */
@@ -1020,7 +1019,7 @@ nvk_cmd_flush_wait_dep(struct nvk_cmd_buffer *cmd,
          nvk_push_legacy_host_wfi(p, last_subchannel);
       }
 
-#ifndef _WIN32
+#if !NVK_WDDM_STREAM
       /* MEM_OP_D/MEM_OP_B (< 0x100) are privileged host operations rejected
        * by the GM20B WDDM command-stream validator; unified SoC DRAM relies on
        * the host WFI and engine cache invalidations emitted around this block.
@@ -1269,7 +1268,7 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
       struct nvk_shader *shader =
          container_of(shaders[i], struct nvk_shader, vk);
 
-      if (shader != NULL) {
+      if (shader != NULL && (shader->info.slm_size | shader->info.crs_size)) {
          VkResult result = nvk_device_ensure_slm(dev, shader->info.slm_size,
                                                  shader->info.crs_size);
          if (result != VK_SUCCESS) {
@@ -1288,48 +1287,28 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
 
 #define NVK_VK_GRAPHICS_STAGE_BITS (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)
 
-static void
-nvk_cmd_dirty_cbufs_for_descriptors_delta(struct nvk_cmd_buffer *cmd,
-                                         VkShaderStageFlags stages,
-                                         uint32_t sets_start, uint32_t sets_end,
-                                         uint64_t dynamic_changed,
-                                         uint32_t dynamic_starts_changed)
+/* Marks the slots of the bound shaders which depend on any of the sets.  A
+ * shader which is bound but not flushed yet gets all its slots marked by
+ * nvk_cmd_flush_gfx_shaders().
+ */
+static inline void
+nvk_cmd_dirty_cbufs_for_sets(struct nvk_cmd_buffer *cmd, uint32_t sets)
 {
-   if (!(stages & NVK_VK_GRAPHICS_STAGE_BITS))
-      return;
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
 
-   const struct nvk_shader *mesh_shader =
-      cmd->state.gfx.shaders[MESA_SHADER_MESH];
-   const bool has_task_shader =
-      mesh_shader != NULL && mesh_shader->info.mesh.has_task_shader;
+   for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
+      struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
+      if (group->shader == NULL)
+         continue;
 
-   uint32_t groups = 0;
-   u_foreach_bit(i, stages & NVK_VK_GRAPHICS_STAGE_BITS) {
-      mesa_shader_stage stage = vk_to_mesa_shader_stage(1 << i);
-      uint32_t g = nvk_cbuf_binding_for_stage(stage, has_task_shader);
-      groups |= BITFIELD_BIT(g);
-   }
+      uint16_t slots = 0;
+      u_foreach_bit(s, sets)
+         slots |= group->shader->set_cbuf_slots[s];
 
-   u_foreach_bit(g, groups) {
-      struct nvk_cbuf_group *group = &cmd->state.gfx.cbuf_groups[g];
-      const struct nvk_root_descriptor_table *root =
-         (const void *)cmd->state.gfx.descriptors.root;
-      const uint32_t slots = group->descriptor_slots | group->dynamic_ubo_slots;
-      u_foreach_bit(i, slots) {
-         const struct nvk_cbuf *cbuf = &group->cbufs[i];
-         if (cbuf->desc_set < sets_start || cbuf->desc_set >= sets_end)
-            continue;
-
-         if (cbuf->type == NVK_CBUF_TYPE_DYNAMIC_UBO) {
-            const uint32_t d = root->set_dynamic_buffer_start[cbuf->desc_set] +
-                               cbuf->dynamic_idx;
-            if (!(dynamic_starts_changed & BITFIELD_BIT(cbuf->desc_set)) &&
-                d < NVK_MAX_DYNAMIC_BUFFERS &&
-                !(dynamic_changed & BITFIELD64_BIT(d))) {
-               continue;
-            }
-         }
-         group->dirty |= BITFIELD_BIT(i);
+      if (slots) {
+         group->dirty |= slots;
+         gfx->cbuf_groups_dirty |= BITFIELD_BIT(g);
+         gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
       }
    }
 }
@@ -1339,43 +1318,59 @@ nvk_cmd_dirty_cbufs_for_descriptors(struct nvk_cmd_buffer *cmd,
                                     VkShaderStageFlags stages,
                                     uint32_t sets_start, uint32_t sets_end)
 {
-   nvk_cmd_dirty_cbufs_for_descriptors_delta(cmd, stages, sets_start, sets_end,
-                                            UINT64_MAX, UINT32_MAX);
+   if (stages & NVK_VK_GRAPHICS_STAGE_BITS) {
+      nvk_cmd_dirty_cbufs_for_sets(cmd, BITFIELD_RANGE(sets_start,
+                                                       sets_end - sets_start));
+   }
 }
 
-static uint64_t
-nvk_cmd_update_dynamic_buffers(struct nvk_cmd_buffer *cmd,
-                               struct nvk_descriptor_state *desc,
-                               uint32_t next[4][NVK_MAX_DYNAMIC_BUFFERS],
-                               uint32_t first, uint32_t end, bool delta)
+void
+nvk_descriptor_state_set_dynamic_starts(struct nvk_descriptor_state *desc,
+                                        const uint8_t starts[NVK_MAX_SETS])
 {
-   const struct nvk_root_descriptor_table *root = (const void *)desc->root;
-   const uint64_t range = nvk_descriptor_range_mask(first, end);
-   uint64_t changed = range & ~desc->dynamic_buffers_valid;
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
 
-   if (first == end)
-      return 0;
+   if (desc->tracking.starts_known &&
+       memcmp(root->set_dynamic_buffer_start, starts,
+              sizeof(root->set_dynamic_buffer_start)) == 0)
+      return;
 
-   for (uint32_t k = 0; k < 4; k++) {
-      struct nvk_descriptor_delta update;
-      if (delta) {
-         update = nvk_descriptor_delta(root->dynamic_buffers[k], next[k],
-                                       desc->dynamic_buffers_valid, first, end);
-      } else {
-         update = (struct nvk_descriptor_delta) {
-            .changed = range, .first = first, .count = end - first,
-         };
+   memcpy(root->set_dynamic_buffer_start, starts,
+          sizeof(root->set_dynamic_buffer_start));
+   desc->tracking.starts_known = true;
+   desc->tracking.starts_stale = true;
+   desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+}
+
+void
+nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
+                              uint32_t offset, uint32_t size, const void *data)
+{
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
+   const uint32_t end = offset + size;
+   assert(end <= sizeof(root->push));
+
+   uint32_t stale = 0;
+   for (uint32_t o = offset; o < end;) {
+      const uint32_t block = o / NVK_ROOT_PUSH_BLOCK_SIZE;
+      const uint32_t block_end = MIN2((block + 1) * NVK_ROOT_PUSH_BLOCK_SIZE, end);
+      const void *src = (const char *)data + (o - offset);
+
+      if (!(desc->tracking.push_known & BITFIELD_BIT(block)) ||
+          memcmp(&root->push[o], src, block_end - o) != 0) {
+         memcpy(&root->push[o], src, block_end - o);
+         stale |= BITFIELD_BIT(block);
       }
-      changed |= update.changed;
-      if (update.count == 0)
-         continue;
-      nvk_descriptor_state_set_root_array(cmd, desc, dynamic_buffers[k],
-                                          update.first, update.count,
-                                          &next[k][update.first]);
+      o = block_end;
    }
-   if (desc->flush_root != NULL)
-      desc->dynamic_buffers_valid |= range;
-   return changed;
+
+   if (stale) {
+      desc->tracking.push_known |= stale;
+      desc->tracking.push_stale |= stale;
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+   }
 }
 
 static void
@@ -1389,21 +1384,8 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-
-   const bool delta = dev->ubo_delta_enabled &&
-                      desc == &cmd->state.gfx.descriptors &&
-                      desc->flush_root != NULL &&
-                      !nvk_use_hw_root_table(&pdev->info, true);
-
-   uint32_t dynamic_buffers[4][NVK_MAX_DYNAMIC_BUFFERS];
-   uint8_t set_dynamic_buffer_start[NVK_MAX_SETS];
-
-   /* Read off the current dynamic buffer start array so we can use it to
-    * determine where we should start binding dynamic buffers.
-    */
-   nvk_descriptor_state_get_root_array(desc, set_dynamic_buffer_start,
-                                       0, NVK_MAX_SETS,
-                                       set_dynamic_buffer_start);
+   struct nvk_root_descriptor_table *root =
+      (struct nvk_root_descriptor_table *)desc->root;
 
    /* From the Vulkan 1.3.275 spec:
     *
@@ -1419,10 +1401,12 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
     * it changes set_dynamic_buffer_start[s], this binding is implicitly
     * invalidated.
     */
-   const uint8_t dyn_buffer_start =
+   uint8_t dyn_buffer_end =
       pipeline_layout->dynamic_descriptor_offset[info->firstSet];
-   uint8_t dyn_buffer_end = dyn_buffer_start;
-   uint32_t dynamic_starts_changed = 0;
+
+   /* Sets which resolve to other buffers than before */
+   uint32_t sets_changed = 0;
+   bool starts_changed = !desc->tracking.starts_known;
 
    uint32_t next_dyn_offset = 0;
    for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
@@ -1441,43 +1425,67 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
             desc->sets[s].set = NULL;
             set_addr = NVK_BUFFER_ADDRESS_NULL;
          }
-         nvk_descriptor_state_set_root(cmd, desc, sets[s], set_addr);
+         nvk_descriptor_state_set_addr(desc, s, set_addr);
+         sets_changed |= BITFIELD_BIT(s);
       }
 
-      if (set_dynamic_buffer_start[s] != dyn_buffer_end)
-         dynamic_starts_changed |= BITFIELD_BIT(s);
-      set_dynamic_buffer_start[s] = dyn_buffer_end;
+      if (root->set_dynamic_buffer_start[s] != dyn_buffer_end) {
+         root->set_dynamic_buffer_start[s] = dyn_buffer_end;
+         starts_changed = true;
+         sets_changed |= BITFIELD_BIT(s);
+      }
 
       if (pipeline_layout->set_layouts[s] != NULL) {
          const struct nvk_descriptor_set_layout *set_layout =
             vk_to_nvk_descriptor_set_layout(pipeline_layout->set_layouts[s]);
+         const uint32_t dyn_count = set_layout->vk.dynamic_descriptor_count;
+         uint64_t dyn_changed = 0;
 
-         if (set != NULL && set_layout->vk.dynamic_descriptor_count > 0) {
-            for (uint32_t j = 0; j < set_layout->vk.dynamic_descriptor_count; j++) {
-               union nvk_buffer_descriptor db = set->dynamic_buffers[j];
-               uint32_t offset = info->pDynamicOffsets[next_dyn_offset + j];
-               if (BITSET_TEST(set_layout->dynamic_ubos, j) &&
-                   nvk_use_bindless_cbuf(&pdev->info)) {
-                  assert((offset & 0xf) == 0);
-                  if (nvk_use_bindless_cbuf_2(&pdev->info)) {
-                     db.cbuf2.base_addr_shift_6 += offset >> 6;
+         if (dyn_count > 0) {
+            assert(dyn_buffer_end + dyn_count <= NVK_MAX_DYNAMIC_BUFFERS);
+            const uint64_t dyn_known = desc->tracking.dynamic_known;
+            for (uint32_t j = 0; j < dyn_count; j++) {
+               union nvk_buffer_descriptor db = { };
+               if (set != NULL) {
+                  db = set->dynamic_buffers[j];
+                  uint32_t offset = info->pDynamicOffsets[next_dyn_offset + j];
+                  if (BITSET_TEST(set_layout->dynamic_ubos, j) &&
+                      nvk_use_bindless_cbuf(&pdev->info)) {
+                     assert((offset & 0xf) == 0);
+                     if (nvk_use_bindless_cbuf_2(&pdev->info)) {
+                        db.cbuf2.base_addr_shift_6 += offset >> 6;
+                     } else {
+                        db.cbuf.base_addr_shift_4 += offset >> 4;
+                     }
                   } else {
-                     db.cbuf.base_addr_shift_4 += offset >> 4;
+                     db.addr.base_addr += offset;
                   }
-               } else {
-                  db.addr.base_addr += offset;
                }
-               for (int k = 0; k < 4; k++)
-                  dynamic_buffers[k][dyn_buffer_end + j] = db.values[k];
+
+               const uint32_t d = dyn_buffer_end + j;
+               uint32_t diff = 0;
+               for (uint32_t k = 0; k < 4; k++)
+                  diff |= root->dynamic_buffers[k][d] ^ db.values[k];
+
+               if (diff || !(dyn_known & BITFIELD64_BIT(d))) {
+                  for (uint32_t k = 0; k < 4; k++)
+                     root->dynamic_buffers[k][d] = db.values[k];
+                  dyn_changed |= BITFIELD64_BIT(d);
+               }
             }
-            next_dyn_offset += set->layout->vk.dynamic_descriptor_count;
-         } else if (set == NULL) {
-            for (uint32_t k = 0; k < 4; k++)
-               memset(&dynamic_buffers[k][dyn_buffer_end], 0,
-                      set_layout->vk.dynamic_descriptor_count * sizeof(uint32_t));
+
+            if (set != NULL)
+               next_dyn_offset += dyn_count;
          }
 
-         dyn_buffer_end += set_layout->vk.dynamic_descriptor_count;
+         if (dyn_changed) {
+            desc->tracking.dynamic_known |= dyn_changed;
+            desc->tracking.dynamic_stale |= dyn_changed;
+            desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+            sets_changed |= BITFIELD_BIT(s);
+         }
+
+         dyn_buffer_end += dyn_count;
       } else {
          assert(set == NULL);
       }
@@ -1485,29 +1493,14 @@ nvk_bind_descriptor_sets(struct nvk_cmd_buffer *cmd,
    assert(dyn_buffer_end <= NVK_MAX_DYNAMIC_BUFFERS);
    assert(next_dyn_offset <= info->dynamicOffsetCount);
 
-   const uint64_t dynamic_changed =
-      nvk_cmd_update_dynamic_buffers(cmd, desc, dynamic_buffers,
-                                      dyn_buffer_start, dyn_buffer_end, delta);
-
-   /* We need to at least sync everything from first_set to NVK_MAX_SETS.
-    * However, we only save anything if firstSet >= 4 so we may as well sync
-    * everything just to be safe.
-    */
-   const struct nvk_root_descriptor_table *root = (const void *)desc->root;
-   if (!delta || !desc->dynamic_starts_valid ||
-       memcmp(root->set_dynamic_buffer_start, set_dynamic_buffer_start,
-              sizeof(set_dynamic_buffer_start)) != 0) {
-      nvk_descriptor_state_set_root_array(cmd, desc, set_dynamic_buffer_start,
-                                          0, NVK_MAX_SETS,
-                                          set_dynamic_buffer_start);
-      desc->dynamic_starts_valid = desc->flush_root != NULL;
+   if (starts_changed) {
+      desc->tracking.starts_known = true;
+      desc->tracking.starts_stale = true;
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
    }
 
-   nvk_cmd_dirty_cbufs_for_descriptors_delta(
-      cmd, info->stageFlags, info->firstSet,
-      info->firstSet + info->descriptorSetCount,
-      delta ? dynamic_changed : UINT64_MAX,
-      delta ? dynamic_starts_changed : UINT32_MAX);
+   if (sets_changed && desc == &cmd->state.gfx.descriptors)
+      nvk_cmd_dirty_cbufs_for_sets(cmd, sets_changed);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1568,7 +1561,7 @@ nvk_set_descriptor_buffer_offsets(struct nvk_cmd_buffer *cmd,
       } else {
          set_addr = NVK_BUFFER_ADDRESS_NULL;
       }
-      nvk_descriptor_state_set_root(cmd, desc, sets[s], set_addr);
+      nvk_descriptor_state_set_addr(desc, s, set_addr);
    }
 
    nvk_cmd_dirty_cbufs_for_descriptors(cmd, info->stageFlags,
@@ -1606,7 +1599,15 @@ nvk_bind_embedded_samplers(struct nvk_cmd_buffer *cmd,
       .base_addr = set_layout->embedded_samplers_addr,
       .size = set_layout->non_variable_descriptor_buffer_size,
    };
-   nvk_descriptor_state_set_root(cmd, desc, sets[info->set], set_addr);
+   /* This replaces whatever was bound, as far as the next bind of a real set
+    * is concerned.
+    */
+   desc->sets[info->set].type = NVK_DESCRIPTOR_SET_TYPE_BUFFER;
+   desc->sets[info->set].set = NULL;
+   nvk_descriptor_state_set_addr(desc, info->set, set_addr);
+
+   if (desc == &cmd->state.gfx.descriptors)
+      nvk_cmd_dirty_cbufs_for_sets(cmd, BITFIELD_BIT(info->set));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1625,31 +1626,28 @@ nvk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    }
 }
 
-static void
-nvk_push_constants(UNUSED struct nvk_cmd_buffer *cmd,
-                   struct nvk_descriptor_state *desc,
-                   const VkPushConstantsInfoKHR *info)
-{
-   nvk_descriptor_state_set_root_array(cmd, desc, push,
-                                       info->offset, info->size,
-                                       (char *)info->pValues);
-}
-
-
 VKAPI_ATTR void VKAPI_CALL
 nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                          const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
-   if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS)
-      nvk_push_constants(cmd, &cmd->state.gfx.descriptors, pPushConstantsInfo);
+   if (pPushConstantsInfo->stageFlags & NVK_VK_GRAPHICS_STAGE_BITS) {
+      nvk_descriptor_state_set_push(&cmd->state.gfx.descriptors,
+                                    pPushConstantsInfo->offset,
+                                    pPushConstantsInfo->size,
+                                    pPushConstantsInfo->pValues);
+   }
 
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
-      nvk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
+   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      nvk_descriptor_state_set_push(&cmd->state.cs.descriptors,
+                                    pPushConstantsInfo->offset,
+                                    pPushConstantsInfo->size,
+                                    pPushConstantsInfo->pValues);
+   }
 }
 
-static struct nvk_push_descriptor_set *
+struct nvk_push_descriptor_set *
 nvk_cmd_push_descriptors(struct nvk_cmd_buffer *cmd,
                          struct nvk_descriptor_state *desc,
                          uint32_t set)
@@ -1669,6 +1667,7 @@ nvk_cmd_push_descriptors(struct nvk_cmd_buffer *cmd,
    desc->sets[set].type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
    desc->sets[set].set = NULL;
    desc->push_dirty |= BITFIELD_BIT(set);
+   desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
 
    return desc->sets[set].push;
 }
@@ -1714,16 +1713,20 @@ nvk_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Uploads pushed descriptors, but only for sets whose memory a shader reads.
+ * Uniform buffers which are bound as cbufs come straight from the CPU copy.
+ */
 void
 nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
-                                      struct nvk_descriptor_state *desc)
+                                      struct nvk_descriptor_state *desc,
+                                      uint32_t memory_sets)
 {
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
    VkResult result;
 
-   u_foreach_bit(set_idx, desc->push_dirty) {
+   u_foreach_bit(set_idx, desc->push_dirty & memory_sets) {
       if (desc->sets[set_idx].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)
          continue;
 
@@ -1747,7 +1750,11 @@ nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,
          .base_addr = push_set_addr,
          .size = upload_size_B,
       };
-      nvk_descriptor_state_set_root(cmd, desc, sets[set_idx], set_addr);
+      nvk_descriptor_state_set_addr(desc, set_idx, set_addr);
+      desc->push_dirty &= ~BITFIELD_BIT(set_idx);
+
+      if (desc == &cmd->state.gfx.descriptors)
+         nvk_cmd_dirty_cbufs_for_sets(cmd, BITFIELD_BIT(set_idx));
    }
 }
 
@@ -1763,75 +1770,6 @@ nvk_cmd_buffer_flush_printf_buffer(struct nvk_cmd_buffer *cmd,
    struct nvkmd_mem *bo = (struct nvkmd_mem *) dev->printf.bo;
    nvk_descriptor_state_set_root(cmd, desc, printf_buffer_addr,
                                  bo->va->addr);
-}
-
-bool
-nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
-                             const struct nvk_descriptor_state *desc,
-                             const struct nvk_shader *shader,
-                             const struct nvk_cbuf *cbuf,
-                             struct nvk_buffer_address *addr_out)
-{
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
-   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-
-   switch (cbuf->type) {
-   case NVK_CBUF_TYPE_INVALID:
-      *addr_out = (struct nvk_buffer_address) { .size = 0 };
-      return true;
-
-   case NVK_CBUF_TYPE_ROOT_DESC:
-      UNREACHABLE("The caller should handle root descriptors");
-      return false;
-
-   case NVK_CBUF_TYPE_SHADER_DATA:
-      *addr_out = (struct nvk_buffer_address) {
-         .base_addr = shader->data_addr,
-         .size = shader->data_size,
-      };
-      return true;
-
-   case NVK_CBUF_TYPE_DESC_SET:
-      nvk_descriptor_state_get_root(desc, sets[cbuf->desc_set], addr_out);
-      return true;
-
-   case NVK_CBUF_TYPE_DYNAMIC_UBO: {
-      uint8_t dyn_idx;
-      nvk_descriptor_state_get_root(
-         desc, set_dynamic_buffer_start[cbuf->desc_set], &dyn_idx);
-      dyn_idx += cbuf->dynamic_idx;
-      union nvk_buffer_descriptor ubo_desc;
-      for (int i = 0; i < 4; i++)
-         nvk_descriptor_state_get_root(desc, dynamic_buffers[i][dyn_idx], &ubo_desc.values[i]);
-      *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
-      return true;
-   }
-
-   case NVK_CBUF_TYPE_UBO_DESC: {
-      if (desc->sets[cbuf->desc_set].type == NVK_DESCRIPTOR_SET_TYPE_NONE) {
-         *addr_out = (struct nvk_buffer_address) { .size = 0 };
-         return true;
-      }
-
-      if (desc->sets[cbuf->desc_set].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)
-         return false;
-
-      struct nvk_push_descriptor_set *push = desc->sets[cbuf->desc_set].push;
-      if (push == NULL) {
-         *addr_out = (struct nvk_buffer_address) { .size = 0 };
-         return true;
-      }
-
-      assert(cbuf->desc_offset < NVK_PUSH_DESCRIPTOR_SET_SIZE);
-      union nvk_buffer_descriptor desc;
-      memcpy(&desc, &push->data[cbuf->desc_offset], sizeof(desc));
-      *addr_out = nvk_ubo_descriptor_addr(pdev, desc);
-      return true;
-   }
-
-   default:
-      UNREACHABLE("Invalid cbuf type");
-   }
 }
 
 uint64_t

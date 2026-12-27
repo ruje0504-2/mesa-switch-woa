@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * What a shader would find in its bindings at a draw: NVK's root table,
+ * descriptor memory and hardware constant-buffer slots, resolved against the
+ * state of a StreamModel.
+ */
+#ifndef NVK_STREAM_BINDINGS_H
+#define NVK_STREAM_BINDINGS_H
+
+#include "stream_model.h"
+
+extern "C" {
+#include "nvk_probe.h"
+}
+
+struct StreamUbo {
+   uint64_t address = 0;
+   uint32_t size = 0;
+   bool promoted = false; /* read through a hardware slot */
+};
+
+class StreamBindings {
+public:
+   explicit StreamBindings(const StreamModel &model) : model_(model) {}
+
+   uint32_t root_word(unsigned group, uint32_t offset);
+   /* Memory of a descriptor set as the shader addresses it. */
+   uint64_t set_address(const nvk_probe_shader &shader, uint32_t set);
+   uint32_t set_word(const nvk_probe_shader &shader, uint32_t set, uint32_t offset);
+   StreamUbo ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout, uint32_t set, uint32_t binding);
+
+   std::string error; /* the first thing which could not be read */
+
+private:
+   void fail(const char *format, ...) __attribute__((format(printf, 2, 3)));
+   const StreamModel &model_;
+};
+
+#endif

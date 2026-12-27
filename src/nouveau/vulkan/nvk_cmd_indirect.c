@@ -1115,7 +1115,7 @@ nvk_cmd_flush_process_state(struct nvk_cmd_buffer *cmd,
 {
    struct nvk_descriptor_state *desc =
       nvk_get_descriptor_state_for_stages(cmd, info->shaderStages);
-   nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
+   nvk_cmd_buffer_flush_push_descriptors(cmd, desc, UINT32_MAX);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1166,11 +1166,15 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
 
    if (layout->stages & VK_SHADER_STAGE_COMPUTE_BIT) {
       assert(info->shaderStages == VK_SHADER_STAGE_COMPUTE_BIT);
-      nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.cs.descriptors);
+      nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.cs.descriptors,
+                                            UINT32_MAX);
    } else if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
       assert(!(layout->stages & ~NVK_SHADER_STAGE_GRAPHICS_BITS));
 
-      nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors);
+      /* The generated commands may bind shaders we don't know about */
+      nvk_cmd_buffer_flush_push_descriptors(cmd, &cmd->state.gfx.descriptors,
+                                            UINT32_MAX);
+      nvk_cmd_flush_gfx_root(cmd, NULL);
       nvk_cmd_flush_gfx_dynamic_state(cmd);
 
       if (layout->set_stages == 0) {
@@ -1241,11 +1245,8 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
       seq_count -= push_seq;
    }
 
-   if (layout->set_stages != 0) {
-      if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
-         cmd->state.gfx.shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
-      }
-   }
+   if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS)
+      nvk_cmd_graphics_state_clobbered(cmd, layout->set_stages != 0);
 }
 
 struct nvk_copy_indirect_push {

@@ -1,0 +1,261 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Stands in for the parts of tgd3d which talk to the Direct3D runtime and the
+ * kernel (tgd3d_runtime.cpp, tgd3d_runtime_queue.cpp, tgd3d_dxgi.cpp, the
+ * video and Direct3D 9 paths), and opens devices for the host programs.
+ *
+ * An application resource gets its own allocation here too, as it does from
+ * the runtime, and residency is tracked per allocation with the same lock.
+ */
+#include "host_support.h"
+
+#include <unordered_set>
+
+namespace host { RuntimeCounters runtime_counters; }
+using host::runtime_counters;
+
+namespace tgd3d {
+
+struct RuntimeResource {
+   SRWLOCK lock = SRWLOCK_INIT;
+   Device *dev = nullptr;
+   D3D10DDI_HRTRESOURCE runtime = {};
+   uint64_t size = 0;
+   bool resident = false, offered = false;
+};
+static std::unordered_set<const RuntimeResource *> alive;
+
+HRESULT runtime_device_create(Device *dev)
+{
+   dev->hContext = reinterpret_cast<HANDLE>(uintptr_t(0x3d));
+   return S_OK;
+}
+void runtime_device_destroy(Device *dev) { dev->hContext = nullptr; }
+void runtime_copy_callbacks(D3DDDI_DEVICECALLBACKS *out, const D3DDDI_DEVICECALLBACKS *in) { *out = *in; }
+
+HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource, uint64_t bytes, RuntimeResource **out)
+{
+   auto *p = new (std::nothrow) RuntimeResource;
+   if (!p) return E_OUTOFMEMORY;
+   p->dev = dev;
+   p->runtime = resource;
+   p->size = bytes;
+   p->resident = true;
+   ++runtime_counters.allocations;
+   alive.insert(p);
+   *out = p;
+   return S_OK;
+}
+HRESULT runtime_destroy(RuntimeResource *p)
+{
+   ++runtime_counters.destroyed;
+   HOST_CHECK(alive.erase(p));
+   delete p;
+   return S_OK;
+}
+HRESULT runtime_make_resident(Device *dev, RuntimeResource *p)
+{
+   if (!p) return S_OK;
+   if (!dev || p->dev != dev) return E_INVALIDARG;
+   ++runtime_counters.residency_checks;
+   AcquireSRWLockExclusive(&p->lock);
+   const HRESULT hr = p->offered ? DXGI_ERROR_INVALID_CALL : S_OK;
+   p->resident = true;
+   ReleaseSRWLockExclusive(&p->lock);
+   return hr;
+}
+HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining)
+{
+   *bytes = 0;
+   if (remaining) *remaining = 0;
+   if (!p || !p->resident || p->offered) return S_OK;
+   p->resident = false;
+   *bytes = p->size;
+   return S_OK;
+}
+HRESULT runtime_offer(Device *, RuntimeResource *const *list, UINT count, D3DDDI_OFFER_PRIORITY)
+{
+   for (UINT i = 0; i < count; i++) { list[i]->offered = true; list[i]->resident = false; }
+   return S_OK;
+}
+HRESULT runtime_reclaim(Device *, RuntimeResource *const *list, UINT count, BOOL *discarded)
+{
+   for (UINT i = 0; i < count; i++) { list[i]->offered = false; if (discarded) discarded[i] = FALSE; }
+   return S_OK;
+}
+bool runtime_requires_resource_lifetime(const RuntimeResource *) { return false; }
+bool runtime_is_offered(const RuntimeResource *p) { return p && p->offered; }
+bool runtime_is_primary(const RuntimeResource *) { return false; }
+bool runtime_primary_external(const RuntimeResource *) { return false; }
+bool runtime_is_displayable(const RuntimeResource *) { return false; }
+bool runtime_primary_compatible(const RuntimeResource *, const RuntimeResource *) { return false; }
+bool runtime_is_tiled_shared(const RuntimeResource *) { return false; }
+UINT runtime_shared_layers(const RuntimeResource *) { return 1; }
+bool runtime_linear_back_buffer(const Device *, const D3D10DDIARG_CREATERESOURCE *) { return false; }
+D3DKMT_HANDLE runtime_allocation(const RuntimeResource *) { return 0; }
+void runtime_rebind(RuntimeResource *p, D3D10DDI_HRTRESOURCE runtime) { p->runtime = runtime; }
+
+/* Sharing and scanout have no host counterpart. */
+HRESULT runtime_shared_tiled_validate(Device *, const Resource *) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_shared_tiled_create(Device *, const Resource *, const VkImageCreateInfo &,
+                                    const VkMemoryRequirements &, RuntimeResource **) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_shared_tiled_check(Device *, const RuntimeResource *, const VkImageCreateInfo &,
+                                   const VkMemoryRequirements &) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_shared_create(Device *, const D3D10DDIARG_CREATERESOURCE *, D3D10DDI_HRTRESOURCE,
+                              RuntimeResource **, UINT *) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_shared_open(Device *, const D3D10DDIARG_OPENRESOURCE *, D3D10DDI_HRTRESOURCE, RuntimeResource **,
+                            RuntimeSharedDescription *) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_primary_create(Device *, const D3D10DDIARG_CREATERESOURCE *, D3D10DDI_HRTRESOURCE, RuntimeResource **,
+                               UINT *, UINT *, UINT *) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_set_display_mode(RuntimeResource *, Device *, UINT) { return DXGI_ERROR_UNSUPPORTED; }
+void park_image(Device *, ImageStorage &) { HOST_CHECK(!"no host image has a runtime lifetime"); }
+void release_parked_images(Device *) {}
+void seal_runtime_owners(Device *) {}
+
+static HRESULT bind_memory(Device *dev, const VkMemoryRequirements &req, VkMemoryPropertyFlags flags,
+                           VkDeviceMemory *memory)
+{
+   VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+   info.allocationSize = req.size;
+   info.memoryTypeIndex = dev->adapter->vk.findMemoryType(req.memoryTypeBits, flags);
+   HOST_CHECK(info.memoryTypeIndex != UINT32_MAX);
+   VkMemoryAllocateFlagsInfo address = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+   address.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+   if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) info.pNext = &address;
+   return resource_result(dev->vk.AllocateMemory(dev->vkdev, &info, nullptr, memory));
+}
+HRESULT runtime_bind_image(Device *dev, RuntimeResource *, VkImage image, VkDeviceMemory *memory, uint32_t *)
+{
+   VkMemoryRequirements req;
+   dev->vk.GetImageMemoryRequirements(dev->vkdev, image, &req);
+   const HRESULT hr = bind_memory(dev, req, 0, memory);
+   return FAILED(hr) ? hr : resource_result(dev->vk.BindImageMemory(dev->vkdev, image, *memory, 0));
+}
+HRESULT runtime_bind_buffer(Device *dev, RuntimeResource *, VkBuffer buffer, VkDeviceMemory *memory)
+{
+   VkMemoryRequirements req;
+   dev->vk.GetBufferMemoryRequirements(dev->vkdev, buffer, &req);
+   const HRESULT hr = bind_memory(dev, req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, memory);
+   return FAILED(hr) ? hr : resource_result(dev->vk.BindBufferMemory(dev->vkdev, buffer, *memory, 0));
+}
+
+/* The kernel queue belongs to the driver, as for clients without the
+ * submission callbacks. */
+HRESULT runtime_queue_prepare(Device *, wsi_win32_runtime *) { return DXGI_ERROR_UNSUPPORTED; }
+HRESULT runtime_queue_quiesce(Device *) { return S_OK; }
+HRESULT runtime_queue_finish(Device *) { return S_OK; }
+
+UINT native_pipeline_levels(const Adapter *) { return 0xff; }
+void dxgi_fill_table(DXGI1_1_DDI_BASE_FUNCTIONS *, bool) {}
+void dxgi_fill_presentation12(DXGI1_2_DDI_BASE_FUNCTIONS *table, bool) { dxgi_fill_residency12(table); }
+void dxgi_fill_presentation14(DXGI1_4_DDI_BASE_FUNCTIONS *) {}
+bool direct_flip_compatible(Device *, const Resource *, const Resource *) { return false; }
+void video_fill_table(D3D11_1DDI_VIDEODEVICEFUNCS *) {}
+HRESULT video_clear_output_view(Device *, void *, const FLOAT[4], const D3D10_DDI_RECT *, UINT) { return E_NOTIMPL; }
+bool video_device_supported(const Device *) { return false; }
+bool video_device_destroy(Device *) { return true; }
+
+}
+
+/* ------------------------------------------------------------------ */
+
+namespace host {
+
+Backing runtime_backing(const tgd3d::RuntimeResource *p)
+{
+   if (!p) return Backing::Usable;
+   if (!tgd3d::alive.count(p)) return Backing::Destroyed;
+   return p->offered ? Backing::Offered : p->resident ? Backing::Usable : Backing::Evicted;
+}
+
+static HRESULT APIENTRY create_fence(HANDLE, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *args)
+{
+   HOST_CHECK(args->Info.Type == D3DDDI_MONITORED_FENCE);
+   Fence *f = fence_create();
+   args->hSyncObject = f->handle;
+   args->Info.MonitoredFence.FenceValueCPUVirtualAddress = const_cast<uint64_t *>(&f->value);
+   return S_OK;
+}
+static HRESULT APIENTRY destroy_fence(HANDLE, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *args)
+{
+   complete_submissions(0);
+   fence_destroy(args->hSyncObject);
+   return S_OK;
+}
+static HRESULT APIENTRY wait_fence(HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *args)
+{
+   ++runtime_counters.gates;
+   for (UINT i = 0; i < args->ObjectCount; i++)
+      runtime_wait(args->ObjectHandleArray[i], args->MonitoredFenceValueArray[i]);
+   return S_OK;
+}
+static HRESULT APIENTRY signal_fence(HANDLE, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *args)
+{
+   ++runtime_counters.signals;
+   for (UINT i = 0; i < args->ObjectCount; i++)
+      runtime_signal(args->ObjectHandleArray[i], args->MonitoredFenceValueArray[i]);
+   return S_OK;
+}
+void fill_callbacks(D3DDDI_DEVICECALLBACKS *c)
+{
+   *c = {};
+   c->pfnCreateSynchronizationObject2Cb = create_fence;
+   c->pfnDestroySynchronizationObjectCb = destroy_fence;
+   c->pfnWaitForSynchronizationObjectFromGpuCb = wait_fence;
+   c->pfnSignalSynchronizationObjectFromGpuCb = signal_fence;
+   c->pfnOfferAllocationsCb = c->pfnEvictCb = reinterpret_cast<void *>(uintptr_t(1));
+}
+
+Adapter::Adapter()
+{
+   state.luid = adapter_luid;
+   if (FAILED(state.vk.open(adapter_luid))) {
+      fprintf(stderr, "adapter: %s\n", state.vk.failure);
+      abort();
+   }
+}
+Adapter::~Adapter()
+{
+   HOST_CHECK(!state.undrainedDevices);
+   state.vk.close();
+}
+
+static void APIENTRY set_error(D3D10DDI_HRTCORELAYER layer, HRESULT hr)
+{
+   auto *device = static_cast<Device11 *>(layer.handle);
+   device->error = hr;
+   ++device->errors;
+}
+static void APIENTRY amortize(D3D10DDI_HRTCORELAYER layer) { ++static_cast<Device11 *>(layer.handle)->amortized; }
+
+Device11::Device11(Adapter &adapter)
+{
+   fill_callbacks(&callbacks);
+   core.pfnSetErrorCb = set_error;
+   core.pfnPerformAmortizedProcessingCb = amortize;
+   D3D10DDIARG_CREATEDEVICE args = {};
+   args.hRTDevice.handle = this;
+   args.Interface = D3D11_1_DDI_INTERFACE_VERSION;
+   args.pKTCallbacks = &callbacks;
+   args.p11_1DeviceFuncs = &ddi;
+   args.hDrvDevice.pDrvPrivate = &slot;
+   args.DXGIBaseDDI.pDXGIBaseCallbacks = &dxgi_callbacks;
+   args.DXGIBaseDDI.pDXGIDDIBaseFunctions3 = &dxgi;
+   args.hRTCoreLayer.handle = this;
+   args.p11UMCallbacks = &core;
+   args.Flags = 2u << 4;
+   args.ppfnRetrieveSubObject = &retrieve;
+   const HRESULT hr = tgd3d::CreateDevice({&adapter.state}, &args);
+   if (FAILED(hr)) {
+      fprintf(stderr, "CreateDevice: 0x%08x\n", (unsigned)hr);
+      abort();
+   }
+   handle.pDrvPrivate = &slot;
+}
+Device11::~Device11()
+{
+   ddi.pfnDestroyDevice(handle);
+   HOST_CHECK(!slot.state);
+}
+
+}

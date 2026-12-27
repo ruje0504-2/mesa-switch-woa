@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Builds the tgd3d host programs from one source tree.
+
+The tgd3d sources are the shipped ones; only the Windows headers and the files
+listed in STUBBED are replaced. See README.md for how two trees are compared.
+"""
+import argparse
+import concurrent.futures
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+
+CORE = """blit clear cmd compute ddi11 device draw format legacy9_shader offer query
+resource shader shader_cache state trace upload vk""".split()
+# Replaced by host_runtime.cpp: runtime runtime_queue dxgi video entry and the
+# Direct3D 9 device, which has its own host tests.
+
+DXBC = """sm3/sm3_{types,parser,disasm,converter,io_map,registers,resources}
+dxbc/dxbc_{api,container,converter,disasm,interface,io_map,parser,registers,resources,signature,types}
+spirv/spirv_{builder,mapping} ir/ir ir/ir_{builder,disasm,divergence,dominance,legalize,serialize,utils}
+util/util_{float16,log,md5,swizzle}""".split()
+
+
+def expand(pattern):
+    if '{' not in pattern:
+        return [pattern]
+    head, rest = pattern.split('{')
+    names, tail = rest.split('}')
+    return [head + n + tail for n in names.split(',')]
+
+
+def main():
+    here = pathlib.Path(__file__).resolve().parent
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--source', type=pathlib.Path, default=here.parents[4],
+                   help='tree whose tgd3d sources are built (default: this one)')
+    p.add_argument('--nvk-build', type=pathlib.Path, required=True,
+                   help='meson build directory of the same tree (generated headers, libmesa_util.a)')
+    p.add_argument('--dxbc-spirv', type=pathlib.Path, required=True, help='patched dxbc-spirv source directory')
+    p.add_argument('--out', type=pathlib.Path, required=True)
+    p.add_argument('--dxbc-lib', type=pathlib.Path, help='reuse this static library instead of building it')
+    p.add_argument('--cxx', default=os.environ.get('CXX', 'c++'))
+    p.add_argument('--cflags', default='-O3 -DNDEBUG', help='default matches the release build')
+    p.add_argument('--jobs', type=int, default=os.cpu_count())
+    p.add_argument('programs', nargs='*', default=['bench'])
+    args = p.parse_args()
+
+    source = args.source.resolve()
+    tgd3d = source / 'src/nouveau/tgd3d'
+    objects = args.out / 'obj'
+    objects.mkdir(parents=True, exist_ok=True)
+    flags = ['-std=c++17', '-g1', '-fPIC', *shlex.split(args.cflags)]
+    dxbc_defs = ['-DDXBC_SPV_ENABLE_SM3', '-DDXBC_SPV_ENABLE_SM5', '-DDXBC_SPV_ENABLE_SPIRV']
+    dxbc_src = args.dxbc_spirv.resolve()
+    includes = [f'-I{d}' for d in (
+        here / 'sdk', here, tgd3d, source / 'include', source / 'src', args.nvk_build / 'src', dxbc_src,
+        source / 'src/nouveau/headers', source / 'src/nouveau/headers/nvidia/classes')]
+    defines = [*dxbc_defs, '-DNOMINMAX', '-DNVK_WDDM_STREAM=1', '-DHAVE_STRUCT_TIMESPEC', '-DHAVE_PTHREAD']
+
+    jobs = []
+
+    def compile_one(src, extra=()):
+        obj = objects / (str(src.relative_to(source) if src.is_relative_to(source) else
+                             src.relative_to(here.parents[4]) if src.is_relative_to(here.parents[4]) else
+                             src.name).replace('/', '_') + '.o')
+        jobs.append([args.cxx, *flags, *defines, *includes, *extra, '-c', str(src), '-o', str(obj)])
+        return obj
+
+    core = [compile_one(tgd3d / f'tgd3d_{n}.cpp') for n in CORE]
+    core += [compile_one(here / f'host_{n}.cpp') for n in ('windows', 'vulkan', 'runtime', 'd3d')]
+    programs = {n: compile_one(here / f'tgd3d_{n}.cpp') for n in args.programs}
+    dxbc_lib = args.dxbc_lib
+    dxbc_objects = []
+    if not dxbc_lib:
+        dxbc_lib = args.out / 'libdxbc_spv.a'
+        names = [n for pattern in DXBC for n in expand(pattern)]
+        names += [f'ir/passes/{f.stem}' for f in sorted((dxbc_src / 'ir/passes').glob('*.cpp'))]
+        for n in names:
+            obj = objects / ('dxbc_' + n.replace('/', '_') + '.o')
+            dxbc_objects.append(obj)
+            jobs.append([args.cxx, '-std=c++17', '-O2', '-DNDEBUG', '-fno-exceptions', '-fPIC', *dxbc_defs,
+                         f'-I{dxbc_src}', '-c', str(dxbc_src / f'{n}.cpp'), '-o', str(obj)])
+
+    def run(cmd):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return cmd, r
+
+    failed = False
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        for cmd, r in pool.map(run, jobs):
+            if r.returncode:
+                failed = True
+                print(' '.join(cmd[-3:]), file=sys.stderr)
+                print(r.stderr[:4000], file=sys.stderr)
+    if failed:
+        return 1
+    if dxbc_objects:
+        dxbc_lib.unlink(missing_ok=True)
+        subprocess.run(['ar', 'rcs', str(dxbc_lib), *map(str, dxbc_objects)], check=True)
+    util = args.nvk_build / 'src/util'
+    libs = [util / 'libmesa_util.a', util / 'libmesa_util_simd.a', util / 'libmesa_util_clflush.a',
+            util / 'libmesa_util_clflushopt.a', util / 'blake3/libblake3.a']
+    libs += [args.nvk_build / 'src/c11/impl/libmesa_util_c11.a']
+    # The stream check looks at the GPU's side with the model used for NVK.
+    nvk_tests = args.nvk_build / 'src/nouveau/vulkan/tests/host'
+    model = [nvk_tests / 'libnvk_stream_model.a', nvk_tests / 'libnvk_stream_shim.so',
+             args.nvk_build / 'src/nouveau/headers/libnvidia_headers_c.a',
+             args.nvk_build / 'src/nouveau/mme/libnouveau_mme.a']
+    libs = [str(l) for l in model + libs if l.exists()]
+    for name, obj in programs.items():
+        out = args.out / f'tgd3d-{name}'
+        r = subprocess.run([args.cxx, '-o', str(out), str(obj), *map(str, core), str(dxbc_lib),
+                            '-Wl,--start-group', *libs, '-Wl,--end-group',
+                            '-ldl', '-lpthread', '-lm', '-lz', '-lzstd'], capture_output=True, text=True)
+        if r.returncode:
+            print(r.stderr[-6000:], file=sys.stderr)
+            return 1
+        print(out)
+    return 0
+
+
+sys.exit(main())

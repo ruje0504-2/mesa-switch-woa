@@ -135,6 +135,10 @@ record_descriptor_cbuf_use(uint32_t set, uint32_t binding, nir_src *index,
    const struct nvk_descriptor_set_binding_layout *binding_layout =
       get_binding_layout(set, binding, ctx);
 
+   /* These are in the root table, which always has a cbuf */
+   if (ctx->set_layouts[set]->root_handles)
+      return;
+
    const struct nvk_cbuf key = {
       .type = NVK_CBUF_TYPE_DESC_SET,
       .desc_set = set,
@@ -297,9 +301,12 @@ ubo_deref_to_cbuf(nir_deref_instr *deref,
       *offset_out = 0;
       *start_out = offset;
       *end_out = offset + range;
+      const bool has_copy = binding_layout->ubo_copy_index > 0 &&
+                            index < binding_layout->array_size;
       return (struct nvk_cbuf) {
          .type = NVK_CBUF_TYPE_UBO_DESC,
          .desc_set = set,
+         .dynamic_idx = has_copy ? binding_layout->ubo_copy_index + index : 0,
          .desc_offset = binding_layout->offset +
                         index * binding_layout->stride,
       };
@@ -411,6 +418,15 @@ cbuf_set_is_push(const struct lower_descriptors_ctx *ctx, uint8_t desc_set)
             VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
 }
 
+/** Whether nvk_cmd_buffer_get_cbuf_addr() finds a uniform buffer descriptor */
+static bool
+ubo_desc_is_cpu_visible(const struct lower_descriptors_ctx *ctx,
+                        const struct nvk_cbuf *cbuf)
+{
+   assert(cbuf->type == NVK_CBUF_TYPE_UBO_DESC);
+   return cbuf->dynamic_idx > 0 || cbuf_set_is_push(ctx, cbuf->desc_set);
+}
+
 static void
 build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
 {
@@ -474,20 +490,24 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
       if (ctx->cbuf_map->cbuf_count >= max_cbuf_bindings)
          break;
 
-      /* We can't support indirect cbufs in compute yet */
-      if ((nir->info.stage == MESA_SHADER_COMPUTE ||
-           nir->info.stage == MESA_SHADER_KERNEL) &&
-          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
-         continue;
+      if (cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC) {
+         const bool cpu_visible = ctx->dev_info->cls_eng3d < TURING_A &&
+                                  ubo_desc_is_cpu_visible(ctx, &cbufs[i].key);
 
-      /* Non-push descriptors need a non-prefetchable pushbuf fetch before
-       * Turing. Avoid it unless fragment helper lanes require cbuf loads.
-       */
-      if (ctx->dev_info->cls_eng3d < TURING_A &&
-          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC &&
-          (debug_get_bool_option("NVK_SWITCH_NO_UBO_CBUF", false) ||
-           (!fragment_cbufs && !cbuf_set_is_push(ctx, cbufs[i].key.desc_set))))
-         continue;
+         /* We can't support indirect cbufs in compute yet */
+         if ((nir->info.stage == MESA_SHADER_COMPUTE ||
+              nir->info.stage == MESA_SHADER_KERNEL) && !cpu_visible)
+            continue;
+
+         /* If the CPU can't look up the address, we need a non-prefetchable
+          * pushbuf fetch before Turing.  Avoid it unless fragment helper lanes
+          * require cbuf loads.
+          */
+         if (ctx->dev_info->cls_eng3d < TURING_A &&
+             (debug_get_bool_option("NVK_SWITCH_NO_UBO_CBUF", false) ||
+              (!fragment_cbufs && !cpu_visible)))
+            continue;
+      }
 
       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
    }
@@ -766,6 +786,16 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
       desc_align_mul = MIN2(desc_align_mul, 16);
       unsigned desc_align_offset = binding_layout->offset + offset_B;
       desc_align_offset %= desc_align_mul;
+
+      if (ctx->set_layouts[set]->root_handles) {
+         /* tgd3d updates them with inline methods, which compute lacks */
+         assert(b->shader->info.stage != MESA_SHADER_COMPUTE);
+         return nir_ldc_nv(b, num_components, bit_size,
+                           nir_imm_int(b, 0), desc_ubo_offset,
+                           .align_mul = desc_align_mul,
+                           .align_offset = desc_align_offset,
+                           .base = nvk_root_descriptor_offset(dynamic_buffers));
+      }
 
       const struct nvk_cbuf cbuf_key = {
          .type = NVK_CBUF_TYPE_DESC_SET,
@@ -1284,6 +1314,15 @@ lower_edb_buffer_tex_instr(nir_builder *b, nir_tex_instr *tex,
 }
 
 static bool
+resource_deref_has_type(nir_deref_instr *deref, VkDescriptorType type,
+                        const struct lower_descriptors_ctx *ctx)
+{
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+   return get_binding_layout(var->data.descriptor_set, var->data.binding,
+                             ctx)->type == type;
+}
+
+static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
           const struct lower_descriptors_ctx *ctx)
 {
@@ -1332,15 +1371,20 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
    } else if (texture == sampler) {
       combined_handle = texture_desc;
    } else {
-      combined_handle = nir_iand_imm(b, texture_desc,
-                                     NVK_IMAGE_DESCRIPTOR_IMAGE_INDEX_MASK);
+      /* get_sampled_image_view_desc() leaves the sampler index of sampled
+       * images and the image index of samplers zero.
+       */
+      combined_handle = texture_desc;
+      if (!resource_deref_has_type(texture, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ctx))
+         combined_handle = nir_iand_imm(b, combined_handle,
+                                        NVK_IMAGE_DESCRIPTOR_IMAGE_INDEX_MASK);
 
       if (sampler != NULL) {
-         nir_def *sampler_desc =
-            load_resource_deref_desc(b, 1, 32, sampler, plane_offset_B, ctx);
          nir_def *sampler_index =
-            nir_iand_imm(b, sampler_desc,
-                         NVK_IMAGE_DESCRIPTOR_SAMPLER_INDEX_MASK);
+            load_resource_deref_desc(b, 1, 32, sampler, plane_offset_B, ctx);
+         if (!resource_deref_has_type(sampler, VK_DESCRIPTOR_TYPE_SAMPLER, ctx))
+            sampler_index = nir_iand_imm(b, sampler_index,
+                                         NVK_IMAGE_DESCRIPTOR_SAMPLER_INDEX_MASK);
          combined_handle = nir_ior(b, combined_handle, sampler_index);
       }
    }
@@ -1637,4 +1681,84 @@ nvk_nir_lower_descriptors(nir_shader *nir,
                                    nir_metadata_none,
                                    (void *)&ctx);
    return pass_lower_ubo || pass_lower_descriptors || pass_lower_ssbo;
+}
+
+static bool
+gather_root_reads_intrin(UNUSED nir_builder *b, nir_intrinsic_instr *intrin,
+                         void *data)
+{
+   struct nvk_root_reads *reads = data;
+
+   /* Descriptor lowering reads the root table through constant offsets into
+    * cbuf 0 only.
+    */
+   if (intrin->intrinsic != nir_intrinsic_ldc_nv ||
+       !nir_src_is_const(intrin->src[0]) || nir_src_as_uint(intrin->src[0]) != 0)
+      return false;
+
+   const uint32_t sets = nvk_root_descriptor_offset(sets);
+   const uint32_t starts = nvk_root_descriptor_offset(set_dynamic_buffer_start);
+   const uint32_t dynamic = nvk_root_descriptor_offset(dynamic_buffers);
+   const uint32_t push = nvk_root_descriptor_offset(push);
+   const struct nvk_root_descriptor_table *root = NULL;
+
+   uint32_t start = nir_intrinsic_base(intrin), end;
+   if (nir_src_is_const(intrin->src[1])) {
+      start += nir_src_as_uint(intrin->src[1]);
+      end = start + intrin->def.num_components * intrin->def.bit_size / 8;
+   } else if (start >= push) {
+      end = push + sizeof(root->push);
+   } else if (start >= dynamic) {
+      end = dynamic + sizeof(root->dynamic_buffers);
+   } else {
+      /* Nothing else is indexed today, so assume the worst. */
+      start = 0;
+      end = sizeof(*root);
+   }
+
+   if (start < sets + sizeof(root->sets) && end > sets) {
+      const uint32_t first = (MAX2(start, sets) - sets) / sizeof(root->sets[0]);
+      const uint32_t last =
+         (MIN2(end, sets + sizeof(root->sets)) - 1 - sets) / sizeof(root->sets[0]);
+      reads->sets |= BITFIELD_RANGE(first, last - first + 1);
+   }
+   if (start < starts + sizeof(root->set_dynamic_buffer_start) && end > starts)
+      reads->dynamic_starts = true;
+   if (start < dynamic + sizeof(root->dynamic_buffers) && end > dynamic)
+      reads->dynamic_buffers = true;
+   if (end > push) {
+      STATIC_ASSERT(NVK_MAX_PUSH_SIZE / NVK_ROOT_PUSH_BLOCK_SIZE <=
+                    8 * sizeof(reads->push));
+      const uint32_t first = (MAX2(start, push) - push) / NVK_ROOT_PUSH_BLOCK_SIZE;
+      const uint32_t last =
+         (MIN2(end, push + sizeof(root->push)) - 1 - push) / NVK_ROOT_PUSH_BLOCK_SIZE;
+      reads->push |= BITFIELD_RANGE(first, last - first + 1);
+   }
+
+   return false;
+}
+
+/* Runs on fully lowered shaders.  Later passes may drop or merge loads but
+ * never add reads of descriptor state or push constants.
+ */
+void
+nvk_nir_gather_root_reads(nir_shader *nir,
+                          const struct nvk_physical_device *pdev,
+                          struct nvk_root_reads *reads)
+{
+   if (nvk_use_hw_root_table(&pdev->info,
+                             nir->info.stage != MESA_SHADER_COMPUTE)) {
+      /* The hardware root table spans several cbufs.  Keep it complete. */
+      *reads = (struct nvk_root_reads) {
+         .sets = UINT32_MAX,
+         .push = UINT16_MAX,
+         .dynamic_starts = true,
+         .dynamic_buffers = true,
+      };
+      return;
+   }
+
+   *reads = (struct nvk_root_reads) { 0 };
+   nir_shader_intrinsics_pass(nir, gather_root_reads_intrin,
+                              nir_metadata_all, reads);
 }

@@ -29,7 +29,7 @@
 #include "nv_push_clc7c0.h"
 #include "nv_push_clc86f.h"
 
-#ifdef _WIN32
+#if NVK_WDDM_STREAM
 #define NVK_CAPTURE_DIRECT_QMD true
 #else
 #define NVK_CAPTURE_DIRECT_QMD false
@@ -155,8 +155,11 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
                         uint32_t global_size[3])
 {
    struct nvk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   const struct nvk_shader *shader = cmd->state.cs.shader;
 
-   nvk_cmd_buffer_flush_push_descriptors(cmd, desc);
+   nvk_cmd_buffer_flush_push_descriptors(cmd, desc,
+                                         shader->cbuf_map.root_reads.sets |
+                                         shader->cbuf_memory_sets);
 
    nvk_descriptor_state_set_root_array(cmd, desc, cs.base_group,
                                        0, 3, base_workgroup);
@@ -215,7 +218,7 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
       for (uint32_t c = 0; c < shader->cbuf_map.cbuf_count; c++) {
          const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
 
-         struct nvk_buffer_address ba;
+         struct nvk_buffer_address ba = NVK_BUFFER_ADDRESS_NULL;
          if (cbuf->type == NVK_CBUF_TYPE_ROOT_DESC) {
             ba = (struct nvk_buffer_address) {
                .base_addr = root_desc_addr,
@@ -223,7 +226,7 @@ nvk_cmd_upload_qmd(struct nvk_cmd_buffer *cmd,
             };
          } else {
             ASSERTED bool direct_descriptor =
-               nvk_cmd_buffer_get_cbuf_addr(cmd, desc, shader, cbuf, &ba);
+               nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf, &ba);
             assert(direct_descriptor);
          }
 

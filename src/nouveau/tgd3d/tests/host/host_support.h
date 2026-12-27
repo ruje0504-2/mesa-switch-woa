@@ -1,0 +1,138 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * What a host program needs around the tgd3d sources: the controls of the
+ * Win32 and runtime stand-ins, and of the Vulkan layer between tgd3d and the
+ * NVK build it renders with. See README.md.
+ */
+#ifndef TGD3D_HOST_SUPPORT_H
+#define TGD3D_HOST_SUPPORT_H
+
+#include "tgd3d.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+#define HOST_CHECK(expr)                                                       \
+   do {                                                                        \
+      if (!(expr)) {                                                           \
+         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);            \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
+
+namespace host {
+
+/* ------------------------------------------------------------------ */
+/* host_windows.cpp                                                     */
+
+/* Interlocked operations made by critical sections so far. */
+extern uint64_t section_entries;
+/* What an ETW session would ask for; zero disables the provider. */
+void trace_control(uint8_t level, uint64_t keyword);
+extern uint64_t trace_enabled_queries, trace_writes;
+
+/* ------------------------------------------------------------------ */
+/* host_vulkan.cpp                                                      */
+
+struct VulkanConfig {
+   const char *library = nullptr;
+   /* Submissions the "GPU" still owes when a new one arrives. */
+   unsigned latency = 0;
+   bool count = false;     /* count calls per entry point; costs time */
+   bool private_api = true; /* let the driver see tgd3d's private queries */
+};
+void vulkan_configure(const VulkanConfig &config);
+PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance instance, const char *name);
+constexpr uint64_t adapter_luid = UINT64_C(0x54e9d000aa55);
+
+struct CallCount { const char *name; uint64_t calls; };
+const CallCount *call_counts(unsigned *count);
+void reset_call_counts();
+
+/* A monitored fence as the runtime hands it out: the CPU sees `value`. */
+struct Fence {
+   volatile uint64_t value = 0;
+   uint64_t queued = 0; /* last value something has promised to signal */
+   uint32_t handle = 0;
+};
+Fence *fence_create();
+Fence *fence_from_handle(uint32_t handle);
+void fence_destroy(uint32_t handle);
+/* The runtime's own queue. Operations take effect in order. */
+void runtime_signal(uint32_t handle, uint64_t value);
+void runtime_wait(uint32_t handle, uint64_t value);
+
+/* Completes everything but the newest `owed` submissions. */
+void complete_submissions(size_t owed);
+size_t outstanding_submissions();
+extern uint64_t submissions, counter_queries, counter_waits;
+
+/* A transfer tgd3d records. NVK runs each as one compute dispatch. */
+struct Transfer {
+   enum Kind { CopyBuffer, FillBuffer, BufferToImage, Other } kind;
+   VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+   VkImage image = VK_NULL_HANDLE;
+   VkBufferCopy range = {};         /* buffer copies and fills */
+   VkBufferImageCopy region = {};   /* uploads */
+   uint32_t value = 0;
+};
+/* What a program can follow about the work given to the driver. */
+struct Hooks {
+   std::function<void(VkCommandBuffer)> begin;                  /* recording starts anew */
+   std::function<void(VkCommandBuffer, const Transfer &)> transfer;
+   std::function<void(VkCommandBuffer)> submitting;             /* before the driver sees it */
+   std::function<void(uint64_t)> accepted;                      /* it has the number `submissions` */
+   /* The fences of a submission are about to signal. Everything it uses has
+    * to stay intact until then, so a program may run it as late as this. */
+   std::function<void(uint64_t)> completing;
+};
+extern Hooks hooks;
+
+/* Failures. Each takes effect once, `after` further calls from now. */
+enum class Fault { None, SubmitLost, CounterError, CounterRemoved, OutOfMemory };
+void inject(Fault fault, const char *entry = nullptr, unsigned after = 0);
+
+/* ------------------------------------------------------------------ */
+/* host_runtime.cpp                                                     */
+
+/* Callback table of the kernel-mode thunks. */
+void fill_callbacks(D3DDDI_DEVICECALLBACKS *callbacks);
+struct RuntimeCounters {
+   uint64_t allocations = 0, destroyed = 0, residency_checks = 0, gates = 0, signals = 0;
+};
+extern RuntimeCounters runtime_counters;
+/* What the GPU may do with a runtime allocation right now. Allocations which
+ * belong to the driver instead are null and always usable. */
+enum class Backing { Usable, Evicted, Offered, Destroyed };
+Backing runtime_backing(const tgd3d::RuntimeResource *resource);
+
+struct Adapter {
+   tgd3d::Adapter state;
+   Adapter();
+   ~Adapter();
+};
+
+/* A Direct3D 11.1 device over the shipped DDI table. */
+struct Device11 {
+   explicit Device11(Adapter &adapter);
+   ~Device11();
+   tgd3d::Device *state() const { return slot.state; }
+
+   D3D11_1DDI_DEVICEFUNCS ddi = {};
+   DXGI1_2_DDI_BASE_FUNCTIONS dxgi = {};
+   D3D10DDI_HDEVICE handle = {};
+   HRESULT error = S_OK; /* last SetErrorCb */
+   unsigned errors = 0, amortized = 0;
+
+private:
+   tgd3d::DeviceSlot slot = {};
+   D3DDDI_DEVICECALLBACKS callbacks = {};
+   D3D11DDI_CORELAYER_DEVICECALLBACKS core = {};
+   DXGI_DDI_BASE_CALLBACKS dxgi_callbacks = {};
+   PFND3D11_1DDI_RETRIEVESUBOBJECT retrieve = nullptr;
+};
+
+}
+
+#endif

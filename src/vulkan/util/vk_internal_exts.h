@@ -27,6 +27,15 @@ extern "C" {
 #define VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA \
    (VkImageViewCreateFlagBits)0x80000000
 
+/* The structures shared with the Windows runtime side. Host builds of NVK and
+ * tgd3d (NVK_WDDM_STREAM on the command line of both) need the declarations,
+ * nothing implements them there. */
+#if defined(_WIN32) || (defined(NVK_WDDM_STREAM) && NVK_WDDM_STREAM)
+#define VK_WSI_WIN32_CONTRACTS 1
+#else
+#define VK_WSI_WIN32_CONTRACTS 0
+#endif
+
 
 /* This is always chained to VkImageCreateInfo when a wsi image is created.
  * It indicates that the image can be transitioned to/from
@@ -39,7 +48,7 @@ struct wsi_image_create_info {
 
     /* if true, the image is a blit source */
     bool blit_src;
-#ifdef _WIN32
+#if VK_WSI_WIN32_CONTRACTS
     /* Explicit pitch of a runtime-owned linear scanout allocation. Zero
      * leaves ordinary Vulkan/WSI image layout selection unchanged. */
     uint32_t win32_row_pitch;
@@ -69,7 +78,7 @@ struct wsi_memory_allocate_info {
      */
     bool dma_buf_sync_file;
 
-#ifdef _WIN32
+#if VK_WSI_WIN32_CONTRACTS
     /* Optional runtime-owned WDDM memory, not a public external handle.
      * The importing driver retains this owner through its callbacks. */
     const struct wsi_win32_memory *win32_memory;
@@ -106,7 +115,7 @@ struct wsi_surface_supported_counters {
 #define VK_STRUCTURE_TYPE_WSI_SURFACE_SUPPORTED_COUNTERS_MESA_cast \
    struct wsi_surface_supported_counters
 
-#ifdef _WIN32
+#if VK_WSI_WIN32_CONTRACTS
 /* Private tgd3d/NVK contract. Handles belong to NVK's submitting device and
  * their VkDeviceMemory owners outlive actual GPU completion. The runtime
  * copies the inline array; it never retains the caller's stack pointer. */
@@ -252,6 +261,75 @@ struct nvk_tgd3d_additional_state_query {
 };
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_ADDITIONAL_STATE_QUERY_MESA (VkStructureType)1000001014
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_ADDITIONAL_STATE_QUERY_MESA_cast struct nvk_tgd3d_additional_state_query
+
+/* Resource bindings of the in-tree tgd3d frontend.
+ *
+ * Direct3D changes a few buffers and views between draws.  Vulkan describes
+ * that with a new descriptor set: allocate it, write everything the shaders
+ * use whether it changed or not, bind it.  These entry points take just the
+ * words which changed.  Like the queries above, this one is separate so that
+ * the published contracts stay as they are; an implementation leaves the
+ * structure untouched if it does not support it, and the frontend then uses
+ * descriptor sets.
+ *
+ * All entry points are externally synchronized like the Vulkan commands they
+ * replace, do not fail and do not validate their arguments.  Objects must
+ * outlive the command buffer as if they were used through a descriptor set.
+ *
+ * Constant buffers: the pipeline layout has a push descriptor set layout at
+ * index "set" which only holds uniform buffers with one descriptor each, so
+ * that binding n is slot n.  It may hold NVK_TGD3D_MAX_CONSTANT_BUFFERS, more
+ * than maxPushDescriptors.  Setting a slot has the semantics of pushing its
+ * descriptor.  Slots which were never set in a command buffer read as zero.
+ *
+ * Handles: a set layout created with nvk_tgd3d_handle_set_info describes up
+ * to NVK_TGD3D_MAX_HANDLES samplers and sampled images or uniform texel
+ * buffers (both use VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE), one descriptor each,
+ * without gaps in the binding numbers.  There are no descriptor sets with
+ * such a layout.  Instead, handle n of the command buffer is binding n of
+ * whatever such layout a graphics shader was created with.  Handles are
+ * undefined at the start of a command buffer and are not affected by binding
+ * pipeline layouts.  A handle identifies its object until that is destroyed;
+ * zero is the null descriptor.
+ */
+#define NVK_TGD3D_BINDING_VERSION 1u
+#define NVK_TGD3D_MAX_CONSTANT_BUFFERS 80u
+#define NVK_TGD3D_MAX_HANDLES 256u
+struct nvk_tgd3d_handle_set_info {
+   VkStructureType sType;
+   const void *pNext;
+};
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_HANDLE_SET_INFO_MESA (VkStructureType)1000001018
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_HANDLE_SET_INFO_MESA_cast struct nvk_tgd3d_handle_set_info
+
+struct nvk_tgd3d_constant_buffer {
+   uint64_t address; /* aligned to minUniformBufferOffsetAlignment */
+   uint32_t size;    /* zero if nothing is bound */
+   uint32_t slot;
+};
+typedef void (VKAPI_PTR *PFN_nvk_tgd3d_set_constant_buffers)(
+   VkCommandBuffer command, uint32_t set, uint32_t count,
+   const struct nvk_tgd3d_constant_buffer *buffers);
+typedef void (VKAPI_PTR *PFN_nvk_tgd3d_set_handles)(
+   VkCommandBuffer command, uint32_t first, uint32_t count,
+   const uint32_t *handles);
+struct nvk_tgd3d_binding_api {
+   uint32_t version, size;
+   VkDevice owner;
+   PFN_nvk_tgd3d_set_constant_buffers set_constant_buffers;
+   PFN_nvk_tgd3d_set_handles set_handles;
+   uint64_t (VKAPI_PTR *get_buffer_address)(VkBuffer buffer);
+   uint32_t (VKAPI_PTR *get_image_handle)(VkImageView view);
+   uint32_t (VKAPI_PTR *get_texel_buffer_handle)(VkBufferView view);
+   uint32_t (VKAPI_PTR *get_sampler_handle)(VkSampler sampler);
+};
+struct nvk_tgd3d_binding_query {
+   VkStructureType sType;
+   const void *pNext;
+   struct nvk_tgd3d_binding_api *api;
+};
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA (VkStructureType)1000001019
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA_cast struct nvk_tgd3d_binding_query
 
 /* The Windows tgd3d frontend supplies this marker when it creates its
  * embedded NVK instance. NVK uses it to attribute device telemetry.

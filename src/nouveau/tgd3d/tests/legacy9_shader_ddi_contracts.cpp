@@ -2485,6 +2485,22 @@ void native_fixed_stages()
    std::printf("fixed viewport exact numeric constants passed; depth-offset bits=%08x\n",depthOffsetBits);
    CHECK(!std::memcmp(f.io.memory.at(appV).data(),vData,sizeof(vData)) && !std::memcmp(f.io.memory.at(appP).data(),pData,sizeof(pData)));
    bind(false,false);CHECK(render()==S_OK && f.device.stage[STAGE_PS].cb[0]==fixedP && f.device.stage[STAGE_VS].cb[0]==fixedV);
+   // POSITIONT disables vertex processing while a vertex shader stays bound.
+   // That shader and its constants apply again with the next untransformed
+   // declaration, without another bind, compile or upload.
+   auto *generatedVs=f.device.stage[STAGE_VS].shader;
+   const UINT boundCreates=creates,boundMaps=f.io.cbMapAttempts;
+   CHECK(generatedVs!=nativeVs && t.pfnSetVertexShaderFunc(device,v.ShaderHandle)==S_OK && render()==S_OK);
+   CHECK(f.device.stage[STAGE_VS].shader==generatedVs && f.device.stage[STAGE_VS].cb[0]==fixedV);
+   CHECK(t.pfnSetVertexShaderDecl(device,declarations[0])==S_OK && render()==S_OK);
+   CHECK(f.device.stage[STAGE_VS].shader==nativeVs && f.device.stage[STAGE_VS].cb[0]==appV);
+   CHECK(creates==boundCreates && f.io.cbMapAttempts==boundMaps);
+   bind(false,false);CHECK(render()==S_OK && f.device.stage[STAGE_VS].cb[0]==fixedV);
+   // CLIPPING=FALSE is a promise about the primitives; range fog belongs to
+   // vertex processing that finished before these vertices arrived.
+   for(auto name:{D3DDDIRS_CLIPPING,D3DDDIRS_RANGEFOGENABLE}) for(UINT value:{0u,1u,0u}) {
+      const D3DDDIARG_RENDERSTATE s{name,value};CHECK(t.pfnSetRenderState(device,&s)==S_OK && render()==S_OK);
+   }
    const D3DDDIARG_WINFO unrelatedW{.125f,512.f};
    CHECK(t.pfnUpdateWInfo(device,&unrelatedW)==S_OK && render()==S_OK);
    CHECK(!std::memcmp(f.io.memory.at(fixedV).data(),actualInverse,sizeof(actualInverse)));

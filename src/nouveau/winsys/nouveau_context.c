@@ -13,6 +13,8 @@
 #include "nvif/ioctl.h"
 #endif
 
+#define NOUVEAU_WS_CONTEXT_MAX_CLASSES 16
+
 #ifndef __SWITCH__
 static void
 nouveau_ws_subchan_dealloc(int fd, struct nouveau_ws_object *obj)
@@ -68,8 +70,6 @@ nouveau_ws_context_query_classes(int fd, int channel, uint32_t classes[NOUVEAU_W
    return 0;
 }
 #endif
-
-#define NOUVEAU_WS_CONTEXT_MAX_CLASSES 16
 
 static uint32_t
 nouveau_ws_context_find_class(uint32_t classes[NOUVEAU_WS_CONTEXT_MAX_CLASSES], uint8_t type)

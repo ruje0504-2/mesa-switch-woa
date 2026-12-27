@@ -16,6 +16,9 @@
 #ifdef _WIN32
 #include "nvkmd/windows/nvkmd_windows.h"
 #include "vk_internal_exts.h"
+#endif
+#if NVK_WDDM_STREAM
+#include "nvk_tgd3d_binding.h"
 #include "nvk_tgd3d_state.h"
 #endif
 
@@ -364,10 +367,6 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    init_dispatch_tables(dev);
 
-#ifdef HAVE_SWITCH_PLATFORM
-   dev->ubo_delta_enabled = true;
-#endif
-
    dev->vk.shader_ops = &nvk_device_shader_ops;
    dev->vk.check_status = &nvk_device_check_status;
 
@@ -575,6 +574,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
    *pDevice = nvk_device_to_handle(dev);
 #ifdef _WIN32
    if (runtime_info) *runtime_info->accepted = true;
+#endif
+#if NVK_WDDM_STREAM
    if (tgd3d_frontend) {
       const struct nvk_tgd3d_state_query *query =
          vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_STATE_QUERY_MESA);
@@ -582,6 +583,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct nvk_tgd3d_additional_state_query *additional =
          vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_ADDITIONAL_STATE_QUERY_MESA);
       nvk_tgd3d_negotiate_additional_state(&dev->vk, additional);
+      const struct nvk_tgd3d_binding_query *binding =
+         vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_BINDING_QUERY_MESA);
+      nvk_tgd3d_negotiate_binding(dev, binding);
    }
 #endif
 
