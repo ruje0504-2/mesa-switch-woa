@@ -910,12 +910,31 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
-/* Gets a frame from the GPU to the screen.  Only one thread at a time may do
- * that for a swapchain.  Returns its new status and leaves the state of the
- * image to the caller. */
+/* Windows of some classes have a DC of their own, which GetDC() always
+ * returns and which must not be used by two threads at a time.  Nobody tells
+ * the application when the presenter works, so this one takes another DC. */
+static HDC
+wsi_win32_presenter_get_dc(HWND wnd)
+{
+   if (!(GetClassLongW(wnd, GCL_STYLE) & (CS_OWNDC | CS_CLASSDC)))
+      return GetDC(wnd);
+
+   const LONG style = GetWindowLongW(wnd, GWL_STYLE);
+   DWORD flags = DCX_CACHE;
+   if (style & WS_CLIPCHILDREN)
+      flags |= DCX_CLIPCHILDREN;
+   if (style & WS_CLIPSIBLINGS)
+      flags |= DCX_CLIPSIBLINGS;
+   return GetDCEx(wnd, NULL, flags);
+}
+
+/* Gets a frame from the GPU to the screen, either in vkQueuePresentKHR() or
+ * in the presenter.  Only one thread at a time may do that for a swapchain.
+ * Returns its new status and leaves the state of the image to the caller. */
 static VkResult
 wsi_win32_present_cpu_image(struct wsi_win32_swapchain *chain,
-                            struct wsi_win32_image *image)
+                            struct wsi_win32_image *image,
+                            bool presenter)
 {
    const struct wsi_swapchain *drv_chain = &chain->base;
    VkResult status = chain->status;
@@ -980,7 +999,8 @@ wsi_win32_present_cpu_image(struct wsi_win32_swapchain *chain,
    /* A common window DC must be acquired and released on the same thread.
     * Swapchain creation, presentation and destruction may use different
     * threads, so keep its lifetime within this present call. */
-   HDC window_dc = GetDC(chain->wnd);
+   HDC window_dc = presenter ? wsi_win32_presenter_get_dc(chain->wnd) :
+                               GetDC(chain->wnd);
    BOOL copied = FALSE, flushed = FALSE;
    COLORREF window_center = CLR_INVALID;
    if (window_dc) {
@@ -1111,7 +1131,7 @@ wsi_win32_presenter_main(void *data)
           SetThreadPriority(GetCurrentThread(), presenter->priority))
          priority = presenter->priority;
 
-      const VkResult status = wsi_win32_present_cpu_image(chain, image);
+      const VkResult status = wsi_win32_present_cpu_image(chain, image, true);
 
       mtx_lock(&chain->acquire_mutex);
       presenter->image = NULL;
@@ -1182,7 +1202,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       return VK_SUCCESS;
    }
 
-   const VkResult status = wsi_win32_present_cpu_image(chain, image);
+   const VkResult status = wsi_win32_present_cpu_image(chain, image, false);
 
    mtx_lock(&chain->acquire_mutex);
    wsi_win32_finish_present_locked(chain, image, status);

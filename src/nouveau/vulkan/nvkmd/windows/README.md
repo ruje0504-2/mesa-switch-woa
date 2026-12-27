@@ -116,6 +116,21 @@ from it, so its diagnostic records show the same address for each submission.
 `test-nvk-win32-sync.exe` covers how pushes are put together, which words arrive
 and what happens on errors.
 
+A Win32 swapchain copies each frame to a host-visible image and from there to
+the window with GDI, and waits for the next composition
+(`src/vulkan/wsi/wsi_common_win32.cpp`). As long as frames make it from one
+present to the next in one display period, `vkQueuePresentKHR()` does all of
+that and returns when the frame is on the screen. After a frame which was too
+late, the next ones overlap: a thread of the swapchain does the same work in the
+same order, and `vkQueuePresentKHR()` only waits for the frame before. So no
+more than one frame is on its way when it returns, and the GPU and the
+application do not stand still until a frame is shown. If something goes wrong
+with such a frame, the next acquire or present returns the error.
+`MESA_WSI_WIN32_PRESENT_OVERLAP=false` always waits.
+`test-win32-present-overlap.exe` covers when frames overlap,
+`nvk-present-check.exe` (`tests/host`) the whole way to a window, with a model of
+the kernel. It has not been tested on hardware yet.
+
 Native offscreen Vulkan and D3D11 runtime rendering at feature level 10_0
 have physical passes on Switch Lite. Win32 Vulkan presentation, D3D runtime
 shared-resource integration and sustained DWM composition remain in
