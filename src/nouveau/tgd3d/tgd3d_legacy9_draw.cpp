@@ -122,6 +122,9 @@ struct DrawState {
    std::array<UINT, fixed_texture_stages> textureTransforms{};
    UINT previousFixedMask = UINT_MAX;
    bool previousLegacyProjection = false;
+   // Of the previous draw, while LegacyDevice::stale has no more than parts.
+   Shader *vertex = nullptr, *pixel = nullptr;
+   NativeLayout *native = nullptr;
 };
 
 static void encode_blend(const LegacyDevice *dev, DrawState &s);
@@ -145,14 +148,16 @@ static void fixed_viewport_constants(DrawState &s)
    }
 }
 
-static void fixed_color_constant(DrawState &s, UINT index, UINT argb)
+static void fixed_color_constant(LegacyDevice *dev, UINT index, UINT argb)
 {
+   auto &s = *dev->draw;
    const float color[]{float((argb >> 16) & 255) / 255.0f, float((argb >> 8) & 255) / 255.0f,
                        float(argb & 255) / 255.0f, float(argb >> 24) / 255.0f};
    auto *stored = s.fixedConstants[1].data() + index * 4;
    if (std::memcmp(color, stored, sizeof(color))) {
       std::memcpy(stored, color, sizeof(color));
       ++s.fixedVersions[1];
+      dev->stale |= STALE_PIXEL_CONSTANTS;
    }
 }
 
@@ -433,6 +438,7 @@ static HRESULT APIENTRY bind_decl(HANDLE handle, HANDLE object)
    if (dev->draw) {
       dev->draw->decl = decl;
       dev->draw->fixedVertexDirty = true;
+      dev->stale = STALE_ALL;
    }
    return S_OK;
 }
@@ -722,19 +728,24 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
       return E_OUTOFMEMORY;
    switch (dev->fragment.update(UINT(args->State), args->Value)) {
    case FragmentUpdate::Invalid: return E_INVALIDARG;
-   case FragmentUpdate::Changed: case FragmentUpdate::Unchanged: return S_OK;
+   case FragmentUpdate::Changed: dev->stale |= STALE_CONSTANTS; return S_OK;
+   case FragmentUpdate::Unchanged: return S_OK;
    case FragmentUpdate::Unhandled: break;
    }
    switch (dev->points.update(UINT(args->State), args->Value)) {
    case PointUpdate::Invalid: return E_INVALIDARG;
-   case PointUpdate::Changed: case PointUpdate::Unchanged: return S_OK;
+   case PointUpdate::Changed: dev->stale |= STALE_CONSTANTS; return S_OK;
+   case PointUpdate::Unchanged: return S_OK;
    case PointUpdate::Unhandled: break;
    }
    switch (s->depthParameters.update(UINT(args->State), args->Value)) {
    case DepthUpdate::Invalid: return E_INVALIDARG;
    case DepthUpdate::Unsupported: return D3DERR_NOTAVAILABLE;
    case DepthUpdate::Unchanged: return S_OK;
-   case DepthUpdate::Changed: draw_depth_changed(dev); return S_OK;
+   case DepthUpdate::Changed:
+      draw_depth_changed(dev);
+      dev->stale |= STALE_OUTPUT;
+      return S_OK;
    case DepthUpdate::Unhandled: break;
    }
    switch (s->blendParameters.update(UINT(args->State), args->Value)) {
@@ -746,30 +757,36 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
       // The object is mutable. Rebinding the same pointer must not hide a
       // changed equation or mask, and must not clear any already pending work.
       dev->slot.state->dirty |= DIRTY_BLEND;
+      dev->stale |= STALE_OUTPUT;
       return S_OK;
    case BlendUpdate::Unhandled: break;
    }
    switch (static_cast<D3DRENDERSTATETYPE>(args->State)) {
    case D3DRS_DITHERENABLE:
       return !args->Value || (args->Value == 1 && rgb8_dither_targets(dev)) ? S_OK : D3DERR_NOTAVAILABLE;
-   case D3DRS_CLIPPLANEENABLE:
-      return dev->clip.enable(args->Value) == ClipUpdate::Invalid ? E_INVALIDARG : S_OK;
+   case D3DRS_CLIPPLANEENABLE: {
+      const ClipUpdate update = dev->clip.enable(args->Value);
+      if (update == ClipUpdate::Changed) dev->stale |= STALE_CONSTANTS;
+      return update == ClipUpdate::Invalid ? E_INVALIDARG : S_OK;
+   }
    case D3DRS_TEXTUREFACTOR:
-      fixed_color_constant(*s, fixed_factor_register, args->Value);
+      fixed_color_constant(dev, fixed_factor_register, args->Value);
       return S_OK;
    case D3DRS_SPECULARENABLE:
       if (s->fixedPixel.specular != bool(args->Value)) {
          s->fixedPixel.specular = args->Value != 0;
          s->fixedPixelDirty = true;
+         dev->stale = STALE_ALL;
       }
       return S_OK;
    case D3DRS_MULTISAMPLEMASK:
       if (s->sampleMask != args->Value) {
          s->sampleMask = args->Value;
          dev->slot.state->dirty |= DIRTY_BLEND;
+         dev->stale |= STALE_OUTPUT;
       }
       return S_OK;
-   case D3DRS_LASTPIXEL:
+   case D3DRS_LASTPIXEL: // Lines never rely on the previous draw.
       s->lastPixel = args->Value != FALSE;
       return S_OK;
    case D3DRS_ANTIALIASEDLINEENABLE:
@@ -781,6 +798,7 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
          if (dev->slot.state->renderSamples > VK_SAMPLE_COUNT_1_BIT) end_rendering(dev->slot.state);
          s->raster.legacyCenterSamples = centered;
          dev->slot.state->dirty |= DIRTY_RASTERIZER;
+         dev->stale |= STALE_OUTPUT;
       }
       return S_OK;
    }
@@ -796,24 +814,31 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
       if (stored == value) return S_OK;
       stored = value;
       encode_depth_bias(dev, *s);
+      dev->stale |= STALE_OUTPUT;
       return S_OK;
    }
-   case D3DRS_CULLMODE:
+   case D3DRS_CULLMODE: {
+      D3D10_DDI_CULL_MODE mode;
       switch (args->Value) {
-      case D3DCULL_NONE: s->raster.desc.CullMode = D3D10_DDI_CULL_NONE; break;
-      case D3DCULL_CW: s->raster.desc.CullMode = D3D10_DDI_CULL_FRONT; break;
-      case D3DCULL_CCW: s->raster.desc.CullMode = D3D10_DDI_CULL_BACK; break;
+      case D3DCULL_NONE: mode = D3D10_DDI_CULL_NONE; break;
+      case D3DCULL_CW: mode = D3D10_DDI_CULL_FRONT; break;
+      case D3DCULL_CCW: mode = D3D10_DDI_CULL_BACK; break;
       default: return E_INVALIDARG;
       }
+      if (s->raster.desc.CullMode == mode) return S_OK;
+      s->raster.desc.CullMode = mode;
       // D3D9 mutates these objects in place. D3D10 state rebinding can
       // otherwise reuse an unchanged object pointer without emitting state.
-      dev->slot.state->dirty |= DIRTY_RASTERIZER | DIRTY_SCISSORS;
+      dev->slot.state->dirty |= DIRTY_RASTERIZER;
+      dev->stale |= STALE_OUTPUT;
       return S_OK;
+   }
    case D3DRS_FILLMODE: return args->Value == D3DFILL_SOLID ? S_OK : D3DERR_NOTAVAILABLE;
    case D3DRS_SHADEMODE: return args->Value == D3DSHADE_GOURAUD ? S_OK : D3DERR_NOTAVAILABLE;
-   case D3DRS_SCISSORTESTENABLE:
+   case D3DRS_SCISSORTESTENABLE: // The rectangle always reaches the hardware, see set_output_state().
+      if (bool(s->raster.desc.ScissorEnable) == bool(args->Value)) return S_OK;
       s->raster.desc.ScissorEnable = args->Value != FALSE;
-      dev->slot.state->dirty |= DIRTY_RASTERIZER | DIRTY_SCISSORS;
+      dev->stale |= STALE_OUTPUT;
       return S_OK;
    default: return fixed_state(args->State, args->Value);
    }
@@ -900,12 +925,13 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       if (s->fixedConstants[1][slot] != number) {
          s->fixedConstants[1][slot] = number;
          ++s->fixedVersions[1];
+         dev->stale |= STALE_PIXEL_CONSTANTS;
       }
       return S_OK;
    }
    case D3DDDITSS_CONSTANT:
       if (args->Stage >= fixed_texture_stages) return value == 0 ? S_OK : D3DERR_NOTAVAILABLE;
-      fixed_color_constant(*s, fixed_stage_register + index, value);
+      fixed_color_constant(dev, fixed_stage_register + index, value);
       return S_OK;
    case D3DDDITSS_DMAPOFFSET: case D3DDDITSS_ELEMENTINDEX:
       return value == 0 ? S_OK : D3DERR_NOTAVAILABLE;
@@ -920,8 +946,11 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       field = &sampling.maxAnisotropy;
       break;
    case D3DDDITSS_MAXMIPLEVEL: field = &sampling.maxMip; break;
-   case D3DDDITSS_SRGBTEXTURE:
-      sampling.srgb = value != 0; // View choice, not a different VkSampler.
+   case D3DDDITSS_SRGBTEXTURE: // View choice, not a different VkSampler.
+      if (sampling.srgb != bool(value)) {
+         sampling.srgb = value != 0;
+         dev->stale |= STALE_TEXTURE << index;
+      }
       return S_OK;
    case D3DDDITSS_TEXCOORDINDEX: {
       if (args->Stage >= fixed_texture_stages) return value == 0 ? S_OK : D3DERR_NOTAVAILABLE;
@@ -930,7 +959,11 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       // The system vertex converter emits camera/reflection/sphere texgen.
       // Application vertex shaders and POSITIONT inputs ignore those flags;
       // only the coordinate-set index is needed by our transformed fallback.
-      if (s->coordinateIndex[index] != coordinate) { s->coordinateIndex[index] = coordinate; s->fixedVertexDirty = true; }
+      if (s->coordinateIndex[index] != coordinate) {
+         s->coordinateIndex[index] = coordinate;
+         s->fixedVertexDirty = true;
+         dev->stale = STALE_ALL;
+      }
       return S_OK;
    }
    case D3DDDITSS_TEXTURETRANSFORMFLAGS:
@@ -941,6 +974,7 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
          s->textureTransforms[index] = value;
          s->fixedPixelDirty = true;
          s->fixedVertexDirty = true;
+         dev->stale = STALE_ALL;
          const uint32_t mask = 1u << index;
          const uint32_t projected = (value & D3DTTFF_PROJECTED) ? mask : 0u;
          if ((dev->projectedSamplers & mask) != projected) {
@@ -959,8 +993,13 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
    }
    if (*field != value) {
       *field = value;
-      if (fixedField) s->fixedPixelDirty = true;
-      else sampling.dirty = true;
+      if (fixedField) {
+         s->fixedPixelDirty = true;
+         dev->stale = STALE_ALL;
+      } else {
+         sampling.dirty = true;
+         dev->stale |= STALE_TEXTURE << index;
+      }
    }
    return S_OK;
 }
@@ -1050,13 +1089,14 @@ static HRESULT texture_sampler(LegacyDevice *dev, SamplingState &s, Surface *tex
    return dev->error;
 }
 
-static HRESULT programmable_textures(LegacyDevice *dev, DrawState &s, Shader *vertex, Shader *pixel)
+// Those of the given STALE_TEXTURES which the shaders read.
+static HRESULT programmable_textures(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
-   const Shader *shaders[]{vertex, pixel};
+   const Shader *shaders[]{s.vertex, s.pixel};
    for (UINT stage = 0; stage < 2; ++stage) {
       const auto legacyStage = ShaderStage(stage);
       const UINT base = shader_sampler_base(legacyStage);
-      for (UINT mask = shaders[stage]->samplerMask; mask; mask &= mask - 1) {
+      for (UINT mask = shaders[stage]->samplerMask & (stale >> base); mask; mask &= mask - 1) {
          const UINT index = __builtin_ctz(mask);
          UINT dimension = shader_texture_dimension(index, shaders[stage]->srvMask);
          if (dimension == 3) continue;
@@ -1239,6 +1279,15 @@ static HRESULT APIENTRY validate_device(HANDLE handle, D3DDDIARG_VALIDATETEXTURE
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
 
+static void prepare_fixed_constants(DrawState &s)
+{
+   for (UINT stage = 0; stage < 2; ++stage) {
+      s.fixedShaders[stage].constants = s.fixedConstants[stage].data();
+      s.fixedShaders[stage].constantBytes = sizeof(s.fixedConstants[stage]);
+      s.fixedShaders[stage].constantVersion = s.fixedVersions[stage];
+   }
+}
+
 static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shaderMask)
 {
    try {
@@ -1278,11 +1327,7 @@ static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shade
          }
          s.fixedPixelDirty = false;
       }
-      for (UINT stage = 0; stage < 2; ++stage) {
-         s.fixedShaders[stage].constants = s.fixedConstants[stage].data();
-         s.fixedShaders[stage].constantBytes = sizeof(s.fixedConstants[stage]);
-         s.fixedShaders[stage].constantVersion = s.fixedVersions[stage];
-      }
+      prepare_fixed_constants(s);
       return S_OK;
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
@@ -1302,15 +1347,23 @@ struct DrawResult {
    DrawResult(HRESULT value, UINT line = __builtin_LINE()) : value(value), line(line) {}
 };
 
-static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
-                              const IndexSpan *indices, int64_t streamZeroOffset)
+struct LineStyle { bool smooth = false, inclusive = false; };
+
+static LineStyle line_style(const LegacyDevice *dev, const DrawState &s, D3DPRIMITIVETYPE primitive)
 {
-   // Keep all stream lookups, snapshots and bindings under the caller's DDI scope.
-   if (!primitives) return S_OK;
-   DrawState *s = dev->draw;
+   if (primitive != D3DPT_LINELIST && primitive != D3DPT_LINESTRIP) return {};
+   // D3D9 ignores this state for multisample targets: their lines are aliased.
+   const bool smooth = s.antialiasedLine && dev->targets[0]->samples == VK_SAMPLE_COUNT_1_BIT;
+   // Last-pixel inclusion applies to diamond lines. Alpha-antialiased lines
+   // keep their native rectangular coverage, including both end caps.
+   return {smooth, !smooth && s.lastPixel};
+}
+
+// Whether the bound state allows this kind of draw.
+static DrawResult check_state(const LegacyDevice *dev, const DrawState *s, D3DPRIMITIVETYPE primitive, bool indices)
+{
    if (!dev->targets[0] || dev->targets[0]->subLocked(dev->targetSubresources[0]) || !s || !s->decl) return D3DERR_INVALIDCALL;
-   const UINT shaderMask = active_shader_mask(dev, *s);
-   const bool nativeVertex = (shaderMask & 1) != 0;
+   const bool nativeVertex = (active_shader_mask(dev, *s) & 1) != 0;
    // Bindings may be changed one at a time; validate the assembled draw set.
    for (UINT i = 1; i < max_render_targets; ++i) {
       const auto *target = dev->targets[i];
@@ -1327,18 +1380,113 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    if (!s->decl->positionT && !nativeVertex)
       return D3DERR_NOTAVAILABLE;
    const bool line = primitive == D3DPT_LINELIST || primitive == D3DPT_LINESTRIP;
-   // D3D9 ignores this state for multisample targets: their lines are aliased.
-   const bool smoothLine = line && s->antialiasedLine && dev->targets[0]->samples == VK_SAMPLE_COUNT_1_BIT;
    if (!line && primitive != D3DPT_POINTLIST && primitive != D3DPT_TRIANGLELIST && primitive != D3DPT_TRIANGLESTRIP && primitive != D3DPT_TRIANGLEFAN)
       return D3DERR_NOTAVAILABLE;
-   // Last-pixel inclusion applies to diamond lines. Alpha-antialiased lines
-   // keep their native rectangular coverage, including both end caps.
-   const bool inclusiveLine = line && !smoothLine && s->lastPixel;
-   if (line && !smoothLine && !dev->slot.state->caps->bresenhamLines) return D3DERR_NOTAVAILABLE;
-   if (inclusiveLine && (!dev->slot.state->caps->geometryShader || !dev->slot.state->caps->depthClamp)) return D3DERR_NOTAVAILABLE;
-   if (smoothLine && !dev->slot.state->caps->smoothLines) return D3DERR_NOTAVAILABLE;
+   const LineStyle style = line_style(dev, *s, primitive);
+   const auto &caps = *dev->slot.state->caps;
+   if (line && !style.smooth && !caps.bresenhamLines) return D3DERR_NOTAVAILABLE;
+   if (style.inclusive && (!caps.geometryShader || !caps.depthClamp)) return D3DERR_NOTAVAILABLE;
+   if (style.smooth && !caps.smoothLines) return D3DERR_NOTAVAILABLE;
    if (primitive == D3DPT_POINTLIST && indices) return D3DERR_INVALIDCALL;
-   if (primitive == D3DPT_POINTLIST && !dev->slot.state->caps->pointClippingUserOnly) return D3DERR_NOTAVAILABLE;
+   if (primitive == D3DPT_POINTLIST && !caps.pointClippingUserOnly) return D3DERR_NOTAVAILABLE;
+   return S_OK;
+}
+
+static void set_output_state(LegacyDevice *dev, DrawState &s, bool inclusiveLine)
+{
+   auto &table = dev->graphics; const auto h = dev->handle();
+   const auto &v = s.viewport;
+   // D3D9 pixel centers differ by half a pixel. Shift the viewport, not every
+   // vertex shader: no correction instructions, private CBV, or VS recompile.
+   // Generated POSITIONT shaders undo the viewport without another half-pixel shift.
+   const float center = 0.5f;
+   D3D10_DDI_VIEWPORT viewport{float(v.X) + center, float(v.Y) + center, float(v.Width), float(v.Height),
+                               s.depthRange.MinZ, s.depthRange.MaxZ};
+   if (inclusiveLine) {
+      viewport.TopLeftX -= 1.f;viewport.TopLeftY -= 1.f;
+      viewport.Width += 2.f;viewport.Height += 2.f;
+   }
+   table.pfnSetViewports(h, 1, 0, &viewport);
+   // Preserve integer viewport bounds even when API scissoring is disabled;
+   // the shifted Vulkan viewport must not cover an extra edge pixel.
+   RECT area = {LONG(v.X), LONG(v.Y), LONG(v.X + v.Width), LONG(v.Y + v.Height)};
+   if (s.raster.desc.ScissorEnable) { RECT clipped{}; IntersectRect(&clipped, &area, &s.scissor); area = clipped; }
+   s.nativeRaster = s.raster;
+   s.nativeRaster.desc.ScissorEnable = TRUE;
+   const D3D10_DDI_RECT scissor{area.left, area.top, area.right, area.bottom};
+   table.pfnSetScissorRects(h, 1, 0, &scissor);
+   table.pfnSetRasterizerState(h, {&s.nativeRaster});
+   table.pfnSetDepthStencilState(h, {&s.depth}, s.depthParameters.reference);
+   table.pfnSetBlendState(h, {&s.blend}, s.blendConstant,
+      dev->targets[0]->samples > 1 ? s.sampleMask : UINT_MAX);
+}
+
+// Hands everything but vertices and indices to the common device.
+static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYPE primitive, UINT primitives)
+{
+   const UINT shaderMask = active_shader_mask(dev, s);
+   const LineStyle style = line_style(dev, s, primitive);
+   dev->points.topology(primitive == D3DPT_POINTLIST);
+   if (s.raster.legacySmoothLine != style.smooth) {
+      s.raster.legacySmoothLine = style.smooth;
+      dev->slot.state->dirty |= DIRTY_RASTERIZER;
+   }
+   if (bool(s.raster.desc.DepthClipEnable) == style.inclusive) {
+      s.raster.desc.DepthClipEnable = !style.inclusive;
+      dev->slot.state->dirty |= DIRTY_RASTERIZER;
+   }
+   if (shaderMask != 3) {
+      const HRESULT hr = prepare_fixed_sources(dev, s, shaderMask);
+      if (FAILED(hr)) return hr;
+   }
+   HRESULT hr = prepare_programmable_shaders(dev, &s.vertex, &s.pixel, shaderMask == 3 ? nullptr : s.fixedShaders, style.inclusive,
+                                             s.decl->positionT);
+   if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, s.vertex, s.viewport, s.fixedVersions[0], style.inclusive,
+      primitive == D3DPT_LINESTRIP ? primitives - 1 : ~0u);
+   if (SUCCEEDED(hr)) hr = programmable_layout(*s.decl, s.vertex, s, &s.native);
+   if (FAILED(hr)) return hr;
+   if ((s.native->streamMask & s.instanceMask) && !s.indexedInstances) return D3DERR_INVALIDCALL;
+   hr = programmable_textures(dev, s, STALE_TEXTURES);
+   if (FAILED(hr)) return hr;
+   set_output_state(dev, s, style.inclusive);
+   for (auto *target : dev->targets)
+      if (target) target->shadowCurrent = false;
+   if (dev->depthTarget) dev->depthTarget->shadowCurrent = false;
+   return dev->error;
+}
+
+// The same for no more than STALE_PARTS, after triangles.
+static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
+{
+   if (stale & STALE_CONSTANTS) {
+      prepare_fixed_constants(s);
+      const HRESULT hr = update_shader_constants(dev, s.fixedShaders, stale);
+      if (FAILED(hr)) return hr;
+   }
+   if (stale & STALE_TEXTURES) {
+      const HRESULT hr = programmable_textures(dev, s, stale);
+      if (FAILED(hr)) return hr;
+   }
+   if (stale & STALE_OUTPUT) set_output_state(dev, s, false);
+   return dev->error;
+}
+
+static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
+                              const IndexSpan *indices, int64_t streamZeroOffset)
+{
+   // Keep all stream lookups, snapshots and bindings under the caller's DDI scope.
+   if (!primitives) return S_OK;
+   DrawState *s = dev->draw;
+   // Lines and points have some state of their own. They neither rely on what
+   // an earlier draw left nor leave anything for the next one.
+   const bool triangles = primitive == D3DPT_TRIANGLELIST || primitive == D3DPT_TRIANGLESTRIP || primitive == D3DPT_TRIANGLEFAN;
+   const uint32_t stale = triangles ? dev->stale : STALE_ALL;
+   if (stale & ~STALE_PARTS) {
+      const DrawResult allowed = check_state(dev, s, primitive, indices != nullptr);
+      if (FAILED(allowed.value)) return allowed;
+   } else if (s->indexedInstances && !indices) {
+      return D3DERR_NOTAVAILABLE;
+   }
    if (primitives > max_primitives) return D3DERR_INVALIDCALL;
    const UINT count = primitive == D3DPT_POINTLIST ? primitives : primitive == D3DPT_LINELIST ? primitives * 2 :
       primitive == D3DPT_LINESTRIP ? primitives + 1 : primitive == D3DPT_TRIANGLELIST ? primitives * 3 : primitives + 2;
@@ -1354,33 +1502,18 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    }
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
-   dev->points.topology(primitive == D3DPT_POINTLIST);
-   if (s->raster.legacySmoothLine != smoothLine) {
-      s->raster.legacySmoothLine = smoothLine;
-      dev->slot.state->dirty |= DIRTY_RASTERIZER;
+   HRESULT hr = S_OK;
+   if (stale) {
+      dev->stale = STALE_ALL; // Whatever a failure leaves behind.
+      const DrawResult prepared = stale & ~STALE_PARTS ? prepare_state(dev, *s, primitive, primitives) :
+                                                         DrawResult(update_state(dev, *s, stale));
+      if (FAILED(prepared.value)) return prepared;
+      if (triangles) dev->stale = 0;
    }
-   if (bool(s->raster.desc.DepthClipEnable) == inclusiveLine) {
-      s->raster.desc.DepthClipEnable = !inclusiveLine;
-      dev->slot.state->dirty |= DIRTY_RASTERIZER;
-   }
-   if (shaderMask != 3) {
-      const HRESULT hr = prepare_fixed_sources(dev, *s, shaderMask);
-      if (FAILED(hr)) return hr;
-   }
-   Shader *vertex, *pixel;
-   NativeLayout *native = nullptr;
-   HRESULT hr = prepare_programmable_shaders(dev, &vertex, &pixel, shaderMask == 3 ? nullptr : s->fixedShaders, inclusiveLine,
-                                             s->decl->positionT);
-   if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, vertex, s->viewport, s->fixedVersions[0], inclusiveLine,
-      primitive == D3DPT_LINESTRIP ? primitives - 1 : ~0u);
-   if (SUCCEEDED(hr)) hr = programmable_layout(*s->decl, vertex, *s, &native);
-   if (FAILED(hr)) return hr;
+   auto *native = s->native;
    auto *layout = &native->layout;
    const uint32_t streamMask = native->streamMask;
    const auto *extents = &native->extent;
-   if ((streamMask & s->instanceMask) && !s->indexedInstances) return D3DERR_INVALIDCALL;
-   hr = programmable_textures(dev, *s, vertex, pixel);
-   if (FAILED(hr)) return hr;
 
    struct Source {
       const BYTE *data = nullptr;
@@ -1609,35 +1742,6 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
                  UINT(D3DPT_TRIANGLEFAN) == UINT(legacy_triangle_fan));
    table.pfnIaSetTopology(h, primitive == D3DPT_LINELIST ? legacy_line_list :
       primitive == D3DPT_LINESTRIP ? legacy_line_strip : D3D10_DDI_PRIMITIVE_TOPOLOGY(primitive));
-   const auto &v = s->viewport;
-   // D3D9 pixel centers differ by half a pixel. Shift the viewport, not every
-   // vertex shader: no correction instructions, private CBV, or VS recompile.
-   // Generated POSITIONT shaders undo the viewport without another half-pixel shift.
-   const float center = 0.5f;
-   D3D10_DDI_VIEWPORT viewport{float(v.X) + center, float(v.Y) + center, float(v.Width), float(v.Height),
-                               s->depthRange.MinZ, s->depthRange.MaxZ};
-   if (inclusiveLine) {
-      viewport.TopLeftX -= 1.f;viewport.TopLeftY -= 1.f;
-      viewport.Width += 2.f;viewport.Height += 2.f;
-   }
-   table.pfnSetViewports(h, 1, 0, &viewport);
-   RECT area = s->scissor;
-   RasterizerState *raster = &s->raster;
-   {
-      // Preserve integer viewport bounds even when API scissoring is disabled;
-      // the shifted Vulkan viewport must not cover an extra edge pixel.
-      area = {LONG(v.X), LONG(v.Y), LONG(v.X + v.Width), LONG(v.Y + v.Height)};
-      if (s->raster.desc.ScissorEnable) { RECT clipped{}; IntersectRect(&clipped, &area, &s->scissor); area = clipped; }
-      s->nativeRaster = s->raster;
-      s->nativeRaster.desc.ScissorEnable = TRUE;
-      raster = &s->nativeRaster;
-   }
-   const D3D10_DDI_RECT scissor{area.left, area.top, area.right, area.bottom};
-   table.pfnSetScissorRects(h, 1, 0, &scissor);
-   table.pfnSetRasterizerState(h, {raster});
-   table.pfnSetDepthStencilState(h, {&s->depth}, s->depthParameters.reference);
-   table.pfnSetBlendState(h, {&s->blend}, s->blendConstant,
-      dev->targets[0]->samples > 1 ? s->sampleMask : UINT_MAX);
    if (indexed) {
       // The indices reach the GPU unchanged, all spans were checked above.
       if (s->indexedInstances) table.pfnDrawIndexedInstanced(h, count, s->instances, firstIndex, INT(firstVertex), 0);
@@ -1646,9 +1750,6 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       if (s->indexedInstances) table.pfnDrawInstanced(h, count, s->instances, UINT(firstVertex), 0);
       else table.pfnDraw(h, count, UINT(firstVertex));
    }
-   for (auto *target : dev->targets)
-      if (target) target->shadowCurrent = false;
-   if (dev->depthTarget) dev->depthTarget->shadowCurrent = false;
    return dev->error;
 }
 

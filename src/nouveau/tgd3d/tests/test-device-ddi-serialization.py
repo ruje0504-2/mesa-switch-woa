@@ -105,7 +105,12 @@ Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 struct Args { Device *hDevice; };
 Device *DD(Device *h) { return h; }
 
-''' + scope + '\nnamespace legacy9 { struct LegacyDevice { DeviceSlot slot; };\n' + legacy_resolver + r'''
+''' + scope + r'''
+namespace legacy9 {
+enum : uint32_t { STALE_ALL = UINT32_MAX };
+struct LegacyDevice { DeviceSlot slot; uint32_t stale = 0; };
+constexpr bool marks_changes(UINT slot) { return slot == 1; } // Production lists table slots of D3DDDI_DEVICEFUNCS.
+''' + legacy_resolver + r'''
 static struct { unsigned calls = 0, slot = 0; HRESULT result = S_OK; } refused;
 void report_failure(HANDLE h, UINT slot, HRESULT result, uint64_t) {
  Device *d = legacy_scope_device(h);
@@ -193,6 +198,8 @@ int main() {
   struct { void (*pfnSet)(HANDLE); } table{};
   TGD3D_LEGACY9_ENTRY(&table, pfnSet, LegacyMarked);
   table.pfnSet(&slot);
+  assert(slot.stale == legacy9::STALE_ALL);
+  slot.stale = 0;
   assert(d.value == 21 && d.ddiRefs == 1 && !d.ddiMutex.amortizedPending && !d.ddiMutex.inAmortized);
   // Only a failure is reported: inside the scope, with its slot, result kept.
   struct { void (*pfnSet)(HANDLE); int (*pfnResult)(HANDLE, int); } results{};
@@ -201,6 +208,15 @@ int main() {
   assert(results.pfnResult(&slot, S_OK) == S_OK && results.pfnResult(&slot, 1) == 1 && !refused.calls);
   assert(results.pfnResult(&slot, -5) == -5 && refused.calls == 1 && refused.slot == 1 && refused.result == -5);
   assert(results.pfnResult(nullptr, -6) == -6 && refused.calls == 2 && refused.result == -6);
+  // Calls that do not say what they change have the next draw look at everything,
+  // even if they fail. Without a device there is nothing to mark.
+  assert(!slot.stale);
+  struct { int (*pfnResult)(HANDLE, int); } other{};
+  TGD3D_LEGACY9_ENTRY(&other, pfnResult, LegacyResult);
+  assert(other.pfnResult(&slot, S_OK) == S_OK && slot.stale == legacy9::STALE_ALL);
+  slot.stale = 0;
+  assert(other.pfnResult(&slot, -5) == -5 && slot.stale == legacy9::STALE_ALL && refused.calls == 3 && !refused.slot);
+  assert(other.pfnResult(nullptr, 1) == 1 && refused.calls == 3);
  }
  {
   Device a, b;

@@ -412,6 +412,8 @@ struct D3DDDI_DEVICEFUNCS {
    HRESULT (APIENTRY *pfnDrawIndexedPrimitive2)(HANDLE, const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *, UINT, const void *, const UINT *);
    HRESULT (APIENTRY *pfnDrawPrimitive)(HANDLE, const D3DDDIARG_DRAWPRIMITIVE *, const UINT *);
    HRESULT (APIENTRY *pfnDrawPrimitive2)(HANDLE, const D3DDDIARG_DRAWPRIMITIVE2 *);
+   HRESULT (APIENTRY *pfnLock)(HANDLE, D3DDDIARG_LOCK *);
+   HRESULT (APIENTRY *pfnUnlock)(HANDLE, const D3DDDIARG_UNLOCK *);
 };
 
 /* Paired Mesa-internal contracts, opaque to the legacy9 DDI under test ---- */
