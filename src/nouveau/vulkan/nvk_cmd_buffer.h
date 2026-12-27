@@ -134,7 +134,7 @@ enum nvk_descriptor_flush {
    NVK_DESCRIPTOR_FLUSH_ROOT = BITFIELD_BIT(0),
    /** Slots in nvk_graphics_state::cbuf_groups may need other buffers */
    NVK_DESCRIPTOR_FLUSH_CBUFS = BITFIELD_BIT(1),
-   /** Descriptors were pushed */
+   /** Pushed descriptors in memory_sets have to be uploaded */
    NVK_DESCRIPTOR_FLUSH_PUSH_SETS = BITFIELD_BIT(2),
 };
 
@@ -198,6 +198,13 @@ struct nvk_descriptor_state {
     * everything.
     */
    struct nvk_root_reads reads;
+
+   /** Sets whose memory the shaders in cbuf_groups read, through the address
+    * in the root table or as a cbuf
+    *
+    * Only for graphics, compute asks its shader.
+    */
+   uint32_t memory_sets;
 
    struct nvk_root_tracking tracking;
 };
@@ -386,9 +393,6 @@ struct nvk_graphics_state {
    VkShaderStageFlags shaders_dirty;
    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
    struct nvk_shader_shadow hw_shaders;
-
-   /* Union of the sets which the shaders in cbuf_groups bind as a cbuf */
-   uint32_t cbuf_memory_sets;
 
    /* Groups with a shader */
    uint8_t cbuf_groups_used;
@@ -754,15 +758,39 @@ void nvk_cmd_invalidate_deps(struct nvk_cmd_buffer *cmd,
 void nvk_cmd_image_layout_transition(struct nvk_cmd_buffer *cmd,
                                       const VkDependencyInfo *dep);
 
+/* Replaces whatever a set has bound by pushed descriptors. */
+bool
+nvk_cmd_begin_push_descriptors(struct nvk_cmd_buffer *cmd,
+                               struct nvk_descriptor_state *desc,
+                               uint32_t set);
+
 /** Makes a set a push descriptor set which is about to be written
  *
  * Returns NULL and records the error if there is no memory.  The caller marks
  * the cbufs which depend on it dirty.
  */
-struct nvk_push_descriptor_set *
+static inline struct nvk_push_descriptor_set *
 nvk_cmd_push_descriptors(struct nvk_cmd_buffer *cmd,
                          struct nvk_descriptor_state *desc,
-                         uint32_t set);
+                         uint32_t set)
+{
+   assert(set < NVK_MAX_SETS);
+   const struct nvk_descriptor_set_binding *binding = &desc->sets[set];
+
+   if (unlikely(binding->type != NVK_DESCRIPTOR_SET_TYPE_PUSH) &&
+       unlikely(!nvk_cmd_begin_push_descriptors(cmd, desc, set)))
+      return NULL;
+
+   desc->push_dirty |= BITFIELD_BIT(set);
+
+   /* In most cases, all that shaders want from there are uniform buffers in
+    * cbuf slots.
+    */
+   if (desc->memory_sets & BITFIELD_BIT(set))
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
+
+   return binding->push;
+}
 
 void
 nvk_cmd_buffer_flush_push_descriptors(struct nvk_cmd_buffer *cmd,

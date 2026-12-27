@@ -225,6 +225,11 @@ VkResult nvk_host_create_device(struct nvk_host *host, const void *pNext);
 void nvk_host_destroy_device(struct nvk_host *host);
 void nvk_host_close_instance(struct nvk_host *host);
 
+/* To be used as nvk_host::allocator.  New memory is not zero, nothing useful
+ * stays in what has been freed, and somebody counts the blocks. */
+extern const VkAllocationCallbacks nvk_host_counting_allocator;
+int64_t nvk_host_allocations(void);
+
 struct nvk_host_buffer {
    VkBuffer handle;
    VkDeviceMemory memory;

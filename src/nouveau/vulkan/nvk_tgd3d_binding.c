@@ -26,43 +26,58 @@ static_assert(NVK_TGD3D_MAX_HANDLES * sizeof(uint32_t) ==
 static void VKAPI_CALL
 nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
                                uint32_t count,
+                               const struct nvk_tgd3d_constant_buffer *buffers);
+
+/* The first constant buffers of a command buffer, or after something else was
+ * bound in their place.  More than the buffers in this call may change.
+ */
+static ATTRIBUTE_NOINLINE void
+nvk_tgd3d_begin_constant_buffers(VkCommandBuffer command, uint32_t set,
+                                 uint32_t count,
+                                 const struct nvk_tgd3d_constant_buffer *buffers)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
+
+   if (!nvk_cmd_begin_push_descriptors(cmd, &cmd->state.gfx.descriptors, set))
+      return;
+
+   nvk_cmd_dirty_cbufs_for_descriptors(cmd, VK_SHADER_STAGE_ALL_GRAPHICS,
+                                       set, set + 1);
+   nvk_tgd3d_set_constant_buffers(command, set, count, buffers);
+}
+
+static void VKAPI_CALL
+nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
+                               uint32_t count,
                                const struct nvk_tgd3d_constant_buffer *buffers)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
    struct nvk_graphics_state *gfx = &cmd->state.gfx;
+   struct nvk_descriptor_state *desc = &gfx->descriptors;
    const struct nvk_physical_device *pdev =
       nvk_device_physical(nvk_cmd_buffer_device(cmd));
 
    /* See nvk_shader::ubo_cbuf_slot */
    assert(set == 0);
 
-   /* Without a push set yet, or after something else was bound in its place,
-    * more than the buffers below may change.
-    */
-   const bool all_dirty =
-      gfx->descriptors.sets[set].type != NVK_DESCRIPTOR_SET_TYPE_PUSH;
-
-   struct nvk_push_descriptor_set *push_set =
-      nvk_cmd_push_descriptors(cmd, &gfx->descriptors, set);
-   if (unlikely(push_set == NULL))
+   /* Nothing below calls another function, which keeps this one short. */
+   if (unlikely(desc->sets[0].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)) {
+      nvk_tgd3d_begin_constant_buffers(command, set, count, buffers);
       return;
+   }
+   struct nvk_push_descriptor_set *push_set =
+      nvk_cmd_push_descriptors(cmd, desc, 0);
 
+   uint32_t end = 0, any_dirty = 0;
    for (uint32_t i = 0; i < count; i++) {
-      assert(buffers[i].slot < NVK_TGD3D_MAX_CONSTANT_BUFFERS);
       const uint32_t slot = buffers[i].slot;
-      const union nvk_buffer_descriptor desc =
+      assert(slot < NVK_TGD3D_MAX_CONSTANT_BUFFERS);
+      push_set->buffers[slot] =
          nvk_ubo_descriptor(pdev, (VkDeviceAddressRangeKHR) {
             .address = buffers[i].address,
             .size = buffers[i].size,
          });
-
-      const uint32_t offset_B = slot * sizeof(desc);
-      memcpy(&push_set->data[offset_B], &desc, sizeof(desc));
-
-      /* This is all a shader can see if it has to read the descriptors from
-       * memory because it uses more buffers than there are cbufs.
-       */
-      push_set->size_B = MAX2(push_set->size_B, offset_B + sizeof(desc));
+      end = MAX2(end, slot + 1);
 
       /* Other shaders may be bound already but not flushed yet.  They take
        * over the marks of slots which have the same buffer, and look at all
@@ -70,18 +85,22 @@ nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
        */
       u_foreach_bit(g, gfx->cbuf_groups_used) {
          struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
-         const uint32_t c = group->shader->ubo_cbuf_slot[slot];
-         if (c != 0) {
-            group->dirty |= BITFIELD_BIT(c);
-            gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
-         }
+
+         /* 0 stands for none.  The root table is there. */
+         const uint32_t dirty =
+            BITFIELD_BIT(group->shader->ubo_cbuf_slot[slot]) & ~1u;
+         group->dirty |= dirty;
+         any_dirty |= dirty;
       }
    }
+   if (any_dirty)
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
 
-   if (unlikely(all_dirty)) {
-      nvk_cmd_dirty_cbufs_for_descriptors(cmd, VK_SHADER_STAGE_ALL_GRAPHICS,
-                                          set, set + 1);
-   }
+   /* This is all a shader can see if it has to read the descriptors from
+    * memory because it uses more buffers than there are cbufs.
+    */
+   push_set->size_B = MAX2(push_set->size_B,
+                           end * sizeof(push_set->buffers[0]));
 }
 
 static void VKAPI_CALL

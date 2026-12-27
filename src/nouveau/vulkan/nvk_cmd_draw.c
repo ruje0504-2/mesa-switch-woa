@@ -958,10 +958,9 @@ nvk_cmd_flush_gfx_root(struct nvk_cmd_buffer *cmd,
 
 /* Requests a flush if shaders read what the GPU doesn't have yet */
 static void
-nvk_descriptor_state_check_flush(struct nvk_descriptor_state *desc,
-                                 const struct nvk_root_reads *reads,
-                                 uint32_t memory_sets)
+nvk_descriptor_state_check_flush(struct nvk_descriptor_state *desc)
 {
+   const struct nvk_root_reads *reads = &desc->reads;
    const struct nvk_root_tracking *tracking = &desc->tracking;
 
    if ((tracking->sets_stale & reads->sets) ||
@@ -969,7 +968,7 @@ nvk_descriptor_state_check_flush(struct nvk_descriptor_state *desc,
        (tracking->dynamic_stale && reads->dynamic_buffers) ||
        (tracking->starts_stale && reads->dynamic_starts))
       desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
-   if (desc->push_dirty & (reads->sets | memory_sets))
+   if (desc->push_dirty & desc->memory_sets)
       desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
 }
 
@@ -2589,7 +2588,7 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
          gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
    }
    gfx->descriptors.reads = reads;
-   gfx->cbuf_memory_sets = memory_sets;
+   gfx->descriptors.memory_sets = memory_sets | reads.sets;
 
    u_foreach_bit(g, gfx->cbuf_groups_used & ~used_groups) {
       gfx->cbuf_groups[g].shader = NULL;
@@ -2598,7 +2597,7 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
    gfx->cbuf_groups_used = used_groups;
 
    /* The new shaders may read words which the old ones didn't */
-   nvk_descriptor_state_check_flush(&gfx->descriptors, &reads, memory_sets);
+   nvk_descriptor_state_check_flush(&gfx->descriptors);
 }
 
 /* Mesh and task shaders share hardware shader types with other stages */
@@ -5002,8 +5001,7 @@ nvk_cmd_flush_dirty_gfx_state(struct nvk_cmd_buffer *cmd)
 
    if (desc->flush & NVK_DESCRIPTOR_FLUSH_PUSH_SETS) {
       desc->flush &= ~NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
-      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, desc->reads.sets |
-                                                       gfx->cbuf_memory_sets);
+      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, desc->memory_sets);
    }
    if (desc->flush & NVK_DESCRIPTOR_FLUSH_ROOT)
       nvk_cmd_flush_gfx_root(cmd, &desc->reads);

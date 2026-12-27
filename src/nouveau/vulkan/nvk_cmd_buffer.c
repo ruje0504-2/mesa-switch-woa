@@ -1818,33 +1818,29 @@ nvk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         pPushConstantsInfo->pValues);
 }
 
-struct nvk_push_descriptor_set *
-nvk_cmd_push_descriptors(struct nvk_cmd_buffer *cmd,
-                         struct nvk_descriptor_state *desc,
-                         uint32_t set)
+bool
+nvk_cmd_begin_push_descriptors(struct nvk_cmd_buffer *cmd,
+                               struct nvk_descriptor_state *desc,
+                               uint32_t set)
 {
-   assert(set < NVK_MAX_SETS);
    struct nvk_descriptor_set_binding *binding = &desc->sets[set];
 
-   if (unlikely(binding->push == NULL)) {
+   if (binding->push == NULL) {
       binding->push = vk_zalloc(&cmd->vk.pool->alloc, sizeof(*binding->push),
                                 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (unlikely(binding->push == NULL)) {
+      if (binding->push == NULL) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return NULL;
+         return false;
       }
    }
 
-   /* Pushing descriptors replaces whatever sets are bound */
    binding->type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
    binding->set = NULL;
    binding->buffers_start = NVK_PUSH_BUFFERS_START;
    binding->buffer_count = ARRAY_SIZE(binding->push->buffers);
    binding->buffers = binding->push->buffers;
-   desc->push_dirty |= BITFIELD_BIT(set);
-   desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
 
-   return binding->push;
+   return true;
 }
 
 static void
