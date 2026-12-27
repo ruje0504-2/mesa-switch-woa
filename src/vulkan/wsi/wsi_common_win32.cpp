@@ -40,6 +40,7 @@
 #include "wsi_common_private.h"
 #include "wsi_win32_direct_dib.h"
 #include "wsi_win32_pacing.h"
+#include "wsi_win32_present_overlap.h"
 
 #include <dxgi1_4.h>
 #include <directx/d3d12.h>
@@ -103,6 +104,23 @@ struct wsi_win32_surface {
    struct wsi_win32_swapchain *current_swapchain;
 };
 
+/* Presents the frames which overlap, see wsi_win32_present_overlap.h.
+ * The swapchain's acquire_mutex protects everything but running, which only
+ * matters to vkQueuePresentKHR() and other callers with the same external
+ * synchronization. */
+struct wsi_win32_presenter {
+   bool running;
+   bool stop;
+   thrd_t thread;
+   cnd_t work;
+   /* What it works on, NULL if nothing.  The swapchain's acquire_cond tells
+    * when it's done. */
+   struct wsi_win32_image *image;
+   /* It works on behalf of the thread which called vkQueuePresentKHR(). */
+   DPI_AWARENESS_CONTEXT dpi_context;
+   int priority;
+};
+
 struct wsi_win32_swapchain {
    struct wsi_swapchain         base;
    IDXGISwapChain3            *dxgi;
@@ -116,6 +134,8 @@ struct wsi_win32_swapchain {
    HWND wnd;
    uint64_t gdi_present_count;
    struct wsi_win32_pacer pacer;
+   struct wsi_win32_present_overlap overlap;
+   struct wsi_win32_presenter presenter;
    /* Submit eligible mapped BGRA rows with StretchDIBits() instead of the
     * CPU row copy into the DIB section (MESA_WSI_WIN32_DIRECT_DIB). */
    bool direct_dib;
@@ -124,6 +144,10 @@ struct wsi_win32_swapchain {
 
 DEBUG_GET_ONCE_BOOL_OPTION(mesa_wsi_win32_direct_dib,
                            "MESA_WSI_WIN32_DIRECT_DIB", true)
+
+/* Without it, vkQueuePresentKHR() always returns after the composition. */
+DEBUG_GET_ONCE_BOOL_OPTION(mesa_wsi_win32_present_overlap,
+                           "MESA_WSI_WIN32_PRESENT_OVERLAP", true)
 
 VKAPI_ATTR VkBool32 VKAPI_CALL
 wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice,
@@ -624,12 +648,50 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
    wsi_destroy_image(&chain->base, &image->base);
 }
 
+/* Waits until no frame is on its way to the window.  Returns whether there
+ * was one. */
+static bool
+wsi_win32_presenter_wait(struct wsi_win32_swapchain *chain)
+{
+   struct wsi_win32_presenter *presenter = &chain->presenter;
+   if (!presenter->running)
+      return false;
+
+   mtx_lock(&chain->acquire_mutex);
+   const bool waited = presenter->image != NULL;
+   while (presenter->image != NULL)
+      u_cnd_monotonic_wait(&chain->acquire_cond, &chain->acquire_mutex);
+   mtx_unlock(&chain->acquire_mutex);
+
+   return waited;
+}
+
+static void
+wsi_win32_presenter_finish(struct wsi_win32_swapchain *chain)
+{
+   struct wsi_win32_presenter *presenter = &chain->presenter;
+   if (!presenter->running)
+      return;
+
+   /* What has been presented still gets to the window. */
+   mtx_lock(&chain->acquire_mutex);
+   presenter->stop = true;
+   cnd_signal(&presenter->work);
+   mtx_unlock(&chain->acquire_mutex);
+
+   thrd_join(presenter->thread, NULL);
+   cnd_destroy(&presenter->work);
+   presenter->running = false;
+}
+
 static VkResult
 wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
                             const VkAllocationCallbacks *allocator)
 {
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
+
+   wsi_win32_presenter_finish(chain);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
@@ -661,6 +723,15 @@ wsi_win32_get_wsi_image(struct wsi_swapchain *drv_chain,
    return &chain->images[image_index].base;
 }
 
+static VkResult
+wsi_win32_get_status(struct wsi_win32_swapchain *chain)
+{
+   mtx_lock(&chain->acquire_mutex);
+   const VkResult status = chain->status;
+   mtx_unlock(&chain->acquire_mutex);
+   return status;
+}
+
 static void
 wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
                          struct wsi_win32_image *image)
@@ -683,8 +754,9 @@ wsi_win32_release_images(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *)drv_chain;
 
-   if (chain->status == VK_ERROR_SURFACE_LOST_KHR)
-      return chain->status;
+   const VkResult status = wsi_win32_get_status(chain);
+   if (status == VK_ERROR_SURFACE_LOST_KHR)
+      return status;
 
    for (uint32_t i = 0; i < count; i++) {
       uint32_t index = indices[i];
@@ -731,6 +803,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
          return VK_TIMEOUT;
       else if (ret != thrd_success)
          return VK_ERROR_OUT_OF_DATE_KHR;
+      if (chain->status != VK_SUCCESS)
+         return chain->status;
    } while (!wsi_win32_find_idle_image(chain, out_image_index));
 
    return VK_SUCCESS;
@@ -757,8 +831,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
       (struct wsi_win32_swapchain *)drv_chain;
 
    /* Bail early if the swapchain is broken */
-   if (chain->status != VK_SUCCESS)
-      return chain->status;
+   const VkResult status = wsi_win32_get_status(chain);
+   if (status != VK_SUCCESS)
+      return status;
 
    /* acquire timeout has to be explicitly handled for sw wsi */
    if (!chain->dxgi)
@@ -829,31 +904,43 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
-static VkResult
-wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
-                        uint32_t image_index,
-                        uint64_t present_id,
-                        const VkPresentRegionKHR *damage)
+/* Windows of some classes have a DC of their own, which GetDC() always
+ * returns and which must not be used by two threads at a time.  Nobody tells
+ * the application when the presenter works, so this one takes another DC. */
+static HDC
+wsi_win32_presenter_get_dc(HWND wnd)
 {
-   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *) drv_chain;
-   assert(image_index < chain->base.image_count);
-   struct wsi_win32_image *image = &chain->images[image_index];
+   if (!(GetClassLongW(wnd, GCL_STYLE) & (CS_OWNDC | CS_CLASSDC)))
+      return GetDC(wnd);
 
-   assert(image->state == WSI_IMAGE_DRAWING);
+   const LONG style = GetWindowLongW(wnd, GWL_STYLE);
+   DWORD flags = DCX_CACHE;
+   if (style & WS_CLIPCHILDREN)
+      flags |= DCX_CLIPCHILDREN;
+   if (style & WS_CLIPSIBLINGS)
+      flags |= DCX_CLIPSIBLINGS;
+   return GetDCEx(wnd, NULL, flags);
+}
 
-   if (chain->dxgi)
-      return wsi_win32_queue_present_dxgi(chain, image, damage);
+/* Gets a frame from the GPU to the screen, either in vkQueuePresentKHR() or
+ * in the presenter.  Only one thread at a time may do that for a swapchain.
+ * Returns its new status and leaves the state of the image to the caller. */
+static VkResult
+wsi_win32_present_cpu_image(struct wsi_win32_swapchain *chain,
+                            struct wsi_win32_image *image,
+                            bool presenter)
+{
+   const struct wsi_swapchain *drv_chain = &chain->base;
+   VkResult status = chain->status;
 
    /* Common WSI waits before CPU presentation for software devices. For a
     * hardware device using GDI, wait for this image's GPU copy here. */
    if (!drv_chain->wsi->sw) {
-      VkResult result = drv_chain->wsi->WaitForFences(
-         drv_chain->device, 1, &drv_chain->fences[image_index], true, UINT64_MAX);
-      if (result != VK_SUCCESS) {
-         chain->status = result;
-         wsi_win32_set_image_idle(chain, image);
+      const VkResult result = drv_chain->wsi->WaitForFences(
+         drv_chain->device, 1, &drv_chain->fences[image - chain->images],
+         true, UINT64_MAX);
+      if (result != VK_SUCCESS)
          return result;
-      }
    }
 
    const uint8_t *ptr = (const uint8_t *)image->base.cpu_map;
@@ -906,7 +993,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    /* A common window DC must be acquired and released on the same thread.
     * Swapchain creation, presentation and destruction may use different
     * threads, so keep its lifetime within this present call. */
-   HDC window_dc = GetDC(chain->wnd);
+   HDC window_dc = presenter ? wsi_win32_presenter_get_dc(chain->wnd) :
+                               GetDC(chain->wnd);
    BOOL copied = FALSE, flushed = FALSE;
    COLORREF window_center = CLR_INVALID;
    if (window_dc) {
@@ -930,7 +1018,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       ReleaseDC(chain->wnd, window_dc);
    }
    if (!copied || !flushed)
-      chain->status = VK_ERROR_SURFACE_LOST_KHR;
+      status = VK_ERROR_SURFACE_LOST_KHR;
 
    /* GdiFlush only drains GDI commands. Join the compositor's presentation
     * before releasing the image, and measure that wait: when it blocked at
@@ -944,11 +1032,11 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     * composition, keeping the timer phase-locked to the display. */
    bool compositor_paced = false;
    bool compositor_resumed = false;
-   if (chain->pacer.timer && chain->status == VK_SUCCESS) {
+   if (chain->pacer.timer && status == VK_SUCCESS) {
       LARGE_INTEGER before, after;
       if (QueryPerformanceCounter(&before)) {
          if (FAILED(DwmFlush())) {
-            chain->status = VK_ERROR_SURFACE_LOST_KHR;
+            status = VK_ERROR_SURFACE_LOST_KHR;
          } else if (QueryPerformanceCounter(&after)) {
             const int64_t dwm_elapsed = after.QuadPart - before.QuadPart;
             /* Resume detection must see the previous frame's blocked
@@ -964,7 +1052,7 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                wsi_win32_pacer_sync_compositor(&chain->pacer, after.QuadPart);
          }
       } else if (FAILED(DwmFlush())) {
-         chain->status = VK_ERROR_SURFACE_LOST_KHR;
+         status = VK_ERROR_SURFACE_LOST_KHR;
       }
    }
 
@@ -976,10 +1064,10 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     * on a display-locked desktop; a late frame still resets the deadline
     * instead of accumulating catch-up slots. */
    if (!compositor_paced && !compositor_resumed && chain->pacer.timer &&
-       chain->status == VK_SUCCESS &&
+       status == VK_SUCCESS &&
        !wsi_win32_pacer_wait(&chain->pacer,
                              wsi_win32_pacer_min_block(&chain->pacer))) {
-      chain->status = VK_ERROR_SURFACE_LOST_KHR;
+      status = VK_ERROR_SURFACE_LOST_KHR;
    }
 
    if (WSI_DEBUG & WSI_DEBUG_WIN32) {
@@ -993,13 +1081,146 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                    "window_center=%08lx blit=%d flush=%d status=%d\n",
                    ++chain->gdi_present_count, chain->extent.width, chain->extent.height,
                    image->base.row_pitches[0], image->sw.bmp_row_pitch, nonzero_rgb,
-                   hash, cpu_center, window_center, copied, flushed, chain->status);
+                   hash, cpu_center, window_center, copied, flushed, status);
       fflush(stderr);
    }
 
-   wsi_win32_set_image_idle(chain, image);
+   return status;
+}
 
-   return chain->status;
+/* Whoever has presented an image gives it back. */
+static void
+wsi_win32_finish_present_locked(struct wsi_win32_swapchain *chain,
+                                struct wsi_win32_image *image,
+                                VkResult status)
+{
+   chain->status = status;
+   image->state = WSI_IMAGE_IDLE;
+   u_cnd_monotonic_broadcast(&chain->acquire_cond);
+}
+
+static int
+wsi_win32_presenter_main(void *data)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)data;
+   struct wsi_win32_presenter *presenter = &chain->presenter;
+   int priority = THREAD_PRIORITY_NORMAL;
+
+   u_thread_setname("vk present");
+
+   mtx_lock(&chain->acquire_mutex);
+   for (;;) {
+      while (presenter->image == NULL && !presenter->stop)
+         cnd_wait(&presenter->work, &chain->acquire_mutex);
+
+      struct wsi_win32_image *image = presenter->image;
+      if (image == NULL)
+         break;
+      mtx_unlock(&chain->acquire_mutex);
+
+      /* These decide about the scale of the window's DC and about who gets
+       * a processor first.  They are supposed to be the caller's. */
+      SetThreadDpiAwarenessContext(presenter->dpi_context);
+      if (presenter->priority != priority &&
+          SetThreadPriority(GetCurrentThread(), presenter->priority))
+         priority = presenter->priority;
+
+      const VkResult status = wsi_win32_present_cpu_image(chain, image, true);
+
+      mtx_lock(&chain->acquire_mutex);
+      presenter->image = NULL;
+      wsi_win32_finish_present_locked(chain, image, status);
+   }
+   mtx_unlock(&chain->acquire_mutex);
+
+   return 0;
+}
+
+static bool
+wsi_win32_presenter_start(struct wsi_win32_swapchain *chain)
+{
+   struct wsi_win32_presenter *presenter = &chain->presenter;
+   if (presenter->running)
+      return true;
+
+   if (cnd_init(&presenter->work) == thrd_success) {
+      if (u_thread_create(&presenter->thread, wsi_win32_presenter_main,
+                          chain) == thrd_success) {
+         presenter->running = true;
+         return true;
+      }
+      cnd_destroy(&presenter->work);
+   }
+
+   /* It works without. */
+   wsi_win32_present_overlap_init(&chain->overlap, 0);
+   return false;
+}
+
+static VkResult
+wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                        uint32_t image_index,
+                        uint64_t present_id,
+                        const VkPresentRegionKHR *damage)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *) drv_chain;
+   struct wsi_win32_presenter *presenter = &chain->presenter;
+   assert(image_index < chain->base.image_count);
+   struct wsi_win32_image *image = &chain->images[image_index];
+
+   assert(image->state == WSI_IMAGE_DRAWING);
+
+   if (chain->dxgi)
+      return wsi_win32_queue_present_dxgi(chain, image, damage);
+
+   /* From here on nobody else touches the status, the window or the pacer. */
+   const bool waited = wsi_win32_presenter_wait(chain);
+
+   /* A broken swapchain has to say so.  If it only broke while the frame
+    * before was on its way, this is the first chance. */
+   if (chain->overlap.active && chain->status == VK_SUCCESS &&
+       wsi_win32_presenter_start(chain)) {
+      const bool ready = waited &&
+         drv_chain->wsi->WaitForFences(drv_chain->device, 1,
+                                       &drv_chain->fences[image_index],
+                                       true, 0) == VK_SUCCESS;
+      wsi_win32_present_overlap_queued(&chain->overlap, ready);
+
+      mtx_lock(&chain->acquire_mutex);
+      image->state = WSI_IMAGE_QUEUED;
+      presenter->image = image;
+      presenter->dpi_context = GetThreadDpiAwarenessContext();
+      presenter->priority = GetThreadPriority(GetCurrentThread());
+      cnd_signal(&presenter->work);
+      mtx_unlock(&chain->acquire_mutex);
+      return VK_SUCCESS;
+   }
+
+   const VkResult status = wsi_win32_present_cpu_image(chain, image, false);
+
+   mtx_lock(&chain->acquire_mutex);
+   wsi_win32_finish_present_locked(chain, image, status);
+   mtx_unlock(&chain->acquire_mutex);
+
+   LARGE_INTEGER now;
+   if (QueryPerformanceCounter(&now))
+      wsi_win32_present_overlap_shown(&chain->overlap, now.QuadPart);
+
+   return status;
+}
+
+/* How long a frame is on the screen at least */
+static int64_t
+wsi_win32_frame_period(const struct wsi_win32_pacer *pacer)
+{
+   DWM_TIMING_INFO info = {};
+   info.cbSize = sizeof(info);
+   if (FAILED(DwmGetCompositionTimingInfo(NULL, &info)))
+      return pacer->period;
+
+   /* The producer cap may be slower than the display, and vice versa. */
+   const int64_t slowest = pacer->frequency / 20;
+   return MAX2(pacer->period, MIN2((int64_t)info.qpcRefreshPeriod, slowest));
 }
 
 static VkResult
@@ -1159,6 +1380,18 @@ wsi_win32_surface_create_swapchain(
        !wsi_win32_pacer_init(&chain->pacer, wsi_device->win32.cpu_present_fps)) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail;
+   }
+   if (chain->pacer.timer && debug_get_option_mesa_wsi_win32_present_overlap()) {
+      wsi_win32_present_overlap_init(&chain->overlap,
+                                     wsi_win32_frame_period(&chain->pacer));
+   }
+
+   /* The last frame of the swapchain before must not replace one of ours. */
+   if (create_info->oldSwapchain != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(wsi_swapchain, drv_old, create_info->oldSwapchain);
+      struct wsi_win32_swapchain *old = (struct wsi_win32_swapchain *)drv_old;
+      wsi_win32_presenter_wait(old);
+      wsi_win32_present_overlap_init(&old->overlap, 0);
    }
 
    if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {

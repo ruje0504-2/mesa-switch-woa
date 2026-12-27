@@ -288,6 +288,9 @@ def main():
     run(cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
         src / "src/vulkan/wsi/tests/win32_pacing.c",
         "-o", out / "test-win32-pacing.exe")
+    run(cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
+        src / "src/vulkan/wsi/tests/win32_present_overlap.c",
+        "-o", out / "test-win32-present-overlap.exe")
     run(cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         "-I" + str(src / "src"),
         "-I" + str(src / "src/nouveau/headers"),
@@ -380,7 +383,8 @@ def main():
              out / "nvk-windows-shared-check.exe",
              out / "test-kmt-memory.exe", out / "nvk-windows-memory-check.exe",
              out / "nvk-windows-vulkan-shared-check.exe", out / "test-win32-image-flags.exe",
-             out / "test-win32-pacing.exe", out / "test-exec-transport.exe", manifest]
+             out / "test-win32-pacing.exe", out / "test-win32-present-overlap.exe",
+             out / "test-exec-transport.exe", manifest]
     hashes = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
     (out / "manifest.json").write_text(json.dumps({
         "component": "nvk-icd",
