@@ -184,7 +184,7 @@ const Programs::Source Programs::sources[] = {
    {"scene_depth.frag", STAGE_FRAGMENT, 4, READS_TEXTURES},
    {"scene_frame.frag", STAGE_FRAGMENT, 7, READS_TEXTURES},
    {"flat.frag", STAGE_FRAGMENT},
-   {"array.frag", STAGE_FRAGMENT, 0, READS_ARRAY | READS_PUSH},
+   {"array.frag", STAGE_FRAGMENT, 0, READS_ARRAY | READS_PUSH | READS_LATE_PUSH},
    {"image.frag", STAGE_FRAGMENT, 0, READS_IMAGE},
 };
 
@@ -660,9 +660,19 @@ StateCommands::begin(VkCommandBuffer cmd)
    pipeline_ = nullptr;
    stages_ = {};
    viewports_ = scissors_ = 0;
-   vb_size = 0;
+   vb = vb_size = vb_bytes_ = 0;
+   null_stride_ = false;
    for (GraphicsState &s : palette_)
       s = random_state(rng_);
+
+   /* The driver programs each of these together with one that is always set. */
+   unused_.reset();
+   if (!pick(3)) {
+      unused_[pick(2) ? STATE_DEPTH_CLAMP_ENABLE_EXT : STATE_DEPTH_CLIP_ENABLE_EXT] = pick(3);
+      unused_[STATE_ALPHA_TO_ONE_ENABLE_EXT] = pick(3);
+      unused_[STATE_SAMPLE_LOCATIONS_ENABLE_EXT] = pick(3);
+      unused_[STATE_COLOR_WRITE_ENABLE_EXT] = pick(3);
+   }
 }
 
 void
@@ -698,8 +708,8 @@ StateCommands::bound(const Pipeline *pipeline, const StageShaders &stages)
    if (pipeline && !pipeline->dynamic[STATE_VERTEX_INPUT_EXT] && !pipeline->dynamic[STATE_VERTEX_INPUT_BINDING_STRIDE])
       vb_stride = pipeline->state.binding.stride;
    else if (pipeline && pipeline->dynamic[STATE_VERTEX_INPUT_BINDING_STRIDE] &&
-            !known_[STATE_VERTEX_INPUT_BINDING_STRIDE] && vb_size)
-      vertex_buffer(vb_offset, vb_size);
+            !known_[STATE_VERTEX_INPUT_BINDING_STRIDE] && vb_bytes_)
+      vertex_buffer(vb_offset_, vb_bytes_);
 }
 
 /* There has to be a scissor for each viewport. */
@@ -730,14 +740,27 @@ StateCommands::change()
 void
 StateCommands::vertex_buffer(uint64_t offset, uint64_t size)
 {
-   vb_offset = offset;
-   vb_size = size;
+   vb_offset_ = offset;
+   vb_bytes_ = size;
    const VkDeviceSize stride = pick(4) ? 32 : 48;
    const bool with_stride = pipeline_ ? pipeline_->dynamic[STATE_VERTEX_INPUT_BINDING_STRIDE] :
-                                        stages_[STAGE_VERTEX] && pick(2);
-   vk_->CmdBindVertexBuffers2(cmd_, 0, 1, &s_->geometry.handle, &offset, &size, with_stride ? &stride : nullptr);
+                                        stages_[STAGE_VERTEX] && (null_stride_ || pick(2));
+   const bool null = !pick(6);
+   const VkBuffer buffer = null ? VK_NULL_HANDLE : s_->geometry.handle;
+   if (null)
+      offset = 0;
+   if (!null && !pick(4))
+      size = VK_WHOLE_SIZE;
+   if (!with_stride && size == VK_WHOLE_SIZE && pick(2))
+      vk_->CmdBindVertexBuffers(cmd_, 0, 1, &buffer, &offset);
+   else
+      vk_->CmdBindVertexBuffers2(cmd_, 0, 1, &buffer, &offset, size == VK_WHOLE_SIZE && pick(2) ? nullptr : &size,
+                                 with_stride ? &stride : nullptr);
+   vb = null ? 0 : s_->geometry.address + offset;
+   vb_size = null ? 0 : size == VK_WHOLE_SIZE ? s_->geometry.size - offset : size;
    if (with_stride) {
-      vb_stride = stride;
+      vb_stride = null ? 0 : stride;
+      null_stride_ = null;
       known_[STATE_VERTEX_INPUT_BINDING_STRIDE] = true;
    }
 }
@@ -808,6 +831,7 @@ StateCommands::set(unsigned state, const GraphicsState &from)
    case STATE_VERTEX_INPUT_EXT:
       vk_->CmdSetVertexInputEXT(cmd_, 1, &from.binding, from.attribute_count, from.attributes);
       vb_stride = from.binding.stride;
+      null_stride_ = false;
       known_[STATE_VERTEX_INPUT_BINDING_STRIDE] = false;
       break;
    case STATE_PRIMITIVE_TOPOLOGY:

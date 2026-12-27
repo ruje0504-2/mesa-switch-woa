@@ -96,18 +96,6 @@ struct vk_meta_copy_image_key {
                           sizeof(((__type *)NULL)->__field_name) * 8,          \
                           nir_imm_int(b, offsetof(__type, __field_name)))
 
-struct vk_meta_fill_buffer_info {
-   uint64_t buf_addr;
-   uint32_t data;
-   uint32_t size;
-};
-
-struct vk_meta_copy_buffer_info {
-   uint64_t src_addr;
-   uint64_t dst_addr;
-   uint32_t size;
-};
-
 struct vk_meta_copy_buffer_image_info {
    struct {
       uint64_t addr;
@@ -2412,15 +2400,8 @@ copy_buffer_region(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
    VkDeviceAddress dst_addr =
       vk_meta_buffer_address(dev, dst, region->dstOffset, size);
 
-   /* Combine the size and src/dst address to extract the alignment. */
-   uint64_t align = src_addr | dst_addr | size;
-
-   assert(align != 0);
-
-   /* Pick the first power-of-two of the combined src/dst address and size as
-    * our alignment. We limit the chunk size to 16 bytes (a uvec4) for now.
-    */
-   key.chunk_size = MIN2(16, 1 << (ffs(align) - 1));
+   key.chunk_size =
+      1 << vk_meta_copy_buffer_chunk_size_id(src_addr, dst_addr, size);
 
    VkPipelineLayout pipeline_layout;
    VkPipeline pipeline;
@@ -2605,7 +2586,7 @@ vk_meta_fill_buffer(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
     *
     * hence the mask to align the size on 4 bytes here.
     */
-   size = vk_buffer_range(buf, offset, size) & ~3u;
+   size = vk_buffer_range(buf, offset, size) & ~(VkDeviceSize)3;
 
    const uint32_t optimal_wg_size = vk_meta_buffer_access_wg_size(meta, 4);
    const uint32_t per_wg_copy_size = optimal_wg_size * 4;

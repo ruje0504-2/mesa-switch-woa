@@ -33,6 +33,7 @@ enum ComputeReads : uint32_t {
    CS_SEVERAL = 1 << 8,
    CS_DATA = 1 << 9,
    CS_CROWD = 1 << 10,     /* so many buffers that the sets have no slot */
+   CS_PUSHED_FIRST = 1 << 11, /* with CS_PUSHED: there is no other set, so this one is where the driver puts its own */
 };
 
 enum { CROWD = 7 };
@@ -113,9 +114,10 @@ private:
    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
    std::vector<ComputeShader> shaders_;
    VkDescriptorSetLayout layouts_[3];
-   /* All sets, and one which leaves out the pushed one.  Shaders with that do
-    * not know how many dynamic buffers come before those of the last set. */
-   VkPipelineLayout layout_, partial_layout_;
+   /* All sets, one which leaves out the pushed one, and one with only that.
+    * Shaders with the second do not know how many dynamic buffers come before
+    * those of the last set. */
+   VkPipelineLayout layout_, partial_layout_, pushed_layout_;
    VkDescriptorPool pool_;
    Set sets_[SETS];
    VkDescriptorSet several_;

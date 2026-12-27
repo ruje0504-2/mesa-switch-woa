@@ -99,6 +99,8 @@
    X(CmdPushDescriptorSetKHR)                                                 \
    X(CmdPushDescriptorSetWithTemplateKHR)                                     \
    X(CmdPushConstants)                                                        \
+   X(CmdPushConstants2KHR)                                                    \
+   X(CmdBindVertexBuffers)                                                    \
    X(CmdBindVertexBuffers2)                                                   \
    X(CmdBindIndexBuffer)                                                      \
    X(CmdBindIndexBuffer2KHR)                                                  \

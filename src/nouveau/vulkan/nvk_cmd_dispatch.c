@@ -370,7 +370,7 @@ nvk_write_root_parts(struct nvk_root_descriptor_table *dst,
    }
 }
 
-/* Sees to it that the shader finds what it reads at nvk_compute_state::root_addr */
+/* Sees to it that the shader finds what it reads at nvk_compute_root::addr */
 static VkResult
 nvk_cmd_flush_compute_root(struct nvk_cmd_buffer *cmd, bool fresh)
 {
@@ -380,12 +380,12 @@ nvk_cmd_flush_compute_root(struct nvk_cmd_buffer *cmd, bool fresh)
 
    if (desc->flush & NVK_DESCRIPTOR_FLUSH_ROOT) {
       struct nvk_root_tracking *tracking = &desc->tracking;
-      cs->root_current.sets &= ~tracking->sets_stale;
-      cs->root_current.push &= ~tracking->push_stale;
+      cs->root.current.sets &= ~tracking->sets_stale;
+      cs->root.current.push &= ~tracking->push_stale;
       if (tracking->starts_stale)
-         cs->root_current.dynamic_starts = false;
+         cs->root.current.dynamic_starts = false;
       if (tracking->dynamic_stale)
-         cs->root_current.dynamic_buffers = false;
+         cs->root.current.dynamic_buffers = false;
 
       tracking->sets_stale = 0;
       tracking->push_stale = 0;
@@ -395,13 +395,13 @@ nvk_cmd_flush_compute_root(struct nvk_cmd_buffer *cmd, bool fresh)
    }
 
    struct nvk_root_reads missing = {
-      .bits = reads->bits & ~cs->root_current.bits,
+      .bits = reads->bits & ~cs->root.current.bits,
    };
-   if (missing.bits == 0 && cs->root_addr != 0 && !fresh)
+   if (missing.bits == 0 && cs->root.addr != 0 && !fresh)
       return VK_SUCCESS;
 
    /* What has been written already may be in use */
-   if ((missing.bits & cs->root_written.bits) || cs->root_addr == 0 || fresh) {
+   if ((missing.bits & cs->root.written.bits) || cs->root.addr == 0 || fresh) {
       uint64_t addr;
       void *map;
       VkResult result = nvk_cmd_alloc_root(cmd, sizeof(desc->root),
@@ -409,17 +409,17 @@ nvk_cmd_flush_compute_root(struct nvk_cmd_buffer *cmd, bool fresh)
       if (unlikely(result != VK_SUCCESS))
          return result;
 
-      cs->root_addr = addr;
-      cs->root_map = map;
-      cs->root_written.bits = 0;
-      cs->root_current.bits = 0;
+      cs->root.addr = addr;
+      cs->root.map = map;
+      cs->root.written.bits = 0;
+      cs->root.current.bits = 0;
       missing = *reads;
    }
 
-   nvk_write_root_parts(cs->root_map, nvk_descriptor_state_root(desc),
+   nvk_write_root_parts(cs->root.map, nvk_descriptor_state_root(desc),
                         &missing);
-   cs->root_written.bits |= missing.bits;
-   cs->root_current.bits |= missing.bits;
+   cs->root.written.bits |= missing.bits;
+   cs->root.current.bits |= missing.bits;
 
    return VK_SUCCESS;
 }
@@ -449,14 +449,14 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
               sizeof(root->cs.base_group)) != 0) {
       memcpy(root->cs.base_group, base_workgroup,
              sizeof(root->cs.base_group));
-      cs->root_current.base_group = false;
+      cs->root.current.base_group = false;
    }
    if (reads->group_count &&
        memcmp(root->cs.group_count, global_size,
               sizeof(root->cs.group_count)) != 0) {
       memcpy(root->cs.group_count, global_size,
              sizeof(root->cs.group_count));
-      cs->root_current.group_count = false;
+      cs->root.current.group_count = false;
    }
 
    /* If the GPU is going to write the group count, no other dispatch may have
@@ -470,7 +470,7 @@ nvk_flush_compute_state(struct nvk_cmd_buffer *cmd,
       return result;
 
    if (indirect && reads->group_count)
-      cs->root_current.group_count = false;
+      cs->root.current.group_count = false;
 
    return VK_SUCCESS;
 }
@@ -612,7 +612,7 @@ nvk_cmd_dispatch(struct nvk_cmd_buffer *cmd,
    }
 
    const struct nvk_buffer_address root = {
-      .base_addr = cs->root_addr,
+      .base_addr = cs->root.addr,
       .size = sizeof(cs->descriptors.root),
    };
    nvk_push_direct_dispatch(cmd, cs->shader, &cs->descriptors, &root,
@@ -895,7 +895,7 @@ nvk_cmd_group_count_root_addr(struct nvk_cmd_buffer *cmd, uint64_t *addr)
    struct nvk_compute_state *cs = &cmd->state.cs;
 
    if (cs->shader->cbuf_map.root_reads.group_count) {
-      *addr = cs->root_addr;
+      *addr = cs->root.addr;
       return VK_SUCCESS;
    }
 
@@ -903,7 +903,7 @@ nvk_cmd_group_count_root_addr(struct nvk_cmd_buffer *cmd, uint64_t *addr)
    if (cs->group_count_sink_addr == 0) {
       const uint32_t size =
          align(nvk_root_descriptor_offset(cs.group_count) +
-               sizeof(cs->root_map->cs.group_count), 0x100);
+               sizeof(cs->root.map->cs.group_count), 0x100);
       void *map;
       VkResult result = nvk_cmd_alloc_root(cmd, size,
                                            &cs->group_count_sink_addr, &map);
@@ -946,7 +946,7 @@ nvk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    }
 
    const struct nvk_buffer_address root = {
-      .base_addr = cs->root_addr,
+      .base_addr = cs->root.addr,
       .size = sizeof(cs->descriptors.root),
    };
    const bool inline_qmd =

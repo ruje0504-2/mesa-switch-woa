@@ -87,6 +87,7 @@ struct bench {
    VkCommandBuffer cmd;
    enum scene_ubo_mode mode;
    VkDescriptorPool pool; /* reset before each pass */
+   VkDescriptorUpdateTemplate texture_template;
    struct nvk_host_image images[2], multisampled; /* to copy */
 };
 
@@ -197,6 +198,39 @@ op_ubo_alloc(struct bench *b, unsigned i)
    write_ubo_set(b, set, i);
    b->vk->CmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b->s->layouts[SCENE_UBO_SET].pipeline,
                                 0, 1, &set, 0, NULL);
+   draw(b);
+}
+
+/* A draw of another object like it comes from DXVK: new sets with constants
+ * and textures, written with templates, and other buffers. */
+static void
+op_dxvk(struct bench *b, unsigned i)
+{
+   struct nvk_host *vk = b->vk;
+   struct scene *s = b->s;
+   const struct scene_layout *layout = &s->layouts[SCENE_UBO_SET];
+   VkDescriptorSet sets[2];
+   NVK_HOST_VK(vk->AllocateDescriptorSets(vk->device, &(VkDescriptorSetAllocateInfo) {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = b->pool,
+      .descriptorSetCount = 2,
+      .pSetLayouts = (const VkDescriptorSetLayout[2]) {layout->ubo, layout->texture},
+   }, sets));
+   VkDescriptorBufferInfo buffers[SCENE_UBOS];
+   for (unsigned k = 0; k < SCENE_UBOS; k++)
+      buffers[k] = (VkDescriptorBufferInfo) {s->constants.handle, ((i + k) % SCENE_SETS) * SCENE_STEP, SCENE_STEP};
+   vk->UpdateDescriptorSetWithTemplate(vk->device, sets[0], s->ubo_template, buffers);
+   VkDescriptorImageInfo images[2];
+   for (unsigned k = 0; k < 2; k++) {
+      images[k] = (VkDescriptorImageInfo) {
+         s->samplers[k], s->textures[(i + k) % SCENE_TEXTURES].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+   }
+   vk->UpdateDescriptorSetWithTemplate(vk->device, sets[1], b->texture_template, images);
+   vk->CmdBindDescriptorSets(b->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->pipeline, 0, 2, sets, 0, NULL);
+   vk->CmdBindVertexBuffers2(b->cmd, 0, 1, &s->geometry.handle, &(VkDeviceSize) {(i % 16) * 1024},
+                             &(VkDeviceSize) {4096}, &(VkDeviceSize) {32});
+   vk->CmdBindIndexBuffer2KHR(b->cmd, s->geometry.handle, 65536 + (i % 16) * 1024, 1024, VK_INDEX_TYPE_UINT16);
    draw(b);
 }
 
@@ -564,6 +598,7 @@ static const struct bench_case cases[] = {
    {"shader_object_same", op_shader_object_same, SCENE_UBO_SET, RECORD},
    {"render_pass", op_render_pass, SCENE_UBO_SET, RECORD},
    {"barrier", op_barrier, SCENE_UBO_SET, RECORD},
+   {"dxvk_draw", op_dxvk, SCENE_UBO_SET, RECORD},
    {"mix_set", op_mix, SCENE_UBO_SET, RECORD},
    {"mix_dynamic", op_mix, SCENE_UBO_DYNAMIC, RECORD},
    {"mix_push", op_mix, SCENE_UBO_PUSH, RECORD},
@@ -666,10 +701,30 @@ main(int argc, char **argv)
    b.cmd = nvk_host_command_buffer(&host, scene.commands);
    NVK_HOST_VK(host.CreateDescriptorPool(host.device, &(VkDescriptorPoolCreateInfo) {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 4096,
-      .poolSizeCount = 1,
-      .pPoolSizes = &(VkDescriptorPoolSize) {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 * SCENE_UBOS},
+      .maxSets = 8192,
+      .poolSizeCount = 2,
+      .pPoolSizes = (const VkDescriptorPoolSize[2]) {
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 * SCENE_UBOS},
+         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096 * 2},
+      },
    }, NULL, &b.pool));
+   VkDescriptorUpdateTemplateEntry entries[2];
+   for (unsigned i = 0; i < 2; i++) {
+      entries[i] = (VkDescriptorUpdateTemplateEntry) {
+         .dstBinding = i,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .offset = i * sizeof(VkDescriptorImageInfo),
+         .stride = sizeof(VkDescriptorImageInfo),
+      };
+   }
+   NVK_HOST_VK(host.CreateDescriptorUpdateTemplate(host.device, &(VkDescriptorUpdateTemplateCreateInfo) {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 2,
+      .pDescriptorUpdateEntries = entries,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = scene.layouts[SCENE_UBO_SET].texture,
+   }, NULL, &b.texture_template));
    for (unsigned i = 0; i < 2; i++) {
       b.images[i] = nvk_host_image_create(&host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_1_BIT,
                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -741,6 +796,7 @@ main(int argc, char **argv)
 
    host.FreeCommandBuffers(host.device, scene.commands, 1, &b.cmd);
    host.DestroyDescriptorPool(host.device, b.pool, NULL);
+   host.DestroyDescriptorUpdateTemplate(host.device, b.texture_template, NULL);
    for (unsigned i = 0; i < 2; i++)
       nvk_host_image_finish(&host, &b.images[i]);
    nvk_host_image_finish(&host, &b.multisampled);

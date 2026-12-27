@@ -132,9 +132,9 @@ enum nvk_descriptor_flush {
  *
  * The CPU copy in nvk_descriptor_state::root is always current.  Compute has
  * tables in upload memory and only asks what has changed, see
- * nvk_compute_state::root_addr.  Graphics shares one table with the whole
- * queue, updated by inline methods between draws, so we only send words which
- * are both stale on the GPU and read by a bound shader:
+ * nvk_compute_root.  Graphics shares one table with the whole queue, updated
+ * by inline methods between draws, so we only send words which are both stale
+ * on the GPU and read by a bound shader:
  *
  *  - "known" means that this command buffer has set the word.  Before that
  *    the GPU holds whatever an earlier command buffer left behind.
@@ -409,24 +409,28 @@ struct nvk_graphics_state {
    struct vk_sample_locations_state _dynamic_sl;
 };
 
+/** Upload memory with the root table of the latest dispatch
+ *
+ * All dispatches of a command buffer may run at the same time, and more than
+ * once, so nothing in a root table may change after one of them has been told
+ * to use it.  Later ones share it as long as they need the same values, and
+ * may still add what no earlier one reads.
+ */
+struct nvk_compute_root {
+   uint64_t addr; /* 0 before the first one */
+   struct nvk_root_descriptor_table *map;
+   /** What it contains */
+   struct nvk_root_reads written;
+   /** What of it is still the same as in nvk_descriptor_state::root */
+   struct nvk_root_reads current;
+};
+
 struct nvk_compute_state {
    struct nvk_descriptor_state descriptors;
    struct nvk_shader *shader;
    bool active_compute_invocations_query;
 
-   /** Upload memory with the root table of the latest dispatch, or 0
-    *
-    * All dispatches of a command buffer may run at the same time, and more than
-    * once, so nothing in a root table may change after one of them has been
-    * told to use it.  Later ones share it as long as they need the same
-    * values, and may still add what no earlier one reads.
-    */
-   uint64_t root_addr;
-   struct nvk_root_descriptor_table *root_map;
-   /** What root_map contains */
-   struct nvk_root_reads root_written;
-   /** What of it is still the same as in descriptors.root */
-   struct nvk_root_reads root_current;
+   struct nvk_compute_root root;
 
    /** Memory for a group count nobody reads, or 0.  Indirect dispatches always
     * write it.
@@ -505,6 +509,11 @@ struct nvk_cmd_buffer {
 #if NVK_HOST_PUSH
    bool simultaneous_use;
 #endif
+
+   /* Meta operations push descriptors into this set instead of the one which
+    * the application may have at the same place.  Kept for the next one.
+    */
+   struct nvk_push_descriptor_set *meta_push;
 
    /* These don't depend on anything, so they outlive a reset. */
    struct nvk_barrier_memo flush_memos[1 << NVK_BARRIER_MEMOS_LOG2];

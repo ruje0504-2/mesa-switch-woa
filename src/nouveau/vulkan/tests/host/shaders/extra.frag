@@ -18,7 +18,7 @@ void main()
 {
    out_color = in_color;
 #ifdef ARRAY
-   out_color += array[int(pc.c[0].w) & 1].c[0];
+   out_color += array[int(pc.c[0].w) & 1].c[0] * pc.c[2];
 #endif
 #ifdef IMAGE
    out_color *= texture(image, in_uv.xy);

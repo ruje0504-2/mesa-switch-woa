@@ -380,6 +380,40 @@ VkDeviceAddress vk_meta_buffer_address(struct vk_device *device,
                                        VkBuffer buffer, uint64_t offset,
                                        uint64_t range);
 
+/** Push constants of the shaders which vk_meta_copy_buffer() dispatches
+ *
+ * They have no descriptors.  Each invocation copies the next chunk as long as
+ * its offset is below size.
+ */
+struct vk_meta_copy_buffer_info {
+   uint64_t src_addr;
+   uint64_t dst_addr;
+   uint32_t size;
+};
+
+/** Which of them does a copy
+ *
+ * It takes the largest chunks which divide both addresses and the size.
+ */
+static inline enum vk_meta_buffer_chunk_size_id
+vk_meta_copy_buffer_chunk_size_id(uint64_t src_addr, uint64_t dst_addr,
+                                  uint64_t size)
+{
+   STATIC_ASSERT(VK_META_BUFFER_16_BYTE_CHUNK == 4);
+   return (enum vk_meta_buffer_chunk_size_id)
+      (ffs((src_addr | dst_addr | size | 16) & 31) - 1);
+}
+
+/** Push constants of the shader which vk_meta_fill_buffer() dispatches
+ *
+ * It has no descriptors either and writes 4 bytes at a time.
+ */
+struct vk_meta_fill_buffer_info {
+   uint64_t buf_addr;
+   uint32_t data;
+   uint32_t size;
+};
+
 void vk_meta_copy_buffer(struct vk_command_buffer *cmd,
                          struct vk_meta_device *meta,
                          const VkCopyBufferInfo2 *info);

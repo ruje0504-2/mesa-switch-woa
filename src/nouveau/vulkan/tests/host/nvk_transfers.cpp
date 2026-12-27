@@ -9,7 +9,7 @@
 
 namespace {
 
-enum : uint32_t { BUFFER_BYTES = 1 << 20, QUERIES = 64, INVOCATIONS = 128 };
+enum : uint32_t { BUFFER_BYTES = 1 << 20, ODD_BYTES = 1022, QUERIES = 64, INVOCATIONS = 128 };
 
 std::string __attribute__((format(printf, 1, 2)))
 text(const char *format, ...)
@@ -73,9 +73,9 @@ Transfers::Transfers(scene *s, const Passes &passes, std::mt19937 &rng) : vk_(*s
    }
    for (const PassImage &image : images_)
       all_.push_back(&image);
-   for (unsigned i = 0; i < BUFFERS; i++) {
-      buffers_[i] = nvk_host_buffer_create(&vk_, BUFFER_BYTES);
-      contents_[i].resize(BUFFER_BYTES);
+   for (unsigned i = 0; i < BUFFERS + 1; i++) {
+      contents_[i].resize(i == ODD ? ODD_BYTES : BUFFER_BYTES);
+      buffers_[i] = nvk_host_buffer_create(&vk_, contents_[i].size());
    }
    VkQueryPoolCreateInfo info = {};
    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -135,11 +135,12 @@ Transfers::restart()
 {
    effects_.clear();
    draws = false;
-   for (unsigned b = 0; b < BUFFERS; b++) {
-      auto *words = static_cast<uint32_t *>(buffers_[b].map);
-      for (uint32_t i = 0; i < BUFFER_BYTES / 4; i++)
-         words[i] = (b + 1) << 28 | i;
-      memcpy(contents_[b].data(), words, BUFFER_BYTES);
+   for (unsigned b = 0; b < BUFFERS + 1; b++) {
+      for (uint32_t i = 0; i < contents_[b].size(); i += 4) {
+         const uint32_t word = (b + 1) << 28 | i / 4;
+         memcpy(&contents_[b][i], &word, std::min<size_t>(contents_[b].size() - i, 4));
+      }
+      memcpy(buffers_[b].map, contents_[b].data(), contents_[b].size());
    }
 }
 
@@ -183,10 +184,12 @@ Transfers::copy_buffer()
 std::string
 Transfers::fill_buffer()
 {
-   const unsigned to = pick(BUFFERS);
-   const uint32_t offset = pick(BUFFER_BYTES / 4) * 4, value = pick(2) ? rng_() : 0;
-   const uint32_t left = BUFFER_BYTES - offset, size = 4 + 4 * pick(std::min(left / 4, pick(4) ? 1024u : left / 4));
-   const bool whole = !pick(8);
+   const unsigned to = pick(8) ? pick(BUFFERS) : unsigned(ODD);
+   const uint32_t offset = pick(contents_[to].size() / 4) * 4, value = pick(2) ? rng_() : 0;
+   /* What is behind the last whole word stays as it is. */
+   const uint32_t left = (contents_[to].size() - offset) & ~3u;
+   const uint32_t size = 4 + 4 * pick(std::min(left / 4, pick(4) ? 1024u : left / 4));
+   const bool whole = to == ODD || !pick(8);
    const uint32_t bytes = whole ? left : size;
    vk_.CmdFillBuffer(cmd_, buffers_[to].handle, offset, whole ? VK_WHOLE_SIZE : size, value);
    effects_.push_back([this, to, offset, bytes, value] {
@@ -228,7 +231,10 @@ Transfers::copy_buffer_image(bool to_image)
       /* In blocks; the last one of a level may be cut off. */
       const uint32_t across = (width + f.width - 1) / f.width, down = (height + f.height - 1) / f.height;
       const uint32_t x = pick(3) ? 0 : pick(across), y = pick(3) ? 0 : pick(down), z = pick(depth);
-      const uint32_t w = 1 + pick(std::min(across - x, 128u)), h = 1 + pick(std::min(down - y, 64u));
+      /* Often just one group of the driver's shader, like many dispatches of the test */
+      const bool small = pick(2);
+      const uint32_t w = 1 + pick(std::min(across - x, small ? 8u : 128u));
+      const uint32_t h = 1 + pick(std::min(down - y, small ? 8u : 64u));
       r.imageSubresource.aspectMask = aspect;
       r.imageSubresource.mipLevel = level;
       r.imageSubresource.baseArrayLayer = pick(image.layers);
@@ -483,7 +489,7 @@ Transfers::run(const std::string &shader, const uint32_t *push, const uint32_t g
          return "it reads memory which is not mapped";
       memmove(dst, src, size);
    } else {
-      for (uint32_t i = 0; i + 4 <= size; i += 4)
+      for (uint32_t i = 0; i < size; i += 4)
          memcpy(dst + i, &push[2], 4);
    }
    return "";
@@ -494,16 +500,17 @@ Transfers::check()
 {
    for (const auto &effect : effects_)
       effect();
-   for (unsigned b = 0; b < BUFFERS; b++) {
+   for (unsigned b = 0; b < BUFFERS + 1; b++) {
       const auto *got = static_cast<const uint8_t *>(buffers_[b].map);
-      if (!memcmp(got, contents_[b].data(), BUFFER_BYTES))
+      const uint32_t size = contents_[b].size();
+      if (!memcmp(got, contents_[b].data(), size))
          continue;
       uint32_t i = 0;
       while (got[i] == contents_[b][i])
          i++;
-      uint32_t word, want;
-      memcpy(&word, got + (i & ~3u), 4);
-      memcpy(&want, &contents_[b][i & ~3u], 4);
+      uint32_t word = 0, want = 0;
+      memcpy(&word, got + (i & ~3u), std::min(size - (i & ~3u), 4u));
+      memcpy(&want, &contents_[b][i & ~3u], std::min(size - (i & ~3u), 4u));
       return text("buffer %u holds %x at %x instead of %x", b, word, i & ~3u, want);
    }
    return "";

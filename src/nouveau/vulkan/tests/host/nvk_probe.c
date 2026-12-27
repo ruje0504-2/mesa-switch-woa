@@ -283,6 +283,12 @@ nvk_probe_root_part_end(uint32_t offset)
    return nvk_probe_root_size();
 }
 
+uint32_t
+nvk_probe_empty_buffer_register(void)
+{
+   return NVK_SET_MME_SCRATCH(ZERO_ADDR_HI);
+}
+
 bool
 nvk_probe_macro_keeps_state(uint32_t macro)
 {

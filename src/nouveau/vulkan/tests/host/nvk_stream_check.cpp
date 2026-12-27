@@ -148,8 +148,9 @@ struct Expected {
    uint32_t image = 0; /* the handle in EXTRA_SET */
    StageShaders stages = {};
    const Pipeline *pipeline = nullptr; /* that they come from */
-   uint64_t vb = 0, vb_size = 0, ib = 0, ib_size = 0;
+   uint64_t vb = 0, vb_size = 0, ib = 0, ib_size = 0; /* all 0 for null buffers */
    uint32_t vb_stride = 0;
+   VkIndexType index_type = VK_INDEX_TYPE_UINT16;
    float push[16] = {};
    BarrierNeeds needs; /* of the barriers since the command before */
 };
@@ -190,7 +191,7 @@ public:
       dispatches_ = std::make_unique<Dispatches>(&s_, spirv, rng_);
       name(dispatches_->arguments(), "arguments");
       transfers_ = std::make_unique<Transfers>(&s_, *passes_, rng_);
-      for (unsigned i = 0; i < Transfers::BUFFERS; i++)
+      for (unsigned i = 0; i <= Transfers::ODD; i++)
          name(transfers_->buffer(i), ("buffer " + std::to_string(i)).c_str());
       for (const auto *images : {&passes_->images(), &transfers_->images()}) {
          for (const PassImage &image : *images)
@@ -334,6 +335,8 @@ private:
    void bind_textures();
    void bind_extra();
    void bind_many();
+   void bind_indices(uint64_t offset, uint64_t size);
+   void push_constants(unsigned first, unsigned count);
    void bind_stages(unsigned mask);
    void bind_objects();
    bool bind_pipeline(const Pipeline *again = nullptr);
@@ -638,7 +641,9 @@ Check::draw_seen(const StreamDraw &d)
          if (handle != e.image)
             error("%s sees image %x, API bound %x", shader.name.c_str(), handle, e.image);
       }
-      for (unsigned c = 0; c < 4 && (shader.flags & READS_PUSH); c++) {
+      for (unsigned c = 0; c < 16; c++) {
+         if (!(shader.flags & (c < 4 ? READS_PUSH : c >= 8 && c < 12 ? READS_LATE_PUSH : 0)))
+            continue;
          uint32_t bits;
          memcpy(&bits, &e.push[c], 4);
          if (bindings_.root_word(shader.probe.group, nvk_probe_root_push() + c * 4) != bits)
@@ -664,21 +669,28 @@ Check::draw_seen(const StreamDraw &d)
             bindings_.root_word(vs.group, nvk_probe_root_view_index()), view);
 
    const uint32_t format = model_.reg3d(NVB197_SET_VERTEX_STREAM_A_FORMAT(0));
+   const uint64_t nowhere = model_.address3d(nvk_probe_empty_buffer_register());
+   const uint64_t want_vb = e.vb ? e.vb : nowhere, want_ib = e.ib ? e.ib : nowhere;
    const uint64_t vb = model_.address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(0));
    const uint64_t limit = model_.address3d(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(0));
    if (!NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, ENABLE) ||
        NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE) != e.vb_stride ||
-       vb != e.vb || limit != e.vb + e.vb_size - 1)
+       !vb || vb != want_vb || limit != want_vb + e.vb_size - 1)
       error("vertex buffer %s..%s stride %u, API %s size %" PRIx64 " stride %u", address(vb).c_str(),
             address(limit).c_str(), (unsigned)NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE),
             address(e.vb).c_str(), e.vb_size, e.vb_stride);
    if (want.indexed) {
       const uint64_t ib = model_.address3d(NVB197_SET_INDEX_BUFFER_A);
       const uint64_t end = model_.address3d(NVB197_SET_INDEX_BUFFER_C);
-      if (ib != e.ib || end != e.ib + e.ib_size - 1 ||
-          model_.reg3d(NVB197_SET_INDEX_BUFFER_E) != NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES)
-         error("index buffer %s..%s, API %s size %" PRIx64, address(ib).c_str(), address(end).c_str(),
-               address(e.ib).c_str(), e.ib_size);
+      const uint32_t size = model_.reg3d(NVB197_SET_INDEX_BUFFER_E);
+      const uint32_t want_size = e.index_type == VK_INDEX_TYPE_UINT32 ? NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES :
+                                 e.index_type == VK_INDEX_TYPE_UINT16 ? NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES :
+                                                                        NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_ONE_BYTE;
+      if (!ib || ib != want_ib || end != want_ib + e.ib_size - 1 || size != want_size ||
+          model_.reg3d(NVB197_SET_DA_PRIMITIVE_RESTART_INDEX) != ~0u >> (32 - (8 << want_size)))
+         error("index buffer %s..%s type %u restart %x, API %s size %" PRIx64 " type %x", address(ib).c_str(),
+               address(end).c_str(), size, model_.reg3d(NVB197_SET_DA_PRIMITIVE_RESTART_INDEX), address(e.ib).c_str(),
+               e.ib_size, e.index_type);
    }
    if (!bindings_.error.empty())
       error("%s", bindings_.error.c_str());
@@ -1298,7 +1310,14 @@ Check::bind_many()
          bind_stages(all);
       draw();
       for (unsigned n = pick(4); n; n--) {
-         push_ubos(many.pipeline, SCENE_MANY_UBOS, 8);
+         if (pass_fixed_ || pick(2)) {
+            push_ubos(many.pipeline, SCENE_MANY_UBOS, 8);
+         } else { /* the driver pushes descriptors for its own work as well */
+            const RenderPass pass = *pass_;
+            end_pass();
+            work();
+            begin_pass(pass);
+         }
          draw();
       }
       fresh_ = false;
@@ -1325,7 +1344,7 @@ Check::bind_all(const Expected *before)
       u = {};
    const VkPipelineLayout layout = programs_->layout(now_.mode).pipeline;
    const auto bind_shaders = [&] {
-      if ((!again && pick(4)) || !bind_pipeline(again))
+      if ((!again && pick(state_.avoid_pipelines() ? 16 : 4)) || !bind_pipeline(again))
          bind_objects();
    };
    const bool last = pick(2); /* after what they read */
@@ -1341,11 +1360,54 @@ Check::bind_all(const Expected *before)
    bind_textures();
    extra_known_ = false;
    bind_extra();
-   for (auto &f : now_.push)
-      f = pick(1000);
-   vk_.CmdPushConstants(cmd_, layout, push_stages, 0, 64, now_.push);
+   for (unsigned i = 0; i < std::size(now_.push); i += 4) {
+      const bool zeros = !pick(3); /* as in the driver's own copy when a command buffer starts */
+      for (unsigned c = i; c < i + 4; c++)
+         now_.push[c] = zeros ? 0 : pick(1000);
+   }
+   push_constants(0, std::size(now_.push));
    if (last)
       bind_shaders();
+}
+
+void
+Check::push_constants(unsigned first, unsigned count)
+{
+   const VkPipelineLayout layout = programs_->layout(now_.mode).pipeline;
+   if (pick(4)) {
+      vk_.CmdPushConstants(cmd_, layout, push_stages, first * 4, count * 4, now_.push + first);
+      return;
+   }
+   VkPushConstantsInfoKHR info = {};
+   info.sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR;
+   info.layout = layout;
+   info.stageFlags = push_stages;
+   info.offset = first * 4;
+   info.size = count * 4;
+   info.pValues = now_.push + first;
+   vk_.CmdPushConstants2KHR(cmd_, &info);
+}
+
+/* These bytes of the geometry buffer, or sometimes none */
+void
+Check::bind_indices(uint64_t offset, uint64_t size)
+{
+   static const VkIndexType types[] = {VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
+                                       VK_INDEX_TYPE_UINT8_KHR};
+   now_.index_type = types[pick(4)];
+   if (!pick(6)) {
+      vk_.CmdBindIndexBuffer2KHR(cmd_, VK_NULL_HANDLE, 0, 0, now_.index_type);
+      now_.ib = now_.ib_size = 0;
+      return;
+   }
+   if (pick(4)) {
+      vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, offset, size, now_.index_type);
+   } else {
+      vk_.CmdBindIndexBuffer(cmd_, s_.geometry.handle, offset, now_.index_type);
+      size = s_.geometry.size - offset;
+   }
+   now_.ib = s_.geometry.address + offset;
+   now_.ib_size = size;
 }
 
 void
@@ -1375,9 +1437,7 @@ Check::start_state(const Expected *before)
    handles_known_ = false;
    bind_all(before && pick(2) ? before : nullptr);
    state_.vertex_buffer(0, 65536);
-   vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, 65536, 65536, VK_INDEX_TYPE_UINT16);
-   now_.ib = s_.geometry.address + 65536;
-   now_.ib_size = 65536;
+   bind_indices(65536, 65536);
 }
 
 void
@@ -1536,7 +1596,7 @@ Check::draw()
 {
    if (state_.need_samples(samples_))
       state_.set_samples();
-   now_.vb = s_.geometry.address + state_.vb_offset;
+   now_.vb = state_.vb;
    now_.vb_size = state_.vb_size;
    now_.vb_stride = state_.vb_stride;
    ExpectedDraw d = {now_, pass_, samples_, in_secondary_, pick(3) != 0, pick(4), 3 + 3 * pick(8), pick(4) ? 1u : 2u, 0, pick(4) ? 0u : 5u};
@@ -1661,13 +1721,7 @@ Check::step()
    case 4: bind_textures(); break;
    case 5: bind_extra(); break;
    case 6: state_.vertex_buffer(pick(3) * 256, 32768); break; /* same or different */
-   case 7: {
-      const VkDeviceSize offset = 65536 + pick(3) * 256, size = 32768;
-      vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, offset, size, VK_INDEX_TYPE_UINT16);
-      now_.ib = s_.geometry.address + offset;
-      now_.ib_size = size;
-      break;
-   }
+   case 7: bind_indices(65536 + pick(3) * 256, 32768); break;
    case 8: case 9: /* another shader for one stage, or all of them */
       if (now_.pipeline) {
          bind_pipeline();
@@ -1678,15 +1732,19 @@ Check::step()
       }
       break;
    case 10: bind_all(); break;
-   case 11: bind_pipeline(); break;
+   case 11:
+      if (!state_.avoid_pipelines() || !pick(8))
+         bind_pipeline();
+      break;
    case 12:
       if (now_.pipeline)
          bind_objects();
       break;
    case 13: {
-      for (unsigned i = 0; i < 4; i++)
+      const unsigned first = pick(2) ? 0 : pick(16), count = pick(2) ? std::min(4u, 16 - first) : 1 + pick(16 - first);
+      for (unsigned i = first; i < first + count; i++)
          now_.push[i] = pick(3);
-      vk_.CmdPushConstants(cmd_, programs_->layout(now_.mode).pipeline, push_stages, 0, 16, now_.push);
+      push_constants(first, count);
       break;
    }
    case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21:

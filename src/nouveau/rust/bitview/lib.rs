@@ -15,6 +15,7 @@ pub trait BitMutViewable: BitViewable {
     fn set_bit_range_u64(&mut self, range: Range<usize>, val: u64);
 }
 
+#[inline(always)]
 fn u64_mask_for_bits(bits: usize) -> u64 {
     assert!(bits > 0 && bits <= 64);
     !0u64 >> (64 - bits)
@@ -23,10 +24,12 @@ fn u64_mask_for_bits(bits: usize) -> u64 {
 macro_rules! decl_bit_set_viewable_for_uint {
     ($ty: ty) => {
         impl BitViewable for $ty {
+            #[inline]
             fn bits(&self) -> usize {
                 <$ty>::BITS as usize
             }
 
+            #[inline]
             fn get_bit_range_u64(&self, range: Range<usize>) -> u64 {
                 assert!(!range.is_empty());
                 assert!(range.end <= self.bits());
@@ -37,6 +40,7 @@ macro_rules! decl_bit_set_viewable_for_uint {
         }
 
         impl BitMutViewable for $ty {
+            #[inline(always)]
             fn set_bit_range_u64(&mut self, range: Range<usize>, val: u64) {
                 assert!(!range.is_empty());
                 assert!(range.end <= self.bits());
@@ -51,10 +55,12 @@ macro_rules! decl_bit_set_viewable_for_uint {
         }
 
         impl BitViewable for [$ty] {
+            #[inline]
             fn bits(&self) -> usize {
                 self.len() * (<$ty>::BITS as usize)
             }
 
+            #[inline]
             fn get_bit_range_u64(&self, range: Range<usize>) -> u64 {
                 assert!(!range.is_empty());
                 assert!(range.end <= self.bits());
@@ -80,6 +86,7 @@ macro_rules! decl_bit_set_viewable_for_uint {
         }
 
         impl BitMutViewable for [$ty] {
+            #[inline(always)]
             fn set_bit_range_u64(&mut self, range: Range<usize>, val: u64) {
                 assert!(!range.is_empty());
                 assert!(range.end <= self.bits());
@@ -107,16 +114,19 @@ macro_rules! decl_bit_set_viewable_for_uint {
         }
 
         impl<const N: usize> BitViewable for [$ty; N] {
+            #[inline]
             fn bits(&self) -> usize {
                 N * (<$ty>::BITS as usize)
             }
 
+            #[inline]
             fn get_bit_range_u64(&self, range: Range<usize>) -> u64 {
                 self[..].get_bit_range_u64(range)
             }
         }
 
         impl<const N: usize> BitMutViewable for [$ty; N] {
+            #[inline(always)]
             fn set_bit_range_u64(&mut self, range: Range<usize>, val: u64) {
                 self[..].set_bit_range_u64(range, val);
             }
@@ -135,6 +145,7 @@ pub struct BitView<'a, BS: BitViewable + ?Sized> {
 }
 
 impl<'a, BS: BitViewable + ?Sized> BitView<'a, BS> {
+    #[inline]
     pub fn new(parent: &'a BS) -> Self {
         let len = parent.bits();
         Self {
@@ -143,6 +154,7 @@ impl<'a, BS: BitViewable + ?Sized> BitView<'a, BS> {
         }
     }
 
+    #[inline]
     pub fn new_subset(parent: &'a BS, range: Range<usize>) -> Self {
         assert!(range.end <= parent.bits());
         Self {
@@ -151,6 +163,7 @@ impl<'a, BS: BitViewable + ?Sized> BitView<'a, BS> {
         }
     }
 
+    #[inline]
     pub fn subset(
         &'a self,
         range: Range<usize>,
@@ -158,6 +171,7 @@ impl<'a, BS: BitViewable + ?Sized> BitView<'a, BS> {
         BitView::new_subset(self, range)
     }
 
+    #[inline(always)]
     fn range_in_parent(&self, range: Range<usize>) -> Range<usize> {
         let new_start = self.range.start + range.start;
         let new_end = self.range.start + range.end;
@@ -165,16 +179,19 @@ impl<'a, BS: BitViewable + ?Sized> BitView<'a, BS> {
         new_start..new_end
     }
 
+    #[inline]
     pub fn get_bit(&self, bit: usize) -> bool {
         self.get_bit_range_u64(bit..(bit + 1)) != 0
     }
 }
 
 impl<'a, BS: BitViewable + ?Sized> BitViewable for BitView<'a, BS> {
+    #[inline]
     fn bits(&self) -> usize {
         self.range.end - self.range.start
     }
 
+    #[inline]
     fn get_bit_range_u64(&self, range: Range<usize>) -> u64 {
         self.parent.get_bit_range_u64(self.range_in_parent(range))
     }
@@ -186,6 +203,7 @@ pub struct BitMutView<'a, BS: BitMutViewable + ?Sized> {
 }
 
 impl<'a, BS: BitMutViewable + ?Sized> BitMutView<'a, BS> {
+    #[inline]
     pub fn new(parent: &'a mut BS) -> Self {
         let len = parent.bits();
         Self {
@@ -194,6 +212,7 @@ impl<'a, BS: BitMutViewable + ?Sized> BitMutView<'a, BS> {
         }
     }
 
+    #[inline]
     pub fn new_subset(parent: &'a mut BS, range: Range<usize>) -> Self {
         assert!(range.end <= parent.bits());
         Self {
@@ -202,6 +221,7 @@ impl<'a, BS: BitMutViewable + ?Sized> BitMutView<'a, BS> {
         }
     }
 
+    #[inline]
     pub fn subset_mut<'b>(
         &'b mut self,
         range: Range<usize>,
@@ -209,6 +229,7 @@ impl<'a, BS: BitMutViewable + ?Sized> BitMutView<'a, BS> {
         BitMutView::new_subset(self, range)
     }
 
+    #[inline(always)]
     fn range_in_parent(&self, range: Range<usize>) -> Range<usize> {
         let new_start = self.range.start + range.start;
         let new_end = self.range.start + range.end;
@@ -216,26 +237,31 @@ impl<'a, BS: BitMutViewable + ?Sized> BitMutView<'a, BS> {
         new_start..new_end
     }
 
+    #[inline]
     pub fn get_bit(&self, bit: usize) -> bool {
         self.get_bit_range_u64(bit..(bit + 1)) != 0
     }
 
+    #[inline]
     pub fn set_bit(&mut self, bit: usize, val: bool) {
         self.set_bit_range_u64(bit..(bit + 1), u64::from(val));
     }
 }
 
 impl<'a, BS: BitMutViewable + ?Sized> BitViewable for BitMutView<'a, BS> {
+    #[inline]
     fn bits(&self) -> usize {
         self.range.end - self.range.start
     }
 
+    #[inline]
     fn get_bit_range_u64(&self, range: Range<usize>) -> u64 {
         self.parent.get_bit_range_u64(self.range_in_parent(range))
     }
 }
 
 impl<'a, BS: BitMutViewable + ?Sized> BitMutViewable for BitMutView<'a, BS> {
+    #[inline(always)]
     fn set_bit_range_u64(&mut self, range: Range<usize>, val: u64) {
         self.parent
             .set_bit_range_u64(self.range_in_parent(range), val);
@@ -247,6 +273,7 @@ pub trait SetFieldU64 {
 }
 
 impl<BS: BitMutViewable> SetFieldU64 for BS {
+    #[inline(always)]
     fn set_field_u64(&mut self, range: Range<usize>, val: u64) {
         let bits = range.end - range.start;
 
@@ -266,6 +293,7 @@ pub trait ToFieldBits {
 }
 
 impl<T: SetFieldU64, F: ToFieldBits> SetField<F> for T {
+    #[inline(always)]
     fn set_field(&mut self, range: Range<usize>, val: F) {
         let bits = range.len();
         self.set_field_u64(range, val.to_field_bits(bits));
@@ -282,6 +310,7 @@ pub trait SetField2<F> {
 }
 
 impl<T: SetFieldU64, F: ToFieldBits> SetField2<F> for T {
+    #[inline]
     fn set_field2(
         &mut self,
         range1: Range<usize>,
@@ -299,6 +328,7 @@ impl<T: SetFieldU64, F: ToFieldBits> SetField2<F> for T {
 macro_rules! impl_to_field_bits_for_uN {
     ($typ: ident) => {
         impl ToFieldBits for $typ {
+            #[inline]
             fn to_field_bits(self, bits: usize) -> u64 {
                 let val = u64::from(self);
                 assert!((val & u64_mask_for_bits(bits)) == val);
@@ -316,6 +346,7 @@ impl_to_field_bits_for_uN!(u64);
 macro_rules! impl_to_field_bits_for_iN {
     ($typ: ident) => {
         impl ToFieldBits for $typ {
+            #[inline]
             fn to_field_bits(self, bits: usize) -> u64 {
                 let mask = u64_mask_for_bits(bits);
 
@@ -340,6 +371,7 @@ impl_to_field_bits_for_iN!(i32);
 impl_to_field_bits_for_iN!(i64);
 
 impl ToFieldBits for bool {
+    #[inline]
     fn to_field_bits(self, bits: usize) -> u64 {
         assert!(bits == 1);
         u64::from(self)
@@ -347,6 +379,7 @@ impl ToFieldBits for bool {
 }
 
 impl ToFieldBits for f32 {
+    #[inline]
     fn to_field_bits(self, bits: usize) -> u64 {
         assert!(bits == 32);
         u64::from(self.to_bits())
@@ -358,6 +391,7 @@ pub trait SetBit {
 }
 
 impl<T: SetFieldU64> SetBit for T {
+    #[inline]
     fn set_bit(&mut self, bit: usize, val: bool) {
         self.set_field(bit..(bit + 1), val);
     }

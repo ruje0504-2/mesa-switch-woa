@@ -73,6 +73,11 @@ struct nvk_device {
    struct u_printf_ctx printf;
 
    struct vk_meta_device meta;
+   /* What vk_meta uses to copy and fill buffers.  NULL until it has made the
+    * pipelines, which own these shaders.
+    */
+   struct nvk_shader *meta_copy_buffer[VK_META_BUFFER_CHUNK_SIZE_COUNT];
+   struct nvk_shader *meta_fill_buffer;
 
    struct nvk_shader *copy_queries;
    struct nvk_shader *copy_indirect;
