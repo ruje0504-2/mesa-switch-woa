@@ -242,7 +242,11 @@ nvk_cmd_buffer_flush_push_flags(struct nvk_cmd_buffer *cmd,
          };
 
 #if NVK_HOST_PUSH
-         push.has_header = cmd->push.start == cmd->push_header_end;
+         /* Secondary pushes keep this flag when copied into a primary.
+          * Concurrent queues must never write to the same reserved header.
+          */
+         push.has_header = !cmd->simultaneous_use &&
+                           cmd->push.start == cmd->push_header_end;
 #else
          const uint32_t mem_offset =
             (char *)cmd->push.start - (char *)cmd->push_mem->map;
@@ -629,6 +633,10 @@ nvk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    nvk_reset_cmd_buffer(&cmd->vk, 0);
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+#if NVK_HOST_PUSH
+   cmd->simultaneous_use =
+      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
+#endif
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
       cmd->state.inherited_pipeline_statistics =

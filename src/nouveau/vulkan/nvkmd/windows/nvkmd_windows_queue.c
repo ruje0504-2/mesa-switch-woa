@@ -468,9 +468,8 @@ win_ctx_check_exec(struct nvkmd_dev *dev, struct vk_object_base *log,
 }
 
 /* Returns the start of the words if all of them are in one piece already and
- * have room for a header in front.  Several threads may submit the same
- * command buffer at a time, but they all write the same header then: a piece
- * always contains the same calls.
+ * have an exclusively writable header in front. Simultaneous-use buffers
+ * take the per-context copy path, even if the bytes would be identical.
  */
 static uint8_t *
 exec_words_in_place(const struct nvkmd_ctx_exec *execs, uint32_t count)

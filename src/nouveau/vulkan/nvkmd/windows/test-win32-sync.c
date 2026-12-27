@@ -544,9 +544,8 @@ concurrent_worker(LPVOID param)
          {.words = a->words, .size_B = 16, .written_count = 2, .written_allocations = written},
          {.words = a->words + 4, .size_B = 16, .written_count = 2, .written_allocations = written},
       };
-      /* A command buffer may be submitted to several queues at a time. Then
-       * the header in front of its words is written by all of them. */
-      const struct nvkmd_ctx_exec shared = {.words = a->shared, .size_B = 64, .has_header = true};
+      /* A simultaneous-use buffer never lends either queue a header. */
+      const struct nvkmd_ctx_exec shared = {.words = a->shared, .size_B = 64};
       CHECK(nvkmd_ctx_wait(a->ctx, &a->nvk->vk.base, 2, w) == VK_SUCCESS);
       CHECK(nvkmd_ctx_exec(a->ctx, &a->nvk->vk.base, 2, e) == VK_SUCCESS);
       CHECK(nvkmd_ctx_exec(a->ctx, &a->nvk->vk.base, 1, &shared) == VK_SUCCESS);
@@ -843,6 +842,8 @@ kmt_batch_and_concurrency_tests(struct nvk_device *nvk, struct nvkmd_windows_dev
    /* 7. Concurrent execution on two KMT contexts, each with a buffer of its
     * own to put pushes together, and of the same words on both. */
    kmt_batch.concurrent = true;
+   for (uint32_t i = 0; i < header_dw; i++)
+      mem0[i] = 0x6000u + i;
    for (uint32_t i = 0; i < 16; i++) {
       buf0[i] = 0x3000u + i;
       buf1[i] = 0x2000u + i;
@@ -857,6 +858,8 @@ kmt_batch_and_concurrency_tests(struct nvk_device *nvk, struct nvkmd_windows_dev
    CHECK(threads[0] && threads[1]);
    CHECK(WaitForMultipleObjects(2, threads, TRUE, 30000) == WAIT_OBJECT_0);
    CHECK(CloseHandle(threads[0]) && CloseHandle(threads[1]));
+   for (uint32_t i = 0; i < header_dw; i++)
+      CHECK(mem0[i] == 0x6000u + i);
    CHECK(kmt_batch.linear_submits == prior_linear + 4 * 256 && kmt_batch.indirect_submits == prior_indirect);
 
    nvkmd_ctx_destroy(ctx0);

@@ -262,6 +262,14 @@ private:
       begin(cmd, usage);
       body(cmd);
       NVK_HOST_VK(vk_.EndCommandBuffer(cmd));
+      if (!counts_ && (usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+         std::vector<nvk_probe_push> pushes(nvk_probe_pushes(cmd, nullptr, 0));
+         nvk_probe_pushes(cmd, pushes.data(), pushes.size());
+         for (const auto &p : pushes) {
+            if (p.has_header)
+               error("simultaneous-use commands have a writable submission header");
+         }
+      }
       recorded_.push_back(cmd);
       return cmd;
    }

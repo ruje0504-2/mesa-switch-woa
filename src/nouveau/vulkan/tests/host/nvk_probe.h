@@ -36,6 +36,7 @@ struct nvk_probe_push {
    uint64_t address;      /* of the arguments */
    uint32_t bytes;
    bool incomplete;       /* arguments follow */
+   bool has_header;       /* submit may write before words */
 };
 /* Returns how many there are, and fills in as many as fit. */
 uint32_t nvk_probe_pushes(VkCommandBuffer cmd, struct nvk_probe_push *pushes, uint32_t max);

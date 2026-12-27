@@ -482,6 +482,9 @@ struct nvk_cmd_buffer {
    struct util_dynarray pushes;
 
    uint8_t prev_subc;
+#if NVK_HOST_PUSH
+   bool simultaneous_use;
+#endif
 
    /* These don't depend on anything, so they outlive a reset. */
    struct nvk_barrier_memo flush_memos[1 << NVK_BARRIER_MEMOS_LOG2];

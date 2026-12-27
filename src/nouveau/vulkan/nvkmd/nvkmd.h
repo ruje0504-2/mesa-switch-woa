@@ -351,8 +351,8 @@ struct nvkmd_ctx_exec {
    bool incomplete;
    bool no_prefetch;
 #ifdef _WIN32
-   /* True if there are NVKMD_EXEC_HEADER_SIZE_B bytes in front of the words
-    * which the backend may write to.
+   /* True if the backend has exclusive write access to the
+    * NVKMD_EXEC_HEADER_SIZE_B bytes immediately before the words.
     */
    bool has_header;
    /* The words of the push in ordinary memory.  The kernel gets a copy of

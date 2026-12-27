@@ -46,7 +46,8 @@ nvk_probe_pushes(VkCommandBuffer handle, struct nvk_probe_push *pushes, uint32_t
          continue;
       if (count < max) {
          pushes[count] = (struct nvk_probe_push) {
-            .words = push->map, .address = push->addr, .bytes = push->range, .incomplete = push->incomplete,
+            .words = push->map, .address = push->addr, .bytes = push->range,
+            .incomplete = push->incomplete, .has_header = push->has_header,
          };
       }
       count++;
