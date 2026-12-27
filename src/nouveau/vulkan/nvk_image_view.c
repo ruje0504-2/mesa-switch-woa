@@ -14,6 +14,8 @@
 #include "vk_format.h"
 
 #include "clb097.h"
+#include "nv_push_cl9097.h"
+#include "nv_push_clcd97.h"
 
 static enum nil_view_type
 vk_image_view_type_to_nil_view_type(VkImageViewType view_type)
@@ -85,6 +87,191 @@ image_3d_view_as_2d_array(struct nil_image *image,
    *image = nil_image_3d_level_as_2d_array(image, view->base_level, &offset_B);
    *base_addr += offset_B;
    view->base_level = 0;
+}
+
+void
+nvk_image_view_get_color_target(const struct nvk_image_view *view,
+                                const struct nvk_image_plane *plane,
+                                struct nvk_render_target *target)
+{
+   const struct nvk_image *image = (const struct nvk_image *)view->vk.image;
+   const struct nil_image *nil_image = &plane->nil;
+   const uint32_t mip_level = view->vk.base_mip_level;
+   const struct nil_image_level *level = &nil_image->levels[mip_level];
+   const struct nil_Extent4D_Samples level_extent_sa =
+      nil_image_level_extent_sa(nil_image, mip_level);
+   const enum pipe_format p_format =
+      nvk_format_to_pipe_format(view->vk.format);
+
+   uint64_t addr = nvk_image_plane_base_address(plane) + level->offset_B;
+   if (nil_image->dim == NIL_IMAGE_DIM_3D) {
+      addr += nil_image_level_z_offset_B(nil_image, mip_level,
+                                         view->vk.base_array_layer);
+   } else {
+      addr += view->vk.base_array_layer * (uint64_t)nil_image->array_stride_B;
+   }
+
+   uint32_t width, memory, array_pitch;
+   if (level->tiling.gob_type != NIL_GOB_TYPE_LINEAR) {
+      /* We use the stride for depth/stencil targets because the Z/S hardware
+       * has no concept of a tile width.  Instead, we just set the width to
+       * the stride divided by bpp.
+       */
+      width = level->row_stride_B / util_format_get_blocksize(p_format);
+      array_pitch = nil_image->array_stride_B >> 2;
+      V_NV9097_SET_COLOR_TARGET_MEMORY(memory, {
+         .block_width   = BLOCK_WIDTH_ONE_GOB,
+         .block_height  = level->tiling.y_log2,
+         .block_depth   = level->tiling.z_log2,
+         .layout        = LAYOUT_BLOCKLINEAR,
+         .third_dimension_control = (nil_image->dim == NIL_IMAGE_DIM_3D) ?
+            THIRD_DIMENSION_CONTROL_THIRD_DIMENSION_DEFINES_DEPTH_SIZE :
+            THIRD_DIMENSION_CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
+      });
+   } else {
+      /* NVIDIA can only render to 2D linear images */
+      assert(nil_image->dim == NIL_IMAGE_DIM_2D);
+      /* NVIDIA can only render to non-multisampled images */
+      assert(nil_image->sample_layout == NIL_SAMPLE_LAYOUT_1X1);
+      /* NVIDIA doesn't support linear array images */
+      assert(view->vk.base_array_layer == 0);
+
+      /* The render hardware gets grumpy if things aren't 128B-aligned. */
+      assert(addr % 128 == 0);
+      assert(level->row_stride_B % 128 == 0);
+
+      /* When memory layout is set to LAYOUT_PITCH, the WIDTH field takes row
+       * pitch
+       */
+      width = level->row_stride_B;
+      array_pitch = 0;
+      V_NV9097_SET_COLOR_TARGET_MEMORY(memory, {
+         .layout = LAYOUT_PITCH,
+         .third_dimension_control =
+            THIRD_DIMENSION_CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
+      });
+   }
+
+   *target = (struct nvk_render_target) {
+      .dw = {
+         addr >> 32,
+         addr,
+         width,
+         level_extent_sa.height,
+         nil_format_to_color_target(p_format),
+         memory,
+         [NVK_COLOR_TARGET_LAYERS_DW] = 0,
+         array_pitch,
+         0, /* layer */
+         [NVK_COLOR_TARGET_COMPRESS_DW] = image->is_compressed,
+      },
+   };
+}
+
+void
+nvk_image_view_get_zeta_target(const struct nvk_physical_device *pdev,
+                               const struct nvk_image_view *view,
+                               struct nvk_render_target *target)
+{
+   const struct nvk_image *image = (const struct nvk_image *)view->vk.image;
+   struct nil_image nil_image = image->planes[0].nil;
+   uint64_t addr = nvk_image_base_address(image, 0);
+   uint32_t mip_level = view->vk.base_mip_level;
+   uint32_t base_array_layer = view->vk.base_array_layer;
+
+   if (nil_image.dim == NIL_IMAGE_DIM_3D) {
+      uint64_t level_offset_B;
+      nil_image = nil_image_3d_level_as_2d_array(&nil_image, mip_level,
+                                                 &level_offset_B);
+      addr += level_offset_B;
+      mip_level = 0;
+      base_array_layer = 0;
+   }
+
+   const struct nil_image_level *level = &nil_image.levels[mip_level];
+   addr += level->offset_B;
+
+   /* We want the combined Z/S format for the SET_ZT_FORMAT packet */
+   const uint8_t zs_format =
+      nil_format_to_depth_stencil(nvk_format_to_pipe_format(image->vk.format));
+   uint32_t format;
+   if (pdev->info.cls_eng3d >= BLACKWELL_A) {
+      V_NVCD97_SET_ZT_FORMAT(format, {
+         .v = zs_format,
+         .stencil_is_separate = image->separate_zs,
+      });
+   } else {
+      assert(!image->separate_zs);
+      V_NV9097_SET_ZT_FORMAT(format, zs_format);
+   }
+
+   assert(level->tiling.gob_type != NIL_GOB_TYPE_LINEAR);
+   assert(level->tiling.z_log2 == 0);
+   uint32_t block_size;
+   V_NV9097_SET_ZT_BLOCK_SIZE(block_size, {
+      .width = WIDTH_ONE_GOB,
+      .height = level->tiling.y_log2,
+      .depth = DEPTH_ONE_GOB,
+   });
+
+   /* We use the stride for depth/stencil targets because the Z/S hardware has
+    * no concept of a tile width.  Instead, we just set the width to the stride
+    * divided by bpp.
+    */
+   const struct nil_Extent4D_Samples level_extent_sa =
+      nil_image_level_extent_sa(&nil_image, mip_level);
+   const uint32_t row_stride_el = level->row_stride_B /
+      util_format_get_blocksize(nil_image.format.p_format);
+
+   uint32_t size_c;
+   V_NV9097_SET_ZT_SIZE_C(size_c, {
+      .third_dimension  = base_array_layer, /* plus the number of layers */
+      .control          = CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
+   });
+
+   *target = (struct nvk_render_target) {
+      .dw = {
+         addr >> 32,
+         addr,
+         format,
+         block_size,
+         nil_image.array_stride_B >> 2,
+         [NVK_ZETA_TARGET_SIZE_DW] = row_stride_el,
+         level_extent_sa.height,
+         [NVK_ZETA_TARGET_LAYERS_DW] = size_c,
+         [NVK_ZETA_TARGET_LAYER_DW] = base_array_layer,
+         [NVK_ZETA_TARGET_COMPRESS_DW] = image->is_compressed,
+      },
+   };
+}
+
+static void
+nvk_image_view_init_target(const struct nvk_physical_device *pdev,
+                           struct nvk_image_view *view)
+{
+   const struct nvk_image *image = (const struct nvk_image *)view->vk.image;
+
+   if (view->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT |
+                           VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      if (view->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+         nvk_image_view_get_zeta_target(pdev, view, &view->target);
+         view->has_target = true;
+      }
+   } else if ((view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+              view->plane_count == 1) {
+      const struct nvk_image_plane *plane =
+         &image->planes[view->planes[0].image_plane];
+      const struct nil_image_level *level =
+         &plane->nil.levels[view->vk.base_mip_level];
+
+      /* The usage may come from the image and be of no use in this format */
+      if (level->tiling.gob_type != NIL_GOB_TYPE_LINEAR &&
+          nil_format_supports_color_targets(&pdev->info,
+             nvk_format_to_pipe_format(view->vk.format))) {
+         nvk_image_view_get_color_target(view, plane, &view->target);
+         view->has_target = true;
+      }
+   }
 }
 
 VkResult
@@ -272,6 +459,8 @@ nvk_image_view_init(struct nvk_device *dev,
          }
       }
    }
+
+   nvk_image_view_init_target(pdev, view);
 
    return VK_SUCCESS;
 }

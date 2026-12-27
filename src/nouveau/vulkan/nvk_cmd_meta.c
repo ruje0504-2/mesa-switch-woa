@@ -207,6 +207,11 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
           cmd->vk.dynamic_graphics_state.set,
           sizeof(cmd->vk.dynamic_graphics_state.set));
 
+   /* The hardware has what meta set for anything that isn't dirty now.  Make
+    * the next render pass emit its part of that again.
+    */
+   cmd->state.gfx.pass.traits_known = false;
+
    for (uint32_t stage = 0; stage < ARRAY_SIZE(save->shaders); stage++) {
       if (stage == MESA_SHADER_COMPUTE)
          continue;
