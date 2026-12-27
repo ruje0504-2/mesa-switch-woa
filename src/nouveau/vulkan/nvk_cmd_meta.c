@@ -76,6 +76,7 @@ struct nvk_meta_save_gfx {
    VkDeviceAddressRangeKHR vb0;
    struct nvk_descriptor_set_binding desc0;
    struct nvk_buffer_address desc0_set_addr;
+   bool has_push_desc0;
    struct nvk_push_descriptor_set push_desc0;
    uint8_t set_dynamic_buffer_start[NVK_MAX_SETS];
    uint8_t push[NVK_MAX_PUSH_SIZE];
@@ -133,7 +134,8 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
 
    save->desc0 = desc->sets[0];
    nvk_descriptor_state_get_root(desc, sets[0], &save->desc0_set_addr);
-   if (desc->sets[0].push != NULL)
+   save->has_push_desc0 = desc->sets[0].push != NULL;
+   if (save->has_push_desc0)
       save->push_desc0 = *desc->sets[0].push;
 
    nvk_descriptor_state_get_root_array(desc, set_dynamic_buffer_start,
@@ -149,6 +151,15 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
                  struct nvk_meta_save_gfx *save)
 {
    struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+
+   /* Meta pushes descriptors, too.  Get rid of them even if the application's
+    * aren't bound: with nvk_tgd3d_binding_api, buffers which it hasn't set
+    * when it starts to push some have to read as zero.
+    */
+   if (save->has_push_desc0)
+      *desc->sets[0].push = save->push_desc0;
+   else if (desc->sets[0].push != NULL)
+      memset(desc->sets[0].push, 0, sizeof(*desc->sets[0].push));
 
    switch (save->desc0.type) {
    case NVK_DESCRIPTOR_SET_TYPE_NONE:
@@ -166,7 +177,6 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
    case NVK_DESCRIPTOR_SET_TYPE_PUSH:
       desc->sets[0].type = NVK_DESCRIPTOR_SET_TYPE_PUSH;
       desc->sets[0].set = NULL;
-      *desc->sets[0].push = save->push_desc0;
       desc->push_dirty |= BITFIELD_BIT(0);
       desc->flush |= NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
       break;
@@ -196,6 +206,11 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
    memcpy(cmd->vk.dynamic_graphics_state.dirty,
           cmd->vk.dynamic_graphics_state.set,
           sizeof(cmd->vk.dynamic_graphics_state.set));
+
+   /* The hardware has what meta set for anything that isn't dirty now.  Make
+    * the next render pass emit its part of that again.
+    */
+   cmd->state.gfx.pass.traits_known = false;
 
    for (uint32_t stage = 0; stage < ARRAY_SIZE(save->shaders); stage++) {
       if (stage == MESA_SHADER_COMPUTE)

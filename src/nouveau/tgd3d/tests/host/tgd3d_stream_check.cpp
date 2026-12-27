@@ -282,7 +282,7 @@ Check::clear_seen(uint32_t v)
       surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(rt))] = now;
    }
    seen.clears++;
-   state_seen(false);
+   state_seen(nullptr);
 }
 
 void
@@ -293,6 +293,8 @@ Check::check_stage(const ExpectStage &e, unsigned s)
    char what[64];
    if (reg(NVB197_SET_PIPELINE_PROGRAM(stage_slot[s])) != e.shader.program)
       error("%s is not bound", e.name.c_str());
+   if (reg(NVB197_SET_PIPELINE_REGISTER_COUNT(stage_slot[s])) != e.shader.registers)
+      error("%s does not have %u registers", e.name.c_str(), e.shader.registers);
    bindings_->check_data(e.shader);
 
    for (const auto &c : e.constants) {
@@ -528,7 +530,7 @@ Check::draw_seen(const StreamDraw &d)
       surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
-   state_seen(true, streams);
+   state_seen(&d, streams);
    expected_.pop_front();
    executed_++;
    seen.draws++;

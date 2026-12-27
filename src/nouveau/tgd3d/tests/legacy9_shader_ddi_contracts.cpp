@@ -3795,8 +3795,9 @@ void native_depth_states()
    f.device.dirty=DIRTY_TEXTURES;
    CHECK(set(D3DRS_DEPTHBIAS,0)==S_OK && set(D3DRS_SLOPESCALEDEPTHBIAS,0)==S_OK && f.device.dirty==DIRTY_TEXTURES);
    Surface extra{};extra.owner=&f.legacy;extra.target=true;extra.width=96;extra.height=64;extra.format=DXGI_FORMAT_B8G8R8A8_UNORM;
-   f.legacy.targets[3]=&extra;extra.shadowCurrent=f.target.shadowCurrent=true;f.changed();
+   f.legacy.targets[3]=&extra;extra.shadowCurrent=f.target.shadowCurrent=depth.shadowCurrent=true;f.changed();
    CHECK(render()==S_OK && !extra.shadowCurrent && !f.target.shadowCurrent);
+   CHECK(f.legacy.depthTarget==&depth && !depth.shadowCurrent);
    const UINT beforeMrt=f.io.draws;
    extra.locked=true;f.changed();CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.locked=false;
    extra.width=95;CHECK(render()==D3DERR_INVALIDCALL && f.io.draws==beforeMrt);extra.width=96;

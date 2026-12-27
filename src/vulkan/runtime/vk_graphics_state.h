@@ -116,6 +116,19 @@ enum mesa_vk_dynamic_graphics_state {
    MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX,
 };
 
+/** Kinds of dynamic state in which pipelines differ independently of each other
+ *
+ * See struct vk_static_state.
+ */
+enum vk_static_state_kind {
+   VK_STATIC_STATE_KIND_VI,
+   VK_STATIC_STATE_KIND_RS,
+   VK_STATIC_STATE_KIND_DS,
+   VK_STATIC_STATE_KIND_CB,
+   VK_STATIC_STATE_KIND_OTHER,
+   VK_STATIC_STATE_KIND_COUNT,
+};
+
 #define MESA_VK_ATTACHMENT_UNUSED (0xff)
 
 /* This means that input attachments without an index map to this attachment.
@@ -987,6 +1000,61 @@ struct vk_dynamic_graphics_state {
 
    /** For command buffers, which bits of dynamic state have changed */
    BITSET_DECLARE(dirty, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+
+   /** vk_static_state::ids of what is set, 0 if that has changed since
+    *
+    * The states which an id stands for are in static_sets.  What a pipeline
+    * leaves dynamic isn't and can change without any effect on the id.
+    */
+   uint64_t static_ids[VK_STATIC_STATE_KIND_COUNT];
+   BITSET_DECLARE(static_sets[VK_STATIC_STATE_KIND_COUNT],
+                  MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+};
+
+/** The structs which dynamic state consists of */
+enum vk_dynamic_state_part {
+   VK_DYNAMIC_STATE_PART_MAIN,
+   VK_DYNAMIC_STATE_PART_VI,
+   VK_DYNAMIC_STATE_PART_SAMPLE_LOCATIONS,
+   VK_DYNAMIC_STATE_PART_COUNT,
+};
+
+/** 8 bytes of dynamic state */
+struct vk_static_state_word {
+   uint64_t mask;
+   uint64_t value;
+};
+
+/** Which state each of the 8 bytes belongs to */
+struct vk_static_state_owners {
+   uint8_t state[8];
+};
+
+/** The static state of a pipeline, prepared for setting it often
+ *
+ * vk_dynamic_graphics_state_copy() looks at every state there is and at each
+ * of its fields.  This only has the words in which the pipeline sets anything.
+ * One pipeline also has a lot in common with the next, and then not even these
+ * have to be looked at: the same id means the same states with the same values.
+ */
+struct vk_static_state {
+   /** Hash of everything below that is of the kind, never 0 */
+   uint64_t ids[VK_STATIC_STATE_KIND_COUNT];
+
+   BITSET_DECLARE(sets[VK_STATIC_STATE_KIND_COUNT],
+                  MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+
+   /** Goes with VK_STATIC_STATE_KIND_OTHER */
+   VkImageAspectFlags rasterization_order_access;
+
+   /** Words are sorted by kind and part.  This is where each of them ends. */
+   uint16_t word_ends[VK_STATIC_STATE_KIND_COUNT][VK_DYNAMIC_STATE_PART_COUNT];
+
+   /** For each word where it is in its struct, and what it belongs to */
+   uint16_t *offsets;
+   struct vk_static_state_owners *owners;
+
+   struct vk_static_state_word words[];
 };
 
 /***/
@@ -1298,6 +1366,37 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
 void
 vk_cmd_set_dynamic_graphics_state(struct vk_command_buffer *cmd,
                                   const struct vk_dynamic_graphics_state *src);
+
+/** Prepare the static state of a pipeline
+ *
+ * :param src:  |in|  What vk_dynamic_graphics_state_fill() has made of it
+ * :returns:          To be freed with vk_free2(), NULL if out of memory
+ */
+struct vk_static_state *
+vk_static_state_create(const struct vk_device *device,
+                       const VkAllocationCallbacks *alloc,
+                       const struct vk_dynamic_graphics_state *src);
+
+void
+vk_dynamic_graphics_state_copy_stale(struct vk_dynamic_graphics_state *dst,
+                                     const struct vk_static_state *src);
+
+/** Does what vk_dynamic_graphics_state_copy() does
+ *
+ * :param dst:  |out| Copy destination
+ * :param src:  |in|  Made of the copy source by vk_static_state_create()
+ */
+static inline void
+vk_dynamic_graphics_state_copy_static(struct vk_dynamic_graphics_state *dst,
+                                      const struct vk_static_state *src)
+{
+   uint64_t stale = 0;
+   for (uint32_t k = 0; k < VK_STATIC_STATE_KIND_COUNT; k++)
+      stale |= dst->static_ids[k] ^ src->ids[k];
+
+   if (stale)
+      vk_dynamic_graphics_state_copy_stale(dst, src);
+}
 
 /** Update cull, winding, polygon mode, depth bias, clamp and clip together.
  * Preserves pending dirty bits and uses the individual setters' comparisons.

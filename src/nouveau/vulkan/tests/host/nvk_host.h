@@ -112,6 +112,7 @@
    X(CmdSetDepthWriteEnable)                                                  \
    X(CmdSetDepthCompareOp)                                                    \
    X(CmdSetDepthBoundsTestEnable)                                             \
+   X(CmdSetDepthBounds)                                                       \
    X(CmdSetStencilTestEnable)                                                 \
    X(CmdSetStencilOp)                                                         \
    X(CmdSetStencilCompareMask)                                                \
@@ -136,9 +137,13 @@
    X(CmdSetProvokingVertexModeEXT)                                            \
    X(CmdSetLineRasterizationModeEXT)                                          \
    X(CmdSetLineStippleEnableEXT)                                              \
+   X(CmdSetLineStippleEXT)                                                    \
    X(CmdSetConservativeRasterizationModeEXT)                                  \
    X(CmdSetRasterizationStreamEXT)                                            \
    X(CmdSetSampleLocationsEnableEXT)                                          \
+   X(CmdSetSampleLocationsEXT)                                                \
+   X(CmdSetColorWriteEnableEXT)                                               \
+   X(CmdSetDepthClipNegativeOneToOneEXT)                                      \
    X(CmdDraw)                                                                 \
    X(CmdDrawIndexed)                                                          \
    X(CmdDrawIndirect)                                                         \
@@ -149,6 +154,11 @@
    X(CmdUpdateBuffer)                                                         \
    X(CmdFillBuffer)                                                           \
    X(CmdCopyBufferToImage)                                                    \
+   X(CmdCopyImageToBuffer)                                                    \
+   X(CmdCopyImage)                                                            \
+   X(CmdBlitImage)                                                            \
+   X(CmdResolveImage)                                                         \
+   X(CmdClearColorImage)                                                      \
    X(CmdClearAttachments)                                                     \
    X(CmdExecuteCommands)                                                      \
    X(CmdBeginQuery)                                                           \
@@ -171,6 +181,7 @@ struct nvk_host {
    uint32_t host_type; /* host-visible, coherent */
    uint32_t image_type;
    VkPhysicalDeviceProperties properties;
+   bool has_format_modifiers; /* VK_EXT_image_drm_format_modifier */
 
 #ifdef NVK_TGD3D_BINDING_VERSION
    /* owner is NULL if the driver did not accept the query */
@@ -210,6 +221,7 @@ struct nvk_host_buffer nvk_host_buffer_create(struct nvk_host *host, VkDeviceSiz
 void nvk_host_buffer_finish(struct nvk_host *host, struct nvk_host_buffer *buffer);
 struct nvk_host_image nvk_host_image_create(struct nvk_host *host, VkFormat format,
                                             uint32_t width, uint32_t height,
+                                            VkSampleCountFlagBits samples,
                                             VkImageUsageFlags usage);
 void nvk_host_image_finish(struct nvk_host *host, struct nvk_host_image *image);
 

@@ -535,6 +535,11 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
 
    P_IMMD(p, NV9097, SET_VIEWPORT_SCALE_OFFSET, ENABLE_TRUE);
 
+   /* This is dynamic state with VK_EXT_depth_clip_control only.  Without it,
+    * nothing but a pipeline would ever set the range which Vulkan demands.
+    */
+   P_IMMD(p, NV9097, SET_VIEWPORT_Z_CLIP, RANGE_ZERO_TO_POSITIVE_W);
+
    P_IMMD(p, NV9097, SET_VIEWPORT_CLIP_CONTROL, {
       .min_z_zero_max_z_one      = MIN_Z_ZERO_MAX_Z_ONE_FALSE,
       .pixel_min_z               = PIXEL_MIN_Z_CLAMP,
@@ -769,6 +774,66 @@ nvk_cmd_buffer_dirty_render_pass(struct nvk_cmd_buffer *cmd)
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
 }
 
+/* Emits dynamic state again as far as it depends on something that the render
+ * pass which begins doesn't have in common with the one before.
+ *
+ * What isn't dirty was emitted for the traits of the last render pass: either
+ * by one of its draws or before that, and then every render pass since has
+ * had the same.
+ */
+static void
+nvk_cmd_buffer_update_pass_traits(struct nvk_cmd_buffer *cmd)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct nvk_rendering_state *render = &cmd->state.gfx.render;
+   struct nvk_pass_shadow *hw = &cmd->state.gfx.pass;
+
+   const VkFormat depth_format = render->depth_att.vk_format;
+   const struct nvk_pass_traits traits = {
+      .color_att_count = render->color_att_count,
+      .has_depth = depth_format != VK_FORMAT_UNDEFINED,
+      .has_float_depth = depth_format == VK_FORMAT_D32_SFLOAT ||
+                         depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .has_stencil = render->stencil_att.vk_format != VK_FORMAT_UNDEFINED,
+   };
+   assert(traits.has_float_depth == vk_format_has_float_depth(depth_format));
+
+   const struct nvk_pass_traits last = hw->traits;
+   hw->traits = traits;
+   if (!hw->traits_known) {
+      hw->traits_known = true;
+      nvk_cmd_buffer_dirty_render_pass(cmd);
+      return;
+   }
+
+   /* nvk_flush_cb_state() */
+   if (traits.color_att_count != last.color_att_count) {
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_CB_WRITE_MASKS);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
+   }
+
+   /* nvk_flush_ds_state() */
+   if (traits.has_depth != last.has_depth) {
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE);
+   }
+   if (traits.has_stencil != last.has_stencil)
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE);
+
+   /* nvk_flush_rs_state() */
+   if (traits.has_float_depth != last.has_float_depth) {
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE);
+   }
+
+   /* Without attachments, nvk_flush_ms_state() sets up the sample layout */
+   if (render->samples == 0)
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+}
+
 static void nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd);
 
 static void
@@ -972,7 +1037,6 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
          render->area = (VkRect2D) { };
          render->layer_count = 0;
          render->view_mask = inheritance_info->viewMask;
-         render->samples = inheritance_info->rasterizationSamples;
 
          render->color_att_count = inheritance_info->colorAttachmentCount;
          for (uint32_t i = 0; i < render->color_att_count; i++) {
@@ -983,6 +1047,19 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
             inheritance_info->depthAttachmentFormat;
          render->stencil_att.vk_format =
             inheritance_info->stencilAttachmentFormat;
+
+         /* The render pass has set up the sample layout of its attachments.
+          * Without any it couldn't, and then that is up to each draw.
+          */
+         bool has_attachments =
+            render->depth_att.vk_format != VK_FORMAT_UNDEFINED ||
+            render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+         for (uint32_t i = 0; i < render->color_att_count; i++) {
+            has_attachments |=
+               render->color_att[i].vk_format != VK_FORMAT_UNDEFINED;
+         }
+         render->samples =
+            has_attachments ? inheritance_info->rasterizationSamples : 0;
 
          const VkRenderingAttachmentLocationInfoKHR att_loc_info_default = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
@@ -1021,6 +1098,12 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
    memset(&cmd->state.gfx, 0, sizeof(cmd->state.gfx));
    cmd->state.gfx.render = render_save;
 
+   /* The runtime's vertex input and sample locations were in there, too.  They
+    * are no longer what the last pipeline had.
+    */
+   memset(cmd->vk.dynamic_graphics_state.static_ids, 0,
+          sizeof(cmd->vk.dynamic_graphics_state.static_ids));
+
    /* We need to keep the flush_root callback */
    cmd->state.gfx.descriptors.flush_root = nvk_cmd_flush_gfx_root_desc;
 
@@ -1028,28 +1111,36 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
 }
 
 static void
-nvk_attachment_init(struct nvk_attachment *att,
+nvk_attachment_init(struct nvk_rendering_state *render,
+                    struct nvk_attachment *att,
                     const VkRenderingAttachmentInfo *info)
 {
-   if (info == NULL || info->imageView == VK_NULL_HANDLE) {
-      *att = (struct nvk_attachment) { .iview = NULL, };
+   if (info == NULL || info->imageView == VK_NULL_HANDLE)
       return;
-   }
 
    VK_FROM_HANDLE(nvk_image_view, iview, info->imageView);
    *att = (struct nvk_attachment) {
       .flags = vk_get_rendering_attachment_flags(info),
       .vk_format = iview->vk.format,
       .iview = iview,
+      .store_op = info->storeOp,
    };
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
       VK_FROM_HANDLE(nvk_image_view, res_iview, info->resolveImageView);
       att->resolve_mode = info->resolveMode;
       att->resolve_iview = res_iview;
+      render->has_resolve = true;
    }
+}
 
-   att->store_op = info->storeOp;
+/* We're outside of a render pass again */
+static void
+nvk_rendering_state_reset(struct nvk_rendering_state *render)
+{
+   for (uint32_t i = 0; i < render->color_att_count; i++)
+      render->color_att[i] = (struct nvk_attachment) { .iview = NULL, };
+   memset(render, 0, offsetof(struct nvk_rendering_state, color_att));
 }
 
 static uint32_t
@@ -1079,6 +1170,12 @@ static void
 nvk_cmd_set_sample_layout(struct nvk_cmd_buffer *cmd,
                           enum nil_sample_layout sample_layout)
 {
+   struct nvk_pass_shadow *hw = &cmd->state.gfx.pass;
+   if (hw->sample_layout_known && hw->sample_layout == sample_layout)
+      return;
+   hw->sample_layout_known = true;
+   hw->sample_layout = sample_layout;
+
    const uint32_t samples = nil_sample_layout_samples(sample_layout);
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 14);
 
@@ -1189,6 +1286,10 @@ nvk_rendering_linear(const struct nvk_rendering_state *render)
       const struct nvk_image_view *iview = render->color_att[i].iview;
       if (iview == NULL)
          continue;
+
+      /* Tiled */
+      if (iview->has_target)
+         return false;
 
       const struct nvk_image *image = (struct nvk_image *)iview->vk.image;
       const uint8_t ip = iview->planes[0].image_plane;
@@ -1327,8 +1428,12 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
+   struct nvk_pass_shadow *hw = &cmd->state.gfx.pass;
 
-   memset(render, 0, sizeof(*render));
+   /* nvk_CmdEndRendering2KHR() leaves nothing behind */
+   assert(render->color_att_count == 0 && render->color_att[0].iview == NULL);
+   assert(render->depth_att.iview == NULL && render->stencil_att.iview == NULL);
+   assert(render->fsr_att.iview == NULL);
 
    render->flags = pRenderingInfo->flags;
    render->area = pRenderingInfo->renderArea;
@@ -1385,13 +1490,13 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    render->color_att_count = pRenderingInfo->colorAttachmentCount;
    for (uint32_t i = 0; i < render->color_att_count; i++) {
-      nvk_attachment_init(&render->color_att[i],
+      nvk_attachment_init(render, &render->color_att[i],
                           &pRenderingInfo->pColorAttachments[i]);
    }
 
-   nvk_attachment_init(&render->depth_att,
+   nvk_attachment_init(render, &render->depth_att,
                        pRenderingInfo->pDepthAttachment);
-   nvk_attachment_init(&render->stencil_att,
+   nvk_attachment_init(render, &render->stencil_att,
                        pRenderingInfo->pStencilAttachment);
 
    const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr_att_info =
@@ -1414,166 +1519,130 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    };
    vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
 
-   nvk_cmd_buffer_dirty_render_pass(cmd);
+   /* Some linear images can't be rendered to in place */
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      const struct nvk_image_view *iview = render->color_att[i].iview;
+      if (iview == NULL || iview->has_target || render->linear)
+         continue;
+
+      const struct nvk_image *image = (struct nvk_image *)iview->vk.image;
+      const uint8_t ip = iview->planes[0].image_plane;
+      if (image->planes[ip].nil.levels[0].tiling.gob_type ==
+          NIL_GOB_TYPE_LINEAR)
+         render->tiled_shadows |= BITFIELD_BIT(i);
+   }
 
    const size_t zcull_count = 47;
    struct nv_push *p = nvk_cmd_buffer_push(
       cmd, NVK_MAX_RTS * 12 + 44 + zcull_count
    );
 
-   P_IMMD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK),
-          render->view_mask);
+   if (!hw->view_mask_known || hw->view_mask != render->view_mask) {
+      hw->view_mask_known = true;
+      hw->view_mask = render->view_mask;
+      P_IMMD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK),
+             render->view_mask);
+   }
 
-   P_MTHD(p, NV9097, SET_SURFACE_CLIP_HORIZONTAL);
-   P_NV9097_SET_SURFACE_CLIP_HORIZONTAL(p, {
-      .x       = render->area.offset.x,
-      .width   = render->area.extent.width,
-   });
-   P_NV9097_SET_SURFACE_CLIP_VERTICAL(p, {
-      .y       = render->area.offset.y,
-      .height  = render->area.extent.height,
-   });
+   if (!hw->area_known ||
+       memcmp(&hw->area, &render->area, sizeof(render->area))) {
+      hw->area_known = true;
+      hw->area = render->area;
+      P_MTHD(p, NV9097, SET_SURFACE_CLIP_HORIZONTAL);
+      P_NV9097_SET_SURFACE_CLIP_HORIZONTAL(p, {
+         .x       = render->area.offset.x,
+         .width   = render->area.extent.width,
+      });
+      P_NV9097_SET_SURFACE_CLIP_VERTICAL(p, {
+         .y       = render->area.offset.y,
+         .height  = render->area.extent.height,
+      });
+   }
 
    enum nil_sample_layout sample_layout = NIL_SAMPLE_LAYOUT_INVALID;
 
-   /* We always emit SET_COLOR_TARGET_A(i) for every color target, regardless
-    * of the number of targets in the render pass.  This ensures that we have
-    * no left over pointers from previous render passes in the hardware.  This
-    * also allows us to point at any render target with SET_CT_SELECT and know
-    * that it's either a valid render target or NULL.
+   /* We always set up every color target, regardless of the number of targets
+    * in the render pass.  This ensures that we have no left over pointers
+    * from previous render passes in the hardware.  This also allows us to
+    * point at any render target with SET_CT_SELECT and know that it's either
+    * a valid render target or NULL.
     */
-   for (uint32_t i = 0; i < NVK_MAX_RTS; i++) {
-      if (render->color_att[i].iview) {
-         const struct nvk_image_view *iview = render->color_att[i].iview;
-         struct nvk_image *image = (struct nvk_image *)iview->vk.image;
-         /* Rendering to multi-planar images is valid for a specific single
-          * plane only, so assert that what we have is a single-plane, obtain
-          * its index, and begin rendering
-          */
-         assert(iview->plane_count == 1);
-         const uint8_t ip = iview->planes[0].image_plane;
-         struct nvk_image_plane *plane = &image->planes[ip];
+   uint32_t color_on = 0;
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      const struct nvk_image_view *iview = render->color_att[i].iview;
+      if (iview == NULL)
+         continue;
 
-         if (!render->linear &&
-             plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR) {
+      struct nvk_image *image = (struct nvk_image *)iview->vk.image;
+      /* Rendering to multi-planar images is valid for a specific single
+       * plane only, so assert that what we have is a single-plane, obtain
+       * its index, and begin rendering
+       */
+      assert(iview->plane_count == 1);
+      struct nvk_render_target target;
+      enum nil_sample_layout target_layout;
+      if (iview->has_target) {
+         target = iview->target;
+         target_layout = iview->planes[0].sample_layout;
+      } else {
+         const uint8_t ip = iview->planes[0].image_plane;
+         const struct nvk_image_plane *plane = &image->planes[ip];
+         if (render->tiled_shadows & BITFIELD_BIT(i)) {
             VkResult result;
             result = nvk_image_ensure_linear_tiled_shadow_mem(dev, image, ip);
             if (result != VK_SUCCESS)
                vk_command_buffer_set_error(&cmd->vk, result);
             plane = &image->linear_tiled_shadows[ip];
          }
-
-         const struct nil_image *nil_image = &plane->nil;
-         const struct nil_image_level *level =
-            &nil_image->levels[iview->vk.base_mip_level];
-         struct nil_Extent4D_Samples level_extent_sa =
-            nil_image_level_extent_sa(nil_image, iview->vk.base_mip_level);
-
-         assert(sample_layout == NIL_SAMPLE_LAYOUT_INVALID ||
-                sample_layout == nil_image->sample_layout);
-         sample_layout = nil_image->sample_layout;
-         render->samples = image->vk.samples;
-
-         uint64_t addr = nvk_image_plane_base_address(plane) + level->offset_B;
-
-         if (nil_image->dim == NIL_IMAGE_DIM_3D) {
-            addr += nil_image_level_z_offset_B(nil_image,
-                                               iview->vk.base_mip_level,
-                                               iview->vk.base_array_layer);
-            assert(layer_count <= iview->vk.extent.depth);
-         } else {
-            addr += iview->vk.base_array_layer *
-                    (uint64_t)nil_image->array_stride_B;
-            assert(layer_count <= iview->vk.layer_count);
-         }
-
-         P_MTHD(p, NV9097, SET_COLOR_TARGET_A(i));
-         P_NV9097_SET_COLOR_TARGET_A(p, i, addr >> 32);
-         P_NV9097_SET_COLOR_TARGET_B(p, i, addr);
-
-         if (level->tiling.gob_type != NIL_GOB_TYPE_LINEAR) {
-            const enum pipe_format p_format =
-               nvk_format_to_pipe_format(iview->vk.format);
-
-            /* We use the stride for depth/stencil targets because the Z/S
-             * hardware has no concept of a tile width.  Instead, we just set
-             * the width to the stride divided by bpp.
-             */
-            const uint32_t row_stride_el =
-               level->row_stride_B / util_format_get_blocksize(p_format);
-            P_NV9097_SET_COLOR_TARGET_WIDTH(p, i, row_stride_el);
-            P_NV9097_SET_COLOR_TARGET_HEIGHT(p, i, level_extent_sa.height);
-            const uint8_t ct_format = nil_format_to_color_target(p_format);
-            P_NV9097_SET_COLOR_TARGET_FORMAT(p, i, ct_format);
-
-            P_NV9097_SET_COLOR_TARGET_MEMORY(p, i, {
-               .block_width   = BLOCK_WIDTH_ONE_GOB,
-               .block_height  = level->tiling.y_log2,
-               .block_depth   = level->tiling.z_log2,
-               .layout        = LAYOUT_BLOCKLINEAR,
-               .third_dimension_control = (nil_image->dim == NIL_IMAGE_DIM_3D) ?
-                  THIRD_DIMENSION_CONTROL_THIRD_DIMENSION_DEFINES_DEPTH_SIZE :
-                  THIRD_DIMENSION_CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
-            });
-
-            P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(p, i, layer_count);
-            P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(p, i,
-               nil_image->array_stride_B >> 2);
-            P_NV9097_SET_COLOR_TARGET_LAYER(p, i, 0);
-         } else {
-            /* NVIDIA can only render to 2D linear images */
-            assert(nil_image->dim == NIL_IMAGE_DIM_2D);
-            /* NVIDIA can only render to non-multisampled images */
-            assert(sample_layout == NIL_SAMPLE_LAYOUT_1X1);
-            /* NVIDIA doesn't support linear array images */
-            assert(iview->vk.base_array_layer == 0 && layer_count == 1);
-
-            /* The render hardware gets grumpy if things aren't 128B-aligned.
-             */
-            uint32_t pitch = level->row_stride_B;
-            assert(addr % 128 == 0);
-            assert(pitch % 128 == 0);
-
-            const enum pipe_format p_format =
-               nvk_format_to_pipe_format(iview->vk.format);
-            /* When memory layout is set to LAYOUT_PITCH, the WIDTH field
-             * takes row pitch
-             */
-            P_NV9097_SET_COLOR_TARGET_WIDTH(p, i, pitch);
-            P_NV9097_SET_COLOR_TARGET_HEIGHT(p, i, level_extent_sa.height);
-
-            const uint8_t ct_format = nil_format_to_color_target(p_format);
-            P_NV9097_SET_COLOR_TARGET_FORMAT(p, i, ct_format);
-
-            P_NV9097_SET_COLOR_TARGET_MEMORY(p, i, {
-               .layout = LAYOUT_PITCH,
-               .third_dimension_control =
-                  THIRD_DIMENSION_CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
-            });
-
-            P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(p, i, 1);
-            P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(p, i, 0);
-            P_NV9097_SET_COLOR_TARGET_LAYER(p, i, 0);
-         }
-
-         P_IMMD(p, NV9097, SET_COLOR_COMPRESSION(i), image->is_compressed);
-      } else {
-         P_MTHD(p, NV9097, SET_COLOR_TARGET_A(i));
-         P_NV9097_SET_COLOR_TARGET_A(p, i, 0);
-         P_NV9097_SET_COLOR_TARGET_B(p, i, 0);
-         P_NV9097_SET_COLOR_TARGET_WIDTH(p, i, 64);
-         P_NV9097_SET_COLOR_TARGET_HEIGHT(p, i, 0);
-         P_NV9097_SET_COLOR_TARGET_FORMAT(p, i, V_DISABLED);
-         P_NV9097_SET_COLOR_TARGET_MEMORY(p, i, {
-            .layout        = LAYOUT_BLOCKLINEAR,
-         });
-         P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(p, i, layer_count);
-         P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(p, i, 0);
-         P_NV9097_SET_COLOR_TARGET_LAYER(p, i, 0);
-
-         P_IMMD(p, NV9097, SET_COLOR_COMPRESSION(i), ENABLE_TRUE);
+         nvk_image_view_get_color_target(iview, plane, &target);
+         target_layout = plane->nil.sample_layout;
       }
+
+      assert(sample_layout == NIL_SAMPLE_LAYOUT_INVALID ||
+             sample_layout == target_layout);
+      sample_layout = target_layout;
+      render->samples = image->vk.samples;
+
+      assert(layer_count <= (image->vk.image_type == VK_IMAGE_TYPE_3D ?
+                             iview->vk.extent.depth : iview->vk.layer_count));
+      assert(!render->linear || layer_count == 1);
+      target.dw[NVK_COLOR_TARGET_LAYERS_DW] = layer_count;
+
+      color_on |= BITFIELD_BIT(i);
+      if ((hw->color_on & BITFIELD_BIT(i)) &&
+          !memcmp(&hw->color[i], &target, sizeof(target)))
+         continue;
+      hw->color[i] = target;
+
+      P_MTHD(p, NV9097, SET_COLOR_TARGET_A(i));
+      P_INLINE_ARRAY(p, target.dw, NVK_COLOR_TARGET_COMPRESS_DW);
+      P_IMMD(p, NV9097, SET_COLOR_COMPRESSION(i),
+             target.dw[NVK_COLOR_TARGET_COMPRESS_DW]);
    }
+   hw->color_on = color_on;
+
+   if (hw->color_off_layers != layer_count) {
+      hw->color_off_layers = layer_count;
+      hw->color_off = 0;
+   }
+   const uint32_t color_off = BITFIELD_MASK(NVK_MAX_RTS) & ~color_on;
+   u_foreach_bit(i, color_off & ~hw->color_off) {
+      P_MTHD(p, NV9097, SET_COLOR_TARGET_A(i));
+      P_NV9097_SET_COLOR_TARGET_A(p, i, 0);
+      P_NV9097_SET_COLOR_TARGET_B(p, i, 0);
+      P_NV9097_SET_COLOR_TARGET_WIDTH(p, i, 64);
+      P_NV9097_SET_COLOR_TARGET_HEIGHT(p, i, 0);
+      P_NV9097_SET_COLOR_TARGET_FORMAT(p, i, V_DISABLED);
+      P_NV9097_SET_COLOR_TARGET_MEMORY(p, i, {
+         .layout        = LAYOUT_BLOCKLINEAR,
+      });
+      P_NV9097_SET_COLOR_TARGET_THIRD_DIMENSION(p, i, layer_count);
+      P_NV9097_SET_COLOR_TARGET_ARRAY_PITCH(p, i, 0);
+      P_NV9097_SET_COLOR_TARGET_LAYER(p, i, 0);
+
+      P_IMMD(p, NV9097, SET_COLOR_COMPRESSION(i), ENABLE_TRUE);
+   }
+   hw->color_off = color_off;
 
    if (render->depth_att.iview || render->stencil_att.iview) {
       struct nvk_image_view *iview = render->depth_att.iview ?
@@ -1582,86 +1651,58 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
       const struct nvk_image *image = (struct nvk_image *)iview->vk.image;
 
-      uint64_t addr;
-      uint32_t base_array_layer, mip_level;
-      struct nil_image nil_image;
-      get_depth_stencil_plane_params(iview, 0, layer_count, &addr,
-                                     &base_array_layer, &mip_level,
-                                     &nil_image);
+      struct nvk_render_target target;
+      if (iview->has_target)
+         target = iview->target;
+      else
+         nvk_image_view_get_zeta_target(pdev, iview, &target);
 
-      const struct nil_image_level *level = &nil_image.levels[mip_level];
       assert(sample_layout == NIL_SAMPLE_LAYOUT_INVALID ||
-             sample_layout == nil_image.sample_layout);
-      sample_layout = nil_image.sample_layout;
+             sample_layout == iview->planes[0].sample_layout);
+      sample_layout = iview->planes[0].sample_layout;
       render->samples = image->vk.samples;
 
-      P_MTHD(p, NV9097, SET_ZT_A);
-      P_NV9097_SET_ZT_A(p, addr >> 32);
-      P_NV9097_SET_ZT_B(p, addr);
+      assert(layer_count <= (image->vk.image_type == VK_IMAGE_TYPE_3D ?
+                             iview->vk.extent.depth : iview->vk.layer_count));
+      target.dw[NVK_ZETA_TARGET_LAYERS_DW] += layer_count;
 
-      /* We want the combined Z/S format for the SET_ZT_FORMAT packet */
-      const enum pipe_format zs_p_format =
-         nvk_format_to_pipe_format(image->vk.format);
-      const uint8_t zs_format = nil_format_to_depth_stencil(zs_p_format);
+      if (!hw->zeta_on || memcmp(&hw->zeta, &target, sizeof(target))) {
+         hw->zeta_on = true;
+         hw->zeta_off = false;
+         hw->zeta = target;
 
-      if (pdev->info.cls_eng3d >= BLACKWELL_A) {
-         P_NVCD97_SET_ZT_FORMAT(p, {
-            .v = zs_format,
-            .stencil_is_separate = image->separate_zs,
-         });
-      } else {
-         assert(!image->separate_zs);
-         P_NV9097_SET_ZT_FORMAT(p, zs_format);
-      }
+         P_MTHD(p, NV9097, SET_ZT_A);
+         P_INLINE_ARRAY(p, target.dw, NVK_ZETA_TARGET_SIZE_DW);
 
-      assert(level->tiling.gob_type != NIL_GOB_TYPE_LINEAR);
-      assert(level->tiling.z_log2 == 0);
-      P_NV9097_SET_ZT_BLOCK_SIZE(p, {
-         .width = WIDTH_ONE_GOB,
-         .height = level->tiling.y_log2,
-         .depth = DEPTH_ONE_GOB,
-      });
-      P_NV9097_SET_ZT_ARRAY_PITCH(p, nil_image.array_stride_B >> 2);
+         P_IMMD(p, NV9097, SET_ZT_SELECT, 1 /* target_count */);
 
-      P_IMMD(p, NV9097, SET_ZT_SELECT, 1 /* target_count */);
+         P_MTHD(p, NV9097, SET_ZT_SIZE_A);
+         P_INLINE_ARRAY(p, &target.dw[NVK_ZETA_TARGET_SIZE_DW], 3);
 
-      struct nil_Extent4D_Samples level_extent_sa =
-         nil_image_level_extent_sa(&nil_image, mip_level);
+         P_IMMD(p, NV9097, SET_ZT_LAYER, target.dw[NVK_ZETA_TARGET_LAYER_DW]);
 
-      /* We use the stride for depth/stencil targets because the Z/S hardware
-       * has no concept of a tile width.  Instead, we just set the width to
-       * the stride divided by bpp.
-       */
-      enum pipe_format p_format = nil_image.format.p_format;
-      const uint32_t row_stride_el =
-         level->row_stride_B / util_format_get_blocksize(p_format);
+         P_IMMD(p, NV9097, SET_Z_COMPRESSION,
+                target.dw[NVK_ZETA_TARGET_COMPRESS_DW]);
 
-      P_MTHD(p, NV9097, SET_ZT_SIZE_A);
-      P_NV9097_SET_ZT_SIZE_A(p, row_stride_el);
-      P_NV9097_SET_ZT_SIZE_B(p, level_extent_sa.height);
-      P_NV9097_SET_ZT_SIZE_C(p, {
-         .third_dimension  = base_array_layer + layer_count,
-         .control          = CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE,
-      });
-
-      P_IMMD(p, NV9097, SET_ZT_LAYER, base_array_layer);
-
-      P_IMMD(p, NV9097, SET_Z_COMPRESSION, image->is_compressed);
-
-      if (nvk_cmd_buffer_3d_cls(cmd) >= MAXWELL_B) {
-         P_IMMD(p, NVC597, SET_ZT_SPARSE, {
-            .enable = ENABLE_FALSE,
-         });
+         if (nvk_cmd_buffer_3d_cls(cmd) >= MAXWELL_B) {
+            P_IMMD(p, NVC597, SET_ZT_SPARSE, {
+               .enable = ENABLE_FALSE,
+            });
+         }
       }
 
       if (nvk_cmd_buffer_3d_cls(cmd) >= BLACKWELL_A &&
           (image->separate_zs || image->vk.format == VK_FORMAT_S8_UINT)) {
+         uint64_t addr;
+         uint32_t base_array_layer, mip_level;
+         struct nil_image nil_image;
          get_depth_stencil_plane_params(iview, image->separate_zs, layer_count,
                                         &addr, &base_array_layer, &mip_level,
                                         &nil_image);
+         const struct nil_image_level *level = &nil_image.levels[mip_level];
          struct nil_Extent4D_Samples level_extent_sa =
             nil_image_level_extent_sa(&nil_image, mip_level);
-         p_format = nil_image.format.p_format;
+         const enum pipe_format p_format = nil_image.format.p_format;
          const uint32_t row_stride_el =
             level->row_stride_B / util_format_get_blocksize(p_format);
 
@@ -1681,9 +1722,13 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          P_NVCD97_SET_ST_SIZE_A(p, row_stride_el);
          P_NVCD97_SET_ST_SIZE_B(p, level_extent_sa.height);
       }
-   } else {
+   } else if (!hw->zeta_off) {
+      hw->zeta_off = true;
+      hw->zeta_on = false;
       P_IMMD(p, NV9097, SET_ZT_SELECT, 0 /* target_count */);
    }
+
+   nvk_cmd_buffer_update_pass_traits(cmd);
 
    struct nvk_image *zcull_image = nvk_get_zcull_image(render);
    struct nvk_zcull_plane *zcull_plane =
@@ -1701,6 +1746,7 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    render->zcull_enabled = use_zcull;
 
    if (use_zcull) {
+      hw->zcull_off = false;
       uint32_t start_count = nv_push_dw_count(p);
       struct nil_zcull zcull_info;
       uint64_t addr_begin, addr_end;
@@ -1786,7 +1832,8 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
       uint32_t end_count = nv_push_dw_count(p);
       assert(end_count - start_count <= zcull_count);
-   } else {
+   } else if (!hw->zcull_off) {
+      hw->zcull_off = true;
       P_IMMD(p, NV9097, SET_ACTIVE_ZCULL_REGION, 0x3f);
    }
 
@@ -1916,22 +1963,11 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (render->flags & VK_RENDERING_RESUMING_BIT)
       return;
 
-   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
-      const struct nvk_image_view *iview = render->color_att[i].iview;
-      if (iview == NULL)
-         continue;
-
-      const struct nvk_image *image = (struct nvk_image *)iview->vk.image;
-      assert(iview->plane_count == 1);
-      const uint8_t ip = iview->planes[0].image_plane;
-      const struct nvk_image_plane *plane = &image->planes[ip];
-
-      const VkAttachmentLoadOp load_op =
-         pRenderingInfo->pColorAttachments[i].loadOp;
-      if (!render->linear &&
-          plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR &&
-          load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
-         nvk_linear_render_copy(cmd, iview, render->area, true);
+   u_foreach_bit(i, render->tiled_shadows) {
+      if (pRenderingInfo->pColorAttachments[i].loadOp ==
+          VK_ATTACHMENT_LOAD_OP_LOAD)
+         nvk_linear_render_copy(cmd, render->color_att[i].iview,
+                                render->area, true);
    }
 
    uint32_t clear_count = 0;
@@ -1996,6 +2032,13 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
 
+   /* Draws leave the layer of their last view selected.  Shaders select the
+    * first one, but only when they are emitted, and pipelines with and without
+    * views can have the same shaders.
+    */
+   if (render->view_mask)
+      cmd->state.gfx.shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
+
    if (render->tir_samples) {
       if (render->color_att_count) {
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
@@ -2007,39 +2050,36 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       render->tir_samples = 0;
       BITSET_SET(cmd->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
    }
-   struct nvk_image *zcull_image = nvk_get_zcull_image(render);
-   if (render->zcull_enabled && zcull_image && zcull_image->zcull.addr != 0 &&
-       !(render->flags & VK_RENDERING_SUSPENDING_BIT) &&
-       render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE) {
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
-      P_IMMD(p, NV9097, STORE_ZCULL, 0);
+
+   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+      nvk_rendering_state_reset(render);
+      return;
    }
 
-   if (!(render->flags & VK_RENDERING_SUSPENDING_BIT)) {
-      for (uint32_t i = 0; i < render->color_att_count; i++) {
-         struct nvk_image_view *iview = render->color_att[i].iview;
-         if (iview == NULL)
-            continue;
-
-         struct nvk_image *image = (struct nvk_image *)iview->vk.image;
-         const uint8_t ip = iview->planes[0].image_plane;
-         const struct nvk_image_plane *plane = &image->planes[ip];
-         if (!render->linear &&
-             plane->nil.levels[0].tiling.gob_type == NIL_GOB_TYPE_LINEAR &&
-             render->color_att[i].store_op == VK_ATTACHMENT_STORE_OP_STORE)
-            nvk_linear_render_copy(cmd, iview, render->area, false);
+   if (render->zcull_enabled &&
+       render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+      struct nvk_image *zcull_image = nvk_get_zcull_image(render);
+      if (zcull_image && zcull_image->zcull.addr != 0) {
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+         P_IMMD(p, NV9097, STORE_ZCULL, 0);
       }
    }
 
-   bool need_resolve = false;
+   u_foreach_bit(i, render->tiled_shadows) {
+      if (render->color_att[i].store_op == VK_ATTACHMENT_STORE_OP_STORE)
+         nvk_linear_render_copy(cmd, render->color_att[i].iview,
+                                render->area, false);
+   }
+
+   if (!render->has_resolve) {
+      nvk_rendering_state_reset(render);
+      return;
+   }
 
    /* Translate render state back to VK for meta */
    VkRenderingAttachmentInfo vk_color_att[NVK_MAX_RTS];
    VkRenderingAttachmentFlagsInfoKHR vk_color_att_flags[NVK_MAX_RTS];
    for (uint32_t i = 0; i < render->color_att_count; i++) {
-      if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE)
-         need_resolve = true;
-
       vk_color_att_flags[i] = (VkRenderingAttachmentFlagsInfoKHR) {
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
          .flags = render->color_att[i].flags,
@@ -2071,9 +2111,6 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          nvk_image_view_to_handle(render->depth_att.resolve_iview),
       .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
    };
-   if (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE)
-      need_resolve = true;
-
    const VkRenderingAttachmentFlagsInfoKHR vk_stencil_att_flags = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
       .flags = render->stencil_att.flags,
@@ -2088,9 +2125,6 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          nvk_image_view_to_handle(render->stencil_att.resolve_iview),
       .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
    };
-   if (render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
-      need_resolve = true;
-
    const VkRenderingInfo vk_render = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = render->area,
@@ -2102,19 +2136,14 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pStencilAttachment = &vk_stencil_att,
    };
 
-   if (render->flags & VK_RENDERING_SUSPENDING_BIT)
-      need_resolve = false;
+   nvk_rendering_state_reset(render);
 
-   memset(render, 0, sizeof(*render));
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+   P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE, {
+      .lines = LINES_ALL,
+   });
 
-   if (need_resolve) {
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
-      P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE, {
-         .lines = LINES_ALL,
-      });
-
-      nvk_meta_resolve_rendering(cmd, &vk_render);
-   }
+   nvk_meta_resolve_rendering(cmd, &vk_render);
 }
 
 void
@@ -3027,9 +3056,11 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
    struct nv_push *p =
       nvk_cmd_buffer_push(cmd, 18 * viewport_count + 4 * NVK_MAX_VIEWPORTS);
 
-   /* Nothing to do for MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT */
-
+   /* With a higher count there are viewports which the hardware has not seen
+    * yet.  If they were set before the count, only the count is dirty.
+    */
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE) ||
        vp_broadcast_dirty) {
@@ -4053,6 +4084,7 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
          P_IMMD(p, NVB197, SET_TIR_MODULATION, COMPONENT_SELECT_NO_MODULATION);
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_ANTI_ALIAS));
          P_INLINE_DATA(p, nvk_mme_anti_alias_samples(render->tir_samples));
+         cmd->state.gfx.pass.sample_layout_known = false;
       }
       /* When we don't have any attachments, we can't know the sample count
        * from the render pass so we need to emit SET_ANTI_ALIAS here.  See the
@@ -4071,6 +4103,7 @@ nvk_flush_ms_state(struct nvk_cmd_buffer *cmd)
             P_IMMD(p, NV9097, SET_ANTI_ALIAS, SAMPLES_MODE_4X4);
             P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_ANTI_ALIAS));
             P_INLINE_DATA(p, nvk_mme_anti_alias_samples(16));
+            cmd->state.gfx.pass.sample_layout_known = false;
          } else {
             nvk_cmd_set_sample_layout(cmd, nil_choose_sample_layout(samples));
          }

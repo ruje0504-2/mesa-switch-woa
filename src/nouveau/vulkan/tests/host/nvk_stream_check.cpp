@@ -7,8 +7,8 @@
  * driver, sends every submission through the KMD's admission code and then
  * through a front-end model, and at each draw
  *
- *  - checks uniform buffers, textures, push constants, vertex and index
- *    buffers against what the API calls asked for, and
+ *  - checks shaders, uniform buffers, textures, push constants, vertex and
+ *    index buffers and attachments against what the API calls asked for, and
  *  - appends the change in effective hardware state to <log>.
  *
  * Two driver builds are equivalent for these workloads when both runs pass
@@ -22,6 +22,8 @@
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
  */
+#include "nvk_passes.h"
+#include "nvk_programs.h"
 #include "stream_bindings.h"
 
 #include <cinttypes>
@@ -55,8 +57,10 @@ struct Expected {
    bool many = false; /* the shader which uses SCENE_MANY_UBOS buffers */
    UboState ubo[SCENE_MANY_UBOS];
    uint32_t handles[SCENE_HANDLES] = {}; /* by binding of the texture set */
-   int variant[2] = {0, 0};
-   bool pipeline = false;
+   UboState array[EXTRA_UBOS];
+   uint32_t image = 0; /* the handle in EXTRA_SET */
+   StageShaders stages = {};
+   const Pipeline *pipeline = nullptr; /* that they come from */
    uint64_t vb = 0, vb_size = 0, ib = 0, ib_size = 0;
    uint32_t vb_stride = 0;
    float push[16] = {};
@@ -66,6 +70,9 @@ struct Expected {
 /* One command buffer's draws in order; submission replays them. */
 struct ExpectedDraw {
    Expected state;
+   const RenderPass *pass;
+   uint32_t samples;
+   bool secondary;
    bool indexed;
    uint32_t first, count, instances;
    int32_t vertex_offset;
@@ -85,13 +92,19 @@ public:
       name(s_.constants, "constants");
       name(s_.geometry, "geometry");
       name(s_.storage, "storage");
+      passes_ = std::make_unique<Passes>(&s_, rng_);
+      for (const PassImage &image : passes_->images())
+         ranges_.push_back({image.address, image.address + image.size - 1, "image " + image.name});
       model_.on_draw = [this](const StreamDraw &d) { draw_seen(d); };
       model_.on_clear = [this](uint32_t v) { log("clear %x\n", v); log_state(nullptr); };
       model_.on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
+      model_.on_copy = [this](const StreamCopy &c) { copy_seen(c); };
       for (unsigned i = 0; i < SCENE_SETS; i++) {
          for (unsigned b = 0; b < SCENE_UBOS; b++)
             sets_[i][b] = {constant((i + b) * SCENE_STEP), SCENE_STEP};
       }
+      programs_ = std::make_unique<Programs>(&s_, spirv, *passes_);
+      create_extra_sets();
       learn_shaders();
       learn_textures();
       model_.fault = fault;
@@ -102,6 +115,9 @@ public:
    ~Check()
    {
       nvk_stream_set_exec(nullptr, nullptr);
+      vk_.DestroyDescriptorPool(vk_.device, extra_pool_, nullptr);
+      programs_.reset();
+      passes_.reset();
       scene_destroy(&s_);
       nvk_host_close(&vk_);
       fclose(log_);
@@ -121,8 +137,10 @@ public:
    const StreamCounters &counters() const { return model_.counters; }
    const uint64_t *fault_points() const { return model_.fault_points; }
    const std::string &lost() const { return model_.fault_text; }
+   const StreamBindings &bindings() const { return bindings_; }
    uint64_t checked_ubos = 0, promoted_ubos = 0, checked_draws = 0, checked_root_reads = 0;
    uint64_t set_updates = 0, secondaries = 0;
+   uint64_t passes = 0, internal_draws = 0;
 
 private:
    static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
@@ -169,34 +187,45 @@ private:
    }
    uint64_t constant(uint32_t offset) const { return s_.constants.address + offset; }
 
+   void create_extra_sets();
+   VkDescriptorImageInfo extra_image(unsigned texture) const;
    void learn_shaders();
    void learn_textures();
    void check_listing(const nvk_probe_shader &shader, const char *name);
-   const nvk_probe_shader &shader(const Expected &e, unsigned stage, char *name, size_t size) const;
-   void log_state(const Expected *e);
+   void log_state(const Expected *e, const StreamDraw *d = nullptr);
    void draw_seen(const StreamDraw &d);
    void dispatch_seen(const uint32_t *qmd);
-   void check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned binding, const UboState &want);
+   void copy_seen(const StreamCopy &c);
+   void check_ubo(const StageShader &shader, unsigned set, unsigned binding, unsigned element, const UboState &want);
    void check_textures(const nvk_probe_shader &shader);
    uint32_t handle_word(const nvk_probe_shader &shader, unsigned binding);
 
    /* Workload */
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
    void begin();
-   void start_state();
-   void bind_all();
+   void begin_pass(const RenderPass &pass, VkRenderingFlags flags = 0);
+   void end_pass(bool suspend = false);
+   void start_state(const Expected *before = nullptr);
+   void bind_all(const Expected *before = nullptr);
    void bind_ubos();
    void bind_textures();
+   void bind_extra();
    void bind_many();
-   void leave_pipeline();
+   void bind_stages(unsigned mask);
+   void bind_objects();
+   bool bind_pipeline(const Pipeline *again = nullptr);
    void step();
    void draw();
    void execute_secondary();
+   void execute_whole_passes();
+   VkCommandBuffer secondary();
+   void suspend_and_resume();
+   void draw_views();
+   void draw_nothing();
    VkDescriptorBufferInfo random_buffer(UboState &want);
    unsigned push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip);
    void write_set(unsigned set, bool all);
    void change_sets();
-   VkCommandBuffer secondary();
 
    nvk_host vk_;
    scene s_;
@@ -205,10 +234,10 @@ private:
    StreamBindings bindings_{model_};
    std::string error_;
    std::vector<Range> ranges_;
-   nvk_probe_shader shaders_[SCENE_UBO_MODES][2][2] = {};
-   nvk_probe_shader pipelines_[SCENE_UBO_MODES][2][2] = {};
-   nvk_probe_shader many_[2][2] = {};
+   StageShader many_[2][2];
    nvk_probe_shader compute_ = {};
+   std::set<uint32_t> vertex_programs_; /* as opposed to the driver's */
+   const Pipeline *recent_pipelines_[SCENE_UBO_MODES][PASS_KINDS][3] = {};
    std::map<uint32_t, std::string> last_state_;
    uint32_t texture_handles_[SCENE_TEXTURES][2] = {};
 
@@ -218,18 +247,29 @@ private:
    bool private_ = false;            /* may use the interface for tgd3d */
    bool fresh_ = true;               /* nothing was pushed to set 0 yet */
    bool handles_known_ = false;      /* set_handles() was used for all */
+   bool extra_known_ = false;        /* everything was pushed to EXTRA_SET */
    uint32_t direct_handles_[SCENE_HANDLES] = {};
    UboState sets_[SCENE_SETS][SCENE_UBOS]; /* contents of the scene's ubo_sets */
    bool bound_[SCENE_SETS] = {};     /* by the command buffer in progress */
    UboState many_set_[SCENE_MANY_UBOS];
    bool many_set_bound_ = false;
-   bool in_secondary_ = false;
+   VkDescriptorPool extra_pool_ = VK_NULL_HANDLE;
+   VkDescriptorSet extra_sets_[SCENE_UBO_MODES][EXTRA_SETS] = {}; /* where they are not pushed */
+   bool in_secondary_ = false;       /* the primary one waits for this */
+   bool pass_fixed_ = false;         /* the render pass must not end */
    std::vector<VkCommandBuffer> secondaries_;
    std::vector<ExpectedDraw> expected_;
    size_t next_expected_ = 0;
+   unsigned views_seen_ = 0;         /* of the expected draw */
    std::vector<Expected> expected_dispatches_;
    size_t next_dispatch_ = 0;
-   unsigned target_ = 0;
+   std::unique_ptr<Passes> passes_;
+   std::unique_ptr<Programs> programs_;
+   StateCommands state_{&s_, rng_};
+   std::deque<RenderPass> used_passes_; /* of the command buffer */
+   const RenderPass *pass_ = nullptr;
+   uint32_t samples_ = 1; /* what the render pass needs */
+   unsigned resolves_ = 0;           /* asked for by the command buffer */
 };
 
 /* The driver has to know all reads of the root table, or it would not keep
@@ -249,45 +289,30 @@ Check::check_listing(const nvk_probe_shader &shader, const char *name)
 void
 Check::learn_shaders()
 {
-   char text[64];
-   for (unsigned m = 0; m < s_.modes; m++) {
-      for (unsigned i = 0; i < 4; i++) {
-         snprintf(text, sizeof(text), "mode %u shader %u.%u", m, i / 2, i % 2);
-         shaders_[m][i / 2][i % 2] = nvk_probe_shader_object(s_.layouts[m].shaders[i / 2][i % 2]);
-         check_listing(shaders_[m][i / 2][i % 2], text);
+   for (unsigned push = 0; push < 2; push++) {
+      for (unsigned i = 0; i < 2; i++) {
+         StageShader &shader = many_[push][i];
+         shader.name = "many " + std::to_string(push) + "." + std::to_string(i);
+         shader.stage = i ? STAGE_FRAGMENT : STAGE_VERTEX;
+         shader.object = s_.many[push].shaders[i];
+         shader.probe = nvk_probe_shader_object(shader.object);
+         shader.ubos = i ? (1u << SCENE_MANY_UBOS) - 1 : 3;
+         check_listing(shader.probe, shader.name.c_str());
       }
+      vertex_programs_.insert(many_[push][0].probe.program);
    }
-   for (unsigned i = 0; i < 4; i++) {
-      snprintf(text, sizeof(text), "many %u.%u", i / 2, i % 2);
-      many_[i / 2][i % 2] = nvk_probe_shader_object(s_.many[i / 2].shaders[i % 2]);
-      check_listing(many_[i / 2][i % 2], text);
+   for (const StageShader &shader : programs_->shaders()) {
+      check_listing(shader.probe, shader.name.c_str());
+      if (shader.stage == STAGE_VERTEX)
+         vertex_programs_.insert(shader.probe.program);
    }
 
    VkCommandBuffer cmd = nvk_host_command_buffer(&vk_, s_.commands);
    nvk_host_begin(&vk_, cmd);
-   for (unsigned m = 0; m < s_.modes; m++) {
-      for (unsigned v = 0; v < 2; v++) {
-         vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[m].pipelines[v]);
-         pipelines_[m][v][0] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_VERTEX_BIT);
-         pipelines_[m][v][1] = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_FRAGMENT_BIT);
-      }
-   }
    vk_.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
    compute_ = nvk_probe_bound_shader(cmd, VK_SHADER_STAGE_COMPUTE_BIT);
    NVK_HOST_VK(vk_.EndCommandBuffer(cmd));
    vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd);
-}
-
-const nvk_probe_shader &
-Check::shader(const Expected &e, unsigned stage, char *name, size_t size) const
-{
-   if (e.many) {
-      const bool push = e.mode != SCENE_UBO_SET;
-      snprintf(name, size, "many %u.%u", push, stage);
-      return many_[push][stage];
-   }
-   snprintf(name, size, "mode %u %s %u.%u", e.mode, e.pipeline ? "pipeline" : "shader", e.variant[stage], stage);
-   return (e.pipeline ? pipelines_ : shaders_)[e.mode][e.variant[stage]][stage];
 }
 
 /* Descriptor memory holds opaque handles.  Learn each set's handles from the
@@ -299,7 +324,7 @@ Check::learn_textures()
    const auto hook = model_.on_draw;
    for (unsigned t = 0; t < SCENE_TEXTURES; t++) {
       model_.on_draw = [&, t](const StreamDraw &) {
-         const nvk_probe_shader &fs = shaders_[SCENE_UBO_SET][0][1];
+         const nvk_probe_shader fs = nvk_probe_shader_object(s_.layouts[SCENE_UBO_SET].shaders[0][1]);
          for (unsigned b = 0; b < 2; b++) {
             const uint32_t offset = nvk_probe_binding_offset(s_.layouts[0].texture, b, 0);
             texture_handles_[t][b] = bindings_.set_word(fs, 1, offset);
@@ -334,20 +359,22 @@ Check::learn_textures()
 }
 
 void
-Check::check_ubo(const nvk_probe_shader &shader, const char *stage, unsigned binding, const UboState &want)
+Check::check_ubo(const StageShader &shader, unsigned set, unsigned binding, unsigned element, const UboState &want)
 {
    const Expected &e = expected_[next_expected_].state;
-   const StreamUbo u = bindings_.ubo(shader, e.many ? s_.many[e.mode != SCENE_UBO_SET].ubo : s_.layouts[e.mode].ubo, 0,
-                                     binding);
+   const VkDescriptorSetLayout layout =
+      e.many ? s_.many[e.mode != SCENE_UBO_SET].ubo : programs_->layout(e.mode).sets[set];
+   const StreamUbo u = bindings_.ubo(shader.probe, layout, set, binding, element,
+                                     set && e.mode == SCENE_UBO_DYNAMIC ? SCENE_UBOS : 0);
    checked_ubos++;
    promoted_ubos += u.promoted;
    if (!u.read) {
-      error("%s binding %u: the shader was compiled without its use", stage, binding);
+      error("%s set %u binding %u: the shader was compiled without its use", shader.name.c_str(), set, binding);
       return;
    }
    if (u.address != want.address || u.size != want.size) {
-      error("%s binding %u (%s): shader sees %s size %x, API bound %s size %x", stage, binding,
-            u.promoted ? "slot" : "memory", address(u.address).c_str(), u.size,
+      error("%s set %u binding %u[%u] (%s): shader sees %s size %x, API bound %s size %x", shader.name.c_str(), set,
+            binding, element, u.promoted ? "slot" : "memory", address(u.address).c_str(), u.size,
             address(want.address).c_str(), want.size);
    }
 }
@@ -374,7 +401,7 @@ Check::check_textures(const nvk_probe_shader &shader)
 }
 
 void
-Check::log_state(const Expected *e)
+Check::log_state(const Expected *e, const StreamDraw *d)
 {
    for (uint32_t m = 0x100; m < NVB197_SET_MME_SHADOW_SCRATCH(0); m += 4) {
       if (!stream_is_state(m))
@@ -383,7 +410,13 @@ Check::log_state(const Expected *e)
       std::string text;
       char number[64];
       bool compiler = false;
-      if (stream_is_address(m)) {
+      if (model_.leftover3d(m)) {
+         if (d && model_.matters(m, d->indexed))
+            error("the draw relies on what an earlier command buffer left in %s (%04x)", stream_method_name(m), m);
+         if (stream_is_address(m - 4))
+            continue;
+         text = "leftover";
+      } else if (stream_is_address(m)) {
          text = address((uint64_t)(v & 0xff) << 32 | model_.reg3d(m + 4));
       } else if (stream_is_address(m - 4)) {
          continue;
@@ -395,11 +428,9 @@ Check::log_state(const Expected *e)
       for (unsigned j = 0; j < 6; j++) {
          if (m == NVB197_SET_PIPELINE_PROGRAM(j)) {
             /* draw_seen() has checked these, and unused stages do not matter */
-            skip = !e || (j != 1 && j != 5);
-            if (!skip) {
-               shader(*e, j == 5, number, sizeof(number));
-               text = number;
-            }
+            skip = !e || !j || !e->stages[j - 1];
+            if (!skip)
+               text = e->stages[j - 1]->name;
          }
          compiler |= m == NVB197_SET_PIPELINE_REGISTER_COUNT(j);
       }
@@ -421,12 +452,19 @@ Check::draw_seen(const StreamDraw &d)
 {
    if (failed())
       return;
+   for (const std::string &e : model_.events)
+      log("event %s\n", e.c_str());
+   if (!vertex_programs_.count(model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(1)))) {
+      /* The driver resolves attachments with draws of its own. */
+      log("internal draw first %u count %u instances %u topology %x\n", d.first, d.count, d.instances, d.topology);
+      log_state(nullptr, &d);
+      internal_draws++;
+      return;
+   }
    if (next_expected_ >= expected_.size()) {
       error("unexpected draw");
       return;
    }
-   for (const std::string &e : model_.events)
-      log("event %s\n", e.c_str());
    const ExpectedDraw &want = expected_[next_expected_];
    log("draw indexed %d first %u count %u instances %u topology %x\n", d.indexed, d.first, d.count,
        d.instances, d.topology);
@@ -437,39 +475,64 @@ Check::draw_seen(const StreamDraw &d)
        model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX) != want.first_instance)
       error("base vertex/instance %x/%x, API %x/%x", model_.reg3d(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX),
             model_.reg3d(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX), want.vertex_offset, want.first_instance);
-   if (model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL) != 1280u << 16 ||
-       model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL) != 720u << 16)
-      error("surface clip %x %x does not fit the render area", model_.reg3d(NVB197_SET_SURFACE_CLIP_HORIZONTAL),
-            model_.reg3d(NVB197_SET_SURFACE_CLIP_VERTICAL));
+   const std::string wrong = passes_->check(model_, *want.pass, want.samples);
+   if (!wrong.empty())
+      error("%s (render pass %s)", wrong.c_str(), want.pass->text().c_str());
 
    const Expected &e = want.state;
-   char vs_name[64], fs_name[64];
-   const nvk_probe_shader &vs = shader(e, 0, vs_name, sizeof(vs_name)), &fs = shader(e, 1, fs_name, sizeof(fs_name));
-   if (model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(1)) != vs.program ||
-       model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(5)) != fs.program)
-      error("%s and %s are not bound", vs_name, fs_name);
-   bindings_.check_data(vs);
-   bindings_.check_data(fs);
+   for (unsigned i = 0; i < STAGES; i++) {
+      const uint32_t setup = model_.reg3d(NVB197_SET_PIPELINE_SHADER(i + 1));
+      const bool on = NVVAL_GET(setup, NVB197, SET_PIPELINE_SHADER, ENABLE);
+      if (!e.stages[i]) {
+         if (on)
+            error("stage %u is on without a shader", i);
+         continue;
+      }
+      const StageShader &shader = *e.stages[i];
+      if (!on || NVVAL_GET(setup, NVB197, SET_PIPELINE_SHADER, TYPE) != i + 1 ||
+          model_.reg3d(NVB197_SET_PIPELINE_PROGRAM(i + 1)) != shader.probe.program)
+         error("%s is not bound", shader.name.c_str());
+      if (model_.reg3d(NVB197_SET_PIPELINE_REGISTER_COUNT(i + 1)) != shader.probe.registers)
+         error("%s does not have %u registers", shader.name.c_str(), shader.probe.registers);
+      bindings_.check_data(shader.probe);
+      for (unsigned b = 0; b < SCENE_MANY_UBOS; b++) {
+         if (shader.ubos >> b & 1)
+            check_ubo(shader, 0, b, 0, e.ubo[b]);
+      }
+      if (shader.flags & READS_TEXTURES)
+         check_textures(shader.probe);
+      for (unsigned i = 0; i < EXTRA_UBOS && (shader.flags & READS_ARRAY); i++)
+         check_ubo(shader, EXTRA_SET, 0, i, e.array[i]);
+      if (shader.flags & READS_IMAGE) {
+         const uint32_t offset = nvk_probe_binding_offset(programs_->layout(e.mode).sets[EXTRA_SET], 1, 0);
+         const uint32_t handle = bindings_.set_word(shader.probe, EXTRA_SET, offset);
+         if (handle != e.image)
+            error("%s sees image %x, API bound %x", shader.name.c_str(), handle, e.image);
+      }
+      for (unsigned c = 0; c < 4 && (shader.flags & READS_PUSH); c++) {
+         uint32_t bits;
+         memcpy(&bits, &e.push[c], 4);
+         if (bindings_.root_word(shader.probe.group, nvk_probe_root_push() + c * 4) != bits)
+            error("push constant %u is stale", c);
+      }
+   }
+
+   const nvk_probe_shader &vs = e.stages[STAGE_VERTEX]->probe;
    if (bindings_.base_vertex(vs.group) != (want.indexed ? (uint32_t)want.vertex_offset : want.first) ||
        bindings_.base_instance(vs.group) != want.first_instance)
       error("shaders see base vertex/instance %x/%x", bindings_.base_vertex(vs.group), bindings_.base_instance(vs.group));
-   check_ubo(vs, vs_name, 0, e.ubo[0]);
-   check_ubo(vs, vs_name, 1, e.ubo[1]);
-   if (e.many) {
-      for (unsigned b = 0; b < SCENE_MANY_UBOS; b++)
-         check_ubo(fs, fs_name, b, e.ubo[b]);
-   } else {
-      check_ubo(fs, fs_name, 2, e.ubo[2]);
-      check_textures(fs);
-   }
-   if (!e.many && e.variant[0]) {
-      for (unsigned i = 0; i < 4; i++) {
-         uint32_t bits;
-         memcpy(&bits, &e.push[i], 4);
-         if (bindings_.root_word(vs.group, nvk_probe_root_push() + i * 4) != bits)
-            error("push constant %u is stale", i);
-      }
-   }
+   uint32_t views = want.pass->view_mask;
+   for (unsigned i = 0; i < views_seen_; i++)
+      views &= views - 1;
+   const uint32_t view = views ? __builtin_ctz(views) : 0;
+   const StageShader *const last = e.stages[STAGE_GEOMETRY] ? e.stages[STAGE_GEOMETRY] :
+                                   e.stages[STAGE_EVALUATION] ? e.stages[STAGE_EVALUATION] : e.stages[STAGE_VERTEX];
+   const uint32_t layer = last->flags & SETS_LAYER ? NVDEF(NVB197, SET_RT_LAYER, CONTROL, GEOMETRY_SHADER_SELECTS_LAYER)
+                                                   : view;
+   if (model_.reg3d(NVB197_SET_RT_LAYER) != layer ||
+       bindings_.root_word(vs.group, nvk_probe_root_view_index()) != view)
+      error("renders to layer %x and sees view %x instead of %x", model_.reg3d(NVB197_SET_RT_LAYER),
+            bindings_.root_word(vs.group, nvk_probe_root_view_index()), view);
 
    const uint32_t format = model_.reg3d(NVB197_SET_VERTEX_STREAM_A_FORMAT(0));
    const uint64_t vb = model_.address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(0));
@@ -490,9 +553,33 @@ Check::draw_seen(const StreamDraw &d)
    }
    if (!bindings_.error.empty())
       error("%s", bindings_.error.c_str());
-   log_state(&e);
-   next_expected_++;
+   log_state(&e, &d);
+   if (!error_.empty()) {
+      error_ += " (";
+      for (const StageShader *stage : e.stages)
+         error_ += stage ? stage->name + ", " : "";
+      error_ += (e.pipeline ? e.pipeline->name : std::string("shader objects")) +
+                (want.secondary ? ", in a secondary command buffer" : "") + ")";
+   }
    checked_draws++;
+   views_seen_++;
+   if (views & (views - 1))
+      return; /* the same for another view */
+   views_seen_ = 0;
+   next_expected_++;
+}
+
+/* Linear images which the hardware cannot render to */
+void
+Check::copy_seen(const StreamCopy &c)
+{
+   if (failed())
+      return;
+   const std::string src = address(c.src), dst = address(c.dst);
+   if (src.rfind("image", 0) && dst.rfind("image", 0))
+      return;
+   log("copy %s%s -> %s%s, %u lines of %u bytes\n", src.c_str(), c.src_linear ? " linear" : "", dst.c_str(),
+       c.dst_linear ? " linear" : "", c.lines, c.src_line_bytes);
 }
 
 void
@@ -700,7 +787,7 @@ Check::push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip)
 void
 Check::bind_ubos()
 {
-   const VkPipelineLayout layout = s_.layouts[now_.mode].pipeline;
+   const VkPipelineLayout layout = programs_->layout(now_.mode).pipeline;
    switch (now_.mode) {
    case SCENE_UBO_SET: {
       const unsigned i = pick(SCENE_SETS);
@@ -734,7 +821,7 @@ Check::bind_textures()
 {
    if (now_.mode != SCENE_UBO_DIRECT) {
       const unsigned set = pick(SCENE_TEXTURES);
-      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[now_.mode].pipeline, 1, 1,
+      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, programs_->layout(now_.mode).pipeline, 1, 1,
                                 &s_.texture_sets[set], 0, nullptr);
       now_.handles[0] = texture_handles_[set][0];
       now_.handles[1] = texture_handles_[set][1];
@@ -754,15 +841,185 @@ Check::bind_textures()
    memcpy(now_.handles, direct_handles_, sizeof(now_.handles));
 }
 
-/* Shader objects need all state to be dynamic. */
-void
-Check::leave_pipeline()
+/* What EXTRA_SET has unless it is pushed: buffers with these indices, plus the
+ * dynamic offsets if there are any */
+static unsigned
+extra_buffer(unsigned set, unsigned element)
 {
-   if (!now_.pipeline)
+   return 40 + set * EXTRA_UBOS + element;
+}
+
+void
+Check::create_extra_sets()
+{
+   const VkDescriptorPoolSize sizes[] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SCENE_UBO_MODES * EXTRA_SETS * EXTRA_UBOS},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, EXTRA_SETS * EXTRA_UBOS},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SCENE_UBO_MODES * EXTRA_SETS},
+   };
+   VkDescriptorPoolCreateInfo pool = {};
+   pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+   pool.maxSets = SCENE_UBO_MODES * EXTRA_SETS;
+   pool.poolSizeCount = 3;
+   pool.pPoolSizes = sizes;
+   NVK_HOST_VK(vk_.CreateDescriptorPool(vk_.device, &pool, nullptr, &extra_pool_));
+   for (unsigned mode = 0; mode < s_.modes; mode++) {
+      for (unsigned i = 0; i < EXTRA_SETS && mode != SCENE_UBO_SET; i++) {
+         VkDescriptorSetAllocateInfo info = {};
+         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+         info.descriptorPool = extra_pool_;
+         info.descriptorSetCount = 1;
+         info.pSetLayouts = &programs_->layout(scene_ubo_mode(mode)).sets[EXTRA_SET];
+         NVK_HOST_VK(vk_.AllocateDescriptorSets(vk_.device, &info, &extra_sets_[mode][i]));
+         VkDescriptorBufferInfo buffers[EXTRA_UBOS];
+         for (unsigned e = 0; e < EXTRA_UBOS; e++)
+            buffers[e] = {s_.constants.handle, extra_buffer(i, e) * SCENE_STEP, SCENE_STEP};
+         const VkDescriptorImageInfo image = extra_image(i);
+         VkWriteDescriptorSet writes[2] = {};
+         writes[0].sType = writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+         writes[0].dstSet = writes[1].dstSet = extra_sets_[mode][i];
+         writes[0].descriptorCount = EXTRA_UBOS;
+         writes[0].descriptorType = mode == SCENE_UBO_DYNAMIC ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC :
+                                                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+         writes[0].pBufferInfo = buffers;
+         writes[1].dstBinding = 1;
+         writes[1].descriptorCount = 1;
+         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         writes[1].pImageInfo = &image;
+         vk_.UpdateDescriptorSets(vk_.device, 2, writes, 0, nullptr);
+      }
+   }
+}
+
+/* The first texture of the scene's set, whose handle is known */
+VkDescriptorImageInfo
+Check::extra_image(unsigned texture) const
+{
+   return {s_.samplers[texture & 1], s_.textures[texture].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+}
+
+void
+Check::bind_extra()
+{
+   const VkPipelineLayout layout = programs_->layout(now_.mode).pipeline;
+   if (now_.mode != SCENE_UBO_SET) {
+      const unsigned set = pick(EXTRA_SETS);
+      uint32_t offsets[EXTRA_UBOS] = {};
+      for (unsigned i = 0; i < EXTRA_UBOS; i++) {
+         if (now_.mode == SCENE_UBO_DYNAMIC)
+            offsets[i] = pick(3) * SCENE_STEP;
+         now_.array[i] = {constant(extra_buffer(set, i) * SCENE_STEP + offsets[i]), SCENE_STEP};
+      }
+      vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, EXTRA_SET, 1,
+                                &extra_sets_[now_.mode][set], now_.mode == SCENE_UBO_DYNAMIC ? EXTRA_UBOS : 0, offsets);
+      now_.image = texture_handles_[set][0];
       return;
-   scene_default_state(&s_, cmd_);
-   now_.vb_stride = 32; /* also set by CmdSetVertexInputEXT */
-   now_.pipeline = false;
+   }
+   VkDescriptorBufferInfo buffers[EXTRA_UBOS];
+   VkDescriptorImageInfo image;
+   VkWriteDescriptorSet writes[EXTRA_UBOS + 1] = {};
+   unsigned n = 0;
+   for (unsigned i = 0; i < EXTRA_UBOS + 1; i++) {
+      if (extra_known_ && pick(2))
+         continue;
+      VkWriteDescriptorSet &write = writes[n++];
+      write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      write.descriptorCount = 1;
+      if (i < EXTRA_UBOS) {
+         buffers[i] = random_buffer(now_.array[i]);
+         write.dstArrayElement = i;
+         write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+         write.pBufferInfo = &buffers[i];
+      } else {
+         const unsigned texture = pick(SCENE_TEXTURES);
+         image = extra_image(texture);
+         now_.image = texture_handles_[texture][0];
+         write.dstBinding = 1;
+         write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         write.pImageInfo = &image;
+      }
+   }
+   if (n)
+      vk_.CmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, EXTRA_SET, n, writes);
+   extra_known_ = true;
+}
+
+/* Shader objects, NULL for stages which are not used */
+void
+Check::bind_stages(unsigned mask)
+{
+   VkShaderStageFlagBits stages[STAGES];
+   VkShaderEXT objects[STAGES];
+   unsigned n = 0;
+   for (unsigned i = 0; i < STAGES; i++) {
+      if (!(mask >> i & 1))
+         continue;
+      stages[n] = stage_bits[i];
+      objects[n++] = now_.stages[i] ? now_.stages[i]->object : VK_NULL_HANDLE;
+   }
+   vk_.CmdBindShadersEXT(cmd_, n, stages, objects);
+   state_.bound(nullptr, now_.stages);
+   state_.object_stages |= mask;
+}
+
+void
+Check::bind_objects()
+{
+   const bool had_pipeline = now_.pipeline;
+   now_.pipeline = nullptr;
+   now_.stages = {};
+   now_.stages[STAGE_VERTEX] = programs_->shader(now_.mode, STAGE_VERTEX, rng_);
+   now_.stages[STAGE_FRAGMENT] = programs_->shader(now_.mode, STAGE_FRAGMENT, rng_);
+
+   /* All shaders of a pipeline go when objects are bound, and stages don't
+    * have to be mentioned once more to remain unused. */
+   const unsigned all = (1 << STAGES) - 1;
+   if (had_pipeline && state_.object_stages == all && pick(2))
+      bind_stages(now_.stages[STAGE_FRAGMENT] ? 1 << STAGE_VERTEX | 1 << STAGE_FRAGMENT : 1 << STAGE_VERTEX);
+   else
+      bind_stages(all);
+}
+
+/* If there are any for the render pass */
+bool
+Check::bind_pipeline(const Pipeline *again)
+{
+   const PassKind kind = passes_->kind(*pass_);
+   if (kind == PASS_OTHER || (again && again->kind != kind))
+      return false;
+   if (again) {
+      now_.pipeline = again;
+   } else {
+      /* Like applications, mostly go back to one of a few. */
+      const Pipeline *&recent = recent_pipelines_[now_.mode][kind][pick(3)];
+      if (!recent || !pick(4))
+         recent = programs_->pipeline(now_.mode, kind, rng_);
+      now_.pipeline = recent;
+   }
+   now_.stages = now_.pipeline->stages;
+   vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, now_.pipeline->handle);
+   state_.bound(now_.pipeline, now_.stages);
+   return true;
+}
+
+/* Shaders and state stay as they are if they go with the pass, except for the
+ * number of samples, which may have to wait for the first draw. */
+void
+Check::begin_pass(const RenderPass &pass, VkRenderingFlags flags)
+{
+   used_passes_.push_back(pass);
+   pass_ = &used_passes_.back();
+   passes++;
+   /* Without attachments the count comes from the command buffer. */
+   samples_ = pass.samples ? pass.samples : state_.samples() && pick(2) ? state_.samples() : 1u << pick(4);
+   const unsigned when = pick(4);
+   if (now_.pipeline && passes_->kind(pass) != now_.pipeline->kind && (pick(2) || !bind_pipeline()))
+      bind_objects();
+   if (when == 0 && state_.need_samples(samples_))
+      state_.set_samples();
+   passes_->begin(cmd_, pass, flags);
+   if (when == 1 && state_.need_samples(samples_))
+      state_.set_samples();
 }
 
 /* A few draws with a shader which has to read some of its uniform buffers
@@ -770,13 +1027,19 @@ Check::leave_pipeline()
 void
 Check::bind_many()
 {
-   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-   const scene_many &many = s_.many[now_.mode != SCENE_UBO_SET];
+   const unsigned push = now_.mode != SCENE_UBO_SET;
+   const scene_many &many = s_.many[push];
    if (now_.mode == SCENE_UBO_DYNAMIC)
       now_.mode = SCENE_UBO_PUSH;
-   leave_pipeline();
    now_.many = true;
-   vk_.CmdBindShadersEXT(cmd_, 2, stages, many.shaders);
+   now_.pipeline = nullptr;
+   now_.stages = {};
+   now_.stages[STAGE_VERTEX] = &many_[push][0];
+   now_.stages[STAGE_FRAGMENT] = &many_[push][1];
+   const unsigned all = (1 << STAGES) - 1;
+   const bool last = pick(2); /* after what they read */
+   if (!last)
+      bind_stages(all);
    if (now_.mode == SCENE_UBO_SET) {
       if (!many_set_bound_) {
          VkDescriptorBufferInfo infos[SCENE_MANY_UBOS];
@@ -793,9 +1056,13 @@ Check::bind_many()
       }
       vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, many.pipeline, 0, 1, &s_.many_set, 0, nullptr);
       memcpy(now_.ubo, many_set_, sizeof(now_.ubo));
+      if (last)
+         bind_stages(all);
       draw();
    } else {
       push_ubos(many.pipeline, SCENE_MANY_UBOS, 0);
+      if (last)
+         bind_stages(all);
       draw();
       for (unsigned n = pick(4); n; n--) {
          push_ubos(many.pipeline, SCENE_MANY_UBOS, 8);
@@ -807,12 +1074,14 @@ Check::bind_many()
    bind_all();
 }
 
+/* The same pipeline as before, if there was one, or anything */
 void
-Check::bind_all()
+Check::bind_all(const Expected *before)
 {
-   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-   leave_pipeline();
-   if (private_) {
+   const Pipeline *const again = before ? before->pipeline : nullptr;
+   if (again) {
+      now_.mode = before->mode;
+   } else if (private_) {
       /* A tgd3d device has no dynamic buffers: handles use their place. */
       static const scene_ubo_mode modes[4] = {SCENE_UBO_DIRECT, SCENE_UBO_DIRECT, SCENE_UBO_PUSH, SCENE_UBO_SET};
       now_.mode = modes[pick(4)];
@@ -821,43 +1090,50 @@ Check::bind_all()
    }
    for (auto &u : now_.ubo)
       u = {};
-   scene_layout &layout = s_.layouts[now_.mode];
-   vk_.CmdBindShadersEXT(cmd_, 2, stages, layout.shaders[0]);
-   now_.variant[0] = now_.variant[1] = 0;
-   const VkShaderStageFlagBits unused[3] = {
-      VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-      VK_SHADER_STAGE_GEOMETRY_BIT,
+   const VkPipelineLayout layout = programs_->layout(now_.mode).pipeline;
+   const auto bind_shaders = [&] {
+      if ((!again && pick(4)) || !bind_pipeline(again))
+         bind_objects();
    };
-   const VkShaderEXT none[3] = {};
-   vk_.CmdBindShadersEXT(cmd_, 3, unused, none);
+   const bool last = pick(2); /* after what they read */
+   if (!last)
+      bind_shaders();
    if (now_.mode == SCENE_UBO_PUSH || now_.mode == SCENE_UBO_DIRECT) {
       /* tgd3d relies on constant buffers it never set to read as zeros */
-      push_ubos(layout.pipeline, SCENE_UBOS, now_.mode == SCENE_UBO_DIRECT && fresh_ ? 2 : 0);
+      push_ubos(layout, SCENE_UBOS, now_.mode == SCENE_UBO_DIRECT && fresh_ ? 2 : 0);
       fresh_ = false;
    } else {
       bind_ubos();
    }
    bind_textures();
+   extra_known_ = false;
+   bind_extra();
    for (auto &f : now_.push)
       f = pick(1000);
-   vk_.CmdPushConstants(cmd_, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, now_.push);
+   vk_.CmdPushConstants(cmd_, layout, push_stages, 0, 64, now_.push);
+   if (last)
+      bind_shaders();
 }
 
-/* Everything a command buffer has to set because it starts with nothing. */
 void
-Check::start_state()
+Check::end_pass(bool suspend)
+{
+   vk_.CmdEndRendering(cmd_);
+   if (!suspend)
+      resolves_ += pass_->resolves();
+}
+
+/* Everything a command buffer has to set because it starts with nothing, or
+ * with nothing left from before it executed another one. */
+void
+Check::start_state(const Expected *before)
 {
    now_ = {};
    fresh_ = true;
    handles_known_ = false;
-   scene_default_state(&s_, cmd_);
-   bind_all();
-   const VkDeviceSize offset = 0, size = 65536, stride = 32;
-   vk_.CmdBindVertexBuffers2(cmd_, 0, 1, &s_.geometry.handle, &offset, &size, &stride);
+   bind_all(before && pick(2) ? before : nullptr);
+   state_.vertex_buffer(0, 65536);
    vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, 65536, 65536, VK_INDEX_TYPE_UINT16);
-   now_.vb = s_.geometry.address;
-   now_.vb_size = 65536;
-   now_.vb_stride = 32;
    now_.ib = s_.geometry.address + 65536;
    now_.ib_size = 65536;
 }
@@ -869,17 +1145,16 @@ Check::begin()
    memset(bound_, 0, sizeof(bound_));
    many_set_bound_ = false;
    nvk_host_begin(&vk_, cmd_);
-   target_ = pick(2);
-   scene_begin_rendering(&s_, cmd_, target_);
+   now_ = {};
+   state_.begin(cmd_);
+   begin_pass(passes_->next());
    start_state();
 }
 
-/* Replaces the render pass with one which is recorded in a secondary command
- * buffer.  Neither of the two inherits any state from the other. */
-void
-Check::execute_secondary()
+VkCommandBuffer
+Check::secondary()
 {
-   VkCommandBuffer primary = cmd_, inner;
+   VkCommandBuffer inner;
    VkCommandBufferAllocateInfo info = {};
    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
    info.commandPool = s_.commands;
@@ -888,33 +1163,142 @@ Check::execute_secondary()
    NVK_HOST_VK(vk_.AllocateCommandBuffers(vk_.device, &info, &inner));
    secondaries_.push_back(inner);
    secondaries++;
+   return inner;
+}
+
+/* Replaces the render pass with one which is recorded in a secondary command
+ * buffer.  Neither of the two inherits any state from the other. */
+void
+Check::execute_secondary()
+{
+   VkCommandBuffer primary = cmd_, inner = secondary();
+   const Expected before = now_;
+   end_pass();
+   used_passes_.push_back(passes_->next());
+   pass_ = &used_passes_.back();
+   passes++;
+   samples_ = pass_->samples ? pass_->samples : 1u << pick(4);
 
    cmd_ = inner;
-   in_secondary_ = true;
-   scene_begin_secondary(&s_, cmd_);
-   start_state();
+   in_secondary_ = pass_fixed_ = true;
+   passes_->begin_secondary(cmd_, *pass_, samples_);
+   state_.begin(cmd_);
+   start_state(&before);
    for (unsigned i = 1 + pick(8); i; i--) {
       for (unsigned n = pick(3); n; n--)
          step();
       draw();
    }
    NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
+   in_secondary_ = pass_fixed_ = false;
+   cmd_ = primary;
+
+   passes_->begin(cmd_, *pass_, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+   vk_.CmdExecuteCommands(cmd_, 1, &inner);
+   end_pass();
+   now_ = {};
+   state_.begin(cmd_);
+   begin_pass(passes_->next());
+   start_state(&before);
+}
+
+/* The same with a secondary command buffer which has render passes itself */
+void
+Check::execute_whole_passes()
+{
+   VkCommandBuffer primary = cmd_, inner = secondary();
+   const Expected before = now_;
+   end_pass();
+
+   cmd_ = inner;
+   in_secondary_ = true;
+   VkCommandBufferInheritanceInfo inheritance = {};
+   inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+   VkCommandBufferBeginInfo info = {};
+   info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+   info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+   info.pInheritanceInfo = &inheritance;
+   NVK_HOST_VK(vk_.BeginCommandBuffer(cmd_, &info));
+   now_ = {};
+   state_.begin(cmd_);
+   begin_pass(passes_->next());
+   start_state(&before);
+   for (unsigned i = 1 + pick(16); i; i--) {
+      for (unsigned n = pick(4); n; n--)
+         step();
+      draw();
+   }
+   end_pass();
+   NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
    in_secondary_ = false;
    cmd_ = primary;
 
-   vk_.CmdEndRendering(cmd_);
-   scene_begin_rendering_secondary(&s_, cmd_, target_);
    vk_.CmdExecuteCommands(cmd_, 1, &inner);
-   vk_.CmdEndRendering(cmd_);
-   target_ = pick(2);
-   scene_begin_rendering(&s_, cmd_, target_);
-   start_state();
+   now_ = {};
+   state_.begin(cmd_);
+   begin_pass(passes_->next());
+   start_state(&before);
+}
+
+/* One render pass in two parts */
+void
+Check::suspend_and_resume()
+{
+   end_pass();
+   begin_pass(passes_->next(), VK_RENDERING_SUSPENDING_BIT);
+   pass_fixed_ = true;
+   for (unsigned i = pick(4); i; i--) {
+      step();
+      draw();
+   }
+   pass_fixed_ = false;
+   end_pass(true);
+   passes_->begin(cmd_, *pass_, VK_RENDERING_RESUMING_BIT);
+}
+
+/* A render pass whose draws go to two layers.  Shader objects can't. */
+void
+Check::draw_views()
+{
+   end_pass();
+   begin_pass(passes_->multiview());
+   bind_pipeline();
+   for (unsigned i = pick(4); i; i--) {
+      if (!pick(3))
+         bind_pipeline();
+      bind_ubos();
+      bind_textures();
+      draw();
+   }
+   end_pass();
+   begin_pass(passes_->next());
+   draw();
+}
+
+/* What render passes without a draw have changed shows in a later one, best of
+ * all in one which has no attachments of its own. */
+void
+Check::draw_nothing()
+{
+   for (unsigned i = 1 + pick(3); i; i--) {
+      end_pass();
+      begin_pass(passes_->next());
+   }
+   if (pick(2)) {
+      end_pass();
+      begin_pass(passes_->no_attachments());
+   }
 }
 
 void
 Check::draw()
 {
-   ExpectedDraw d = {now_, pick(3) != 0, pick(4), 3 + 3 * pick(8), pick(4) ? 1u : 2u, 0, pick(4) ? 0u : 5u};
+   if (state_.need_samples(samples_))
+      state_.set_samples();
+   now_.vb = s_.geometry.address + state_.vb_offset;
+   now_.vb_size = state_.vb_size;
+   now_.vb_stride = state_.vb_stride;
+   ExpectedDraw d = {now_, pass_, samples_, in_secondary_, pick(3) != 0, pick(4), 3 + 3 * pick(8), pick(4) ? 1u : 2u, 0, pick(4) ? 0u : 5u};
    if (d.indexed) {
       d.vertex_offset = pick(4) ? 0 : 7;
       vk_.CmdDrawIndexed(cmd_, d.count, d.instances, d.first, d.vertex_offset, d.first_instance);
@@ -927,22 +1311,14 @@ Check::draw()
 void
 Check::step()
 {
-   const VkPipelineLayout layout = s_.layouts[now_.mode].pipeline;
-   const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
-   unsigned op = pick(30);
-   if (in_secondary_ && (op == 23 || op == 24 || op == 28))
-      op = 0; /* it is inside a render pass */
+   unsigned op = pick(34);
+   if ((pass_fixed_ && (op == 23 || op == 24 || op >= 28)) || (in_secondary_ && op == 28))
+      op = 0;
    switch (op) {
    case 0: case 1: case 2: case 3: bind_ubos(); break;
-   case 4: case 5: bind_textures(); break;
-   case 6: { /* same or different vertex buffer */
-      const VkDeviceSize offset = pick(3) * 256, size = 32768, stride = pick(4) ? 32 : 48;
-      vk_.CmdBindVertexBuffers2(cmd_, 0, 1, &s_.geometry.handle, &offset, &size, &stride);
-      now_.vb = s_.geometry.address + offset;
-      now_.vb_size = size;
-      now_.vb_stride = stride;
-      break;
-   }
+   case 4: bind_textures(); break;
+   case 5: bind_extra(); break;
+   case 6: state_.vertex_buffer(pick(3) * 256, 32768); break; /* same or different */
    case 7: {
       const VkDeviceSize offset = 65536 + pick(3) * 256, size = 32768;
       vk_.CmdBindIndexBuffer2KHR(cmd_, s_.geometry.handle, offset, size, VK_INDEX_TYPE_UINT16);
@@ -950,89 +1326,47 @@ Check::step()
       now_.ib_size = size;
       break;
    }
-   case 8:
-      if (now_.pipeline)
-         break;
-      now_.variant[0] = pick(2);
-      vk_.CmdBindShadersEXT(cmd_, 1, &stages[0], &s_.layouts[now_.mode].shaders[now_.variant[0]][0]);
-      break;
-   case 9:
-      if (now_.pipeline)
-         break;
-      now_.variant[1] = pick(2);
-      vk_.CmdBindShadersEXT(cmd_, 1, &stages[1], &s_.layouts[now_.mode].shaders[now_.variant[1]][1]);
+   case 8: case 9: /* another shader for one stage, or all of them */
+      if (now_.pipeline) {
+         bind_pipeline();
+      } else {
+         const unsigned stage = op == 8 ? STAGE_VERTEX : STAGE_FRAGMENT;
+         now_.stages[stage] = programs_->shader(now_.mode, stage, rng_);
+         bind_stages(1 << stage);
+      }
       break;
    case 10: bind_all(); break;
-   case 11:
-      now_.variant[0] = now_.variant[1] = pick(2);
-      vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, s_.layouts[now_.mode].pipelines[now_.variant[0]]);
-      now_.pipeline = true;
-      break;
+   case 11: bind_pipeline(); break;
    case 12:
-      if (now_.pipeline) {
-         leave_pipeline();
-         vk_.CmdBindShadersEXT(cmd_, 2, stages, s_.layouts[now_.mode].shaders[0]);
-         now_.variant[0] = now_.variant[1] = 0;
-      }
+      if (now_.pipeline)
+         bind_objects();
       break;
    case 13: {
       for (unsigned i = 0; i < 4; i++)
          now_.push[i] = pick(3);
-      vk_.CmdPushConstants(cmd_, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, now_.push);
+      vk_.CmdPushConstants(cmd_, programs_->layout(now_.mode).pipeline, push_stages, 0, 16, now_.push);
       break;
    }
-   case 14: {
-      const VkViewport vp = {float(pick(3)), 720, 1280, -720, 0, pick(2) ? 1.0f : 0.5f};
-      vk_.CmdSetViewportWithCount(cmd_, 1, &vp);
+   case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21:
+      for (unsigned n = 1 + pick(4); n; n--)
+         state_.change();
       break;
-   }
-   case 15: {
-      const VkRect2D sc = {{int32_t(pick(3)), 0}, {640u + pick(2) * 640u, 720}};
-      vk_.CmdSetScissorWithCount(cmd_, 1, &sc);
-      break;
-   }
-   case 16: if (!now_.pipeline) vk_.CmdSetCullMode(cmd_, pick(4)); break;
-   case 17: if (!now_.pipeline) vk_.CmdSetFrontFace(cmd_, VkFrontFace(pick(2))); break;
-   case 18:
-      if (!now_.pipeline) {
-         vk_.CmdSetDepthTestEnable(cmd_, pick(2));
-         vk_.CmdSetDepthWriteEnable(cmd_, pick(2));
-         vk_.CmdSetDepthCompareOp(cmd_, VkCompareOp(pick(8)));
+   case 22: /* tessellation and geometry shaders come and go */
+      if (now_.pipeline)
+         break;
+      if (pick(2)) {
+         const bool on = !now_.stages[STAGE_CONTROL];
+         for (unsigned i : {STAGE_CONTROL, STAGE_EVALUATION})
+            now_.stages[i] = on ? programs_->shader(now_.mode, i, rng_) : nullptr;
+         bind_stages(1 << STAGE_CONTROL | 1 << STAGE_EVALUATION);
+      } else {
+         now_.stages[STAGE_GEOMETRY] = now_.stages[STAGE_GEOMETRY] ? nullptr :
+                                       programs_->shader(now_.mode, STAGE_GEOMETRY, rng_);
+         bind_stages(1 << STAGE_GEOMETRY);
       }
-      break;
-   case 19:
-      if (!now_.pipeline) {
-         const VkBool32 enable = pick(2);
-         vk_.CmdSetColorBlendEnableEXT(cmd_, 0, 1, &enable);
-         const VkColorBlendEquationEXT eq = {
-            VkBlendFactor(pick(8)), VkBlendFactor(pick(8)), VkBlendOp(pick(3)),
-            VkBlendFactor(pick(2)), VkBlendFactor(pick(2)), VK_BLEND_OP_ADD,
-         };
-         vk_.CmdSetColorBlendEquationEXT(cmd_, 0, 1, &eq);
-      }
-      break;
-   case 20:
-      if (!now_.pipeline) {
-         const VkColorComponentFlags mask = pick(16);
-         vk_.CmdSetColorWriteMaskEXT(cmd_, 0, 1, &mask);
-         vk_.CmdSetStencilTestEnable(cmd_, pick(2));
-      }
-      vk_.CmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, pick(3));
-      break;
-   case 21:
-      if (!now_.pipeline) {
-         vk_.CmdSetDepthBiasEnable(cmd_, pick(2));
-         vk_.CmdSetDepthBias(cmd_, pick(3), 0, pick(2));
-         vk_.CmdSetPolygonModeEXT(cmd_, pick(2) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE);
-      }
-      break;
-   case 22:
-      if (!now_.pipeline)
-         vk_.CmdSetPrimitiveTopology(cmd_, pick(2) ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST :
-                                                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
       break;
    case 23:
-      vk_.CmdEndRendering(cmd_);
+      end_pass();
       if (pick(2)) {
          vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, s_.compute);
          const unsigned set = pick(2);
@@ -1043,8 +1377,7 @@ Check::step()
          e.compute_ubo = {constant(set * SCENE_STEP), SCENE_STEP};
          expected_dispatches_.push_back(e);
       }
-      target_ = pick(2);
-      scene_begin_rendering(&s_, cmd_, target_);
+      begin_pass(passes_->next());
       break;
    case 24: {
       VkMemoryBarrier2 barrier = {};
@@ -1057,33 +1390,36 @@ Check::step()
       dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
       dep.memoryBarrierCount = 1;
       dep.pMemoryBarriers = &barrier;
-      vk_.CmdEndRendering(cmd_);
+      end_pass();
       vk_.CmdPipelineBarrier2(cmd_, &dep);
-      scene_begin_rendering(&s_, cmd_, target_);
+      begin_pass(pick(2) ? passes_->next() : RenderPass(*pass_));
       break;
    }
    case 25: {
-      VkClearAttachment clear = {};
-      clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      clear.clearValue.color.float32[0] = pick(3) / 2.0f;
-      const VkClearRect rect = {{{0, 0}, {64u + 64u * pick(2), 64}}, 0, 1};
-      vk_.CmdClearAttachments(cmd_, 1, &clear, 1, &rect);
-      break;
-   }
-   case 26: { /* vertex formats and offsets */
-      VkVertexInputBindingDescription2EXT binding = {};
-      binding.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
-      binding.stride = now_.vb_stride;
-      binding.divisor = 1;
-      VkVertexInputAttributeDescription2EXT attributes[2] = {};
-      for (unsigned i = 0; i < 2; i++) {
-         attributes[i].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
-         attributes[i].location = i;
-         attributes[i].format = pick(2) ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SNORM;
-         attributes[i].offset = i * 16 + pick(2) * 4;
+      VkClearAttachment clears[2] = {};
+      unsigned n = 0;
+      const unsigned slot = pick(2) ? 0 : pick(8);
+      if (slot < pass_->colors && pass_->color[slot].view) {
+         clears[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+         clears[n].colorAttachment = slot;
+         clears[n++].clearValue.color.float32[0] = pick(3) / 2.0f;
       }
-      if (!now_.pipeline)
-         vk_.CmdSetVertexInputEXT(cmd_, 1, &binding, 1 + pick(2), attributes);
+      if ((pass_->depth.view || pass_->stencil.view) && (!n || !pick(4))) {
+         clears[n].aspectMask = (pass_->depth.view ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                                (pass_->stencil.view ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+         clears[n].clearValue.depthStencil.depth = pick(3) / 2.0f;
+         clears[n++].clearValue.depthStencil.stencil = pick(3);
+      }
+      if (!n)
+         break;
+      VkClearRect rect = {pass_->area, 0, 1};
+      rect.rect.extent.width = std::min(rect.rect.extent.width, 64u + 64u * pick(2));
+      rect.rect.extent.height = std::min(rect.rect.extent.height, 64u);
+      if (!pass_->view_mask) {
+         rect.baseArrayLayer = pick(pass_->layers);
+         rect.layerCount = 1 + pick(pass_->layers - rect.baseArrayLayer);
+      }
+      vk_.CmdClearAttachments(cmd_, n, clears, 1, &rect);
       break;
    }
    case 27:
@@ -1092,13 +1428,25 @@ Check::step()
       break;
    case 28:
       if (!pick(4))
-         execute_secondary();
+         pick(3) ? execute_secondary() : execute_whole_passes();
       break;
-   default: /* redundant state */
-      if (!now_.pipeline) {
-         vk_.CmdSetPrimitiveRestartEnable(cmd_, VK_FALSE);
-         vk_.CmdBindShadersEXT(cmd_, 1, &stages[0], &s_.layouts[now_.mode].shaders[now_.variant[0]][0]);
-      }
+   case 29:
+      if (!pick(3))
+         suspend_and_resume();
+      break;
+   case 30:
+      if (!pick(3))
+         draw_views();
+      break;
+   case 31:
+      if (!pick(3))
+         draw_nothing();
+      break;
+   default: /* the same again */
+      if (now_.pipeline)
+         vk_.CmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, now_.pipeline->handle);
+      else
+         bind_stages(1 + pick((1 << STAGES) - 1));
 #ifdef NVK_TGD3D_BINDING_VERSION
       if (now_.mode == SCENE_UBO_DIRECT)
          vk_.binding.set_handles(cmd_, 0, SCENE_HANDLES, now_.handles);
@@ -1111,13 +1459,18 @@ void
 Check::run(unsigned seed, unsigned ops, bool use_private)
 {
    rng_.seed(seed);
+   passes_->restart();
    private_ = use_private;
    log("== seed %u\n", seed);
    cmd_ = nvk_host_command_buffer(&vk_, s_.commands);
    for (unsigned done = 0; done < ops && !failed();) {
       expected_.clear();
       expected_dispatches_.clear();
+      used_passes_.clear();
       next_expected_ = next_dispatch_ = 0;
+      views_seen_ = 0;
+      resolves_ = 0;
+      const uint64_t internal = internal_draws;
       begin();
       const unsigned length = 1 + pick(400);
       for (unsigned i = 0; i < length && done < ops; i++, done++) {
@@ -1125,7 +1478,7 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
             step();
          draw();
       }
-      vk_.CmdEndRendering(cmd_);
+      end_pass();
       NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
       nvk_host_submit(&vk_, cmd_);
       NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
@@ -1136,6 +1489,9 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
          error("%zu of %zu draws reached the hardware", next_expected_, expected_.size());
       if (!failed() && next_dispatch_ != expected_dispatches_.size())
          error("%zu of %zu dispatches reached the hardware", next_dispatch_, expected_dispatches_.size());
+      const uint64_t resolves = internal_draws - internal;
+      if (!failed() && (resolves_ ? resolves < resolves_ : resolves != 0))
+         error("%" PRIu64 " internal draws for %u resolves", resolves, resolves_);
    }
    vk_.FreeCommandBuffers(vk_.device, s_.commands, 1, &cmd_);
 }
@@ -1173,8 +1529,13 @@ main(int argc, char **argv)
       report("with the private interface");
    }
    printf("uniform buffers checked %" PRIu64 ", read through hardware slots %" PRIu64 ", root table reads in listings %"
-          PRIu64 ", set updates %" PRIu64 ", secondary command buffers %" PRIu64 "\n",
-          check.checked_ubos, check.promoted_ubos, check.checked_root_reads, check.set_updates, check.secondaries);
+          PRIu64 ", set updates %" PRIu64 "\n",
+          check.checked_ubos, check.promoted_ubos, check.checked_root_reads, check.set_updates);
+   printf("read from sets in hardware slots %" PRIu64 ", through set addresses %" PRIu64 ", from dynamic buffers in the "
+          "root table %" PRIu64 ", with the start of the set's %" PRIu64 "\n", check.bindings().set_slots,
+          check.bindings().set_addresses, check.bindings().dynamic_buffers, check.bindings().dynamic_starts);
+   printf("render passes %" PRIu64 ", internal draws %" PRIu64 ", secondary command buffers %" PRIu64 "\n",
+          check.passes, check.internal_draws, check.secondaries);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);

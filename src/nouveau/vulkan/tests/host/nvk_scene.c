@@ -35,15 +35,15 @@ module(struct nvk_host *host, const void *code, size_t size)
 }
 
 static VkPipeline
-graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned variant,
-                  VkShaderModule fragment)
+graphics_pipeline(struct scene *s, const struct scene_layout *layout, bool blended,
+                  VkShaderModule vertex, VkShaderModule fragment)
 {
    struct nvk_host *host = s->host;
    const VkPipelineShaderStageCreateInfo stages[2] = {
       {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
          .stage = VK_SHADER_STAGE_VERTEX_BIT,
-         .module = s->modules[variant][0],
+         .module = vertex,
          .pName = "main",
       }, {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -63,7 +63,7 @@ graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned v
       VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
    };
    const VkPipelineColorBlendAttachmentState blend = {
-      .blendEnable = variant,
+      .blendEnable = blended,
       .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
       .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
       .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
@@ -98,7 +98,7 @@ graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned v
       .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo) {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
          .polygonMode = VK_POLYGON_MODE_FILL,
-         .cullMode = variant ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT,
+         .cullMode = blended ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT,
          .frontFace = VK_FRONT_FACE_CLOCKWISE,
          .lineWidth = 1.0f,
       },
@@ -109,7 +109,7 @@ graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned v
       .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo) {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
          .depthTestEnable = VK_TRUE,
-         .depthWriteEnable = !variant,
+         .depthWriteEnable = !blended,
          .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
       },
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo) {
@@ -127,8 +127,42 @@ graphics_pipeline(struct scene *s, const struct scene_layout *layout, unsigned v
    return pipeline;
 }
 
+struct program_code {
+   void *code[2];
+   size_t size[2];
+   VkShaderModule modules[2];
+};
+
+/* SCENE_UBO_DIRECT has samplers and images in bindings of their own. */
 static void
-create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2], const size_t size[2][2])
+load_programs(struct nvk_host *host, const char *dir, bool separate, struct program_code programs[SCENE_PROGRAMS])
+{
+   static const char *const names[SCENE_PROGRAMS][3] = {
+      [SCENE_BASIC] = {"scene.vert", "scene.frag", "scene_separate.frag"},
+      [SCENE_CONSTANTS] = {"scene_pc.vert", "scene.frag", "scene_separate.frag"},
+      [SCENE_MATERIAL] = {"scene_material.vert", "scene_frame.frag", "scene_frame_separate.frag"},
+   };
+   for (unsigned p = 0; p < SCENE_PROGRAMS; p++) {
+      for (unsigned i = 0; i < 2; i++) {
+         programs[p].code[i] = read_file(dir, names[p][i + (i && separate)], &programs[p].size[i]);
+         programs[p].modules[i] = module(host, programs[p].code[i], programs[p].size[i]);
+      }
+   }
+}
+
+static void
+free_programs(struct nvk_host *host, struct program_code programs[SCENE_PROGRAMS])
+{
+   for (unsigned p = 0; p < SCENE_PROGRAMS; p++) {
+      for (unsigned i = 0; i < 2; i++) {
+         host->DestroyShaderModule(host->device, programs[p].modules[i], NULL);
+         free(programs[p].code[i]);
+      }
+   }
+}
+
+static void
+create_layout(struct scene *s, enum scene_ubo_mode mode, const struct program_code programs[SCENE_PROGRAMS])
 {
    struct nvk_host *host = s->host;
    struct scene_layout *layout = &s->layouts[mode];
@@ -140,7 +174,7 @@ create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2],
          .descriptorType = mode == SCENE_UBO_DYNAMIC ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC :
                                                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
          .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
       };
    }
    NVK_HOST_VK(host->CreateDescriptorSetLayout(host->device, &(VkDescriptorSetLayoutCreateInfo) {
@@ -189,7 +223,7 @@ create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2],
       .pPushConstantRanges = &range,
    }, NULL, &layout->pipeline));
 
-   for (unsigned v = 0; v < 2; v++) {
+   for (unsigned p = 0; p < SCENE_PROGRAMS; p++) {
       for (unsigned i = 0; i < 2; i++) {
          NVK_HOST_VK(host->CreateShadersEXT(host->device, 1, &(VkShaderCreateInfoEXT) {
             .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
@@ -197,18 +231,23 @@ create_layout(struct scene *s, enum scene_ubo_mode mode, void *const code[2][2],
             .stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
             .nextStage = i ? 0 : VK_SHADER_STAGE_FRAGMENT_BIT,
             .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
-            .codeSize = size[v][i],
-            .pCode = code[v][i],
+            .codeSize = programs[p].size[i],
+            .pCode = programs[p].code[i],
             .pName = "main",
             .setLayoutCount = 2,
             .pSetLayouts = sets,
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
-         }, NULL, &layout->shaders[v][i]));
+         }, NULL, &layout->shaders[p][i]));
       }
-      layout->pipelines[v] =
-         graphics_pipeline(s, layout, v, mode == SCENE_UBO_DIRECT ? s->direct_module : s->modules[v][1]);
    }
+   const VkShaderModule *basic = programs[SCENE_BASIC].modules;
+   const VkShaderModule *constants = programs[SCENE_CONSTANTS].modules;
+   const VkShaderModule *material = programs[SCENE_MATERIAL].modules;
+   layout->pipelines[SCENE_PIPELINE_BASIC] = graphics_pipeline(s, layout, false, basic[0], basic[1]);
+   layout->pipelines[SCENE_PIPELINE_BLENDED] = graphics_pipeline(s, layout, true, constants[0], constants[1]);
+   layout->pipelines[SCENE_PIPELINE_MATERIAL] = graphics_pipeline(s, layout, false, material[0], material[1]);
+   layout->pipelines[SCENE_PIPELINE_FRAGMENT] = graphics_pipeline(s, layout, false, basic[0], material[1]);
 }
 
 static void
@@ -283,29 +322,20 @@ scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
    memset(s, 0, sizeof(*s));
    s->host = host;
 
-   static const char *const names[2][2] = {
-      {"scene.vert", "scene.frag"}, {"scene_pc.vert", "scene.frag"},
-   };
-   void *code[2][2];
-   size_t size[2][2];
-   for (unsigned v = 0; v < 2; v++) {
-      for (unsigned i = 0; i < 2; i++) {
-         code[v][i] = read_file(shader_dir, names[v][i], &size[v][i]);
-         s->modules[v][i] = module(host, code[v][i], size[v][i]);
-      }
-   }
+   struct program_code programs[SCENE_PROGRAMS];
+   load_programs(host, shader_dir, false, programs);
 
    s->constants = nvk_host_buffer_create(host, (SCENE_SETS + 8) * SCENE_STEP);
    s->geometry = nvk_host_buffer_create(host, 1 << 20);
    s->storage = nvk_host_buffer_create(host, 1 << 16);
    for (unsigned i = 0; i < 2; i++) {
-      s->color[i] = nvk_host_image_create(host, VK_FORMAT_B8G8R8A8_UNORM, 1280, 720,
+      s->color[i] = nvk_host_image_create(host, VK_FORMAT_B8G8R8A8_UNORM, 1280, 720, VK_SAMPLE_COUNT_1_BIT,
                                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
    }
-   s->depth = nvk_host_image_create(host, VK_FORMAT_D24_UNORM_S8_UINT, 1280, 720,
+   s->depth = nvk_host_image_create(host, VK_FORMAT_D24_UNORM_S8_UINT, 1280, 720, VK_SAMPLE_COUNT_1_BIT,
                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
    for (unsigned i = 0; i < SCENE_TEXTURES; i++) {
-      s->textures[i] = nvk_host_image_create(host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64,
+      s->textures[i] = nvk_host_image_create(host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_1_BIT,
                                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
    }
    for (unsigned i = 0; i < 2; i++) {
@@ -323,27 +353,23 @@ scene_create(struct scene *s, struct nvk_host *host, const char *shader_dir)
 
    s->modes = SCENE_UBO_VULKAN_MODES;
    for (unsigned mode = 0; mode < SCENE_UBO_VULKAN_MODES; mode++)
-      create_layout(s, mode, code, size);
+      create_layout(s, mode, programs);
 #ifdef NVK_TGD3D_BINDING_VERSION
    if (host->binding.owner) {
-      size_t direct_size;
-      void *direct = read_file(shader_dir, "scene_separate.frag", &direct_size);
-      s->direct_module = module(host, direct, direct_size);
-      create_layout(s, SCENE_UBO_DIRECT, (void *[2][2]) {{code[0][0], direct}, {code[1][0], direct}},
-                    (const size_t[2][2]) {{size[0][0], direct_size}, {size[1][0], direct_size}});
-      free(direct);
+      struct program_code direct[SCENE_PROGRAMS];
+      load_programs(host, shader_dir, true, direct);
+      create_layout(s, SCENE_UBO_DIRECT, direct);
+      free_programs(host, direct);
       s->modes = SCENE_UBO_MODES;
    }
 #endif
    size_t many_size;
    void *many = read_file(shader_dir, "many.frag", &many_size);
    for (unsigned i = 0; i < 2; i++)
-      create_many(s, &s->many[i], i, (void *[2]) {code[0][0], many}, (const size_t[2]) {size[0][0], many_size});
+      create_many(s, &s->many[i], i, (void *[2]) {programs[SCENE_BASIC].code[0], many},
+                  (const size_t[2]) {programs[SCENE_BASIC].size[0], many_size});
    free(many);
-   for (unsigned v = 0; v < 2; v++) {
-      for (unsigned i = 0; i < 2; i++)
-         free(code[v][i]);
-   }
+   free_programs(host, programs);
 
    const VkDescriptorSetLayoutBinding compute_bindings[2] = {
       {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
@@ -509,14 +535,13 @@ scene_destroy(struct scene *s)
    host->DestroyShaderModule(host->device, s->compute_module, NULL);
    host->DestroyPipelineLayout(host->device, s->compute_layout, NULL);
    host->DestroyDescriptorSetLayout(host->device, s->compute_set, NULL);
-   if (s->direct_module)
-      host->DestroyShaderModule(host->device, s->direct_module, NULL);
    for (unsigned mode = 0; mode < s->modes; mode++) {
       struct scene_layout *layout = &s->layouts[mode];
-      for (unsigned v = 0; v < 2; v++) {
-         host->DestroyPipeline(host->device, layout->pipelines[v], NULL);
+      for (unsigned i = 0; i < SCENE_PIPELINES; i++)
+         host->DestroyPipeline(host->device, layout->pipelines[i], NULL);
+      for (unsigned p = 0; p < SCENE_PROGRAMS; p++) {
          for (unsigned i = 0; i < 2; i++)
-            host->DestroyShaderEXT(host->device, layout->shaders[v][i], NULL);
+            host->DestroyShaderEXT(host->device, layout->shaders[p][i], NULL);
       }
       host->DestroyPipelineLayout(host->device, layout->pipeline, NULL);
       host->DestroyDescriptorSetLayout(host->device, layout->ubo, NULL);
@@ -527,8 +552,6 @@ scene_destroy(struct scene *s)
          host->DestroyShaderEXT(host->device, s->many[v].shaders[i], NULL);
       host->DestroyPipelineLayout(host->device, s->many[v].pipeline, NULL);
       host->DestroyDescriptorSetLayout(host->device, s->many[v].ubo, NULL);
-      for (unsigned i = 0; i < 2; i++)
-         host->DestroyShaderModule(host->device, s->modules[v][i], NULL);
       host->DestroySampler(host->device, s->samplers[v], NULL);
       nvk_host_image_finish(host, &s->color[v]);
    }
@@ -540,12 +563,11 @@ scene_destroy(struct scene *s)
    nvk_host_buffer_finish(host, &s->storage);
 }
 
-static void
-begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target, VkRenderingFlags flags)
+void
+scene_begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target)
 {
    s->host->CmdBeginRendering(cmd, &(VkRenderingInfo) {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .flags = flags,
       .renderArea = {{0, 0}, {1280, 720}},
       .layerCount = 1,
       .colorAttachmentCount = 1,
@@ -564,38 +586,6 @@ begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target, VkRenderi
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       },
    });
-}
-
-void
-scene_begin_rendering(struct scene *s, VkCommandBuffer cmd, unsigned target)
-{
-   begin_rendering(s, cmd, target, 0);
-}
-
-void
-scene_begin_rendering_secondary(struct scene *s, VkCommandBuffer cmd, unsigned target)
-{
-   begin_rendering(s, cmd, target, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
-}
-
-void
-scene_begin_secondary(struct scene *s, VkCommandBuffer cmd)
-{
-   NVK_HOST_VK(s->host->BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo) {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
-      .pInheritanceInfo = &(VkCommandBufferInheritanceInfo) {
-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
-         .pNext = &(VkCommandBufferInheritanceRenderingInfo) {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
-            .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &s->color[0].format,
-            .depthAttachmentFormat = s->depth.format,
-            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-         },
-      },
-   }));
 }
 
 void

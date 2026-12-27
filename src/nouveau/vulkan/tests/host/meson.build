@@ -16,8 +16,29 @@ nvk_host_spirv = []
 foreach s : [
   ['scene.vert', 'scene.vert', []],
   ['scene_pc.vert', 'scene.vert', ['-DPUSH_CONSTANTS']],
+  ['scene_planes.vert', 'scene.vert', ['-DPLANES', '-DTABLE=1']],
+  ['scene_layer.vert', 'scene.vert', ['-DLAYER']],
+  ['scene_stream.vert', 'scene.vert', ['-DSTREAM_OUT', '-DTABLE=2']],
+  ['scene_material.vert', 'scene.vert', ['-DMATERIAL']],
+  ['scene_image.vert', 'scene.vert', ['-DIMAGE']],
+  ['scene.tesc', 'scene.tesc', []],
+  ['scene.tese', 'scene.tese', []],
+  ['scene_odd.tese', 'scene.tese', ['-DODD']],
+  ['scene.geom', 'scene.geom', []],
+  ['scene_layer.geom', 'scene.geom', ['-DLAYER']],
   ['scene.frag', 'scene.frag', []],
+  ['scene_early.frag', 'scene.frag', ['-DEARLY', '-DCOVERAGE', '-DTABLE=3']],
+  ['scene_samples.frag', 'scene.frag', ['-DSAMPLES', '-DTABLE=4']],
+  ['scene_depth.frag', 'scene.frag', ['-DDEPTH']],
+  ['scene_frame.frag', 'scene.frag', ['-DFRAME']],
   ['scene_separate.frag', 'scene.frag', ['-DSEPARATE']],
+  ['scene_early_separate.frag', 'scene.frag', ['-DSEPARATE', '-DEARLY', '-DCOVERAGE', '-DTABLE=3']],
+  ['scene_samples_separate.frag', 'scene.frag', ['-DSEPARATE', '-DSAMPLES', '-DTABLE=4']],
+  ['scene_depth_separate.frag', 'scene.frag', ['-DSEPARATE', '-DDEPTH']],
+  ['scene_frame_separate.frag', 'scene.frag', ['-DSEPARATE', '-DFRAME']],
+  ['flat.frag', 'extra.frag', []],
+  ['array.frag', 'extra.frag', ['-DARRAY']],
+  ['image.frag', 'extra.frag', ['-DIMAGE']],
   ['many.frag', 'many.frag', []],
   ['work.comp', 'work.comp', []],
 ]
@@ -54,8 +75,17 @@ nvk_stream_model = static_library(
 )
 nvk_stream_check = executable(
   'nvk-stream-check',
-  ['nvk_stream_check.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
+  ['nvk_stream_check.cpp', 'nvk_passes.cpp', 'nvk_programs.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
   include_directories : [inc_include, inc_src],
   link_with : [nvk_stream_model, nvk_stream_shim],
   dependencies : [dep_dl, idep_nvidia_headers, idep_nouveau_mme, idep_mesautil],
+)
+
+nvk_static_state_check = executable(
+  'nvk-static-state-check',
+  'static_state_check.c',
+  include_directories : [inc_include, inc_src, include_directories('../..')],
+  dependencies : nvk_deps,
+  link_with : libnvk,
+  link_args : ld_args_gc_sections,
 )

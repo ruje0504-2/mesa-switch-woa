@@ -12,6 +12,7 @@
 #include "nvk_descriptor_set.h"
 #include "nvk_descriptor_types.h"
 #include "nvk_image.h"
+#include "nvk_image_view.h"
 #include "nvk_shader.h"
 
 #include "util/compiler.h"
@@ -245,19 +246,19 @@ void nvk_descriptor_state_set_push(struct nvk_descriptor_state *desc,
                                    const void *data);
 
 struct nvk_attachment {
-   VkRenderingAttachmentFlagBitsKHR flags;
-
-   VkFormat vk_format;
    struct nvk_image_view *iview;
-
-   VkResolveModeFlagBits resolve_mode;
    struct nvk_image_view *resolve_iview;
+
+   VkRenderingAttachmentFlagBitsKHR flags;
+   VkFormat vk_format;
+   VkResolveModeFlagBits resolve_mode;
 
    /* Needed to track the value of storeOp in case we need to copy images for
     * the DRM_FORMAT_MOD_LINEAR case */
    VkAttachmentStoreOp store_op;
 };
 
+/** The render pass we're in.  All zero outside of one. */
 struct nvk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -266,16 +267,65 @@ struct nvk_rendering_state {
    uint32_t view_mask;
    uint32_t samples;
 
-   uint32_t color_att_count;
-   struct nvk_attachment color_att[NVK_MAX_RTS];
-   struct nvk_attachment depth_att;
-   struct nvk_attachment stencil_att;
-   struct nvk_attachment fsr_att;
-
    /* True if all the conditions are met to allow rendering to linear */
    bool linear;
    bool zcull_enabled;
    uint8_t tir_samples;
+
+   /* Something has to be resolved in the end */
+   bool has_resolve;
+
+   /* Color attachments which are linear images but rendered to as tiled ones */
+   uint8_t tiled_shadows;
+
+   struct nvk_attachment depth_att;
+   struct nvk_attachment stencil_att;
+   struct nvk_attachment fsr_att;
+
+   /* All zero from color_att_count on */
+   uint32_t color_att_count;
+   struct nvk_attachment color_att[NVK_MAX_RTS];
+};
+
+/** What dynamic state depends on besides itself */
+struct nvk_pass_traits {
+   uint8_t color_att_count;
+   bool has_depth;
+   bool has_float_depth;
+   bool has_stencil;
+};
+
+/** Render pass state which this command buffer has put into hardware
+ *
+ * Render passes often go on with the targets of the one before because all
+ * that happened in between was a copy or a barrier.  All zero stands for not
+ * knowing anything.
+ */
+struct nvk_pass_shadow {
+   /* What dynamic state which isn't dirty was last emitted for */
+   bool traits_known;
+   struct nvk_pass_traits traits;
+
+   bool view_mask_known;
+   bool area_known;
+   bool sample_layout_known;
+   bool zcull_off;
+   uint32_t view_mask;
+   VkRect2D area;
+
+   enum nil_sample_layout sample_layout;
+
+   /* Slots which have the target in color[], and slots without any.  The
+    * latter have a number of layers, too.
+    */
+   uint8_t color_on;
+   uint8_t color_off;
+   uint32_t color_off_layers;
+   struct nvk_render_target color[NVK_MAX_RTS];
+
+   bool zeta_on;
+   bool zeta_off;
+   struct nvk_render_target zeta;
 };
 
 struct nvk_graphics_state {
@@ -330,6 +380,8 @@ struct nvk_graphics_state {
       uint16_t strides[MESA_VK_MAX_VERTEX_BINDINGS];
       VkDeviceAddressRangeKHR buffers[MESA_VK_MAX_VERTEX_BINDINGS];
    } vertex_fetch;
+
+   struct nvk_pass_shadow pass;
 
    /* Used for meta save/restore */
    VkDeviceAddressRangeKHR vb0;

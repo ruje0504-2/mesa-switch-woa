@@ -110,7 +110,7 @@ protected:
    const uint32_t *sampler_header(uint32_t index);
    /* Writes down changed state. After a draw, `streams` has the vertex streams
     * which it read. */
-   void state_seen(bool draw, uint32_t streams = 0);
+   void state_seen(const StreamDraw *draw, uint32_t streams = 0);
    uint32_t reg(uint32_t m) const { return model_->reg3d(m); }
 
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
