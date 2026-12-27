@@ -4742,6 +4742,7 @@ nvk_cmd_flush_gfx_dynamic_state(struct nvk_cmd_buffer *cmd)
                 NVK_DYNAMIC_STATES(COLOR_ATTACHMENT_MAP, COLOR_ATTACHMENT_MAP)))
       nvk_flush_cb_state(cmd);
 
+   cmd->state.gfx.emitted_states |= dirty;
    vk_dynamic_graphics_state_clear_dirty(dyn);
 }
 

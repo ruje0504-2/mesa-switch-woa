@@ -155,6 +155,7 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
    P_IMMD(p, NV9097, SET_ZPASS_PIXEL_COUNT, ENABLE_FALSE);
    P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_TRACK_WITH_FILTER);
 
+   cmd->state.gfx.emitted_states = 0;
    save->dynamic = cmd->vk.dynamic_graphics_state;
    save->_dynamic_vi = cmd->state.gfx._dynamic_vi;
    save->_dynamic_sl = cmd->state.gfx._dynamic_sl;
@@ -174,6 +175,85 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
    nvk_descriptor_state_get_root_array(desc, push, 0, NVK_MAX_PUSH_SIZE,
                                        save->push);
    save->push_known = desc->tracking.push_known;
+}
+
+/* States which an application may leave alone because it hasn't enabled the
+ * extension or feature they belong to.  Then they have their default, which can
+ * be emitted together with others.  Everything else has to be set before it
+ * matters.
+ */
+#define NVK_OPTIONAL_DYNAMIC_STATE(name) \
+   BITFIELD64_BIT(MESA_VK_DYNAMIC_##name)
+static const uint64_t nvk_optional_dynamic_states =
+   NVK_OPTIONAL_DYNAMIC_STATE(TS_DOMAIN_ORIGIN) |
+   NVK_OPTIONAL_DYNAMIC_STATE(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(VP_DEPTH_CLAMP_RANGE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(DR_RECTANGLES) |
+   NVK_OPTIONAL_DYNAMIC_STATE(DR_MODE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(DR_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_DEPTH_CLAMP_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_DEPTH_CLIP_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_CONSERVATIVE_MODE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_PROVOKING_VERTEX) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_RASTERIZATION_STREAM) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_LINE_MODE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(RS_LINE_STIPPLE_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(FSR) |
+   NVK_OPTIONAL_DYNAMIC_STATE(MS_ALPHA_TO_ONE_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(MS_SAMPLE_LOCATIONS_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(CB_LOGIC_OP_ENABLE) |
+   NVK_OPTIONAL_DYNAMIC_STATE(CB_COLOR_WRITE_ENABLES) |
+   NVK_OPTIONAL_DYNAMIC_STATE(COLOR_ATTACHMENT_MAP);
+
+static uint64_t
+nvk_dynamic_states(const BITSET_WORD *bits)
+{
+   return bits[0] | ((uint64_t)bits[1] << 32);
+}
+
+static void
+nvk_set_dynamic_states(BITSET_WORD *bits, uint64_t states)
+{
+   bits[0] = states;
+   bits[1] = states >> 32;
+}
+
+static void
+nvk_meta_restore_dynamic_state(struct nvk_cmd_buffer *cmd,
+                               struct nvk_meta_save_gfx *save)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+
+   /* Whatever meta changed was dirty from then on, until it was emitted.  The
+    * hardware still has the application's version of everything else, for the
+    * properties of the render pass which nvk_graphics_state::pass knows about.
+    */
+   uint64_t dirty = gfx->emitted_states | nvk_dynamic_states(dyn->dirty);
+
+   uint64_t set = nvk_dynamic_states(save->dynamic.set);
+   const uint64_t defaults = dirty & ~set & nvk_optional_dynamic_states;
+   dirty &= set;
+
+   if (unlikely(defaults)) {
+      /* Most of these are at their default now, and if we remember that they
+       * will not have to be emitted again.
+       */
+      nvk_set_dynamic_states(dyn->dirty, 0);
+      nvk_set_dynamic_states(save->dynamic.set, defaults);
+      vk_dynamic_graphics_state_copy(dyn, &save->dynamic);
+      dirty |= nvk_dynamic_states(dyn->dirty);
+      set |= defaults;
+   }
+
+   assert(save->dynamic.vi == &gfx->_dynamic_vi);
+   assert(save->dynamic.ms.sample_locations == &gfx->_dynamic_sl);
+   *dyn = save->dynamic;
+   gfx->_dynamic_vi = save->_dynamic_vi;
+   gfx->_dynamic_sl = save->_dynamic_sl;
+   nvk_set_dynamic_states(dyn->set, set);
+   nvk_set_dynamic_states(dyn->dirty, dirty);
 }
 
 static void
@@ -208,20 +288,7 @@ nvk_meta_end_gfx(struct nvk_cmd_buffer *cmd,
     */
    nvk_descriptor_state_set_dynamic_starts(desc, save->set_dynamic_buffer_start);
 
-   /* Restore the dynamic state */
-   assert(save->dynamic.vi == &cmd->state.gfx._dynamic_vi);
-   assert(save->dynamic.ms.sample_locations == &cmd->state.gfx._dynamic_sl);
-   cmd->vk.dynamic_graphics_state = save->dynamic;
-   cmd->state.gfx._dynamic_vi = save->_dynamic_vi;
-   cmd->state.gfx._dynamic_sl = save->_dynamic_sl;
-   memcpy(cmd->vk.dynamic_graphics_state.dirty,
-          cmd->vk.dynamic_graphics_state.set,
-          sizeof(cmd->vk.dynamic_graphics_state.set));
-
-   /* The hardware has what meta set for anything that isn't dirty now.  Make
-    * the next render pass emit its part of that again.
-    */
-   cmd->state.gfx.pass.traits_known = false;
+   nvk_meta_restore_dynamic_state(cmd, save);
 
    for (uint32_t stage = 0; stage < ARRAY_SIZE(save->shaders); stage++) {
       if (stage == MESA_SHADER_COMPUTE)
