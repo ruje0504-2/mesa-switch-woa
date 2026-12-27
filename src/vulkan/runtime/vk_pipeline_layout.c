@@ -61,6 +61,8 @@ vk_pipeline_layout_init(struct vk_device *device,
             layout->push_descriptor_idx = s;
          }
          dynamic_descriptor_count += set_layout->dynamic_descriptor_count;
+         if (set_layout->dynamic_descriptor_count > 0)
+            layout->dynamic_descriptor_sets |= BITFIELD_BIT(s);
       } else {
          layout->set_layouts[s] = NULL;
       }

@@ -216,6 +216,22 @@ record_tex_descriptor_cbuf_use(nir_tex_instr *tex,
       record_deref_descriptor_cbuf_use(sampler, ctx);
 }
 
+/** Whether the descriptors of a set are always pushed
+ *
+ * Those of descriptor buffers may come from elsewhere.
+ */
+static bool
+cbuf_set_is_push(const struct lower_descriptors_ctx *ctx, uint8_t desc_set)
+{
+   const struct nvk_descriptor_set_layout *set_layout =
+      ctx->set_layouts[desc_set];
+
+   return (set_layout->flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) &&
+          !(set_layout->flags &
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+}
+
 static struct nvk_cbuf
 ubo_deref_to_cbuf(nir_deref_instr *deref,
                   nir_intrinsic_instr **resource_index_out,
@@ -310,14 +326,28 @@ ubo_deref_to_cbuf(nir_deref_instr *deref,
       *offset_out = 0;
       *start_out = offset;
       *end_out = offset + range;
-      const bool has_copy = binding_layout->ubo_copy_index > 0 &&
-                            index < binding_layout->array_size;
+      const uint32_t desc_offset =
+         binding_layout->offset + index * binding_layout->stride;
+
+      /* Pushed descriptors are all there, and those of other sets if they
+       * have a copy, see nvk_binding_wants_ubo_copy().
+       */
+      uint16_t dynamic_idx = 0;
+      if (cbuf_set_is_push(ctx, set)) {
+         assert(desc_offset % sizeof(union nvk_buffer_descriptor) == 0);
+         dynamic_idx = NVK_PUSH_BUFFERS_START +
+                       desc_offset / sizeof(union nvk_buffer_descriptor);
+      } else if (binding_layout->ubo_copy_index > 0 &&
+                 index < binding_layout->array_size) {
+         STATIC_ASSERT(NVK_SET_BUFFERS_START == 1);
+         dynamic_idx = binding_layout->ubo_copy_index + index;
+      }
+
       return (struct nvk_cbuf) {
          .type = NVK_CBUF_TYPE_UBO_DESC,
          .desc_set = set,
-         .dynamic_idx = has_copy ? binding_layout->ubo_copy_index + index : 0,
-         .desc_offset = binding_layout->offset +
-                        index * binding_layout->stride,
+         .dynamic_idx = dynamic_idx,
+         .desc_offset = desc_offset,
       };
    }
 
@@ -414,26 +444,12 @@ record_cbuf_uses_instr(UNUSED nir_builder *b, nir_instr *instr, void *_ctx)
    }
 }
 
-static bool
-cbuf_set_is_push(const struct lower_descriptors_ctx *ctx, uint8_t desc_set)
-{
-   const struct nvk_descriptor_set_layout *set_layout =
-      ctx->set_layouts[desc_set];
-
-   return set_layout != NULL &&
-          (set_layout->flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) &&
-          !(set_layout->flags &
-            VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
-}
-
 /** Whether nvk_cmd_buffer_get_cbuf_addr() finds a uniform buffer descriptor */
 static bool
-ubo_desc_is_cpu_visible(const struct lower_descriptors_ctx *ctx,
-                        const struct nvk_cbuf *cbuf)
+ubo_desc_is_cpu_visible(const struct nvk_cbuf *cbuf)
 {
    assert(cbuf->type == NVK_CBUF_TYPE_UBO_DESC);
-   return cbuf->dynamic_idx > 0 || cbuf_set_is_push(ctx, cbuf->desc_set);
+   return cbuf->dynamic_idx > 0;
 }
 
 /** Finds the place of a uniform buffer among all those in the layout */
@@ -598,7 +614,7 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
 
       if (cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC) {
          const bool cpu_visible = ctx->dev_info->cls_eng3d < TURING_A &&
-                                  ubo_desc_is_cpu_visible(ctx, &cbufs[i].key);
+                                  ubo_desc_is_cpu_visible(&cbufs[i].key);
 
          /* We can't support indirect cbufs in compute yet */
          if ((nir->info.stage == MESA_SHADER_COMPUTE ||

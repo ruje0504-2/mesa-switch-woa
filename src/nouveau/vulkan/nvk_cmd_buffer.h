@@ -114,6 +114,16 @@ enum ENUM_PACKED nvk_descriptor_set_type {
 
 struct nvk_descriptor_set_binding {
    enum nvk_descriptor_set_type type;
+
+   /** Uniform buffer descriptors which the CPU has
+    *
+    * They are nvk_descriptor_set::dynamic_buffers of a set, or what has been
+    * pushed.  Without either there are none.
+    */
+   uint16_t buffers_start;
+   uint16_t buffer_count;
+   const union nvk_buffer_descriptor *buffers;
+
    struct nvk_descriptor_set *set;
    struct nvk_push_descriptor_set *push;
 };
@@ -122,7 +132,7 @@ struct nvk_descriptor_set_binding {
 enum nvk_descriptor_flush {
    /** Some root table words below may be needed on the GPU */
    NVK_DESCRIPTOR_FLUSH_ROOT = BITFIELD_BIT(0),
-   /** nvk_graphics_state::cbuf_groups has dirty slots */
+   /** Slots in nvk_graphics_state::cbuf_groups may need other buffers */
    NVK_DESCRIPTOR_FLUSH_CBUFS = BITFIELD_BIT(1),
    /** Descriptors were pushed */
    NVK_DESCRIPTOR_FLUSH_PUSH_SETS = BITFIELD_BIT(2),
@@ -166,6 +176,29 @@ struct nvk_descriptor_state {
 
    /** Mask of enum nvk_descriptor_flush */
    uint32_t flush;
+
+   /** Sets which resolve to other buffers than for the last draw
+    *
+    * Together with NVK_DESCRIPTOR_FLUSH_CBUFS.  Compute doesn't care.
+    */
+   uint32_t sets_dirty;
+
+   /** Dynamic buffers which have changed since the last draw
+    *
+    * With incompatible pipeline layouts, sets take the same places.  One which
+    * is bound again after another may find that its buffers are there already,
+    * and still resolves to other ones than for the last draw.
+    */
+   uint64_t dynamic_dirty;
+
+   /** Root table words which are sent as soon as they are stale
+    *
+    * For graphics these are the ones which the shaders in cbuf_groups read,
+    * see nvk_descriptor_state_check_flush() about others.  For compute it's
+    * everything.
+    */
+   struct nvk_root_reads reads;
+
    struct nvk_root_tracking tracking;
 };
 
@@ -236,7 +269,8 @@ nvk_descriptor_state_set_addr(struct nvk_descriptor_state *desc, uint32_t s,
    root->sets[s] = addr;
    desc->tracking.sets_known |= bit;
    desc->tracking.sets_stale |= bit;
-   desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
+   if (desc->reads.sets & bit)
+      desc->flush |= NVK_DESCRIPTOR_FLUSH_ROOT;
 }
 
 void nvk_descriptor_state_set_dynamic_starts(struct nvk_descriptor_state *desc,
@@ -353,21 +387,21 @@ struct nvk_graphics_state {
    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
    struct nvk_shader_shadow hw_shaders;
 
-   /* Union of what the shaders in cbuf_groups read */
-   struct nvk_root_reads root_reads;
+   /* Union of the sets which the shaders in cbuf_groups bind as a cbuf */
    uint32_t cbuf_memory_sets;
 
-   /* Groups with dirty slots.  Together with NVK_DESCRIPTOR_FLUSH_CBUFS. */
-   uint8_t cbuf_groups_dirty;
+   /* Groups with a shader */
+   uint8_t cbuf_groups_used;
 
    /** Hardware constant buffer slots of a shader stage
     *
-    * A dirty slot is resolved again for the next draw and only emitted if it
-    * no longer matches what this command buffer last bound there.
+    * Slots which are dirty or depend on nvk_descriptor_state::sets_dirty are
+    * resolved again for the next draw.  They are only emitted if they no
+    * longer match what this command buffer last bound there.
     */
    struct nvk_cbuf_group {
       const struct nvk_shader *shader;
-      uint32_t dirty;
+      uint32_t dirty; /* Together with NVK_DESCRIPTOR_FLUSH_CBUFS */
       struct {
          uint64_t addr;
          uint64_t size_tag; /* Size plus one, 0 if we don't know */
@@ -599,8 +633,11 @@ nvk_cmd_buffer_push_commit(struct nvk_cmd_buffer *cmd,
    assert(p->start == cmd->push.start && p->limit == cmd->push.limit);
    assert(p->end >= cmd->push.end && p->end <= p->limit);
    cmd->push.end = p->end;
-   cmd->push.last_hdr = p->last_hdr;
-   cmd->push.last_hdr_dw = p->last_hdr_dw;
+
+   /* Nobody adds to the last method from here on.  This way it need not be
+    * kept track of at all.
+    */
+   cmd->push.last_hdr = NULL;
 }
 
 void
@@ -814,104 +851,70 @@ void nvk_linear_render_copy(struct nvk_cmd_buffer *cmd,
                             VkRect2D copy_rect,
                             bool copy_to_tiled_shadow);
 
-/** Finds the buffer behind a cbuf slot on the CPU
+/** Whether only the GPU can read the descriptor behind a cbuf slot.
  *
- * Returns false if the address is only in descriptor memory which the CPU
- * may not look at.
+ * Horizon uses indirect loads for some GM20B fragment helpers, see
+ * fragment_cbufs in build_cbuf_map(). WDDM cannot submit that packet.
  */
 static inline bool
+nvk_cmd_buffer_cbuf_is_gpu_only(const struct nvk_physical_device *pdev,
+                                const struct nvk_descriptor_state *desc,
+                                const struct nvk_cbuf *cbuf)
+{
+#if !defined(HAVE_SWITCH_PLATFORM) || NVK_WDDM_STREAM
+   if (nvk_cls_eng3d(&pdev->info) < TURING_A)
+      return false;
+#endif
+   if (cbuf->type != NVK_CBUF_TYPE_UBO_DESC)
+      return false;
+
+   const enum nvk_descriptor_set_type type = desc->sets[cbuf->desc_set].type;
+   return type == NVK_DESCRIPTOR_SET_TYPE_BUFFER ||
+          (type == NVK_DESCRIPTOR_SET_TYPE_SET && cbuf->dynamic_idx == 0);
+}
+
+struct nvk_buffer_address
+nvk_cmd_buffer_get_other_cbuf_addr(const struct nvk_physical_device *pdev,
+                                   const struct nvk_descriptor_state *desc,
+                                   const struct nvk_shader *shader,
+                                   const struct nvk_cbuf *cbuf);
+
+/** Finds the buffer behind a cbuf slot which is not the root table
+ *
+ * Not for nvk_cmd_buffer_cbuf_is_gpu_only() ones.
+ */
+static ALWAYS_INLINE struct nvk_buffer_address
 nvk_cmd_buffer_get_cbuf_addr(const struct nvk_physical_device *pdev,
                              const struct nvk_descriptor_state *desc,
                              const struct nvk_shader *shader,
-                             const struct nvk_cbuf *cbuf,
-                             struct nvk_buffer_address *addr_out)
+                             const struct nvk_cbuf *cbuf)
 {
    const struct nvk_root_descriptor_table *root =
       nvk_descriptor_state_root(desc);
 
-   switch (cbuf->type) {
-   case NVK_CBUF_TYPE_INVALID:
-      *addr_out = (struct nvk_buffer_address) { .size = 0 };
-      return true;
-
-   case NVK_CBUF_TYPE_ROOT_DESC:
-      UNREACHABLE("The caller should handle root descriptors");
-      return false;
-
-   case NVK_CBUF_TYPE_SHADER_DATA:
-      *addr_out = (struct nvk_buffer_address) {
-         .base_addr = shader->data_addr,
-         .size = shader->data_size,
-      };
-      return true;
-
-   case NVK_CBUF_TYPE_DESC_SET:
-      *addr_out = root->sets[cbuf->desc_set];
-      addr_out->size = align(addr_out->size,
-                             nvk_min_cbuf_alignment(&pdev->info));
-      return true;
-
-   case NVK_CBUF_TYPE_DYNAMIC_UBO: {
+   /* These are what changes between draws. */
+   if (likely(cbuf->type == NVK_CBUF_TYPE_UBO_DESC)) {
+      const struct nvk_descriptor_set_binding *binding =
+         &desc->sets[cbuf->desc_set];
+      const uint32_t index =
+         (uint32_t)cbuf->dynamic_idx - binding->buffers_start;
+      if (likely(index < binding->buffer_count))
+         return nvk_ubo_descriptor_addr(pdev, binding->buffers[index]);
+   } else if (cbuf->type == NVK_CBUF_TYPE_DYNAMIC_UBO) {
       const uint8_t dyn_idx =
          root->set_dynamic_buffer_start[cbuf->desc_set] + cbuf->dynamic_idx;
       assert(dyn_idx < NVK_MAX_DYNAMIC_BUFFERS);
       union nvk_buffer_descriptor ubo_desc;
       for (int i = 0; i < 4; i++)
          ubo_desc.values[i] = root->dynamic_buffers[i][dyn_idx];
-      *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
-      return true;
+      return nvk_ubo_descriptor_addr(pdev, ubo_desc);
+   } else if (cbuf->type == NVK_CBUF_TYPE_DESC_SET) {
+      struct nvk_buffer_address addr = root->sets[cbuf->desc_set];
+      addr.size = align(addr.size, nvk_min_cbuf_alignment(&pdev->info));
+      return addr;
    }
 
-   case NVK_CBUF_TYPE_UBO_DESC: {
-      const struct nvk_descriptor_set_binding *binding =
-         &desc->sets[cbuf->desc_set];
-      union nvk_buffer_descriptor ubo_desc = { };
-
-      switch (binding->type) {
-      case NVK_DESCRIPTOR_SET_TYPE_NONE:
-         break;
-
-      case NVK_DESCRIPTOR_SET_TYPE_PUSH:
-         assert(cbuf->desc_offset < NVK_PUSH_DESCRIPTOR_SET_SIZE);
-         if (binding->push != NULL) {
-            memcpy(&ubo_desc, &binding->push->data[cbuf->desc_offset],
-                   sizeof(ubo_desc));
-         }
-         break;
-
-      case NVK_DESCRIPTOR_SET_TYPE_SET:
-         if (likely(cbuf->dynamic_idx > 0)) {
-            /* Only an incompatible set does not have it */
-            if (likely(cbuf->dynamic_idx <= binding->set->buffer_count))
-               ubo_desc = binding->set->dynamic_buffers[cbuf->dynamic_idx - 1];
-            break;
-         }
-         FALLTHROUGH;
-
-      default:
-         /* Horizon uses indirect cbuf loads for GM20B fragment helpers
-          * even when a binding cannot have a CPU copy.  Keep that path
-          * paired with fragment_cbufs in build_cbuf_map().
-          */
-#if defined(HAVE_SWITCH_PLATFORM) && !NVK_WDDM_STREAM
-         return false;
-#else
-         /* Pre-Turing WDDM cannot submit the indirect packet.  Only an
-          * incompatible set can reach this path there.
-          */
-         if (nvk_cls_eng3d(&pdev->info) >= TURING_A)
-            return false;
-         break;
-#endif
-      }
-
-      *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
-      return true;
-   }
-
-   default:
-      UNREACHABLE("Invalid cbuf type");
-   }
+   return nvk_cmd_buffer_get_other_cbuf_addr(pdev, desc, shader, cbuf);
 }
 
 #endif

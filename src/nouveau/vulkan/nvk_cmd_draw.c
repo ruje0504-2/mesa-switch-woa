@@ -987,6 +987,7 @@ nvk_cmd_graphics_state_clobbered(struct nvk_cmd_buffer *cmd, bool shaders)
    for (uint32_t g = 0; g < ARRAY_SIZE(gfx->cbuf_groups); g++) {
       gfx->cbuf_groups[g] = (struct nvk_cbuf_group) { 0 };
    }
+   gfx->cbuf_groups_used = 0;
 
    /* Tokens may bind these */
    gfx->vertex_fetch.bindings_known = 0;
@@ -1112,6 +1113,7 @@ nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
     * We need to reset everything EXCEPT the render pass state.
     */
    struct nvk_rendering_state render_save = cmd->state.gfx.render;
+   nvk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    memset(&cmd->state.gfx, 0, sizeof(cmd->state.gfx));
    cmd->state.gfx.render = render_save;
 
@@ -2565,7 +2567,7 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
 
    struct nvk_root_reads reads = { 0 };
    uint32_t memory_sets = 0;
-   uint32_t unused_groups = BITFIELD_MASK(ARRAY_SIZE(gfx->cbuf_groups));
+   uint32_t used_groups = 0;
    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
       const struct nvk_shader *shader = gfx->shaders[stage];
       if (shader == NULL)
@@ -2576,25 +2578,24 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
 
       const uint32_t g = nvk_cbuf_binding_for_stage(stage, has_task_shader);
       struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
-      unused_groups &= ~BITFIELD_BIT(g);
+      used_groups |= BITFIELD_BIT(g);
       if (group->shader == shader)
          continue;
 
       group->dirty = (group->dirty & shader->cbuf_slots) |
                      nvk_shader_changed_cbuf_slots(shader, group->shader);
       group->shader = shader;
-      if (group->dirty) {
-         gfx->cbuf_groups_dirty |= BITFIELD_BIT(g);
+      if (group->dirty)
          gfx->descriptors.flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
-      }
    }
-   gfx->root_reads = reads;
+   gfx->descriptors.reads = reads;
    gfx->cbuf_memory_sets = memory_sets;
 
-   u_foreach_bit(g, unused_groups) {
+   u_foreach_bit(g, gfx->cbuf_groups_used & ~used_groups) {
       gfx->cbuf_groups[g].shader = NULL;
       gfx->cbuf_groups[g].dirty = 0;
    }
+   gfx->cbuf_groups_used = used_groups;
 
    /* The new shaders may read words which the old ones didn't */
    nvk_descriptor_state_check_flush(&gfx->descriptors, &reads, memory_sets);
@@ -4879,17 +4880,25 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
       nvk_min_cbuf_alignment(&pdev->info);
    struct nvk_graphics_state *gfx = &cmd->state.gfx;
    struct nvk_descriptor_state *desc = &gfx->descriptors;
+   const uint32_t sets_dirty = desc->sets_dirty;
+
+   desc->sets_dirty = 0;
+   desc->dynamic_dirty = 0;
+   desc->flush &= ~NVK_DESCRIPTOR_FLUSH_CBUFS;
 
    bool restore_cb0_at_end = false;
-   u_foreach_bit(g, gfx->cbuf_groups_dirty) {
+   u_foreach_bit(g, gfx->cbuf_groups_used) {
       struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
       const struct nvk_shader *shader = group->shader;
-      if (shader == NULL)
-         continue;
 
       /* This never includes the root table, which stays bound */
-      const uint32_t dirty = group->dirty;
+      uint32_t dirty = group->dirty;
+      u_foreach_bit(s, sets_dirty)
+         dirty |= shader->set_cbuf_slots[s];
       assert(!(dirty & ~shader->cbuf_slots));
+      if (dirty == 0)
+         continue;
+
       group->dirty = 0;
 
       uint32_t gpu_only = 0;
@@ -4898,19 +4907,18 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
       struct nv_push *p = &push;
 
       u_foreach_bit(c, dirty) {
-         struct nvk_buffer_address ba;
-         if (unlikely(!nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader,
-                                                    &shader->cbuf_map.cbufs[c],
-                                                    &ba))) {
+         const struct nvk_cbuf *cbuf = &shader->cbuf_map.cbufs[c];
+         if (unlikely(nvk_cmd_buffer_cbuf_is_gpu_only(pdev, desc, cbuf))) {
             gpu_only |= BITFIELD_BIT(c);
             continue;
          }
 
+         const struct nvk_buffer_address ba =
+            nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf);
          assert(ba.base_addr % min_cbuf_alignment == 0);
          assert(ba.size % min_cbuf_alignment == 0);
-         const uint32_t size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
-         const uint64_t addr = size > 0 ? ba.base_addr : 0;
-         const uint64_t size_tag = (uint64_t)size + 1;
+         const uint64_t addr = ba.base_addr;
+         const uint64_t size_tag = (uint64_t)ba.size + 1;
 
          if (group->bound[c].addr == addr &&
              group->bound[c].size_tag == size_tag)
@@ -4919,23 +4927,28 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
          group->bound[c].addr = addr;
          group->bound[c].size_tag = size_tag;
 
-         if (size > 0) {
+         const uint32_t size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
+         if (likely(size > 0)) {
             P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
             P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, size);
             P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, addr >> 32);
             P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, addr);
+            P_IMMD_WORD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
+               .valid = true,
+               .shader_slot = c,
+            });
+
+            /* On Windows, every push boundary has to find cb0 selected. */
+            if (NVK_WDDM_STREAM)
+               nvk_push_select_cb0(p);
+            else
+               restore_cb0_at_end = true;
+         } else {
+            P_IMMD_WORD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
+               .valid = false,
+               .shader_slot = c,
+            });
          }
-
-         P_IMMD_WORD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
-            .valid = size > 0,
-            .shader_slot = c,
-         });
-
-         /* On Windows, every push boundary has to find cb0 selected. */
-         if (NVK_WDDM_STREAM && size > 0)
-            nvk_push_select_cb0(p);
-         else
-            restore_cb0_at_end |= !NVK_WDDM_STREAM;
       }
       nvk_cmd_buffer_push_commit(cmd, p);
 
@@ -4950,8 +4963,6 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
          }
       }
    }
-   gfx->cbuf_groups_dirty = 0;
-   desc->flush &= ~NVK_DESCRIPTOR_FLUSH_CBUFS;
 
    /* We bind all root descriptors last so that CONSTANT_BUFFER_SELECTOR is
     * always left pointing at the root descriptor table.  This way draw
@@ -4991,11 +5002,11 @@ nvk_cmd_flush_dirty_gfx_state(struct nvk_cmd_buffer *cmd)
 
    if (desc->flush & NVK_DESCRIPTOR_FLUSH_PUSH_SETS) {
       desc->flush &= ~NVK_DESCRIPTOR_FLUSH_PUSH_SETS;
-      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, gfx->root_reads.sets |
+      nvk_cmd_buffer_flush_push_descriptors(cmd, desc, desc->reads.sets |
                                                        gfx->cbuf_memory_sets);
    }
    if (desc->flush & NVK_DESCRIPTOR_FLUSH_ROOT)
-      nvk_cmd_flush_gfx_root(cmd, &gfx->root_reads);
+      nvk_cmd_flush_gfx_root(cmd, &desc->reads);
    if (desc->flush & NVK_DESCRIPTOR_FLUSH_CBUFS)
       nvk_cmd_flush_gfx_cbufs(cmd);
 }
@@ -5316,7 +5327,13 @@ nvk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
       if (pStrides != NULL) {
          /* A null descriptor has no stride either */
          const VkDeviceSize stride = buffer != NULL ? pStrides[i] : 0;
-         vk_cmd_set_vertex_binding_strides(&cmd->vk, idx, 1, &stride);
+         const struct vk_dynamic_graphics_state *dyn =
+            &cmd->vk.dynamic_graphics_state;
+
+         /* Saves the call in most cases */
+         if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VI_BINDING_STRIDES) ||
+             dyn->vi_binding_strides[idx] != stride)
+            vk_cmd_set_vertex_binding_strides(&cmd->vk, idx, 1, &stride);
       }
 
       const VkDeviceAddressRangeKHR addr_range =

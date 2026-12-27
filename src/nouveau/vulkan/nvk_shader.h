@@ -78,11 +78,11 @@ struct nvk_cbuf {
    enum nvk_cbuf_type type;
    uint8_t desc_set;
    /* NVK_CBUF_TYPE_DYNAMIC_UBO: Index among the set's dynamic buffers
-    * NVK_CBUF_TYPE_UBO_DESC: One plus the index in
-    * nvk_descriptor_set::dynamic_buffers, 0 if sets don't have a copy
+    * NVK_CBUF_TYPE_UBO_DESC: Index in nvk_descriptor_set_binding::buffers
+    * plus nvk_descriptor_set_binding::buffers_start for the kind of set which
+    * the layout belongs to, 0 if the CPU doesn't have the descriptor
     */
-   uint8_t dynamic_idx;
-   uint8_t _pad;
+   uint16_t dynamic_idx;
    uint32_t desc_offset;
 };
 PRAGMA_DIAGNOSTIC_POP

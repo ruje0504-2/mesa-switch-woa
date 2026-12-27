@@ -116,6 +116,8 @@ void
 nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
                              const VkCommandBufferBeginInfo *pBeginInfo)
 {
+   cmd->state.cs.descriptors.reads.bits = UINT64_MAX;
+
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
       if (nvk_cmd_buffer_compute_cls(cmd) >= MAXWELL_COMPUTE_B) {
@@ -133,7 +135,9 @@ nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
 void
 nvk_cmd_invalidate_compute_state(struct nvk_cmd_buffer *cmd)
 {
+   nvk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
    memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
+   cmd->state.cs.descriptors.reads.bits = UINT64_MAX;
 }
 
 void
@@ -218,9 +222,9 @@ nvk_fill_qmd(const struct nvk_physical_device *pdev,
       } else if (prepared && cbuf->type == NVK_CBUF_TYPE_SHADER_DATA) {
          continue;
       } else {
-         ASSERTED bool direct_descriptor =
-            nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf, &ba);
-         assert(direct_descriptor);
+         /* See build_cbuf_map() */
+         assert(!nvk_cmd_buffer_cbuf_is_gpu_only(pdev, desc, cbuf));
+         ba = nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf);
       }
 
       if (ba.size == 0)

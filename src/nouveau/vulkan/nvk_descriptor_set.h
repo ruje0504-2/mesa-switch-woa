@@ -111,8 +111,22 @@ nvk_descriptor_set_addr(const struct nvk_descriptor_set *set)
    };
 }
 
+/** Where the indices of uniform buffers start, see nvk_cbuf::dynamic_idx
+ *
+ * They tell sets with copies and pushed descriptors apart, so a shader which
+ * wants the one finds nothing in the other.  0 is neither.
+ */
+#define NVK_SET_BUFFERS_START 1
+#define NVK_PUSH_BUFFERS_START 256
+
 struct nvk_push_descriptor_set {
-   uint8_t data[NVK_PUSH_DESCRIPTOR_SET_SIZE];
+   union {
+      uint8_t data[NVK_PUSH_DESCRIPTOR_SET_SIZE];
+
+      /* For uniform buffers, see nvk_descriptor_set_binding::buffers */
+      union nvk_buffer_descriptor buffers[NVK_PUSH_DESCRIPTOR_SET_SIZE /
+                                          sizeof(union nvk_buffer_descriptor)];
+   };
 
    /* Bytes the bound layout actually occupies in data[] */
    uint32_t size_B;
