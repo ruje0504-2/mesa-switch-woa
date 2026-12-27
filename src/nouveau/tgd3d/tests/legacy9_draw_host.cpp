@@ -176,7 +176,7 @@ std::shared_ptr<const ShaderInterface> ShaderSource::reflection() const
 {
    if (m_reflection) return m_reflection;
    auto result = std::make_shared<ShaderInterface>();
-   result->bufferBytes[uint32_t(ShaderBuffer::Float)] = 32 * 16;
+   result->bufferBytes[uint32_t(ShaderBuffer::Float)] = result->usedBytes[uint32_t(ShaderBuffer::Float)] = 32 * 16;
    result->outputs = std::make_shared<dxbc_spv::ir::IoMap>();
    declarations(code(), [&](uint32_t token, uint32_t type, uint32_t index) {
       if (type == 1 && m_stage == ShaderStage::Vertex)

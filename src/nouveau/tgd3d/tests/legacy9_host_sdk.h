@@ -427,3 +427,5 @@ struct nvk_tgd3d_raster_state {
 };
 using PFN_nvk_tgd3d_set_raster_state = void (*)(VkCommandBuffer, const nvk_tgd3d_raster_state *);
 using PFN_nvk_tgd3d_set_state = void (*)(VkCommandBuffer, const void *);
+enum { NVK_TGD3D_MAX_CONSTANT_BUFFERS = 80, NVK_TGD3D_MAX_HANDLES = 256 };
+struct nvk_tgd3d_binding_api { VkDevice owner; void *opaque; };

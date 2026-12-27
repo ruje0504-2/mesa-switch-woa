@@ -189,6 +189,8 @@ void APIENTRY cpu_map(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE handle, UINT subresou
          nativeIo->owner->error = E_OUTOFMEMORY;
          return;
       }
+      auto &bytes = nativeIo->memory.at(r);
+      std::fill(bytes.begin(), bytes.end(), 0xcd); // New storage: only what is written now is there.
    } else if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) {
       if (nativeIo->changeIndexOnMap) {
          *nativeIo->changeIndexOnMap = UINT16_MAX;
@@ -1223,6 +1225,144 @@ void native_draw_controls()
    CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.draws == beforeWide + 1);
    CHECK(f.device.inputLayout->elements[0].AlignedByteOffset == 0 && f.device.vb[0].stride == 12);
    CHECK(t.pfnDeleteVertexShaderDecl(device, wideDecl.ShaderHandle) == S_OK);
+}
+
+// The GPU copy of a register bank has to hold what the shaders read of it, and
+// need not hold more. The storage reads 0xcd wherever nothing was written.
+void native_constant_ranges()
+{
+   NativeFixture f;
+   auto &t = f.table;
+   HANDLE device = &f.legacy;
+   constexpr UINT position = 0x90e40000, output = 0xc00f0000, end = 0xffff;
+   const auto dcl = {0x0200001fu, 0x80000000u, 0x900f0000u};
+   const auto shader = [&](std::initializer_list<UINT> body) {
+      std::vector<UINT> code{0xfffe0200};
+      code.insert(code.end(), dcl);
+      code.insert(code.end(), body);
+      code.push_back(end);
+      D3DDDIARG_CREATEVERTEXSHADERFUNC v{UINT(code.size() * sizeof(UINT))};
+      CHECK(t.pfnCreateVertexShaderFunc(device, &v, code.data()) == S_OK);
+      return v.ShaderHandle;
+   };
+   constexpr UINT mul = 0x03000005, add = 0x03000002, mov = 0x02000001, mova = 0x0200002e, r0 = 0x800f0000, r0xyzw = 0x80e40000;
+   const auto c = [](UINT number) { return 0xa0e40000u | number; };
+   const HANDLE narrow = shader({mul, output, position, c(0)});
+   const HANDLE wide = shader({mul, r0, position, c(0), add, output, r0xyzw, c(9)});
+   const HANDLE relative = shader({mova, 0xb0010000, 0x90000000, mul, r0, position, c(0), 0x04000002, output, r0xyzw, 0xa0e42001, 0xb0000000});
+   const HANDLE integer = shader({mul, output, position, c(0), 0x0200001b, 0xf0000800, 0xf0e40002, 0x1d}); // loop aL, i2
+   const HANDLE defined = shader({0x05000051, 0xa00f001e, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000, // def c30
+                                  mul, r0, position, c(0), mul, output, r0xyzw, c(30)});
+   const UINT pixel[]{0xffff0200, mov, 0x800f0800, c(0), end};
+   D3DDDIARG_CREATEPIXELSHADER p{sizeof(pixel)};
+   CHECK(t.pfnCreatePixelShader(device, &p, pixel) == S_OK && t.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
+   const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+   D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+   decl.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+   f.io.expected = {-1, -1, 0.5f, 1, -1, 0.5f, 0, 1, 0.5f};
+   D3DDDIARG_SETSTREAMSOURCEUM stream{0, 12};
+   CHECK(t.pfnSetStreamSourceUm(device, &stream, f.io.expected.data()) == S_OK);
+
+   std::array<FLOAT, 256 * 4> values{};
+   FLOAT next = 1;
+   const auto set = [&](UINT first, UINT count) {
+      for (UINT i = 4 * first; i < 4 * (first + count); ++i) values[i] = next++;
+      const D3DDDIARG_SETVERTEXSHADERCONST args{first, count};
+      CHECK(t.pfnSetVertexShaderConst(device, &args, &values[4 * first]) == S_OK);
+   };
+   const auto bank = [&](ShaderBuffer slot) -> const std::vector<BYTE> & {
+      return f.io.memory.at(f.device.stage[STAGE_VS].cb[UINT(slot)]);
+   };
+   // How much of the float bank a draw left in its buffer, 0 if it kept the old one.
+   const auto draw = [&](HANDLE vertex, UINT reads) -> UINT {
+      CHECK(t.pfnSetVertexShaderFunc(device, vertex) == S_OK);
+      const D3DDDIARG_DRAWPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 1};
+      const UINT maps = f.io.cbMapAttempts;
+      CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK && f.io.cbMapAttempts <= maps + 1);
+      const auto &bytes = bank(ShaderBuffer::Float);
+      CHECK(bytes.size() == sizeof(values));
+      for (UINT number = 0; number < 256; ++number)
+         if (number == 0 || number + 1 == reads || reads == 256)
+            CHECK(!std::memcmp(&bytes[16 * number], &values[4 * number], 16));
+      if (f.io.cbMapAttempts == maps) return 0;
+      UINT written = UINT(bytes.size());
+      while (written && bytes[written - 1] == 0xcd) --written;
+      CHECK(!(written & 15) && !std::memcmp(bytes.data(), values.data(), written));
+      return written / 16;
+   };
+   set(0, 256);
+   const D3DDDIARG_DRAWPRIMITIVE first{D3DPT_TRIANGLELIST, 0, 1};
+   CHECK(t.pfnSetVertexShaderFunc(device, narrow) == S_OK && t.pfnDrawPrimitive(device, &first, nullptr) == S_OK); // Pixel constants, too.
+   CHECK(!draw(narrow, 1));
+   set(1, 255);
+   CHECK(!draw(narrow, 1));       // None of these is read.
+   CHECK(draw(wide, 10) == 10);   // The same bank, read further.
+   CHECK(!draw(narrow, 1) && !draw(wide, 10) && !draw(defined, 1)); // c30 is part of the code.
+   set(10, 246);
+   CHECK(!draw(wide, 10));
+   set(5, 1);
+   CHECK(!draw(narrow, 1) && draw(wide, 10) == 10); // Only names c0 and c9, but the copy ends at c4.
+   CHECK(draw(relative, 256) == 256 && !draw(wide, 10));
+   set(255, 1);
+   CHECK(!draw(wide, 10) && draw(relative, 256) == 256);
+
+   // A second draw which reads further into the same values needs another copy
+   // once. After that the first one takes along what the second will read, but
+   // not for much longer than there are such draws.
+   const auto settle = [&](UINT extent) {
+      for (UINT i = 0; i < 9; ++i) {
+         set(0, 1);
+         const UINT now = draw(narrow, 1);
+         CHECK(now && now <= (extent + 1) / 2);
+         extent = now;
+      }
+      CHECK(extent == 1);
+   };
+   settle(256);
+   for (UINT i = 0; i < 6; ++i) {
+      set(0, 1);
+      CHECK(draw(narrow, 1) == (i ? 10 : 1) && draw(wide, 10) == (i ? 0 : 10));
+   }
+   set(0, 1);
+   CHECK(draw(narrow, 1) == 10);
+   settle(10);
+   // Unless the values change in between: then each copies what it reads.
+   for (UINT i = 0; i < 4; ++i) {
+      set(0, 1);
+      CHECK(draw(narrow, 1) == 1);
+      set(9, 1);
+      CHECK(draw(wide, 10) == 10);
+   }
+
+   // Values set again are not a change, and only the changed end of a longer
+   // range counts as one.
+   const D3DDDIARG_SETVERTEXSHADERCONST all{0, 256};
+   CHECK(t.pfnSetVertexShaderConst(device, &all, values.data()) == S_OK && !draw(wide, 10));
+   values[4 * 12] = next++;
+   CHECK(t.pfnSetVertexShaderConst(device, &all, values.data()) == S_OK && !draw(wide, 10));
+   values[4 * 9 + 3] = next++;
+   CHECK(t.pfnSetVertexShaderConst(device, &all, values.data()) == S_OK && draw(wide, 10) == 10);
+
+   // A failure leaves everything pending: the old copy may be gone.
+   set(9, 1);
+   const D3DDDIARG_DRAWPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 1};
+   const UINT draws = f.io.draws;
+   f.io.failConstantMap = true;
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws);
+   CHECK(draw(wide, 10) == 10);
+
+   // The other banks count their own registers.
+   const INT loop[]{1, 0, 1, 7};
+   const D3DDDIARG_SETVERTEXSHADERCONSTI i2{2, 1}, i3{3, 1};
+   CHECK(t.pfnSetVertexShaderConstI(device, &i2, loop) == S_OK && t.pfnSetVertexShaderFunc(device, integer) == S_OK);
+   UINT maps = f.io.cbMapAttempts;
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK && f.io.cbMapAttempts == maps + 1);
+   const auto &integers = bank(ShaderBuffer::Int);
+   CHECK(integers.size() == 256 && !std::memcmp(&integers[32], loop, 16) && integers[48] == 0xcd && integers[255] == 0xcd);
+   CHECK(t.pfnSetVertexShaderConstI(device, &i3, loop) == S_OK);
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK && f.io.cbMapAttempts == maps + 1);
+   CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 }
 
 Surface &native_texture(NativeFixture &f)
@@ -4255,6 +4395,7 @@ void legacy9_shader_ddi_contracts()
    }
    CHECK(destroys == creates);
    native_draw_controls();
+   native_constant_ranges();
    native_resident_buffers();
    native_buffer_reuse();
    shader_storage_rebind();

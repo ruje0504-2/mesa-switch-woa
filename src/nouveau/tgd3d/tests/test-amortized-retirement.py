@@ -197,6 +197,7 @@ using VkImage = uintptr_t;
 using VkImageView = uintptr_t;
 using VkBufferView = uintptr_t;
 using VkSampler = uintptr_t;
+using VkSampleMask = uint32_t;
 using VkShaderEXT = uintptr_t;
 using VkPipelineLayout = uintptr_t;
 using VkDescriptorSetLayout = uintptr_t;

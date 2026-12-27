@@ -524,6 +524,7 @@ enum Dirty : uint32_t {
    DIRTY_TEXEL_BUFFERS = 1u << 11,
    DIRTY_STATIC = 1u << 12,       /* state set once per command buffer */
    DIRTY_GRAPHICS_UAVS = 1u << 13,
+   DIRTY_CONSTANTS = 1u << 14,    /* which slots: StageBindings::cbDirty */
    DIRTY_ALL = 0xffffffffu,
 };
 
@@ -547,6 +548,10 @@ struct StageBindings {
 struct VertexBinding {
    Resource *buffer = nullptr;
    UINT stride = 0, offset = 0;
+   bool operator==(const VertexBinding &v) const
+   {
+      return buffer == v.buffer && stride == v.stride && offset == v.offset;
+   }
 };
 
 struct PendingClear {
@@ -593,10 +598,22 @@ struct FrameCounters {
    uint32_t vertexBinds = 0, indexBinds = 0;
 };
 
+/* The streams as bound in the command buffer. The size is 0 only for those
+ * which were not bound yet. */
 struct VertexBufferBindings {
    VkBuffer buffers[16]{};
    VkDeviceSize offsets[16]{}, sizes[16]{}, strides[16]{};
-   uint32_t count = 0;
+};
+
+/* Multisampling of the draws. */
+struct SampleState {
+   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+   VkSampleMask mask = 0;
+   bool centered = false;
+   bool operator==(const SampleState &v) const
+   {
+      return samples == v.samples && mask == v.mask && centered == v.centered;
+   }
 };
 
 struct FrameStats {
@@ -655,6 +672,10 @@ struct Device : DeviceSlot {
    bool barrierDedup = true;
    bool workSinceBarrier = true; // Preserve the first dependency in each recording.
    bool rendering = false;
+   /* The open render pass has a complete draw in it, and its shaders write
+    * nothing but the targets and read none of them. Until the pass ends, the
+    * next draws depend on nothing except the state which is dirty. */
+   bool passReady = false;
    std::vector<VkCommandBuffer> freeCommands;
    std::list<SubmittedCommands> submittedCommands;
    std::vector<VkDescriptorPool> framePools, freePools;
@@ -721,6 +742,7 @@ struct Device : DeviceSlot {
    View *graphicsUav[D3D_UAV_SLOTS] = {};
    ElementLayout *inputLayout = nullptr;
    VertexBinding vb[16];
+   uint32_t vertexSlots = 0; /* streams the emitted input layout reads */
    VertexBufferBindings emittedVB;
    VkBuffer emittedIB = VK_NULL_HANDLE;
    VkDeviceSize emittedIBOffset = 0;
@@ -743,6 +765,8 @@ struct Device : DeviceSlot {
    UINT scissorCount = 0;
    D3D10_DDI_RECT scissors[16] = {};
    uint32_t dirty = DIRTY_ALL;
+   uint64_t vsKey = 0, psKey = 0; /* of the variants which are bound */
+   SampleState emittedSamples;
    uint32_t renderWidth = 0, renderHeight = 0;
    uint32_t boundColorCount = 0;
    VkSampleCountFlagBits renderSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -882,6 +906,15 @@ static inline uint32_t direct_srv_binding(const Device *dev, uint32_t stage, uin
 static inline uint32_t indirect_srv_binding(uint32_t stage, uint32_t slot, bool buffer)
 {
    return (2 * stage + !buffer) * D3D_SRV_SLOTS + slot;
+}
+/* Slots of a stage hold other constant buffers or other storage of them. */
+static inline void constants_changed(Device *dev, uint32_t stage, uint32_t slots)
+{
+   StageBindings &s = dev->stage[stage];
+   s.cbDirty |= slots;
+   /* Other slots matter once a shader which reads them gets bound. */
+   if (stage < GRAPHICS_STAGE_COUNT && s.shader && (s.shader->cbMask & slots))
+      dev->dirty |= DIRTY_CONSTANTS;
 }
 /* All views and samplers have to be looked at again before the next draw. */
 static inline void textures_changed(Device *dev)

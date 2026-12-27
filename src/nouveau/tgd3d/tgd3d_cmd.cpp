@@ -254,7 +254,7 @@ static VkCommandBuffer ensure_cmd(Device *dev)
    dev->cmdHasWork = false;
    /* A new command buffer inherits no state. */
    dev->dirty = DIRTY_ALL;
-   dev->emittedVB.count = 0;
+   dev->emittedVB = {};
    dev->emittedIB = VK_NULL_HANDLE;
    dev->workSinceBarrier = true;
    for (auto &stage : dev->stage) {
@@ -278,7 +278,7 @@ void end_rendering(Device *dev)
    query_pass_end(dev, dev->cmd);
    dev->vk.CmdEndRendering(dev->cmd);
    dev->workSinceBarrier = true;
-   dev->rendering = false;
+   dev->rendering = dev->passReady = false;
 }
 
 VkCommandBuffer cmd_draw(Device *dev)
