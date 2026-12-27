@@ -162,6 +162,8 @@ static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chun
       return hr;
    }
    chunk->cpu = static_cast<uint8_t *>(cpu);
+   if (dev->vk.Binding.owner)
+      chunk->address = dev->vk.Binding.get_buffer_address(chunk->buffer);
    chunk->size = size;
    chunk->kind = kind;
    /* Bound retained memory by the actual backing requirement at page granularity. */

@@ -142,6 +142,7 @@ struct Chunk {
    VkDeviceMemory memory = VK_NULL_HANDLE;
    RuntimeResource *runtime = nullptr; // dedicated application backing, modern DDI only
    uint8_t *cpu = nullptr;
+   uint64_t address = 0;       /* on the GPU, with direct bindings only */
    VkDeviceSize size = 0;
    VkDeviceSize used = 0;      /* everything behind is free */
    VkDeviceSize charge = 0;    /* what it counts against the limits of idle storage */
@@ -177,6 +178,7 @@ struct Slice {
    explicit operator bool() const { return chunk != nullptr; }
    uint8_t *cpu() const { return chunk->cpu + offset; }
    VkBuffer buffer() const { return chunk->buffer; }
+   uint64_t address() const { return chunk->address + offset; }
 };
 
 /* ------------------------------------------------------------------ */
@@ -845,6 +847,12 @@ static inline Resource *R(D3D10DDI_HRESOURCE h) { return static_cast<Resource *>
 static inline bool runtime_private_allocations(const Device *dev)
 {
    return dev->nvk && dev->interfaceVersion >= D3D11_1_DDI_INTERFACE_VERSION;
+}
+
+/* How graphics shaders find their resources, a part of their identity. */
+static inline uint32_t binding_model(const Device *dev)
+{
+   return dev->vk.Binding.owner ? 1 : 0;
 }
 
 /* tgd3d_device.cpp */

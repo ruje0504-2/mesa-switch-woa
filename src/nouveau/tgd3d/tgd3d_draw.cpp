@@ -52,7 +52,10 @@ HRESULT device_layouts_create(Device *dev)
    for (uint32_t set = 0; set < caps.graphicsSetCount(); set++) {
       VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
       /* An immutable set snapshot fits all 3 x 14 D3D10 constant buffers.
-       * NVK's push descriptor limit is 32, below that DDI requirement. */
+       * NVK's push descriptor limit is 32, below that DDI requirement, but
+       * its private interface takes all of them. */
+      if (set == SET_CB && dev->vk.Binding.owner)
+         info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
       info.bindingCount = (uint32_t)bindings[set].size();
       info.pBindings = bindings[set].data();
       const VkResult result = dev->vk.CreateDescriptorSetLayout(dev->vkdev, &info, nullptr, &dev->setLayouts[set]);
@@ -325,8 +328,43 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
    return true;
 }
 
+/* A slot keeps its buffer until the end of the command buffer, whichever
+ * shaders get bound, and all slots are dirty in a new one. So the first draw
+ * which reads a slot is the only one that has to set it and to extend the
+ * lifetime of the buffer. */
+static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
+{
+   nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
+   uint32_t count = 0;
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      StageBindings &stage = dev->stage[s];
+      if (!stage.shader)
+         continue;
+      uint32_t mask = stage.cbDirty & stage.shader->cbMask;
+      stage.cbDirty &= ~mask;
+      for (; mask; mask &= mask - 1) {
+         const uint32_t slot = __builtin_ctz(mask);
+         Resource *res = stage.cb[slot];
+         const VkDeviceSize offset = stage.cbOffset[slot], bytes = stage.cbBytes[slot];
+         auto &buffer = buffers[count++];
+         buffer = {0, 0, s * dev->caps->cbSlots + slot}; /* reads zero */
+         if (res && res->slice && offset < res->size && bytes) {
+            buffer.address = res->slice.address() + offset;
+            buffer.size = uint32_t(std::min(bytes, res->size - offset));
+            res->sliceLastUse = dev->recordingSeq();
+         }
+      }
+   }
+   if (count)
+      dev->vk.Binding.set_constant_buffers(cmd, SET_CB, count, buffers);
+}
+
 static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
 {
+   if (dev->vk.Binding.owner) {
+      set_constant_buffers_direct(dev, cmd);
+      return true;
+   }
    bool dirty = false;
    for (UINT s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       auto &stage = dev->stage[s];

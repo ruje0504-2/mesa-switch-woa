@@ -96,6 +96,8 @@ static void program_keys_and_lifetime()
    ++f.adapter.vk.caps.driverUUID[0]; separate(); --f.adapter.vk.caps.driverUUID[0];
    f.adapter.vk.caps.roundRTZ = true; separate(); f.adapter.vk.caps.roundRTZ = false;
    ++f.adapter.vk.caps.cbSlots; separate(); --f.adapter.vk.caps.cbSlots;
+   f.dev.vk.Binding.owner = reinterpret_cast<VkDevice>(uintptr_t(1)); // constant buffers without a set object
+   separate(); f.dev.vk.Binding.owner = VK_NULL_HANDLE;
    f.source.cbMask = 1; separate(); f.source.cbMask = 0;
    f.source.srvKind[0] = 5; separate(); f.source.srvKind[0] = 0;
    f.info.nextStage |= VK_SHADER_STAGE_GEOMETRY_BIT; separate(); f.info.nextStage = VK_SHADER_STAGE_FRAGMENT_BIT;

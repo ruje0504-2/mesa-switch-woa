@@ -867,8 +867,10 @@ void set_shader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle, Stage stage)
    if (dev->stage[stage].shader == shader)
       return;
    dev->stage[stage].shader = shader;
-   /* A different shader reads a different set of slots. */
-   dev->stage[stage].cbDirty = ~0u;
+   /* A different shader reads a different set of slots. The last descriptor
+    * set may lack them, while directly bound slots are independent of it. */
+   if (!dev->vk.Binding.owner)
+      dev->stage[stage].cbDirty = ~0u;
    dev->dirty |= DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
 }
 

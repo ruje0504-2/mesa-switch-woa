@@ -174,6 +174,7 @@ struct VkDeviceApi {
    PFN_nvk_tgd3d_set_raster_state SetRasterState = nullptr;
    PFN_nvk_tgd3d_set_state SetDepthStencilState = nullptr;
    PFN_nvk_tgd3d_set_state SetSingleBlendState = nullptr;
+   nvk_tgd3d_binding_api Binding = {}; /* without an owner everything goes through descriptor sets */
 #define X(n) PFN_vk##n n = nullptr;
    TGD3D_VK_DEVICE_FUNCS(X)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
@@ -189,7 +190,8 @@ enum : uint32_t {
    D3D_SAMPLER_SLOTS = 16,
    D3D_SRV_SLOTS = 128,
    D3D_UAV_SLOTS = 64,
-   /* Set 0: uniform buffers, binding = stage * cbSlots + slot.
+   /* Set 0: uniform buffers, binding = stage * cbSlots + slot. The paired NVK
+    *        takes them by address and binding instead of a set object.
     * Set 1: stage * SET1_STRIDE + [0,16) samplers, + 16 + [0,128) sampled images.
     * Set 2: stage * 128 + slot, uniform texel buffers (Buffer<> SRVs). */
    SET_CB = 0,

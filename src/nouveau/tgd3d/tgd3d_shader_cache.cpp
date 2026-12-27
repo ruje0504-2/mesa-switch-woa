@@ -197,7 +197,7 @@ public:
          caps.graphicsUavSlots, caps.graphicsUavStages, caps.geometryShader, caps.tessellationShader,
          caps.roundRTE, caps.roundRTZ, caps.denormPreserve, caps.denormFlush, caps.zeroInfNanPreserve,
          caps.compute, caps.downlevelCompute, caps.transformFeedback, caps.scalarBlockLayout,
-         D3D_CB_SLOTS, D3D_SRV_SLOTS, D3D_SAMPLER_SLOTS, D3D_UAV_SLOTS, SET1_STRIDE};
+         D3D_CB_SLOTS, D3D_SRV_SLOTS, D3D_SAMPLER_SLOTS, D3D_UAV_SLOTS, SET1_STRIDE, binding_model(dev)};
       bytes(options, sizeof(options)); value(r->variant);
       value(uint32_t(r->capture != nullptr));
       if (r->capture) {
@@ -504,7 +504,7 @@ bool lookup_graphics_shader(Shader *shader, uint64_t variant, const StreamOutput
       caps.graphicsUavSlots, caps.graphicsUavStages, caps.geometryShader, caps.tessellationShader,
       caps.roundRTE, caps.roundRTZ, caps.denormPreserve, caps.denormFlush, caps.zeroInfNanPreserve,
       caps.compute, caps.downlevelCompute, shader->stage == STAGE_DS && shader->reflected,
-      D3D_SRV_SLOTS, D3D_SAMPLER_SLOTS, SET1_STRIDE, capture ? 1u : 0u};
+      D3D_SRV_SLOTS, D3D_SAMPLER_SLOTS, SET1_STRIDE, capture ? 1u : 0u, binding_model(shader->dev)};
    static const char domain[] = "tgd3d-initial-v2";
    blake3_hasher hash;
    _mesa_blake3_init(&hash);
@@ -664,7 +664,7 @@ VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, Vk
           !info.pSpecializationInfo && !info.pushConstantRangeCount &&
           info.setLayoutCount == (compute ? 1u : dev->caps->graphicsSetCount()) && !strcmp(info.pName, "main"));
    const uint32_t state[] = {info.flags, info.stage, info.nextStage,
-      info.setLayoutCount, dev->caps->cbSlots, D3D_SRV_SLOTS, D3D_SAMPLER_SLOTS, SET1_STRIDE};
+      info.setLayoutCount, dev->caps->cbSlots, D3D_SRV_SLOTS, D3D_SAMPLER_SLOTS, SET1_STRIDE, binding_model(dev)};
    blake3_hasher hash;
    _mesa_blake3_init(&hash);
    _mesa_blake3_update(&hash, state, sizeof(state));
