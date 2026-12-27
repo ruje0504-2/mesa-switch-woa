@@ -3050,9 +3050,11 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
    struct nv_push *p =
       nvk_cmd_buffer_push(cmd, 18 * viewport_count + 4 * NVK_MAX_VIEWPORTS);
 
-   /* Nothing to do for MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT */
-
+   /* With a higher count there are viewports which the hardware has not seen
+    * yet.  If they were set before the count, only the count is dirty.
+    */
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE) ||
        vp_broadcast_dirty) {
