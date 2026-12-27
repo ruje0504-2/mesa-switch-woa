@@ -13,10 +13,26 @@ import shlex
 import subprocess
 import sys
 
-CORE = """blit clear cmd compute ddi11 device draw format legacy9_shader offer query
+CORE = """blit clear cmd compute ddi11 device draw entry format legacy9 legacy9_device
+legacy9_draw legacy9_shader legacy9_shader_ddi legacy9_texture offer query
 resource shader shader_cache state trace upload vk""".split()
-# Replaced by host_runtime.cpp: runtime runtime_queue dxgi video entry and the
-# Direct3D 9 device, which has its own host tests.
+# Not built: video. host_absent.cpp answers for it.
+
+# What stands around the driver. The benchmark and the stream check load the
+# NVK of the same tree and keep the kernel's side in host_runtime.cpp. The
+# contract tests bring their own substitutes for both and take the driver's
+# whole runtime half as shipped.
+AROUND = 'windows absent vulkan runtime'.split()
+EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d', 'stream'], 'stream_check9': ['d3d9', 'stream']}
+# The benchmarks are linked once more with host_memory.cpp, as <name>-counts.
+COUNTED = ['bench', 'bench9']
+CONTRACTS = {
+    'host': ['windows', 'absent'],
+    'driver': 'runtime runtime_queue dxgi'.split(),
+    'tests': """runtime_contracts runtime_queue_contracts resource_contracts program_contracts
+ddi11_contracts overlap_contracts offer_contracts legacy9_shader_contracts
+legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts""".split(),
+}
 
 DXBC = """sm3/sm3_{types,parser,disasm,converter,io_map,registers,resources}
 dxbc/dxbc_{api,container,converter,disasm,interface,io_map,parser,registers,resources,signature,types}
@@ -58,7 +74,7 @@ def main():
     includes = [f'-I{d}' for d in (
         here / 'sdk', here, tgd3d, source / 'include', source / 'src', args.nvk_build / 'src', dxbc_src,
         source / 'src/nouveau/headers', source / 'src/nouveau/headers/nvidia/classes')]
-    defines = [*dxbc_defs, '-DNOMINMAX', '-DNVK_WDDM_STREAM=1', '-DHAVE_STRUCT_TIMESPEC', '-DHAVE_PTHREAD']
+    defines = [*dxbc_defs, '-DNOMINMAX', '-DNVK_WDDM_STREAM=1', '-DENABLE_SHADER_CACHE', '-DHAVE_STRUCT_TIMESPEC', '-DHAVE_PTHREAD']
 
     jobs = []
 
@@ -70,8 +86,22 @@ def main():
         return obj
 
     core = [compile_one(tgd3d / f'tgd3d_{n}.cpp') for n in CORE]
-    core += [compile_one(here / f'host_{n}.cpp') for n in ('windows', 'vulkan', 'runtime', 'd3d')]
-    programs = {n: compile_one(here / f'tgd3d_{n}.cpp') for n in args.programs}
+    host = {}
+    programs = {}
+    for n in args.programs:
+        parts = CONTRACTS if n == 'contracts' else {'host': AROUND + EXTRA[n], 'driver': [], 'tests': []}
+        objs = [compile_one(here / f'tgd3d_{n}.cpp')]
+        for f in parts['host']:
+            if f not in host:
+                host[f] = compile_one(here / f'host_{f}.cpp')
+            objs.append(host[f])
+        objs += [compile_one(tgd3d / f'tgd3d_{f}.cpp') for f in parts['driver']]
+        objs += [compile_one(tgd3d / 'tests' / f'{f}.cpp') for f in parts['tests']]
+        programs[n] = objs
+        if n in COUNTED:
+            if 'memory' not in host:
+                host['memory'] = compile_one(here / 'host_memory.cpp')
+            programs[f'{n}-counts'] = objs + [host['memory']]
     dxbc_lib = args.dxbc_lib
     dxbc_objects = []
     if not dxbc_lib:
@@ -104,16 +134,17 @@ def main():
     libs = [util / 'libmesa_util.a', util / 'libmesa_util_simd.a', util / 'libmesa_util_clflush.a',
             util / 'libmesa_util_clflushopt.a', util / 'blake3/libblake3.a']
     libs += [args.nvk_build / 'src/c11/impl/libmesa_util_c11.a']
-    # The stream check looks at the GPU's side with the model used for NVK.
+    # The stream checks look at the GPU's side with the model used for NVK.
     nvk_tests = args.nvk_build / 'src/nouveau/vulkan/tests/host'
     model = [nvk_tests / 'libnvk_stream_model.a', nvk_tests / 'libnvk_stream_shim.so',
              args.nvk_build / 'src/nouveau/headers/libnvidia_headers_c.a',
              args.nvk_build / 'src/nouveau/mme/libnouveau_mme.a']
-    libs = [str(l) for l in model + libs if l.exists()]
-    for name, obj in programs.items():
+    for name, objs in programs.items():
         out = args.out / f'tgd3d-{name}'
-        r = subprocess.run([args.cxx, '-o', str(out), str(obj), *map(str, core), str(dxbc_lib),
-                            '-Wl,--start-group', *libs, '-Wl,--end-group',
+        parts = [str(l) for l in (model if 'stream' in EXTRA.get(name, []) else []) + libs if l.exists()]
+        wrap = ['-Wl,--wrap=memcpy'] if name.endswith('-counts') else []
+        r = subprocess.run([args.cxx, '-o', str(out), *wrap, *map(str, objs), *map(str, core), str(dxbc_lib),
+                            '-Wl,--start-group', *parts, '-Wl,--end-group',
                             '-ldl', '-lpthread', '-lm', '-lz', '-lzstd'], capture_output=True, text=True)
         if r.returncode:
             print(r.stderr[-6000:], file=sys.stderr)

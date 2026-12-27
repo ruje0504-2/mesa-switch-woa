@@ -46,6 +46,8 @@ int nvk_probe_ubo_slot(const struct nvk_probe_shader *shader, uint32_t set,
                        uint32_t desc_offset, int dynamic_index);
 /* Hardware slot which holds the memory of a descriptor set, or -1. */
 int nvk_probe_set_slot(const struct nvk_probe_shader *shader, uint32_t set);
+/* Hardware slot of the shader's own constant data and where that lies, or -1. */
+int nvk_probe_data_slot(const struct nvk_probe_shader *shader, uint64_t *address);
 
 /* Where a bound buffer or the first plane of a bound image lies. */
 uint64_t nvk_probe_buffer_address(VkBuffer buffer);
@@ -56,6 +58,9 @@ uint32_t nvk_probe_root_set(uint32_t set);
 uint32_t nvk_probe_root_dynamic_start(uint32_t set);
 uint32_t nvk_probe_root_dynamic_buffer(uint32_t component, uint32_t index);
 uint32_t nvk_probe_root_push(void);
+/* Written by the driver's draw macros. */
+uint32_t nvk_probe_root_base_vertex(void);
+uint32_t nvk_probe_root_base_instance(void);
 uint32_t nvk_probe_root_size(void);
 
 #ifdef __cplusplus

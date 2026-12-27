@@ -4,6 +4,7 @@
  * like the originals; modules, events and tracing only do what tgd3d asks.
  */
 #include "host_support.h"
+#include "util/disk_cache.h"
 
 #include <cerrno>
 #include <climits>
@@ -12,8 +13,10 @@
 #include <linux/futex.h>
 #include <linux/membarrier.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <wchar.h>
 
 namespace host {
 uint64_t section_entries;
@@ -57,6 +60,7 @@ using namespace host;
 /* ------------------------------------------------------------------ */
 /* Locks                                                                */
 
+DWORD GetCurrentProcessId() { return getpid(); }
 DWORD GetCurrentThreadId()
 {
    static volatile uint32_t next = 4;
@@ -179,6 +183,15 @@ DWORD GetEnvironmentVariableW(LPCWSTR name, WCHAR *out, DWORD size)
    return length;
 }
 
+BOOL SetEnvironmentVariableW(LPCWSTR name, LPCWSTR value)
+{
+   char key[256], text[1024];
+   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, name, -1, key, sizeof key, nullptr, nullptr) > 0);
+   if (!value) return !unsetenv(key);
+   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, value, -1, text, sizeof text, nullptr, nullptr) > 0);
+   return !setenv(key, text, 1);
+}
+
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *f) { f->QuadPart = 19200000; return TRUE; }
 BOOL QueryPerformanceCounter(LARGE_INTEGER *c)
 {
@@ -186,6 +199,7 @@ BOOL QueryPerformanceCounter(LARGE_INTEGER *c)
    return TRUE;
 }
 ULONGLONG GetTickCount64() { return now_ns() / 1000000; }
+DWORD GetTickCount() { return DWORD(GetTickCount64()); }
 BOOL GetProcessTimes(HANDLE, FILETIME *a, FILETIME *b, FILETIME *c, FILETIME *d)
 {
    *a = *b = *c = *d = FILETIME{1, 0};
@@ -218,12 +232,58 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
       usleep(100);
    }
 }
+static HANDLE last_closed;
 BOOL CloseHandle(HANDLE h)
 {
+   last_closed = h;
    /* Shared fence handles are Fence pointers with the low bit set. */
    if (h && !(reinterpret_cast<uintptr_t>(h) & 1)) delete static_cast<Object *>(h);
    return TRUE;
 }
+/* Only the state a test asks for: set, and closed. */
+BOOL SetEvent(HANDLE h)
+{
+   auto *o = static_cast<Object *>(h);
+   __atomic_store_n(&o->signaled, true, __ATOMIC_RELEASE);
+   return TRUE;
+}
+BOOL GetHandleInformation(HANDLE h, DWORD *flags)
+{
+   *flags = 0;
+   return h != last_closed;
+}
+
+void GetSystemInfo(SYSTEM_INFO *info) { *info = {DWORD(sysconf(_SC_PAGESIZE)), 65536, DWORD(sysconf(_SC_NPROCESSORS_ONLN))}; }
+/* Whole reservations only, as the tests make them. The size sits in a page in front. */
+static size_t page_round(size_t size) { const size_t page = sysconf(_SC_PAGESIZE); return (size + page - 1) & ~(page - 1); }
+void *VirtualAlloc(void *at, SIZE_T size, DWORD, DWORD protect)
+{
+   const size_t page = sysconf(_SC_PAGESIZE), bytes = page_round(size);
+   if (at) return mprotect(at, bytes, protect == PAGE_READWRITE ? PROT_READ | PROT_WRITE : PROT_NONE) ? nullptr : at;
+   auto *base = static_cast<uint8_t *>(mmap(nullptr, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+   if (base == MAP_FAILED) return nullptr;
+   memcpy(base, &bytes, sizeof bytes);
+   if (protect != PAGE_READWRITE) mprotect(base + page, bytes, PROT_NONE);
+   return base + page;
+}
+BOOL VirtualProtect(void *at, SIZE_T size, DWORD protect, DWORD *previous)
+{
+   if (previous) *previous = PAGE_READWRITE;
+   return !mprotect(at, page_round(size), protect == PAGE_READWRITE ? PROT_READ | PROT_WRITE : PROT_NONE);
+}
+BOOL VirtualFree(void *at, SIZE_T, DWORD)
+{
+   const size_t page = sysconf(_SC_PAGESIZE);
+   auto *base = static_cast<uint8_t *>(at) - page;
+   size_t bytes;
+   memcpy(&bytes, base, sizeof bytes);
+   return !munmap(base, bytes + page);
+}
+
+/* No process is the system compositor here. */
+UINT GetSystemDirectoryW(WCHAR *, UINT) { return 0; }
+int CompareStringOrdinal(LPCWSTR a, int, LPCWSTR b, int, BOOL) { return wcscasecmp(a, b) ? 1 : CSTR_EQUAL; }
+
 void Sleep(DWORD ms) { usleep(ms * 1000); }
 
 int MultiByteToWideChar(UINT, DWORD, LPCSTR in, int n, WCHAR *out, int size)
@@ -242,7 +302,22 @@ int WideCharToMultiByte(UINT, DWORD, LPCWSTR in, int n, char *out, int size, LPC
 /* ------------------------------------------------------------------ */
 /* Modules                                                              */
 
-extern "C" { IMAGE_DOS_HEADER __ImageBase = {0x5a4d, 0}; }
+/* An image with the identity record of a linker: programs are shared and
+ * cached as in a release build. */
+struct HostImage {
+   IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS nt; IMAGE_DEBUG_DIRECTORY debug; struct { char signature[4]; uint8_t id[16]; uint32_t age; } codeview;
+};
+extern HostImage host_image __asm__("__ImageBase");
+HostImage host_image = [] {
+   HostImage i{};
+   i.dos = {0x5a4d, offsetof(HostImage, nt)};
+   i.nt.OptionalHeader.SizeOfImage = sizeof(HostImage);
+   i.nt.OptionalHeader.NumberOfRvaAndSizes = 16;
+   i.nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG] = {offsetof(HostImage, debug), sizeof(IMAGE_DEBUG_DIRECTORY)};
+   i.debug = {IMAGE_DEBUG_TYPE_CODEVIEW, sizeof i.codeview, offsetof(HostImage, codeview), 0};
+   i.codeview = {{'R', 'S', 'D', 'S'}, {'h', 'o', 's', 't'}, 1};
+   return i;
+}();
 
 static HINSTANCE module_id(intptr_t id) { return reinterpret_cast<HINSTANCE>(id); }
 enum { MODULE_SELF = 0x10000, MODULE_GDI32 = 0x20000, MODULE_VULKAN = 0x30000 };
@@ -284,11 +359,18 @@ FARPROC GetProcAddress(HMODULE module, LPCSTR name)
    return nullptr;
 }
 
-extern "C" void *disk_cache_get_aligned(struct disk_cache *, const uint8_t *, size_t, size_t *size, bool *oom)
+extern "C" void *disk_cache_get_aligned(struct disk_cache *cache, const uint8_t *key, size_t max_size, size_t *size, bool *oom)
 {
-   *size = 0;
    *oom = false;
-   return nullptr;
+   void *data = cache ? disk_cache_get(cache, key, size) : nullptr, *out = nullptr;
+   if (data && *size <= max_size) {
+      out = _aligned_malloc(*size, 16);
+      if (out) memcpy(out, data, *size);
+      else *oom = true;
+   }
+   free(data);
+   if (!out) *size = 0;
+   return out;
 }
 
 /* ------------------------------------------------------------------ */

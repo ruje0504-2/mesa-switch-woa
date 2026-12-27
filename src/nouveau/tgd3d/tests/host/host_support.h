@@ -50,6 +50,15 @@ struct CallCount { const char *name; uint64_t calls; };
 const CallCount *call_counts(unsigned *count);
 void reset_call_counts();
 
+/* Bytes copied to and from mapped GPU memory; only programs linked with
+ * host_memory.cpp count them. */
+struct MemoryCounters {
+   uint64_t written = 0, read = 0;
+   bool enabled() const;
+};
+extern MemoryCounters memory_counters;
+bool mapped_gpu_memory(const void *address);
+
 /* A monitored fence as the runtime hands it out: the CPU sees `value`. */
 struct Fence {
    volatile uint64_t value = 0;

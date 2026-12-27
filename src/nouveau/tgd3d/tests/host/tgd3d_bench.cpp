@@ -3,50 +3,16 @@
  * CPU cost of the Direct3D 11 path: device function table -> tgd3d -> NVK,
  * all of it the production code of one tree.
  *
- * Usage: tgd3d-bench <libvulkan_nouveau.so> [case-substring] [--calls]
- *
- * One operation is what a line describes plus one draw. Each line reports
- * user-mode instructions and nanoseconds per operation, recording and
- * submission included. Instruction counts are stable on a busy machine and
- * are the number to compare; the time is the fastest pass and only
- * indicative. --calls lists the Vulkan calls per operation instead. No GPU
- * runs anything, so this says nothing about frame rates.
+ * Usage: tgd3d-bench <libvulkan_nouveau.so> [case] [--calls]
+ * host_bench.h says what the numbers are and what they are not.
  */
+#include "host_bench.h"
 #include "host_d3d.h"
-
-#include <linux/perf_event.h>
-#include <sys/ioctl.h>
-#include <sys/syscall.h>
-#include <time.h>
-#include <unistd.h>
 
 using namespace host;
 using namespace tgd3d;
 
 namespace {
-
-int instruction_fd = -1;
-void counter_open()
-{
-   perf_event_attr attr = {};
-   attr.type = PERF_TYPE_HARDWARE;
-   attr.size = sizeof(attr);
-   attr.config = PERF_COUNT_HW_INSTRUCTIONS;
-   attr.exclude_kernel = attr.exclude_hv = 1;
-   instruction_fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
-}
-uint64_t counter_read()
-{
-   uint64_t value = 0;
-   if (instruction_fd >= 0 && read(instruction_fd, &value, sizeof(value)) != sizeof(value)) value = 0;
-   return value;
-}
-uint64_t now_ns()
-{
-   timespec t;
-   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-   return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
-}
 
 enum : unsigned { TARGETS = 2, TEXTURES = 32, CONSTANTS = 64, MESHES = 32, SHADERS = 8, STATES = 4 };
 
@@ -194,12 +160,19 @@ struct Scene : D3D {
       clear();
       draw();
    }
-   void end() { ddi.pfnFlush(h, 0); }
+   void end()
+   {
+      ddi.pfnFlush(h, 0);
+      HOST_CHECK(!dev.errors);
+   }
+   void prepare(const char *name)
+   {
+      if (!strcmp(name, "flush_2000") && idle.empty())
+         for (unsigned i = 0; i < 2000; i++) idle.push_back(buffer(256, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_DEFAULT));
+   }
 };
 
-struct Case { const char *name; void (*op)(Scene &, unsigned); unsigned ops; const char *what; };
-
-const Case cases[] = {
+const BenchCase<Scene> cases[] = {
    {"draw", [](Scene &s, unsigned) { s.draw(); }, 1000, "nothing changes"},
    {"cb_discard", [](Scene &s, unsigned i) { s.update(s.objectConstants, 256, i); s.draw(); }, 1000,
     "map-discard one 256 byte constant buffer"},
@@ -265,60 +238,12 @@ const Case cases[] = {
 
 int main(int argc, char **argv)
 {
-   const char *filter = nullptr;
-   VulkanConfig config;
-   config.latency = 2;
-   for (int i = 1; i < argc; i++) {
-      if (!strcmp(argv[i], "--calls")) config.count = true;
-      else if (!config.library) config.library = argv[i];
-      else filter = argv[i];
-   }
-   if (!config.library) {
-      fprintf(stderr, "usage: %s <driver> [case] [--calls]\n", argv[0]);
-      return 2;
-   }
-   setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
-   vulkan_configure(config);
+   const BenchOptions options(argc, argv);
    host::Adapter adapter;
    Device11 device(adapter);
-   counter_open();
    {
       Scene scene(device);
-      const char *repeat = getenv("TGD3D_BENCH_PASSES");
-      const unsigned passes = repeat ? atoi(repeat) : 9;
-      for (const Case &c : cases) {
-         if (filter && !strstr(c.name, filter)) continue;
-         if (!strcmp(c.name, "flush_2000") && scene.idle.empty())
-            for (unsigned i = 0; i < 2000; i++)
-               scene.idle.push_back(scene.buffer(256, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_DEFAULT));
-         uint64_t best_ns = UINT64_MAX, best = UINT64_MAX;
-         for (unsigned pass = 0; pass < passes + 3; pass++) {
-            scene.begin();
-            for (unsigned i = 0; i < 64; i++) c.op(scene, i);
-            if (pass == 2) reset_call_counts();
-            const uint64_t t0 = now_ns(), i0 = counter_read();
-            for (unsigned i = 0; i < c.ops; i++) c.op(scene, i);
-            scene.end();
-            const uint64_t i1 = counter_read(), t1 = now_ns();
-            if (pass == 2 && config.count) break;
-            if (pass < 3) continue; /* the first passes fill caches and pools */
-            best_ns = std::min(best_ns, t1 - t0);
-            best = std::min(best, i1 - i0);
-         }
-         HOST_CHECK(!device.errors);
-         if (config.count) {
-            printf("%-16s", c.name);
-            unsigned count;
-            const CallCount *calls = call_counts(&count);
-            for (unsigned n = 0; n < count; n++)
-               if (calls[n].calls * 20 >= c.ops) printf(" %s %.2f", calls[n].name, double(calls[n].calls) / c.ops);
-            printf("\n");
-         } else {
-            printf("%-16s instructions/op %9.1f   ns/op %9.1f   %s\n", c.name, double(best) / c.ops,
-                   double(best_ns) / c.ops, c.what);
-         }
-         fflush(stdout);
-      }
+      bench_run(scene, cases, options);
       /* Objects go with the device; the runtime destroys them one by one. */
       for (auto &b : scene.idle) scene.ddi.pfnDestroyResource(scene.h, b.handle);
    }

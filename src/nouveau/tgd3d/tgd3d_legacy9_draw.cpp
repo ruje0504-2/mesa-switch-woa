@@ -81,6 +81,8 @@ struct VertexStream {
 };
 
 constexpr UINT vertex_ring_bytes = 2 * 1024 * 1024;
+// Larger windows of a buffer in use get new storage instead of a private copy.
+constexpr UINT buffer_copy_limit = vertex_ring_bytes / 8;
 
 struct DrawState {
    Declaration *declarations = nullptr;
@@ -1134,26 +1136,26 @@ struct IndexSpan {
 static IndexValidation validate_indices(const IndexSpan &span, UINT count, D3DPRIMITIVETYPE primitive,
                                         BYTE *upload = nullptr)
 {
+   const IndexWindow window{count, span.size, span.minimum, span.vertices, primitive == D3DPT_TRIANGLESTRIP};
+   const BYTE *values = span.data + size_t(span.start);
    // Borrowed memory and an outstanding writable Lock have no observable write epoch.
    Surface *owner = span.buffer && !span.buffer->external && !span.buffer->locked ? span.buffer : nullptr;
-   const IndexValidationKey key{owner ? owner->bufferUpload.contentVersion : 0, span.start, count,
-                                span.size, span.minimum, span.vertices, UINT(primitive)};
-   const BYTE *values = span.data + size_t(span.start);
-   const bool triangleStrip = primitive == D3DPT_TRIANGLESTRIP;
-   const bool cached = owner && owner->indexValidation.key == key;
-#ifndef TGD3D_VERIFY_INDEX_CACHE
-   if (cached) {
-      if (upload) std::memcpy(upload, values, size_t(count) * span.size);
-      return owner->indexValidation;
-   }
-#endif
-   const auto result = upload ? copy_index_window(upload, values, key, triangleStrip) :
-                                scan_index_window(values, key, triangleStrip);
+   if (!owner) return upload ? copy_index_window(upload, values, window) :
+                               check_index_window(index_bounds(values, count, span.size), window);
+   const IndexBoundsCache::Window key{owner->bufferUpload.contentVersion, UINT(span.start), count};
+   IndexBounds bounds;
+   if (const auto *known = owner->indexBounds.find(key)) {
+      bounds = *known;
 #ifdef TGD3D_VERIFY_INDEX_CACHE
-   if (cached && (result.valid != owner->indexValidation.valid || result.stripCut != owner->indexValidation.stripCut))
-      std::abort();
+      const auto scanned = index_bounds(values, count, span.size);
+      if (scanned.low != bounds.low || scanned.high != bounds.high) std::abort();
 #endif
-   if (owner) owner->indexValidation = result;
+   } else {
+      bounds = index_bounds(values, count, span.size);
+      owner->indexBounds.store(key, bounds, owner->width / span.size);
+   }
+   const auto result = check_index_window(bounds, window);
+   if (upload && result.valid) std::memcpy(upload, values, size_t(count) * span.size);
    return result;
 }
 
@@ -1382,7 +1384,8 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
 
    struct Source {
       const BYTE *data = nullptr;
-      UINT offset = 0, records = 0;
+      UINT offset = 0, records = 0; // Where data lies in a resident buffer.
+      int64_t origin = 0;           // Where its vertex zero would lie.
       bool resident = false, instance = false;
       UINT uploadBytes = 0, ringBytes = 0;
    } sources[max_vertex_streams];
@@ -1414,12 +1417,32 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       source.resident = !(native->packedStreams & (1u << slot)) && buffer && !buffer->external && !buffer->locked &&
          resident_vertex_range(buffer->width, stream.stride, residentOffset);
       if (source.resident) source.offset = UINT(residentOffset);
+      source.origin = int64_t(stream.streamOffset) + (slot ? 0 : streamZeroOffset);
    }
+   // Scan first where nothing has to be copied. Applications often declare the
+   // whole buffer; only the vertices the indices refer to have to reach the GPU.
    Surface *indexBuffer = indices ? indices->buffer : nullptr;
    const bool residentIndices = indexBuffer && !indexBuffer->external &&
       !indexBuffer->locked && indexBuffer->indexSize == indices->size &&
       resident_index_range(indexBuffer->width, indices->size, indices->start);
-   bool indexed = indices && (streamMask & ~s->instanceMask);
+   IndexValidation check{};
+   const auto narrow_window = [&] {
+      const UINT skipped = check.bounds.low - minimum;
+      minimum = check.bounds.low;
+      verticesInRange = check.bounds.high - check.bounds.low + 1;
+      if (!skipped) return;
+      for (uint32_t mask = streamMask & ~s->instanceMask; mask; mask &= mask - 1) {
+         const UINT slot = __builtin_ctz(mask);
+         sources[slot].data += size_t(skipped) * s->streams[slot].stride;
+         sources[slot].offset += skipped * s->streams[slot].stride;
+      }
+   };
+   if (residentIndices) {
+      check = validate_indices(*indices, count, primitive);
+      if (!check.valid) return E_INVALIDARG;
+      narrow_window();
+   }
+   bool indexed = indices && (streamMask & ~s->instanceMask) && !check.stripCut;
    if (indexed && verticesInRange > count) {
       uint64_t windowBytes = 0;
       for (uint32_t mask = streamMask & ~s->instanceMask; mask; mask &= mask - 1) {
@@ -1431,10 +1454,9 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
          indexed = false;
    }
    D3D10DDI_HRESOURCE ib{};
-   UINT indexOffset = 0;
-   if (indices) {
-      IndexValidation check{};
-      if (indexed && !residentIndices) {
+   UINT indexOffset = 0, firstIndex = 0;
+   if (indices && !residentIndices) {
+      if (indexed) {
          hr = upload_indices(dev, *s, *indices, count, &ib, &indexOffset, primitive, &check);
          if (FAILED(hr)) {
             // A legacy strip containing the restart word needs no GPU IB.
@@ -1449,7 +1471,50 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       }
       if (!check.valid) return E_INVALIDARG;
       indexed &= !check.stripCut;
+      narrow_window();
    }
+   // Bring the GPU buffers up to date before anything is reserved or bound.
+   // New storage lacks what another stream of this draw reads from the same
+   // buffer, so look at all streams again after a replacement.
+   for (bool again = true; again;) {
+      again = false;
+      for (uint32_t mask = streamMask; mask; mask &= mask - 1) {
+         const UINT slot = __builtin_ctz(mask);
+         auto &source = sources[slot];
+         if (!source.resident || (indices && !indexed && !source.instance)) continue;
+         const UINT range = source.instance ? source.records : verticesInRange;
+         const UINT bytes = (range - 1) * s->streams[slot].stride + (*extents)[slot];
+         BufferUse use;
+         hr = use_buffer(dev->vertexStreams[slot], source.offset, source.offset + bytes,
+                         uint64_t(range) * native->uploadExtent[slot] <= buffer_copy_limit, &use);
+         if (FAILED(hr)) return hr;
+         source.resident = use != BufferUse::Copy;
+         again |= use == BufferUse::Replaced;
+      }
+   }
+   if (indexed && residentIndices) {
+      const UINT bytes = count * indices->size;
+      BufferUse use;
+      hr = use_buffer(indexBuffer, UINT(indices->start), UINT(indices->start) + bytes, bytes <= buffer_copy_limit, &use);
+      if (FAILED(hr)) return hr;
+      if (use == BufferUse::Copy) {
+         hr = upload_indices(dev, *s, *indices, count, &ib, &indexOffset, primitive, &check);
+         if (FAILED(hr)) return hr;
+      } else {
+         ib = indexBuffer->resource();
+         firstIndex = UINT(indices->start) / indices->size;
+      }
+   }
+   // With all vertices in their GPU buffers the draw addresses them as the
+   // application does, so that consecutive draws share their bindings.
+   // Copied windows start at the first vertex in use.
+   bool direct = !indices || indexed;
+   for (uint32_t mask = streamMask & ~s->instanceMask; mask; mask &= mask - 1) {
+      const UINT slot = __builtin_ctz(mask);
+      const auto &source = sources[slot];
+      direct &= source.resident && source.origin >= 0 && source.origin < dev->vertexStreams[slot]->width;
+   }
+   const int64_t firstVertex = direct ? vertexBase : -int64_t(indexed ? minimum : 0);
    // Reserve all ring-backed streams together. A DISCARD between two streams
    // of this draw would rename the resource before its first stream is bound.
    UINT totalRingBytes = 0;
@@ -1478,10 +1543,8 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       const UINT slot = __builtin_ctz(mask);
       auto &stream = s->streams[slot]; const auto &source = sources[slot];
       if (source.resident && (source.instance || !indices || indexed)) {
-         Surface *buffer = dev->vertexStreams[slot];
-         hr = prepare_buffer(buffer);
-         if (FAILED(hr)) return hr;
-         vertices[slot] = buffer->resource(); strides[slot] = stream.stride; starts[slot] = source.offset;
+         vertices[slot] = dev->vertexStreams[slot]->resource(); strides[slot] = stream.stride;
+         starts[slot] = direct && !source.instance ? UINT(source.origin) : source.offset;
       } else {
          // Borrowed/locked/wide-stride data retains per-draw ownership. An
          // indexed fallback snapshots every used stream in the same index order.
@@ -1536,12 +1599,6 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
          if (FAILED(dev->error)) return dev->error;
       }
    }
-   if (indexed && residentIndices) {
-      hr = prepare_buffer(indexBuffer);
-      if (FAILED(hr)) return hr;
-      ib = indexBuffer->resource();
-      indexOffset = UINT(indices->start);
-   }
    hr = bind_vertex_buffers(dev, *native, vertices, strides, starts);
    if (FAILED(hr)) return hr;
    if (indexed || dev->slot.state->indexBuffer)
@@ -1582,13 +1639,12 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    table.pfnSetBlendState(h, {&s->blend}, s->blendConstant,
       dev->targets[0]->samples > 1 ? s->sampleMask : UINT_MAX);
    if (indexed) {
-      // VB starts at BaseVertex + MinIndex (already span-checked). Subtract
-      // MinIndex in the GPU fetch, preserving signed API base and raw indices.
-      if (s->indexedInstances) table.pfnDrawIndexedInstanced(h, count, s->instances, 0, -INT(minimum), 0);
-      else table.pfnDrawIndexed(h, count, 0, -INT(minimum));
+      // The indices reach the GPU unchanged, all spans were checked above.
+      if (s->indexedInstances) table.pfnDrawIndexedInstanced(h, count, s->instances, firstIndex, INT(firstVertex), 0);
+      else table.pfnDrawIndexed(h, count, firstIndex, INT(firstVertex));
    } else {
-      if (s->indexedInstances) table.pfnDrawInstanced(h, count, s->instances, 0, 0);
-      else table.pfnDraw(h, count, 0);
+      if (s->indexedInstances) table.pfnDrawInstanced(h, count, s->instances, UINT(firstVertex), 0);
+      else table.pfnDraw(h, count, UINT(firstVertex));
    }
    for (auto *target : dev->targets)
       if (target) target->shadowCurrent = false;

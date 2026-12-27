@@ -642,6 +642,7 @@ HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
       res->lockedOffset = start;
       res->lockedBytes = args->Flags.RangeValid && args->Range.Size ? args->Range.Size : res->width - start;
       res->allowLockedDraw = args->Flags.MightDrawFromLocked;
+      res->bufferUpload.locked(args->Flags.NoOverwrite, args->Flags.Discard);
       return S_OK;
    }
    D3DDDI_LOCKFLAGS allowed{}; allowed.ReadOnly=allowed.WriteOnly=allowed.Discard=allowed.AreaValid=allowed.DoNotWait=1;
@@ -694,7 +695,7 @@ HRESULT APIENTRY unlock_surface(HANDLE h, const D3DDDIARG_UNLOCK *args)
       D3DDDI_UNLOCKFLAGS allowed{};
       allowed.NotifyOnly = res->external != nullptr;
       if (args->Flags.Value & ~allowed.Value) return E_INVALIDARG;
-      if (res->write) res->bufferUpload.written(res->lockedOffset, res->lockedBytes);
+      if (res->write) res->bufferUpload.unlocked(res->lockedOffset, res->lockedBytes);
       res->locked = res->allowLockedDraw = false;
       return dev->slot.state->lost;
    }
@@ -1194,14 +1195,16 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
    return dev->error;
 }
 
-HRESULT tgd3d::legacy9::prepare_buffer(Surface *buffer)
+HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use)
 {
-   if (!buffer || !buffer->isBuffer() || buffer->external || buffer->locked ||
+   if (!buffer || !buffer->isBuffer() || buffer->external || buffer->locked || first >= end || end > buffer->width ||
        (buffer->indexSize && buffer->indexSize != 2 && buffer->indexSize != 4))
       return D3DERR_INVALIDCALL;
    auto *dev = buffer->owner;
    if (FAILED(dev->error)) return dev->error;
    auto &upload = buffer->bufferUpload;
+   auto &table = dev->graphics;
+   *use = BufferUse::Ready;
    if (!upload.ready) {
       D3D10DDI_MIPINFO mip{buffer->width, 1, 1, buffer->width, 1, 1};
       const D3D10_DDIARG_SUBRESOURCE_UP initial{buffer->bufferData(), buffer->width, buffer->width};
@@ -1212,21 +1215,40 @@ HRESULT tgd3d::legacy9::prepare_buffer(Surface *buffer)
       desc.pMipInfoList = &mip;
       desc.pInitialDataUP = &initial;
       desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
-      dev->graphics.pfnCreateResource(dev->handle(), &desc, buffer->resource(), {});
+      table.pfnCreateResource(dev->handle(), &desc, buffer->resource(), {});
       if (FAILED(dev->error)) return dev->error;
-      upload.ready = true;
-      upload.clean();
-   } else if (upload.dirty()) {
-      if (upload.end > buffer->width) return E_INVALIDARG;
-      const D3D10_DDI_BOX box{LONG(upload.first), 0, 0, LONG(upload.end), 1, 1};
-      // The common updater renames an in-flight slice and preserves untouched
-      // bytes; no direct overwrite of a recorded draw's vertex snapshot.
-      const UINT bytes = upload.end - upload.first;
-      dev->graphics.pfnResourceUpdateSubresourceUP(dev->handle(), buffer->resource(), 0, &box,
-         buffer->bufferData() + upload.first, bytes, bytes);
+      upload.created(buffer->width);
+   } else if (!upload.current(first, end)) {
+      bool busy = upload.busy(first, end);
+      if (busy && sequence_done(dev->slot.state, buffer->common()->sliceLastUse)) {
+         upload.idle();
+         busy = false;
+      }
+      if (busy && copyable && upload.prefer_copy(end - first)) {
+         *use = BufferUse::Copy;
+         return S_OK;
+      }
+      // Usage flags do not restrict these two inside the driver: one maps the
+      // storage as it is, the other replaces storage which is still in use.
+      // Neither ever reads it, mapped memory may be write-combined.
+      D3D10DDI_MAPPED_SUBRESOURCE map{};
+      if (busy) table.pfnDynamicIABufferMapDiscard(dev->handle(), buffer->resource(), 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &map);
+      else table.pfnDynamicIABufferMapNoOverwrite(dev->handle(), buffer->resource(), 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &map);
       if (FAILED(dev->error)) return dev->error;
-      upload.clean();
+      if (!map.pData) return E_OUTOFMEMORY;
+      if (busy) {
+         upload.replaced();
+         *use = BufferUse::Replaced;
+      }
+      const BYTE *store = buffer->bufferData();
+      upload.missing(first, end, [&](UINT from, UINT to) {
+         std::memcpy(static_cast<BYTE *>(map.pData) + from, store + from, to - from);
+      });
+      table.pfnDynamicIABufferUnmap(dev->handle(), buffer->resource(), 0);
+      if (FAILED(dev->error)) return dev->error;
+      upload.uploaded(first, end);
    }
+   upload.read(first, end);
    return S_OK;
 }
 

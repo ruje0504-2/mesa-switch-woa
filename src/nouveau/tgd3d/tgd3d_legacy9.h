@@ -157,7 +157,7 @@ struct Surface {
    UINT subresources() const { return texture ? texture_subresource_count(levels, cube) : 1; }
    UINT indexSize = 0; // Zero for vertex buffers, two or four bytes for index buffers.
    BufferUploadState bufferUpload;
-   IndexValidation indexValidation;
+   IndexBoundsCache indexBounds;
    UINT lockedOffset = 0, lockedBytes = 0;
    bool mightDrawLocked = false, allowLockedDraw = false;
    bool isBuffer() const { return format == DXGI_FORMAT_UNKNOWN; }
@@ -172,6 +172,7 @@ struct Surface {
    alignas(Resource) BYTE shadow[sizeof(Resource)];
    alignas(View) BYTE view[sizeof(View)], srgbView[sizeof(View)];
    D3D10DDI_HRESOURCE resource() { return {image}; }
+   Resource *common() { return reinterpret_cast<Resource *>(image); }
    D3D10DDI_HRESOURCE staging() { return system ? resource() : D3D10DDI_HRESOURCE{shadow}; }
    D3D10DDI_HRENDERTARGETVIEW rtv(UINT sub = 0) { return {texture ? texture[sub].colorView->bytes : view}; }
    D3D10DDI_HDEPTHSTENCILVIEW dsv() { return {view}; }
@@ -228,7 +229,14 @@ HRESULT texture_target_view(Surface *surface, UINT subresource);
 HRESULT sync_texture_level(Surface *surface, UINT subresource, UINT mapFlags = 0);
 HRESULT copy_color(Surface *dst, UINT dstSub, const RECT &dstRect, Surface *src, UINT srcSub, const RECT &srcRect);
 VkSampleCountFlags target_sample_counts(Adapter *adapter, DXGI_FORMAT format, UINT bind);
-HRESULT prepare_buffer(Surface *buffer);
+/* How a draw gets a range of an owned buffer. */
+enum class BufferUse {
+   Ready,    // From the GPU buffer, which holds the range now.
+   Replaced, // The same, in new storage which holds nothing but this range.
+   Copy,     // The storage is in use: give this draw a copy from the CPU store.
+};
+// Only a caller which can make that copy passes copyable.
+HRESULT use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use);
 void install_resource_functions(D3DDDI_DEVICEFUNCS *table);
 void install_query_functions(D3DDDI_DEVICEFUNCS *table);
 HRESULT lock_texture(Surface *texture, D3DDDIARG_LOCK *args);

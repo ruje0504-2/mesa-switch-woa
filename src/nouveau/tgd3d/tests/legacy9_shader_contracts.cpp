@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <set>
 
 namespace {
@@ -652,25 +653,100 @@ void constant_controls() {
       values.update(ShaderStage::Vertex, ShaderBuffer::Fog, 0, 1, raw) == ConstantUpdate::Invalid, "typed bank validation");
 }
 
-void buffer_controls() {
-   BufferUploadState upload;
-   require(!upload.ready && !upload.dirty(), "buffer starts unallocated and clean");
-   for (uint32_t first : {0u, 1u, 7u, 48u, UINT32_MAX - 16}) {
-      for (uint32_t bytes : {0u, 1u, 4u, 16u}) {
-         upload.clean();
-         upload.written(first, bytes);
-         require(upload.dirty() == bool(bytes), "zero-sized writes do not dirty buffers");
-         if (bytes) {
-            require(upload.first == first && upload.end == first + bytes, "exact validated write interval");
-            upload.written(4, 4);
-            require(upload.first == (first < 4 ? first : 4) && upload.end == (first + bytes > 8 ? first + bytes : 8),
-               "accumulated overlap/disjoint buffer writes");
+// Random operations against one flag per byte.
+void byte_ranges() {
+   constexpr uint32_t size = 97;
+   uint32_t state = 1;
+   const auto random = [&](uint32_t limit) {
+      state = state * 1664525u + 1013904223u;
+      return uint32_t(uint64_t(state) * limit >> 32);
+   };
+   for (const auto full : {ByteRanges::Full::CoverMore, ByteRanges::Full::CoverLess}) {
+      const bool more = full == ByteRanges::Full::CoverMore;
+      for (uint32_t run = 0; run < 400; ++run) {
+         ByteRanges ranges;
+         bool exact[size]{};
+         const uint32_t longest = 1 + random(run % 2 ? 6 : size);
+         bool overflowed = false;
+         for (uint32_t step = 0; step < 60; ++step) {
+            const uint32_t first = random(size), end = std::min(size, first + random(longest + 1));
+            const bool removes = !more && random(3) == 0;
+            if (removes) ranges.remove(first, end); else ranges.add(first, end, full);
+            for (uint32_t i = first; i < end; ++i) exact[i] = !removes;
+            uint32_t pieces = 0;
+            uint64_t bytes = 0;
+            for (uint32_t i = 0; i < size; ++i) pieces += exact[i] && (!i || !exact[i - 1]);
+            overflowed |= pieces > ByteRanges::capacity;
+            bool listed[size];
+            std::fill(std::begin(listed), std::end(listed), true);
+            uint32_t previous = 0;
+            ranges.gaps(0, size, [&](uint32_t from, uint32_t to) {
+               require(from >= previous && from < to && to <= size, "gaps are sorted, disjoint and not empty");
+               previous = to + 1;
+               std::fill(listed + from, listed + to, false);
+            });
+            for (uint32_t i = 0; i < size; ++i) {
+               require(listed[i] == exact[i] || (overflowed && listed[i] == more), "a full list errs in the permitted direction only");
+               require(ranges.contains(i, i + 1) == listed[i] && ranges.intersects(i, i + 1) == listed[i], "single bytes");
+               bytes += listed[i];
+            }
+            require(ranges.bytes() == bytes, "listed size");
+            require(removes || first >= end || ranges.contains(first, end), "the added range stays");
+            const uint32_t from = random(size), to = std::min(size, from + random(size));
+            require(ranges.contains(from, to) == std::all_of(listed + from, listed + to, [](bool b) { return b; }), "contained ranges");
+            require(ranges.intersects(from, to) == std::any_of(listed + from, listed + to, [](bool b) { return b; }), "overlapping ranges");
          }
       }
    }
-   upload.ready = true;
-   upload.clean();
-   require(upload.ready && !upload.dirty(), "successful upload clears dirty range, not allocation");
+}
+
+void buffer_controls() {
+   byte_ranges();
+   const auto lacks = [](const BufferUploadState &state, uint32_t size) {
+      std::vector<std::pair<uint32_t, uint32_t>> result;
+      state.missing(0, size, [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
+      return result;
+   };
+   using Ranges = std::vector<std::pair<uint32_t, uint32_t>>;
+   for (uint32_t first : {0u, 1u, 7u, 48u, 999u}) {
+      for (uint32_t bytes : {0u, 1u, 4u, 16u}) {
+         BufferUploadState upload;
+         require(!upload.ready && !upload.contentVersion, "buffer starts unallocated");
+         upload.created(1024);
+         require(upload.ready && upload.current(0, 1024), "creation uploads the store");
+         upload.written(first, bytes);
+         require(upload.contentVersion == (bytes ? 1 : 0) && lacks(upload, 1024) == (bytes ? Ranges{{first, first + bytes}} : Ranges{}),
+            "exact validated write interval");
+         require(upload.busy(0, 1024) == bool(bytes), "earlier draws may have read everything");
+         upload.idle();
+         require(!upload.busy(0, 1024), "nothing is busy after the last draw completed");
+         upload.uploaded(0, 1024);
+         require(lacks(upload, 1024).empty(), "an upload completes the storage");
+      }
+   }
+   BufferUploadState upload;
+   upload.created(1024);
+   upload.locked(true, false);
+   upload.unlocked(0, 64);
+   require(!upload.busy(0, 1024), "the promise covers all draws since creation");
+   upload.uploaded(0, 64);
+   upload.read(0, 64);
+   upload.locked(true, false);
+   upload.unlocked(0, 128);
+   require(!upload.busy(0, 128), "and those since the last lock without it");
+   upload.uploaded(0, 128);
+   upload.read(64, 128);
+   upload.locked(false, false); // Reading breaks the promise as well.
+   upload.unlocked(0, 0);
+   upload.locked(true, false);
+   upload.unlocked(120, 80);
+   require(upload.busy(100, 200) && !upload.busy(200, 1024), "but not those before");
+   require(!upload.prefer_copy(1024) && upload.prefer_copy(80), "small windows are copied while storage is mostly current");
+   upload.replaced();
+   require(!upload.current(0, 1) && !upload.busy(0, 1024), "new storage holds nothing and is not in use");
+   upload.uploaded(0, 1024);
+   upload.locked(false, true);
+   require(!upload.current(0, 1) && !upload.prefer_copy(1), "a discarded, fully used storage is replaced at once");
    require(resident_vertex_range(256, 16, 32) && resident_vertex_range(256, 0, 0), "direct padded/zero stride bindings");
    require(resident_vertex_range(4096, 2048, 4), "native stride boundary");
    require(!resident_vertex_range(0, 12, 0) && !resident_vertex_range(UINT32_MAX, 12, 0), "signed update-box size boundary");
@@ -685,14 +761,58 @@ void buffer_controls() {
    require(index_strip_cut(UINT16_MAX, 2) && !index_strip_cut(UINT16_MAX, 4) && index_strip_cut(UINT32_MAX, 4),
       "D3D10 strip-cut values must not silently change D3D9 topology");
    const uint32_t strip32[]{UINT32_MAX-3, UINT32_MAX-1, UINT32_MAX, UINT32_MAX-2};
-   IndexValidationKey window{1,0,4,4,UINT32_MAX-3,4,0};
-   auto high = scan_index_window(reinterpret_cast<const uint8_t *>(strip32), window, true);
+   const auto scan = [&](const IndexWindow &window) {
+      return check_index_window(index_bounds(reinterpret_cast<const uint8_t *>(strip32), window.count, window.size), window);
+   };
+   IndexWindow window{4,4,UINT32_MAX-3,4,true};
+   auto high = scan(window);
    require(high.valid && high.stripCut, "full-width strip marker selects the gather path in a representable window");
-   high = scan_index_window(reinterpret_cast<const uint8_t *>(strip32), window, false);
+   require(high.bounds.low == UINT32_MAX-3 && high.bounds.high == UINT32_MAX, "bounds of a scanned window");
+   window.triangleStrip = false;
+   high = scan(window);
    require(high.valid && !high.stripCut, "full-width list marker remains an ordinary vertex");
-   window.minimum = 0; window.vertices = 0x100000;
-   require(!scan_index_window(reinterpret_cast<const uint8_t *>(strip32), window, true).valid,
-      "published 20-bit vertex window rejects out-of-range 32-bit indices");
+   window.minimum = 0; window.vertices = 0x100000; window.triangleStrip = true;
+   require(!scan(window).valid, "published 20-bit vertex window rejects out-of-range 32-bit indices");
+   // Vector and scalar paths, both sizes, every alignment, against a plain loop.
+   std::vector<uint8_t> bytes(4 * 700 + 16);
+   uint32_t seed = 7;
+   for (uint32_t size : {2u, 4u})
+      for (uint32_t count : {1u, 2u, 7u, 8u, 31u, 255u, 256u, 257u, 700u})
+         for (uint32_t skew = 0; skew < 4; ++skew) {
+            IndexBounds reference;
+            for (uint32_t i = 0; i < count; ++i) {
+               seed = seed * 1664525u + 1013904223u;
+               const uint32_t value = 100 + (seed >> 8) % 900;
+               std::memcpy(bytes.data() + skew + i * size, &value, size);
+               reference = {std::min(reference.low, value), std::max(reference.high, value)};
+            }
+            const auto bounds = index_bounds(bytes.data() + skew, count, size);
+            require(bounds.low == reference.low && bounds.high == reference.high, "index bounds");
+            std::vector<uint8_t> copy(count * size + 1, 0x5a);
+            const IndexWindow exact{count, size, reference.low, reference.high - reference.low + 1, false};
+            const auto copied = copy_index_window(copy.data(), bytes.data() + skew, exact);
+            require(copied.valid && copied.bounds.low == reference.low && copied.bounds.high == reference.high, "copied bounds");
+            require(!std::memcmp(copy.data(), bytes.data() + skew, count * size) && copy.back() == 0x5a, "exact index copy");
+            for (const IndexWindow narrow : {IndexWindow{count, size, reference.low + 1, UINT32_MAX - reference.low - 1, false},
+                                             IndexWindow{count, size, 0, reference.high, false}})
+               require(!copy_index_window(copy.data(), bytes.data() + skew, narrow).valid, "one index outside the window");
+         }
+   IndexBoundsCache cache;
+   const auto known = [&](uint64_t version, uint32_t start, uint32_t count) {
+      const auto *bounds = cache.find({version, start, count});
+      return bounds && bounds->low == start && bounds->high == start + count;
+   };
+   require(!cache.find({0, 0, 3}), "nothing is known at first");
+   for (uint64_t version : {0u, 1u}) {
+      for (uint32_t i = 0; i < 12; ++i) {
+         cache.store({version, i * 6, 3}, {i * 6, i * 6 + 3}, 65536);
+         require(known(version, i * 6, 3) && !cache.find({version, i * 6, 6}) && !cache.find({version + 1, i * 6, 3}),
+            "windows match in contents, place and length");
+      }
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < 12; ++i) kept += known(version, i * 6, 3);
+      require(kept >= 10, "the windows of several meshes are kept together");
+   }
    for (uint32_t minimum : {0u, 1u, 65535u})
       for (uint32_t vertices : {0u, 1u, 2u, 65536u})
          for (uint32_t value : {0u, 1u, 65534u, 65535u, UINT32_MAX}) {

@@ -10,12 +10,17 @@
 
 #include <deque>
 #include <dlfcn.h>
+#include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace host {
 
 uint64_t submissions, counter_queries, counter_waits;
 Hooks hooks;
+MemoryCounters memory_counters;
+/* host_memory.cpp knows better where it is linked in. */
+__attribute__((weak)) bool MemoryCounters::enabled() const { return false; }
 
 namespace {
 
@@ -148,11 +153,40 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
    return VK_SUCCESS;
 }
 
+/* Mapped memory, known only while counting. */
+struct Memory { VkDeviceSize size; uintptr_t mapping; };
+std::unordered_map<VkDeviceMemory, Memory> memories;
+std::map<uintptr_t, uintptr_t> mappings; /* start, end */
+
 PFN_vkAllocateMemory driver_allocate;
+PFN_vkFreeMemory driver_free;
+PFN_vkMapMemory driver_map;
 VkResult VKAPI_PTR allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
    if (take(Fault::OutOfMemory)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   return driver_allocate(device, info, a, out);
+   const VkResult result = driver_allocate(device, info, a, out);
+   if (config.count && result == VK_SUCCESS) memories[*out] = {info->allocationSize, 0};
+   return result;
+}
+void VKAPI_PTR free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *a)
+{
+   const auto it = memories.find(memory);
+   if (it != memories.end()) {
+      mappings.erase(it->second.mapping);
+      memories.erase(it);
+   }
+   driver_free(device, memory, a);
+}
+VkResult VKAPI_PTR map_memory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **out)
+{
+   const VkResult result = driver_map(device, memory, offset, size, flags, out);
+   const auto it = memories.find(memory);
+   if (result == VK_SUCCESS && it != memories.end()) {
+      HOST_CHECK(!offset);
+      it->second.mapping = reinterpret_cast<uintptr_t>(*out);
+      mappings[it->second.mapping] = it->second.mapping + it->second.size;
+   }
+   return result;
 }
 
 /* Recording, followed for the hooks. */
@@ -254,6 +288,8 @@ PFN_vkVoidFunction VKAPI_PTR get_device_proc_addr(VkDevice device, const char *n
    if (!strcmp(name, "vk" #n)) original = reinterpret_cast<PFN_vk##n>(driver_gdpa(device, name)); \
    REPLACE(n, function)
    FOLLOW(AllocateMemory, allocate_memory, driver_allocate);
+   FOLLOW(FreeMemory, free_memory, driver_free);
+   FOLLOW(MapMemory, map_memory, driver_map);
    FOLLOW(BeginCommandBuffer, begin_command_buffer, driver_begin);
    FOLLOW(CmdCopyBuffer, copy_buffer, driver_copy_buffer);
    FOLLOW(CmdFillBuffer, fill_buffer, driver_fill_buffer);
@@ -345,6 +381,13 @@ PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance i, const char *na
    REPLACE(GetDeviceProcAddr, get_device_proc_addr);
 #undef REPLACE
    return driver_gipa(i, name);
+}
+
+bool mapped_gpu_memory(const void *address)
+{
+   const auto at = reinterpret_cast<uintptr_t>(address);
+   auto it = mappings.upper_bound(at);
+   return it != mappings.begin() && at < (--it)->second;
 }
 
 const CallCount *call_counts(unsigned *count) { *count = CALLS; return counts; }

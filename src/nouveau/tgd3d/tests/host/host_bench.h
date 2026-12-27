@@ -1,0 +1,135 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Runs the cases of a Direct3D benchmark and prints one line for each.
+ *
+ * Every line reports user-mode instructions and nanoseconds per operation,
+ * recording and submission included. Instruction counts are stable on a busy
+ * machine and are the number to compare; the time is the fastest pass and only
+ * indicative. --calls lists the Vulkan calls per operation instead, how many
+ * bytes went into mapped GPU memory and how many were read back from it: that
+ * memory is write-combined on Windows, where reading it is very slow, but
+ * ordinary cached memory here. No GPU runs anything, so none of this says
+ * anything about frame rates.
+ */
+#ifndef TGD3D_HOST_BENCH_H
+#define TGD3D_HOST_BENCH_H
+
+#include "host_support.h"
+
+#include <algorithm>
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+namespace host {
+
+class Counter {
+public:
+   Counter()
+   {
+      perf_event_attr attr = {};
+      attr.type = PERF_TYPE_HARDWARE;
+      attr.size = sizeof(attr);
+      attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+      attr.exclude_kernel = attr.exclude_hv = 1;
+      fd = syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
+   }
+   ~Counter() { if (fd >= 0) close(fd); }
+   uint64_t instructions() const
+   {
+      uint64_t value = 0;
+      if (fd >= 0 && read(fd, &value, sizeof(value)) != sizeof(value)) value = 0;
+      return value;
+   }
+   static uint64_t nanoseconds()
+   {
+      timespec t;
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+      return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+   }
+
+private:
+   int fd = -1;
+};
+
+struct BenchOptions {
+   const char *filter = nullptr;
+   VulkanConfig config;
+   unsigned passes = 9;
+
+   BenchOptions(int argc, char **argv)
+   {
+      config.latency = 2;
+      for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--calls")) config.count = true;
+         else if (!config.library) config.library = argv[i];
+         else filter = argv[i];
+      }
+      if (!config.library) {
+         fprintf(stderr, "usage: %s <driver> [case] [--calls]\n", argv[0]);
+         exit(2);
+      }
+      if (const char *repeat = getenv("TGD3D_BENCH_PASSES")) passes = atoi(repeat);
+      setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+      vulkan_configure(config);
+   }
+};
+
+/* One operation is what a line describes plus one draw. */
+template<typename Scene> struct BenchCase {
+   const char *name;
+   void (*op)(Scene &, unsigned);
+   unsigned ops;
+   const char *what;
+};
+
+/* The scene has begin(), which sets the state every pass starts from, end(),
+ * which submits, and prepare(), which gets the name of the next case. */
+template<typename Scene, size_t count>
+void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const BenchOptions &options)
+{
+   const Counter counter;
+   bool exact = false;
+   for (const auto &c : cases) exact |= options.filter && !strcmp(c.name, options.filter);
+   for (const auto &c : cases) {
+      if (options.filter && (exact ? strcmp(c.name, options.filter) != 0 : !strstr(c.name, options.filter))) continue;
+      scene.prepare(c.name);
+      uint64_t best_ns = UINT64_MAX, best = UINT64_MAX;
+      for (unsigned pass = 0; pass < options.passes + 3; pass++) {
+         scene.begin();
+         for (unsigned i = 0; i < 64; i++) c.op(scene, i);
+         if (pass == 2) {
+            reset_call_counts();
+            memory_counters = {};
+         }
+         const uint64_t t0 = counter.nanoseconds(), i0 = counter.instructions();
+         for (unsigned i = 0; i < c.ops; i++) c.op(scene, i);
+         scene.end();
+         const uint64_t i1 = counter.instructions(), t1 = counter.nanoseconds();
+         if (pass == 2 && options.config.count) break;
+         if (pass < 3) continue; /* the first passes fill caches and pools */
+         best_ns = std::min(best_ns, t1 - t0);
+         best = std::min(best, i1 - i0);
+      }
+      if (options.config.count) {
+         printf("%-16s", c.name);
+         if (memory_counters.enabled())
+            printf(" written %.0f read %.0f", double(memory_counters.written) / c.ops, double(memory_counters.read) / c.ops);
+         unsigned entries;
+         const CallCount *calls = call_counts(&entries);
+         for (unsigned n = 0; n < entries; n++)
+            if (calls[n].calls * 20 >= c.ops) printf(" %s %.2f", calls[n].name, double(calls[n].calls) / c.ops);
+         printf("\n");
+      } else {
+         printf("%-16s instructions/op %9.1f   ns/op %9.1f   %s\n", c.name, double(best) / c.ops,
+                double(best_ns) / c.ops, c.what);
+      }
+      fflush(stdout);
+   }
+}
+
+}
+
+#endif

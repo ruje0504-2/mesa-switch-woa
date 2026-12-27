@@ -188,10 +188,21 @@ StreamFault::parse(const char *text)
 }
 
 bool
-StreamModel::lost(StreamFault::Kind kind)
+StreamModel::lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, uint64_t value)
 {
    const uint64_t n = fault_points[kind]++;
-   return fault.kind == kind && fault.index == n;
+   if (fault.kind != kind || fault.index != n)
+      return false;
+   char text[200];
+   if (kind == StreamFault::BIND)
+      snprintf(text, sizeof(text), "binding of slot %u of group %u, %" PRIx64 " to %" PRIx64, unsigned(where & 0xff),
+               unsigned(where >> 8), old_value, value);
+   else if (kind == StreamFault::CONSTANT)
+      snprintf(text, sizeof(text), "constant at 0x%x, %" PRIx64 " to %" PRIx64, unsigned(where), old_value, value);
+   else
+      snprintf(text, sizeof(text), "%s, %" PRIx64 " to %" PRIx64, stream_method_name(where), old_value, value);
+   fault_text = text;
+   return true;
 }
 
 void
@@ -200,7 +211,7 @@ StreamModel::method3d(uint32_t m, uint32_t v)
    const bool state = m >= 0x100 && m < NVB197_SET_MME_SHADOW_SCRATCH(0) &&
                       !(m >= NVB197_LOAD_CONSTANT_BUFFER_OFFSET && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) &&
                       !(m >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && m <= NVB197_BIND_GROUP_CONSTANT_BUFFER(4));
-   if (state && state_[0][m / 4] != v && lost(StreamFault::STATE))
+   if (state && state_[0][m / 4] != v && lost(StreamFault::STATE, m, state_[0][m / 4], v))
       return;
    state_[0][m / 4] = v;
 
@@ -213,34 +224,33 @@ StreamModel::method3d(uint32_t m, uint32_t v)
    };
 
    if (m >= NVB197_LOAD_CONSTANT_BUFFER(0) && m <= NVB197_LOAD_CONSTANT_BUFFER(15)) {
-      if (lost(StreamFault::CONSTANT)) {
-         load_offset_ += 4;
-         return;
-      }
       uint32_t *cpu = static_cast<uint32_t *>(
          selector_.address && load_offset_ + 4 <= selector_.size ?
             nvk_stream_map(selector_.address + load_offset_, 4) : nullptr);
-      if (cpu)
-         *cpu = v;
-      else
+      if (!cpu)
          fail("inline constant outside the selected buffer");
+      else if (*cpu != v && !lost(StreamFault::CONSTANT, load_offset_, *cpu, v))
+         *cpu = v;
       load_offset_ += 4;
       counters.inline_constant_words++;
       return;
    }
    for (unsigned g = 0; g < 5; g++) {
       if (m == NVB197_BIND_GROUP_CONSTANT_BUFFER(g)) {
-         if (lost(StreamFault::BIND))
-            return;
          const uint32_t slot = NVVAL_GET(v, NVB197, BIND_GROUP_CONSTANT_BUFFER, SHADER_SLOT);
          const bool valid = NVVAL_GET(v, NVB197, BIND_GROUP_CONSTANT_BUFFER, VALID);
          if (slot >= 18) {
             fail("constant-buffer slot out of range");
             return;
          }
-         cbufs_[g][slot] = valid ? selector_ : StreamCbuf{};
-         cbufs_[g][slot].valid = valid;
+         StreamCbuf next = valid ? selector_ : StreamCbuf{};
+         next.valid = valid;
+         StreamCbuf &now = cbufs_[g][slot];
          counters.cbuf_binds++;
+         const bool changed = now.valid != next.valid || now.address != next.address || now.size != next.size;
+         if (changed && lost(StreamFault::BIND, g << 8 | slot, now.address, next.address))
+            return;
+         now = next;
          return;
       }
    }
@@ -276,13 +286,24 @@ StreamModel::method3d(uint32_t m, uint32_t v)
       in_draw_ = true;
       break;
    case NVB197_DRAW_INDEX_BUFFER:
-      pending_.indexed = true;
-      pending_.first = reg3d(NVB197_SET_INDEX_BUFFER_F);
+   case NVB197_DRAW_VERTEX_ARRAY: {
+      const bool indexed = m == NVB197_DRAW_INDEX_BUFFER;
+      const uint32_t first = reg3d(indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
+      if (pending_.instances > 1 && (pending_.indexed != indexed || pending_.first != first || pending_.count != v))
+         fail("instances of one draw differ");
+      pending_.indexed = indexed;
+      pending_.first = first;
       pending_.count = v;
+      if (reg3d(NVB197_SET_ZPASS_PIXEL_COUNT))
+         samples_ += v;
       break;
-   case NVB197_DRAW_VERTEX_ARRAY:
-      pending_.first = reg3d(NVB197_SET_VERTEX_ARRAY_START);
-      pending_.count = v;
+   }
+   case NVB197_SET_ZCULL_SUBREGION_ALLOCATION:
+      zcull_subregions[NVVAL_GET(v, NVB197, SET_ZCULL_SUBREGION_ALLOCATION, SUBREGION_ID)] = v;
+      break;
+   case NVB197_CLEAR_REPORT_VALUE:
+      if (v == NVB197_CLEAR_REPORT_VALUE_TYPE_ZPASS_PIXEL_CNT)
+         samples_ = 0;
       break;
    case NVB197_CLEAR_SURFACE:
       counters.clears++;
@@ -298,10 +319,51 @@ StreamModel::method3d(uint32_t m, uint32_t v)
    case NVB197_INVALIDATE_SAMPLER_CACHE: event("INVALIDATE_SAMPLER_CACHE"); break;
    case NVB197_INVALIDATE_TEXTURE_HEADER_CACHE: event("INVALIDATE_TEXTURE_HEADER_CACHE"); break;
    case NVB197_INVALIDATE_TEXTURE_DATA_CACHE: event("INVALIDATE_TEXTURE_DATA_CACHE"); break;
-   case NVB197_SET_REPORT_SEMAPHORE_D: event("REPORT_SEMAPHORE"); break;
+   case NVB197_SET_REPORT_SEMAPHORE_D:
+      event("REPORT_SEMAPHORE");
+      report(v);
+      break;
    default:
       break;
    }
+}
+
+std::string
+StreamModel::zcull_changes()
+{
+   std::string text;
+   for (size_t i = 0; i < zcull_subregions.size(); i++) {
+      if (zcull_shown_[i] == zcull_subregions[i])
+         continue;
+      char value[24];
+      snprintf(value, sizeof(value), "%s%x", text.empty() ? "" : " ", zcull_subregions[i]);
+      text += value;
+   }
+   zcull_shown_ = zcull_subregions;
+   return text;
+}
+
+/* Writes a semaphore or a counter. Nothing is rasterized here, so the only
+ * counter with a meaning is the number of samples, one for each vertex. */
+void
+StreamModel::report(uint32_t operation)
+{
+   const bool release = NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, OPERATION) ==
+                        NVB197_SET_REPORT_SEMAPHORE_D_OPERATION_RELEASE;
+   if (!release && NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, OPERATION) !=
+                   NVB197_SET_REPORT_SEMAPHORE_D_OPERATION_REPORT_ONLY)
+      return;
+   const bool samples = NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, REPORT) ==
+                        NVB197_SET_REPORT_SEMAPHORE_D_REPORT_ZPASS_PIXEL_CNT64;
+   const bool one = NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE) ==
+                    NVB197_SET_REPORT_SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD;
+   const uint64_t value = release ? reg3d(NVB197_SET_REPORT_SEMAPHORE_C) : samples ? samples_ : 0;
+   const uint32_t words[4] = {uint32_t(value), uint32_t(value >> 32)};
+   void *cpu = nvk_stream_map(address3d(NVB197_SET_REPORT_SEMAPHORE_A), one ? 4 : 16);
+   if (cpu)
+      memcpy(cpu, words, one ? 4 : 16);
+   else
+      fail("a report goes to memory which is not mapped");
 }
 
 void

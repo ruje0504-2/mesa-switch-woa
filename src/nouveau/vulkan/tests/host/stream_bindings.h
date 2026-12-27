@@ -17,6 +17,7 @@ struct StreamUbo {
    uint64_t address = 0;
    uint32_t size = 0;
    bool promoted = false; /* read through a hardware slot */
+   bool read = true;      /* false: the compiled shader does not look at it */
 };
 
 class StreamBindings {
@@ -27,7 +28,14 @@ public:
    /* Memory of a descriptor set as the shader addresses it. */
    uint64_t set_address(const nvk_probe_shader &shader, uint32_t set);
    uint32_t set_word(const nvk_probe_shader &shader, uint32_t set, uint32_t offset);
+   /* Does the compiled shader look at the memory of this set? */
+   bool reads_set(const nvk_probe_shader &shader, uint32_t set) const;
    StreamUbo ubo(const nvk_probe_shader &shader, VkDescriptorSetLayout layout, uint32_t set, uint32_t binding);
+   /* Are the shader's own constants bound where it reads them? */
+   void check_data(const nvk_probe_shader &shader);
+   /* What gl_BaseVertex and gl_BaseInstance read. */
+   uint32_t base_vertex(unsigned group) { return root_word(group, nvk_probe_root_base_vertex()); }
+   uint32_t base_instance(unsigned group) { return root_word(group, nvk_probe_root_base_instance()); }
 
    std::string error; /* the first thing which could not be read */
 

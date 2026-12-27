@@ -30,6 +30,10 @@
 #define VOID void
 #define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
+/* The C spelling, which the target's compiler accepts in C++ too. */
+#ifndef _Static_assert
+#define _Static_assert static_assert
+#endif
 #define MAX_PATH 260
 #define INFINITE 0xffffffffu
 #define CP_UTF8 65001
@@ -79,7 +83,17 @@ using FARPROC = INT_PTR (*)();
 #define DXGI_ERROR_DEVICE_REMOVED HOST_HRESULT(0x887A0005u)
 #define DXGI_ERROR_DEVICE_RESET HOST_HRESULT(0x887A0007u)
 #define DXGI_ERROR_WAS_STILL_DRAWING HOST_HRESULT(0x887A000Au)
+#define ERROR_SUCCESS 0u
+#define ERROR_ACCESS_DENIED 5u
 #define ERROR_NOT_ENOUGH_MEMORY 8u
+#define ERROR_OUTOFMEMORY 14u
+#define ERROR_NO_SYSTEM_RESOURCES 1450u
+#define ERROR_NONPAGED_SYSTEM_RESOURCES 1451u
+#define ERROR_PAGED_SYSTEM_RESOURCES 1452u
+#define ERROR_WORKING_SET_QUOTA 1453u
+#define ERROR_PAGEFILE_QUOTA 1454u
+#define ERROR_COMMITMENT_LIMIT 1455u
+#define ERROR_NOT_ENOUGH_QUOTA 1816u
 #define ERROR_TIMEOUT 1460u
 #define WAIT_OBJECT_0 0u
 #define WAIT_TIMEOUT 258u
@@ -97,6 +111,7 @@ struct SRWLOCK { void *Ptr; };
 #define SRWLOCK_INIT {nullptr}
 struct CONDITION_VARIABLE { uint32_t Sequence; };
 #define CONDITION_VARIABLE_INIT {0}
+inline void InitializeSRWLock(SRWLOCK *lock) { lock->Ptr = nullptr; }
 void InitializeCriticalSection(CRITICAL_SECTION *);
 void DeleteCriticalSection(CRITICAL_SECTION *);
 void EnterCriticalSection(CRITICAL_SECTION *);
@@ -109,8 +124,10 @@ void ReleaseSRWLockShared(SRWLOCK *);
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE *, CRITICAL_SECTION *, DWORD);
 void WakeAllConditionVariable(CONDITION_VARIABLE *);
 DWORD GetCurrentThreadId();
+DWORD GetCurrentProcessId();
 HANDLE GetCurrentProcess();
 void FlushProcessWriteBuffers();
+#define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 inline LONG InterlockedIncrement(volatile LONG *v) { return __atomic_add_fetch(v, 1, __ATOMIC_SEQ_CST); }
 inline LONG InterlockedDecrement(volatile LONG *v) { return __atomic_sub_fetch(v, 1, __ATOMIC_SEQ_CST); }
 
@@ -118,16 +135,23 @@ DWORD GetLastError();
 void SetLastError(DWORD);
 /* Reads the variable of the same name from the host environment. */
 DWORD GetEnvironmentVariableW(LPCWSTR, WCHAR *, DWORD);
+BOOL SetEnvironmentVariableW(LPCWSTR, LPCWSTR);
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 ULONGLONG GetTickCount64();
+DWORD GetTickCount();
 BOOL GetProcessTimes(HANDLE, FILETIME *, FILETIME *, FILETIME *, FILETIME *);
 HANDLE CreateEventW(SECURITY_ATTRIBUTES *, BOOL, BOOL, LPCWSTR);
 HANDLE CreateWaitableTimerExW(void *, LPCWSTR, DWORD, DWORD);
 BOOL SetWaitableTimer(HANDLE, const LARGE_INTEGER *, LONG, void *, void *, BOOL);
 DWORD WaitForSingleObject(HANDLE, DWORD);
 BOOL CloseHandle(HANDLE);
+BOOL SetEvent(HANDLE);
+BOOL GetHandleInformation(HANDLE, DWORD *);
 void Sleep(DWORD);
+#define CSTR_EQUAL 2
+int CompareStringOrdinal(LPCWSTR, int, LPCWSTR, int, BOOL);
+UINT GetSystemDirectoryW(WCHAR *, UINT);
 int MultiByteToWideChar(UINT, DWORD, LPCSTR, int, WCHAR *, int);
 int WideCharToMultiByte(UINT, DWORD, LPCWSTR, int, char *, int, LPCSTR, BOOL *);
 
@@ -141,9 +165,19 @@ HMODULE LoadLibraryExW(LPCWSTR, HANDLE, DWORD);
 BOOL FreeLibrary(HMODULE);
 FARPROC GetProcAddress(HMODULE, LPCSTR);
 
-/* Image headers, only as far as looking for a build identity goes. The host
- * module has none, which is the case of a toolchain that writes no RSDS
- * record: the shader cache takes its normal path without one. */
+/* Pages without access, for tests of over-reads. */
+#define MEM_COMMIT 0x1000u
+#define MEM_RESERVE 0x2000u
+#define MEM_RELEASE 0x8000u
+#define PAGE_NOACCESS 1u
+#define PAGE_READWRITE 4u
+struct SYSTEM_INFO { DWORD dwPageSize, dwAllocationGranularity, dwNumberOfProcessors; };
+void GetSystemInfo(SYSTEM_INFO *);
+void *VirtualAlloc(void *, SIZE_T, DWORD, DWORD);
+BOOL VirtualProtect(void *, SIZE_T, DWORD, DWORD *);
+BOOL VirtualFree(void *, SIZE_T, DWORD);
+
+/* Image headers, only as far as looking for a build identity goes. */
 struct IMAGE_DOS_HEADER { uint16_t e_magic; int32_t e_lfanew; };
 struct IMAGE_DATA_DIRECTORY { DWORD VirtualAddress, Size; };
 struct IMAGE_NT_HEADERS {

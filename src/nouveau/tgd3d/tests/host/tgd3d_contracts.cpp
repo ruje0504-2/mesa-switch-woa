@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Runs the project's own contract tests (../contracts.cpp and the files next
+ * to it) on the host. The test sources and the driver sources, including
+ * tgd3d_runtime.cpp, tgd3d_runtime_queue.cpp and tgd3d_dxgi.cpp, are the
+ * shipped ones. They bring their own Vulkan and runtime substitutes.
+ *
+ * Left out, because the host cannot run them:
+ *  - the shader contracts which compile HLSL (d3dcompiler is a Windows DLL),
+ *  - the ones about video, the Direct3D 9 adapter capabilities, child
+ *    processes and handle counts.
+ * The order of the others is the one of ../contracts.cpp.
+ *
+ * tgd3d-contracts [first [last]]: with numbers, only that part of the list.
+ */
+#define main windows_contracts_main
+#include "../contracts.cpp"
+#undef main
+#include "host_support.h"
+#include <filesystem>
+#include <unistd.h>
+
+/* Referenced by the renamed main() only. */
+static void absent(const char *what)
+{
+   std::fprintf(stderr, "%s is not part of the host build\n", what);
+   std::exit(1);
+}
+#define ABSENT(name) void name() { absent(#name); }
+ABSENT(device_contracts)
+ABSENT(video_contracts)
+ABSENT(frame_pacing_contracts)
+ABSENT(legacy9_blend_contracts)
+#undef ABSENT
+void shader_cache_contracts(bool) { absent("shader_cache_contracts"); }
+
+/* The Vulkan driver and the kernel's fences, which other host programs have. */
+namespace host {
+PFN_vkVoidFunction get_instance_proc_addr(VkInstance, const char *) { return nullptr; }
+Fence *fence_from_handle(uint32_t) { return nullptr; }
+}
+
+struct Contract { const char *name; void (*run)(); };
+#define C(name) {#name, [] { name(); }}
+static const Contract contracts[] = {
+   C(clear_view_dimensions_contract), C(legacy_depth_rect_clear_contract), C(legacy9_blend_ddi_contracts),
+   C(legacy9_shader_contracts), C(legacy9_shader_ddi_contracts), C(submission_record_contract), C(recycle_failure_contract),
+   C(residency_scan_contract), C(ambiguous_submit_idle_contract), C(final_quiesce_contract), C(recording_and_frame_boundaries),
+   C(submission_contract), C(nonblocking_map), C(incomplete_fence_keeps_resources), C(amortized_processing_contract),
+   C(retirement_oom_contract), C(completion_failure_propagates), C(removed_fence_never_completes), C(displayable_write_batches),
+   C(shared_ownership_contract), C(ddi11_contracts), C(overlap_contracts), C(clear_view_contract), C(device_error_contract),
+   C(rotated_views), C(graphics_storage_layout), C(state_rebind_contract), C(descriptor_contract), C(descriptor_scratch_contract),
+   C(draw_error_contract), C(empty_box_contract), C(packed_raster_contract), C(immutable_raster_contract), C(immutable_depth_contract),
+   C(immutable_blend_contract), C(packed_additional_contract), C(indirect_draw_contract), C(readonly_depth_contract),
+   C(color_tir_contract), C(independent_blend_contract), C(msaa_draw_resolve_contract), C(msaa_resolve_write_batches),
+   C(msaa_srv_binding_contract), C(query_contract), C(query_failure_contract), C(so_producer_contract),
+   C(presentation_rotation_contract), C(runtime_contracts), C(runtime_queue_contracts), C(resource_creation_contracts),
+   C(offer_contracts), C(shader_program_contracts),
+};
+#undef C
+
+int main(int argc, char **argv)
+{
+   /* The shader files which some contracts write, and the program contracts'
+    * disk cache, go to a directory of their own. */
+   char directory[] = "/tmp/tgd3d-contracts-XXXXXX";
+   CHECK(mkdtemp(directory) && !chdir(directory));
+   setenv("MESA_SHADER_CACHE_DIR", directory, 1);
+   const size_t count = std::size(contracts);
+   const size_t first = argc > 1 ? std::strtoul(argv[1], nullptr, 0) : 0;
+   const size_t last = argc > 2 ? std::strtoul(argv[2], nullptr, 0) : argc > 1 ? first : count - 1;
+   for (size_t i = first; i <= last && i < count; ++i) {
+      std::printf("%02zu %s\n", i, contracts[i].name);
+      std::fflush(stdout);
+      contracts[i].run();
+   }
+   std::error_code ignored;
+   std::filesystem::remove_all(directory, ignored);
+   std::printf("%zu contracts passed\n", std::min(last, count - 1) - first + 1);
+   return 0;
+}
