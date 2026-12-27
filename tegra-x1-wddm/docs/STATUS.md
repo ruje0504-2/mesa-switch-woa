@@ -1,6 +1,6 @@
 ## Current hardware status
 
-The project overview lists the latest published Switch Lite permanent-boot result, the package manifest and the Switch OLED port status. [Hardware status and baseline hashes](../../README.md#hardware-status)
+The [Switch Lite GPU baseline](graphics-baseline.json) is .163 at `8c9ed60e`. The [permanent boot grant](owner-baseline-163-20261227/permanent-readback.json) was verified on desktop boot 160457. The grant persisted on [boot 160532](owner-baseline-163-20261227/subsequent-boot-160532.json) after an unexpected restart. [Hardware status and baseline hashes](../../README.md#hardware-status)
 
 ## Switch Lite graphics baseline recorded on 2026-11-20
 
