@@ -804,6 +804,17 @@ nvk_max_shader_push_dw(const struct nvk_physical_device *pdev,
    return max_dw_count;
 }
 
+static uint64_t
+nvk_push_id(const uint32_t *dw, uint32_t dw_count)
+{
+   blake3_hash hash;
+   _mesa_blake3_compute(dw, dw_count * sizeof(*dw), hash);
+
+   uint64_t id;
+   memcpy(&id, hash, sizeof(id));
+   return id | 1;
+}
+
 static VkResult
 nvk_shader_fill_push(struct nvk_device *dev,
                      struct nvk_shader *shader,
@@ -865,6 +876,11 @@ nvk_shader_fill_push(struct nvk_device *dev,
    P_NVC397_SET_PIPELINE_REGISTER_COUNT(p, idx, shader->info.num_gprs);
    P_NVC397_SET_PIPELINE_BINDING(p, idx,
       nvk_pipeline_bind_group(shader->info.stage, has_task_shader));
+
+   /* nvk_cmd_emit_shader() knows how to emit each of the above alone.  The
+    * binding always is the same for a type without mesh shaders.
+    */
+   const uint16_t setup_start = nv_push_dw_count(&push);
 
    if (shader->info.stage == MESA_SHADER_TESS_CTRL ||
        shader->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -1059,6 +1075,12 @@ nvk_shader_fill_push(struct nvk_device *dev,
    assert(max_dw_count ==
           nvk_max_shader_push_dw(pdev, shader->info.stage, false));
 
+   const bool has_setup_ids = pdev->info.cls_eng3d < VOLTA_A;
+   if (has_setup_ids) {
+      shader->setup_id = nvk_push_id(&push_dw[setup_start],
+                                     shader->push_dw_count - setup_start);
+   }
+
    if (shader->info.stage != MESA_SHADER_FRAGMENT &&
        shader->info.stage != MESA_SHADER_TESS_CTRL) {
       max_dw_count += 8;
@@ -1124,6 +1146,12 @@ nvk_shader_fill_push(struct nvk_device *dev,
       shader->vtgm_push_dw_count = nv_push_dw_count(&push);
       assert(max_dw_count ==
              nvk_max_shader_push_dw(pdev, shader->info.stage, true));
+
+      if (has_setup_ids) {
+         shader->vtgm_setup_id =
+            nvk_push_id(&push_dw[shader->push_dw_count],
+                        shader->vtgm_push_dw_count - shader->push_dw_count);
+      }
    }
 
    assert(nv_push_dw_count(&push) <= max_dw_count);

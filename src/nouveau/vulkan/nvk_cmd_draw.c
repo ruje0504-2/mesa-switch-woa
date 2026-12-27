@@ -981,10 +981,12 @@ nvk_cmd_graphics_state_clobbered(struct nvk_cmd_buffer *cmd, bool shaders)
    gfx->vertex_fetch.ib_known = false;
 
    /* Rebuilds cbuf_groups even if the programs themselves are still bound */
-   if (shaders)
+   if (shaders) {
+      gfx->hw_shaders = (struct nvk_shader_shadow) { 0 };
       gfx->shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
-   else
+   } else {
       nvk_cmd_update_cbuf_groups(cmd);
+   }
 }
 
 void
@@ -2036,8 +2038,10 @@ nvk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * first one, but only when they are emitted, and pipelines with and without
     * views can have the same shaders.
     */
-   if (render->view_mask)
+   if (render->view_mask) {
+      cmd->state.gfx.hw_shaders.vtgm_setup_id = 0;
       cmd->state.gfx.shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
+   }
 
    if (render->tir_samples) {
       if (render->color_att_count) {
@@ -2558,12 +2562,10 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
    nvk_descriptor_state_check_flush(&gfx->descriptors);
 }
 
-void
-nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
+/* Mesh and task shaders share hardware shader types with other stages */
+static void
+nvk_cmd_emit_turing_shaders(struct nvk_cmd_buffer *cmd)
 {
-   if (cmd->state.gfx.shaders_dirty == 0)
-      return;
-
    /* Map shader types to shaders */
    struct nvk_shader *type_shader[6] = { NULL, };
    uint32_t types_dirty = 0;
@@ -2622,24 +2624,116 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
          nv_push_raw(p, shader->push_dw, shader->push_dw_count);
       }
    }
+}
 
-   if (cmd->state.gfx.shaders_dirty & NVK_SHADER_STAGE_VTGM_BITS) {
-      struct nvk_shader *last_vtgm = NULL;
+/* Emits what the hardware doesn't have yet of nvk_shader::push_dw */
+static void
+nvk_cmd_emit_shader(struct nvk_cmd_buffer *cmd, uint32_t type,
+                    const struct nvk_shader *shader)
+{
+   struct nvk_shader_shadow *hw = &cmd->state.gfx.hw_shaders;
+   const uint32_t program = shader->hdr_addr;
+   const uint8_t num_gprs = shader->info.num_gprs;
+
+   if (shader->setup_id == 0 || hw->setup_ids[type] != shader->setup_id) {
+      struct nv_push *p = nvk_cmd_buffer_push(cmd, shader->push_dw_count);
+      nv_push_raw(p, shader->push_dw, shader->push_dw_count);
+   } else {
+      struct nv_push push = nvk_cmd_buffer_push_begin(cmd, 4), *p = &push;
+      if (hw->disabled & BITFIELD_BIT(type)) {
+         P_IMMD_WORD(p, NV9097, SET_PIPELINE_SHADER(type), {
+            .enable  = ENABLE_TRUE,
+            .type    = type,
+         });
+      }
+      if (hw->programs[type] != program)
+         P_IMMD(p, NV9097, SET_PIPELINE_PROGRAM(type), program);
+      if (hw->num_gprs[type] != num_gprs) {
+         P_IMMD_WORD(p, NVC397, SET_PIPELINE_REGISTER_COUNT(type),
+                     num_gprs);
+      }
+      nvk_cmd_buffer_push_commit(cmd, p);
+   }
+
+   hw->disabled &= ~BITFIELD_BIT(type);
+   hw->num_gprs[type] = num_gprs;
+   hw->programs[type] = program;
+   hw->setup_ids[type] = shader->setup_id;
+}
+
+static void
+nvk_cmd_disable_shader(struct nvk_cmd_buffer *cmd, uint32_t type)
+{
+   struct nvk_shader_shadow *hw = &cmd->state.gfx.hw_shaders;
+
+   if (hw->disabled & BITFIELD_BIT(type))
+      return;
+
+   struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
+   P_IMMD_WORD(p, NV9097, SET_PIPELINE_SHADER(type), {
+      .enable  = ENABLE_FALSE,
+      .type    = type,
+   });
+   hw->disabled |= BITFIELD_BIT(type);
+}
+
+void
+nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
+{
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (gfx->shaders_dirty == 0)
+      return;
+
+   if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
+      nvk_cmd_emit_turing_shaders(cmd);
+   } else {
+      for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+           stage <= MESA_SHADER_FRAGMENT; stage++) {
+         if (!(gfx->shaders_dirty & mesa_to_vk_shader_stage(stage)))
+            continue;
+
+         /* See mesa_to_nv9097_shader_type() */
+         STATIC_ASSERT(NV9097_SET_PIPELINE_SHADER_TYPE_VERTEX ==
+                       MESA_SHADER_VERTEX + 1);
+         STATIC_ASSERT(NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION_INIT ==
+                       MESA_SHADER_TESS_CTRL + 1);
+         STATIC_ASSERT(NV9097_SET_PIPELINE_SHADER_TYPE_TESSELLATION ==
+                       MESA_SHADER_TESS_EVAL + 1);
+         STATIC_ASSERT(NV9097_SET_PIPELINE_SHADER_TYPE_GEOMETRY ==
+                       MESA_SHADER_GEOMETRY + 1);
+         STATIC_ASSERT(NV9097_SET_PIPELINE_SHADER_TYPE_PIXEL ==
+                       MESA_SHADER_FRAGMENT + 1);
+         const uint32_t type = stage + 1;
+
+         if (gfx->shaders[stage] != NULL)
+            nvk_cmd_emit_shader(cmd, type, gfx->shaders[stage]);
+         else
+            nvk_cmd_disable_shader(cmd, type);
+      }
+   }
+
+   if (gfx->shaders_dirty & NVK_SHADER_STAGE_VTGM_BITS) {
+      const struct nvk_shader *last_vtgm = NULL;
       u_foreach_bit(s, NVK_SHADER_STAGE_VTGM_BITS) {
          mesa_shader_stage stage = vk_to_mesa_shader_stage(1 << s);
-         if (cmd->state.gfx.shaders[stage] != NULL)
-            last_vtgm = cmd->state.gfx.shaders[stage];
+         if (gfx->shaders[stage] != NULL)
+            last_vtgm = gfx->shaders[stage];
       }
 
       assert(last_vtgm->vtgm_push_dw_count > last_vtgm->push_dw_count);
-      const uint16_t dw_start = last_vtgm->push_dw_count;
-      const uint16_t dw_count = last_vtgm->vtgm_push_dw_count - dw_start;
-      struct nv_push *p = nvk_cmd_buffer_push(cmd, dw_count);
-      nv_push_raw(p, &last_vtgm->push_dw[dw_start], dw_count);
+      if (last_vtgm->vtgm_setup_id == 0 ||
+          gfx->hw_shaders.vtgm_setup_id != last_vtgm->vtgm_setup_id) {
+         const uint16_t dw_start = last_vtgm->push_dw_count;
+         const uint16_t dw_count = last_vtgm->vtgm_push_dw_count - dw_start;
+         struct nv_push *p = nvk_cmd_buffer_push(cmd, dw_count);
+         nv_push_raw(p, &last_vtgm->push_dw[dw_start], dw_count);
+         gfx->hw_shaders.vtgm_setup_id = last_vtgm->vtgm_setup_id;
+      }
    }
 
    nvk_cmd_update_cbuf_groups(cmd);
-   cmd->state.gfx.shaders_dirty = 0;
+   gfx->shaders_dirty = 0;
 }
 
 void

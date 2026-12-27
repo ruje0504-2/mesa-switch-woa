@@ -170,6 +170,15 @@ struct nvk_shader {
    uint16_t push_dw_count;
    uint16_t vtgm_push_dw_count;
    uint32_t *push_dw;
+
+   /* Nearly all shaders of a stage need the same setup and only differ in
+    * their program and its number of registers.  setup_id identifies what
+    * else push_dw contains, and vtgm_setup_id what follows after
+    * push_dw_count for the last stage before rasterization.  They are never
+    * zero, unless push_dw always has to be emitted as a whole.
+    */
+   uint64_t setup_id;
+   uint64_t vtgm_setup_id;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_shader, vk.base, VkShaderEXT,
