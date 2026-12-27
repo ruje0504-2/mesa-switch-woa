@@ -1,16 +1,40 @@
 # SPDX-License-Identifier: MIT
 #
-# Host checks for the production driver. They need no GPU: the driver runs on
-# a DRM shim. See README.md for how to compare two trees.
+# Host checks for the production driver. They need no GPU: on Linux the driver
+# runs on a DRM shim, for Windows on a model of the kernel bridge. See README.md
+# for how to compare two trees.
 
-nvk_stream_shim = shared_library(
-  'nvk_stream_shim',
-  'stream_shim.c',
-  include_directories : [inc_include, inc_src],
-  c_args : cc.get_supported_arguments('-Wno-gnu-variable-sized-type-not-at-end'),
-  dependencies : [dep_drm_shim, idep_nvidia_headers, idep_mesautil],
-  gnu_symbol_visibility : 'hidden',
-)
+prog_host_glslang = find_program('glslangValidator', required : not with_platform_windows)
+nvk_kmd_dir = '../../../../../tegra-x1-wddm/core'
+if with_platform_windows and (not prog_host_glslang.found() or not fs.is_dir(nvk_kmd_dir))
+  subdir_done() # the driver itself needs neither of them
+endif
+
+if with_platform_windows
+  # The driver as it ships, but for the object which talks to D3DKMT
+  nvk_host_streams = shared_library(
+    'vulkan_nouveau_model',
+    'kmt_model.c',
+    include_directories : [inc_include, inc_src, include_directories('../..')],
+    dependencies : declare_dependency(dependencies : nvk_deps).partial_dependency(
+      compile_args : true, includes : true),
+    link_whole : [libnvk],
+    link_args : ['-Wl,--wrap=tg_gpu_kmt_scan_system', ld_args_gc_sections],
+    vs_module_defs : vulkan_api_def,
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+else
+  nvk_stream_shim = shared_library(
+    'nvk_stream_shim',
+    'stream_shim.c',
+    include_directories : [inc_include, inc_src],
+    c_args : cc.get_supported_arguments('-Wno-gnu-variable-sized-type-not-at-end'),
+    dependencies : [dep_drm_shim, idep_nvidia_headers, idep_mesautil],
+    gnu_symbol_visibility : 'hidden',
+  )
+  nvk_host_streams = nvk_stream_shim
+endif
 
 nvk_host_spirv = []
 foreach s : [
@@ -46,22 +70,24 @@ foreach s : [
     s[0] + '.spv',
     input : 'shaders/' + s[1],
     output : s[0] + '.spv',
-    command : [find_program('glslangValidator'), '-V', '--quiet', '--target-env', 'vulkan1.3',
+    command : [prog_host_glslang, '-V', '--quiet', '--target-env', 'vulkan1.3',
                s[2], '-o', '@OUTPUT@', '@INPUT@'],
   )
 endforeach
 
-nvk_record_bench = executable(
-  'nvk-record-bench',
-  ['nvk_record_bench.c', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
-  include_directories : [inc_include, inc_src],
-  dependencies : [dep_dl],
-)
+if not with_platform_windows
+  nvk_record_bench = executable(
+    'nvk-record-bench',
+    ['nvk_record_bench.c', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
+    include_directories : [inc_include, inc_src],
+    dependencies : [dep_dl],
+  )
+endif
 
 nvk_kmd_core = files(
-  '../../../../../tegra-x1-wddm/core/command_stream.c',
-  '../../../../../tegra-x1-wddm/core/copy_stream.c',
-  '../../../../../tegra-x1-wddm/core/present_halfturn.c',
+  nvk_kmd_dir / 'command_stream.c',
+  nvk_kmd_dir / 'copy_stream.c',
+  nvk_kmd_dir / 'present_halfturn.c',
 )
 nvk_stream_model = static_library(
   'nvk_stream_model',
@@ -77,8 +103,9 @@ nvk_stream_check = executable(
   'nvk-stream-check',
   ['nvk_stream_check.cpp', 'nvk_passes.cpp', 'nvk_programs.cpp', 'nvk_scene.c', 'nvk_host.c', nvk_host_spirv],
   include_directories : [inc_include, inc_src],
-  link_with : [nvk_stream_model, nvk_stream_shim],
+  link_with : [nvk_stream_model, nvk_host_streams],
   dependencies : [dep_dl, idep_nvidia_headers, idep_nouveau_mme, idep_mesautil],
+  build_by_default : not with_platform_windows,
 )
 
 nvk_static_state_check = executable(
@@ -88,4 +115,5 @@ nvk_static_state_check = executable(
   dependencies : nvk_deps,
   link_with : libnvk,
   link_args : ld_args_gc_sections,
+  build_by_default : not with_platform_windows,
 )

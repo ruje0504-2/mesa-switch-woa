@@ -422,6 +422,20 @@ struct nvk_cmd_push {
    bool no_prefetch;
 };
 
+/** Remembers what a barrier needs for its stages and accesses
+ *
+ * The runtime goes through all stages and accesses there are to tell which
+ * of them belong together, but applications only use a few combinations.
+ * All zero is a valid entry: no stages and no accesses need nothing.
+ */
+struct nvk_barrier_memo {
+   VkPipelineStageFlags2 stages;
+   VkAccessFlags2 access;
+   uint32_t barriers; /* enum nvk_barrier */
+};
+
+#define NVK_BARRIER_MEMOS_LOG2 3
+
 struct nvk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -461,6 +475,10 @@ struct nvk_cmd_buffer {
    struct util_dynarray pushes;
 
    uint8_t prev_subc;
+
+   /* These don't depend on anything, so they outlive a reset. */
+   struct nvk_barrier_memo flush_memos[1 << NVK_BARRIER_MEMOS_LOG2];
+   struct nvk_barrier_memo invalidate_memos[1 << NVK_BARRIER_MEMOS_LOG2];
 
 #ifdef HAVE_SWITCH_PLATFORM
    bool switch_mme_sync_pending;

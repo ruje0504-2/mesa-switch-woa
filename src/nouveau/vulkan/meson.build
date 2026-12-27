@@ -459,7 +459,7 @@ if with_tests and with_platform_windows
     link_args : ld_args_gc_sections), suite : ['nouveau'])
 endif
 
-if with_tests and with_tools.contains('drm-shim') and not with_platform_windows
+if with_tests and (with_platform_windows or with_tools.contains('drm-shim'))
   subdir('tests/host')
 endif
 
