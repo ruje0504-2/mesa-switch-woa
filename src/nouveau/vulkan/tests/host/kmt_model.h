@@ -51,6 +51,14 @@ bool nvk_kmt_failed(enum nvk_kmt_call call);
 /* Like a slow GPU: each context may keep this many operations pending until
  * somebody waits for a fence. */
 void nvk_kmt_set_backlog(uint32_t operations);
+/* From now on, each submission takes the GPU this long.  It runs one after
+ * another, and commands go to the test when they are done.  0 is no time at
+ * all, as at the start. */
+void nvk_kmt_set_duration(uint32_t microseconds);
+/* The GPU hangs, and the kernel gives up the device: nothing that is pending
+ * runs any more, all fences reach their last value and no call for the GPU
+ * works.  This ends with the next device. */
+void nvk_kmt_remove_device(void);
 /* Does this pointer lie in memory which the driver shares with the GPU? */
 bool nvk_kmt_is_gpu_memory(const void *cpu);
 /* Allocations, address ranges, contexts and fences which exist now. */
