@@ -548,6 +548,10 @@ struct StageBindings {
 struct VertexBinding {
    Resource *buffer = nullptr;
    UINT stride = 0, offset = 0;
+   bool operator==(const VertexBinding &v) const
+   {
+      return buffer == v.buffer && stride == v.stride && offset == v.offset;
+   }
 };
 
 struct PendingClear {
@@ -594,10 +598,22 @@ struct FrameCounters {
    uint32_t vertexBinds = 0, indexBinds = 0;
 };
 
+/* The streams as bound in the command buffer. The size is 0 only for those
+ * which were not bound yet. */
 struct VertexBufferBindings {
    VkBuffer buffers[16]{};
    VkDeviceSize offsets[16]{}, sizes[16]{}, strides[16]{};
-   uint32_t count = 0;
+};
+
+/* Multisampling of the draws. */
+struct SampleState {
+   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+   VkSampleMask mask = 0;
+   bool centered = false;
+   bool operator==(const SampleState &v) const
+   {
+      return samples == v.samples && mask == v.mask && centered == v.centered;
+   }
 };
 
 struct FrameStats {
@@ -726,6 +742,7 @@ struct Device : DeviceSlot {
    View *graphicsUav[D3D_UAV_SLOTS] = {};
    ElementLayout *inputLayout = nullptr;
    VertexBinding vb[16];
+   uint32_t vertexSlots = 0; /* streams the emitted input layout reads */
    VertexBufferBindings emittedVB;
    VkBuffer emittedIB = VK_NULL_HANDLE;
    VkDeviceSize emittedIBOffset = 0;
@@ -748,6 +765,8 @@ struct Device : DeviceSlot {
    UINT scissorCount = 0;
    D3D10_DDI_RECT scissors[16] = {};
    uint32_t dirty = DIRTY_ALL;
+   uint64_t vsKey = 0, psKey = 0; /* of the variants which are bound */
+   SampleState emittedSamples;
    uint32_t renderWidth = 0, renderHeight = 0;
    uint32_t boundColorCount = 0;
    VkSampleCountFlagBits renderSamples = VK_SAMPLE_COUNT_1_BIT;

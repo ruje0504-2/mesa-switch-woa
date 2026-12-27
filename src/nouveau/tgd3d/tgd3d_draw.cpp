@@ -770,27 +770,31 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    if (dirty & (DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_STATIC)) {
       const auto samples = dev->rasterizer ? dev->rasterizer->samples : VK_SAMPLE_COUNT_1_BIT;
       const auto tir_samples = dev->boundColorCount ? dev->caps->tirColorSamples : dev->caps->tirSamples;
-      const auto targetSamples = dev->boundColorCount || dev->dsv ? dev->renderSamples :
-         (tir_samples & samples ? VK_SAMPLE_COUNT_1_BIT : samples);
-      vk.CmdSetRasterizationSamplesEXT(cmd, targetSamples);
-      if (caps.sampleLocations) {
-         const bool centered = dev->renderCenteredSamples ||
-            (targetSamples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer && dev->rasterizer->legacyCenterSamples);
-         vk.CmdSetSampleLocationsEnableEXT(cmd, centered);
-         if (centered) {
-            VkSampleLocationEXT locations[8];
-            for (auto &location : locations) location = {0.5f, 0.5f};
-            VkSampleLocationsInfoEXT info = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
-            info.sampleLocationsPerPixel = targetSamples;
-            info.sampleLocationGridSize = {1, 1};
-            info.sampleLocationsCount = targetSamples;
-            info.pSampleLocations = locations;
-            vk.CmdSetSampleLocationsEXT(cmd, &info);
-         }
-      }
+      const bool targets = dev->boundColorCount || dev->dsv;
+      SampleState state;
+      state.samples = targets ? dev->renderSamples : (tir_samples & samples ? VK_SAMPLE_COUNT_1_BIT : samples);
+      state.centered = dev->renderCenteredSamples ||
+         (state.samples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer && dev->rasterizer->legacyCenterSamples);
       // D3D11 ignores the output-merger sample mask for UAV-only rasterization.
-      const VkSampleMask sample_mask = dev->boundColorCount || dev->dsv ? dev->sampleMask : ~0u;
-      vk.CmdSetSampleMaskEXT(cmd, targetSamples, &sample_mask);
+      state.mask = targets ? dev->sampleMask : ~0u;
+      if ((dirty & DIRTY_STATIC) || !(state == dev->emittedSamples)) {
+         vk.CmdSetRasterizationSamplesEXT(cmd, state.samples);
+         if (caps.sampleLocations) {
+            vk.CmdSetSampleLocationsEnableEXT(cmd, state.centered);
+            if (state.centered) {
+               VkSampleLocationEXT locations[8];
+               for (auto &location : locations) location = {0.5f, 0.5f};
+               VkSampleLocationsInfoEXT info = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT};
+               info.sampleLocationsPerPixel = state.samples;
+               info.sampleLocationGridSize = {1, 1};
+               info.sampleLocationsCount = state.samples;
+               info.pSampleLocations = locations;
+               vk.CmdSetSampleLocationsEXT(cmd, &info);
+            }
+         }
+         vk.CmdSetSampleMaskEXT(cmd, state.samples, &state.mask);
+         dev->emittedSamples = state;
+      }
    }
    if (dirty & DIRTY_TOPOLOGY) {
       VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -992,7 +996,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       }
       vk.CmdSetViewportWithCount(cmd, viewport_count, viewports);
    }
-   if (dirty & (DIRTY_SCISSORS | DIRTY_VIEWPORTS)) {
+   if (dirty & DIRTY_SCISSORS) {
       VkRect2D rects[16];
       const bool enabled = dev->rasterizer && dev->rasterizer->desc.ScissorEnable;
       for (uint32_t i = 0; i < viewport_count; i++) {
@@ -1020,12 +1024,8 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    if (!(dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS)))
       return;
 
-   const ElementLayout *layout = dev->inputLayout;
-   uint32_t slot_mask = 0;
-   if (layout)
-      for (UINT i = 0; i < layout->count; i++)
-         slot_mask |= 1u << layout->elements[i].InputSlot;
    if (dirty & DIRTY_VERTEX_INPUT) {
+      const ElementLayout *layout = dev->inputLayout;
       VkVertexInputBindingDescription2EXT bindings[16];
       VkVertexInputAttributeDescription2EXT attributes[32];
       uint32_t binding_count = 0, attribute_count = 0;
@@ -1057,40 +1057,49 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          }
       }
       vk.CmdSetVertexInputEXT(cmd, binding_count, bindings, attribute_count, attributes);
+      dev->vertexSlots = seen_bindings;
    }
-   if ((dirty & (DIRTY_VERTEX_BUFFERS | DIRTY_VERTEX_INPUT)) && slot_mask) {
-      VkBuffer buffers[16];
-      VkDeviceSize offsets[16], sizes[16], strides[16];
-      const uint32_t count = 32 - __builtin_clz(slot_mask);
-      for (uint32_t i = 0; i < count; i++) {
-         const VertexBinding &vb = dev->vb[i];
-         Resource *res = vb.buffer;
-         if (res && res->slice && vb.offset < res->size) {
-            buffers[i] = res->slice.buffer();
-            offsets[i] = res->slice.offset + vb.offset;
-            sizes[i] = res->size - vb.offset;
-            res->sliceLastUse = dev->recordingSeq();
-         } else {
-            buffers[i] = VK_NULL_HANDLE;     /* an unbound stream reads zero */
-            offsets[i] = 0;
-            sizes[i] = VK_WHOLE_SIZE;
-         }
-         strides[i] = vb.stride;
+   /* Streams which the layout does not read keep what they have. This also
+    * sets the stride, so another one needs no new input layout. */
+   VertexBufferBindings &bound = dev->emittedVB;
+   uint32_t changed = 0;
+   for (uint32_t mask = dev->vertexSlots; mask; mask &= mask - 1) {
+      const uint32_t i = __builtin_ctz(mask);
+      const VertexBinding &vb = dev->vb[i];
+      Resource *res = vb.buffer;
+      VkBuffer buffer = VK_NULL_HANDLE;     /* an unbound stream reads zero */
+      VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
+      if (res && res->slice && vb.offset < res->size) {
+         buffer = res->slice.buffer();
+         offset = res->slice.offset + vb.offset;
+         size = res->size - vb.offset;
+         res->sliceLastUse = dev->recordingSeq();
       }
-      auto &last = dev->emittedVB;
-      const size_t handles = count * sizeof(*buffers), bytes = count * sizeof(*offsets);
-      if (last.count != count || std::memcmp(last.buffers, buffers, handles) ||
-          std::memcmp(last.offsets, offsets, bytes) || std::memcmp(last.sizes, sizes, bytes) ||
-          std::memcmp(last.strides, strides, bytes)) {
-         vk.CmdBindVertexBuffers2(cmd, 0, count, buffers, offsets, sizes, strides);
-         last.count = count;
-         std::memcpy(last.buffers, buffers, handles);
-         std::memcpy(last.offsets, offsets, bytes);
-         std::memcpy(last.sizes, sizes, bytes);
-         std::memcpy(last.strides, strides, bytes);
-         ++dev->frame.vertexBinds;
-      }
+      if (bound.buffers[i] == buffer && bound.offsets[i] == offset && bound.sizes[i] == size &&
+          bound.strides[i] == vb.stride)
+         continue;
+      bound.buffers[i] = buffer;
+      bound.offsets[i] = offset;
+      bound.sizes[i] = size;
+      bound.strides[i] = vb.stride;
+      changed |= 1u << i;
    }
+   if (changed) {
+      const uint32_t first = __builtin_ctz(changed), end = 32 - __builtin_clz(changed);
+      vk.CmdBindVertexBuffers2(cmd, first, end - first, bound.buffers + first, bound.offsets + first,
+                               bound.sizes + first, bound.strides + first);
+      ++dev->frame.vertexBinds;
+   }
+}
+
+/* 0b101 -> 0b110011 */
+static uint32_t register_pairs(uint32_t mask)
+{
+   mask = (mask | mask << 8) & 0x00ff00ff;
+   mask = (mask | mask << 4) & 0x0f0f0f0f;
+   mask = (mask | mask << 2) & 0x33333333;
+   mask = (mask | mask << 1) & 0x55555555;
+   return mask * 3;
 }
 
 static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
@@ -1102,19 +1111,14 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    Shader *ds = dev->stage[STAGE_DS].shader;
    if (!vs)
       return false;
-   uint32_t vs_key = 0;
+   /* The classes of the inputs, see ElementLayout::numericClasses. */
+   const uint32_t vs_key = dev->inputLayout ? dev->inputLayout->numericClasses & register_pairs(vs->inputRegisters) : 0;
    // Low16 encode output numeric classes, bit31 encodes dual-source. The
    // previously unused high bits distinguish the actual storage sample count.
    uint64_t ps_key = uint64_t(dev->renderSamples - 1) << 32;
    if (dev->renderSamples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer &&
        dev->rasterizer->forceSampleCount && dev->rasterizer->samples == VK_SAMPLE_COUNT_1_BIT)
       ps_key |= PS_FORCED_SINGLE_COVERAGE_BIT;
-   if (dev->inputLayout) {
-      for (uint32_t mask = vs->inputRegisters; mask; mask &= mask - 1) {
-         const uint32_t reg = __builtin_ctz(mask);
-         vs_key |= dev->inputLayout->numericClasses & (3u << (2 * reg));
-      }
-   }
    if (ps) {
       for (uint32_t mask = ps->outputRegisters; mask; mask &= mask - 1) {
          const uint32_t reg = __builtin_ctz(mask);
@@ -1126,6 +1130,8 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
       if (blend_uses_dual_source(dev->blend))
          ps_key |= 1u << 31;
    }
+   if (!(dev->dirty & (DIRTY_SHADERS | DIRTY_STATIC)) && vs_key == dev->vsKey && ps_key == dev->psKey)
+      return true;
    VkShaderEXT handles[GRAPHICS_STAGE_COUNT]{};
    const bool passthrough = gs && gs->soPassthrough;
    if (passthrough && !ds) handles[STAGE_VS] = shader_variant(vs, vs_key, gs->so);
@@ -1153,6 +1159,8 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    }
    if (count)
       dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+   dev->vsKey = vs_key;
+   dev->psKey = ps_key;
    return true;
 }
 

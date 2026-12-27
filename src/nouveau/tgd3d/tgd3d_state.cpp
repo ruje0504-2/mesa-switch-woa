@@ -137,7 +137,7 @@ static void APIENTRY SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTAT
    dev->blend = obj<BlendState>(handle);
    memcpy(dev->blendFactor, factor, sizeof(dev->blendFactor));
    dev->sampleMask = sample_mask;
-   dev->dirty |= DIRTY_BLEND | DIRTY_SHADERS;   /* dual-source selects a pixel shader variant */
+   dev->dirty |= DIRTY_BLEND;
 }
 
 /* ------------------------------------------------------------------ */
@@ -216,8 +216,10 @@ static void APIENTRY SetRasterizerState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRAST
    if (old_samples != new_samples ||
        (dev->rasterizer && dev->rasterizer->forceSampleCount) != (next && next->forceSampleCount))
       end_rendering(dev);
+   const bool old_scissor = dev->rasterizer && dev->rasterizer->desc.ScissorEnable;
+   const bool new_scissor = next && next->desc.ScissorEnable;
    dev->rasterizer = obj<RasterizerState>(handle);
-   dev->dirty |= DIRTY_RASTERIZER | DIRTY_SCISSORS;
+   dev->dirty |= DIRTY_RASTERIZER | (old_scissor != new_scissor ? DIRTY_SCISSORS : 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -367,7 +369,7 @@ static void APIENTRY DestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HEL
    Device *dev = D(hDevice);
    if (dev->inputLayout == obj<ElementLayout>(handle)) {
       dev->inputLayout = nullptr;
-      dev->dirty |= DIRTY_VERTEX_INPUT | DIRTY_SHADERS;
+      dev->dirty |= DIRTY_VERTEX_INPUT;
    }
 }
 
@@ -377,7 +379,7 @@ static void APIENTRY IaSetInputLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMEN
    if (dev->inputLayout == obj<ElementLayout>(handle))
       return;
    dev->inputLayout = obj<ElementLayout>(handle);
-   dev->dirty |= DIRTY_VERTEX_INPUT | DIRTY_SHADERS;   /* integer inputs select a VS variant */
+   dev->dirty |= DIRTY_VERTEX_INPUT;
 }
 
 static void APIENTRY IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT start, UINT count,
@@ -386,21 +388,20 @@ static void APIENTRY IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice, UINT start, UI
 {
    Device *dev = D(hDevice);
    for (UINT i = 0; i < count && start + i < 16; i++) {
-      VertexBinding &vb = dev->vb[start + i];
-      Resource *buffer = R(buffers[i]);
-      if (vb.stride != strides[i])
-         dev->dirty |= DIRTY_VERTEX_INPUT;
-      vb.buffer = buffer;
-      vb.stride = strides[i];
-      vb.offset = offsets[i];
+      const VertexBinding vb = {R(buffers[i]), strides[i], offsets[i]};
+      if (dev->vb[start + i] == vb)
+         continue;
+      dev->vb[start + i] = vb;
+      dev->dirty |= DIRTY_VERTEX_BUFFERS;
    }
-   dev->dirty |= DIRTY_VERTEX_BUFFERS;
 }
 
 static void APIENTRY IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE buffer,
                                       DXGI_FORMAT format, UINT offset)
 {
    Device *dev = D(hDevice);
+   if (dev->indexBuffer == R(buffer) && dev->indexFormat == format && dev->indexOffset == offset)
+      return;
    dev->indexBuffer = R(buffer);
    dev->indexFormat = format;
    dev->indexOffset = offset;
@@ -532,11 +533,21 @@ static void APIENTRY SetRenderTargets(D3D10DDI_HDEVICE hDevice, const D3D10DDI_H
    if (!memcmp(next, dev->rtv, sizeof(next)) && dsv == dev->dsv)
       return;
    end_rendering(dev);
-   memcpy(dev->rtv, next, sizeof(next));
-   dev->dsv = dsv;
+   /* Blending and the variant of the pixel shader depend on the formats,
+    * multisampling on having a target at all. begin_rendering() looks at the
+    * size, the samples and the number of targets. */
+   auto format = [](const View *view) { return view ? view->formatFlags & (FMT_UINT | FMT_SINT | FMT_ALPHA_ONE) : 0; };
+   for (UINT i = 0; i < D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
+      if (format(next[i]) != format(dev->rtv[i]))
+         dev->dirty |= DIRTY_BLEND;
+   if (!dsv != !dev->dsv)
+      dev->dirty |= DIRTY_BLEND;
    /* A different DSV can change the write masks without changing the bound
     * depth/stencil state object (read-only depth or stencil planes). */
-   dev->dirty |= DIRTY_BLEND | DIRTY_SCISSORS | DIRTY_SHADERS | DIRTY_DEPTH_STENCIL;
+   if ((dsv ? dsv->dsvFlags : 0) != (dev->dsv ? dev->dsv->dsvFlags : 0))
+      dev->dirty |= DIRTY_DEPTH_STENCIL;
+   memcpy(dev->rtv, next, sizeof(next));
+   dev->dsv = dsv;
 }
 
 static void APIENTRY SetViewports(D3D10DDI_HDEVICE hDevice, UINT count, UINT clear,
@@ -548,10 +559,10 @@ static void APIENTRY SetViewports(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
    if (dev->viewportCount == count &&
        (!count || !memcmp(dev->viewports, viewports, sizeof(*viewports) * count)))
       return;
+   dev->dirty |= DIRTY_VIEWPORTS | (dev->viewportCount != count ? DIRTY_SCISSORS : 0);
    dev->viewportCount = count;
    if (dev->viewportCount)
       memcpy(dev->viewports, viewports, sizeof(*viewports) * dev->viewportCount);
-   dev->dirty |= DIRTY_VIEWPORTS | DIRTY_SCISSORS;
 }
 
 static void APIENTRY SetScissorRects(D3D10DDI_HDEVICE hDevice, UINT count, UINT clear,

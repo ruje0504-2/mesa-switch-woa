@@ -2032,7 +2032,12 @@ static void state_rebind_contract()
    viewports[0].Width = viewports[0].Height = 32;
    scissors[0].right = scissors[0].bottom = 32;
    const D3D10DDI_HDEVICE h = {&dev};
+   Resource stream; stream.dev = &dev; stream.size = 4096;
+   D3D10DDI_HRESOURCE streams[] = {{&stream}, {}, {&stream}};
+   UINT strides[] = {16, 0, 32}, offsets[] = {0, 0, 64};
    auto bind = [&]() {
+      table.pfnIaSetVertexBuffers(h, 1, 3, streams, strides, offsets);
+      table.pfnIaSetIndexBuffer(h, {&stream}, DXGI_FORMAT_R16_UINT, 128);
       table.pfnSetBlendState(h, {&blend}, factor, 0x7fu);
       table.pfnSetDepthStencilState(h, {&depth}, 3);
       table.pfnSetRasterizerState(h, {&rasterizer});
@@ -2052,26 +2057,49 @@ static void state_rebind_contract()
    dev.dirty = 0;
    factor[2] = 0.5f;
    table.pfnSetBlendState(h, {&blend}, factor, 0x7fu);
-   CHECK(dev.dirty == (DIRTY_BLEND | DIRTY_SHADERS) && dev.blendFactor[2] == 0.5f);
+   CHECK(dev.dirty == DIRTY_BLEND && dev.blendFactor[2] == 0.5f);
    dev.dirty = 0;
    table.pfnSetBlendState(h, {&blend}, factor, 0x3fu);
-   CHECK(dev.dirty == (DIRTY_BLEND | DIRTY_SHADERS) && dev.sampleMask == 0x3fu);
+   CHECK(dev.dirty == DIRTY_BLEND && dev.sampleMask == 0x3fu);
    dev.dirty = 0;
    table.pfnSetDepthStencilState(h, {&depth}, 7);
    CHECK(dev.dirty == DIRTY_DEPTH_STENCIL && dev.stencilRef == 7);
    dev.dirty = 0;
    table.pfnSetRasterizerState(h, {});
-   CHECK(dev.dirty == (DIRTY_RASTERIZER | DIRTY_SCISSORS) && !dev.rasterizer);
+   CHECK(dev.dirty == DIRTY_RASTERIZER && !dev.rasterizer);
+   RasterizerState clipping; clipping.desc.ScissorEnable = TRUE;
+   for (auto *state : {&clipping, &rasterizer, &clipping, (RasterizerState *)nullptr}) {
+      dev.dirty = 0;
+      table.pfnSetRasterizerState(h, {state});
+      CHECK(dev.dirty == (DIRTY_RASTERIZER | DIRTY_SCISSORS) && dev.rasterizer == state);
+   }
    dev.dirty = 0;
    table.pfnIaSetInputLayout(h, {});
-   CHECK(dev.dirty == (DIRTY_VERTEX_INPUT | DIRTY_SHADERS) && !dev.inputLayout);
+   CHECK(dev.dirty == DIRTY_VERTEX_INPUT && !dev.inputLayout);
+   /* Each part of a stream counts, the stride without a new input layout. */
+   for (unsigned part = 0; part < 3; ++part) {
+      dev.dirty = 0;
+      if (part == 0) strides[2] = 48; else if (part == 1) offsets[0] = 16; else streams[1] = {&stream};
+      table.pfnIaSetVertexBuffers(h, 1, 3, streams, strides, offsets);
+      CHECK(dev.dirty == DIRTY_VERTEX_BUFFERS);
+   }
+   CHECK(dev.vb[1] == (VertexBinding{&stream, 16, 16}) && dev.vb[2] == (VertexBinding{&stream, 0, 0}) &&
+         dev.vb[3] == (VertexBinding{&stream, 48, 64}) && !dev.vb[0].buffer && !dev.vb[4].buffer);
+   for (unsigned part = 0; part < 3; ++part) {
+      dev.dirty = 0;
+      table.pfnIaSetIndexBuffer(h, {part < 2 ? &stream : nullptr}, part ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 132);
+      CHECK(dev.dirty == DIRTY_INDEX_BUFFER);
+   }
+   CHECK(!dev.indexBuffer);
    dev.dirty = 0;
    table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY_LINESTRIP);
    CHECK(dev.dirty == DIRTY_TOPOLOGY && dev.topology == D3D10_DDI_PRIMITIVE_TOPOLOGY_LINESTRIP);
    dev.dirty = 0;
    viewports[0].Width = 64;
    table.pfnSetViewports(h, 1, 0, viewports);
-   CHECK(dev.dirty == (DIRTY_VIEWPORTS | DIRTY_SCISSORS) && dev.viewports[0].Width == 64);
+   CHECK(dev.dirty == DIRTY_VIEWPORTS && dev.viewports[0].Width == 64);
+   table.pfnSetViewports(h, 2, 0, viewports); // each viewport has a scissor
+   CHECK(dev.dirty == (DIRTY_VIEWPORTS | DIRTY_SCISSORS) && dev.viewportCount == 2);
    dev.dirty = 0;
    scissors[0].right = 64;
    table.pfnSetScissorRects(h, 1, 0, scissors);
@@ -2093,7 +2121,21 @@ static void state_rebind_contract()
    table.pfnSetViewports(h, 0, 0, nullptr);
    table.pfnSetScissorRects(h, 0, 0, nullptr);
    CHECK(!dev.dirty);
-   std::puts("PASS: redundant state bindings preserve clean and pending state, changed values and empty ranges invalidate correctly");
+   /* Targets change what depends on their formats, on there being any, or on
+    * planes which are read only. */
+   View color, sameKind, integer, noAlpha, depthView, readOnly;
+   integer.formatFlags = FMT_UINT; noAlpha.formatFlags = FMT_ALPHA_ONE;
+   readOnly.dsvFlags = D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH;
+   auto target = [&](View *rtv, View *dsv) {
+      dev.dirty = 0; const D3D10DDI_HRENDERTARGETVIEW v{rtv};
+      table.pfnSetRenderTargets(h, &v, 1, 7, {dsv}); return dev.dirty;
+   };
+   CHECK(!target(&color, nullptr) && !target(&sameKind, nullptr) && dev.rtv[0] == &sameKind);
+   CHECK(target(&integer, nullptr) == DIRTY_BLEND && target(&noAlpha, nullptr) == DIRTY_BLEND && target(&color, nullptr) == DIRTY_BLEND);
+   CHECK(target(&color, &depthView) == DIRTY_BLEND && target(&color, &readOnly) == DIRTY_DEPTH_STENCIL);
+   CHECK(!target(&sameKind, &readOnly) && target(&sameKind, nullptr) == (DIRTY_BLEND | DIRTY_DEPTH_STENCIL) && !dev.dsv);
+   std::puts("PASS: redundant state bindings preserve clean and pending state, changed values and empty ranges invalidate correctly, "
+             "and nothing which does not depend on them");
 }
 
 static void msaa_srv_binding_contract()
@@ -2274,7 +2316,7 @@ static void descriptor_contract()
    };
    dev.vk.CmdBindVertexBuffers2 = [](VkCommandBuffer, uint32_t first, uint32_t count,
          const VkBuffer *, const VkDeviceSize *, const VkDeviceSize *, const VkDeviceSize *) VKAPI_CALL {
-      CHECK(first == 0 && count == 16);
+      CHECK(first == 2 && count == 14); // the first and the last stream in use
       ++streamUpdates;
    };
    ElementLayout input = {};
@@ -2309,30 +2351,38 @@ static void descriptor_contract()
    dev.vk.CmdDrawIndexed = [](VkCommandBuffer, UINT, UINT, UINT, INT, UINT) VKAPI_CALL { ++indexedDraws; };
    table.pfnIaSetIndexBuffer({&dev}, {&cb[0]}, DXGI_FORMAT_R16_UINT, 0);
    table.pfnDrawIndexed({&dev}, 3, 0, 0);
-   cb[0].sliceLastUse = 0;
-   table.pfnIaSetIndexBuffer({&dev}, {&cb[0]}, DXGI_FORMAT_R16_UINT, 0);
+   cb[0].sliceLastUse = 0; dev.dirty |= DIRTY_INDEX_BUFFER; // looked at again, but the same
    table.pfnDrawIndexed({&dev}, 3, 0, 0);
    CHECK(indexBinds == 1 && indexedDraws == 2 && cb[0].sliceLastUse == dev.recordingSeq());
    table.pfnIaSetIndexBuffer({&dev}, {&cb[0]}, DXGI_FORMAT_R32_UINT, 4);
    table.pfnDrawIndexed({&dev}, 3, 0, 0);
    CHECK(indexBinds == 2 && indexedDraws == 3);
-   // A probe error in a clean shader must not be consulted on a VB-only draw.
-   // Once a variant input changes, failed evaluation keeps the dirty bit for retry.
+   // A probe error in a clean shader must not be consulted as long as the
+   // state selects the variants which are bound.
    shaders[0].error = E_OUTOFMEMORY;
-   dev.dirty |= DIRTY_VERTEX_BUFFERS;
-   table.pfnDrawIndexed({&dev}, 3, 0, 0);
-   CHECK(indexedDraws == 4);
-   for (auto bit : {DIRTY_RASTERIZER, DIRTY_VERTEX_INPUT, DIRTY_BLEND, DIRTY_SHADERS, DIRTY_STATIC}) {
+   for (auto bit : {DIRTY_VERTEX_BUFFERS, DIRTY_RASTERIZER, DIRTY_VERTEX_INPUT, DIRTY_BLEND}) {
+      const unsigned drawn = indexedDraws;
       dev.dirty |= bit;
       table.pfnDrawIndexed({&dev}, 3, 0, 0);
-      CHECK(indexedDraws == 4 && (dev.dirty & bit));
+      CHECK(indexedDraws == drawn + 1 && !dev.dirty);
    }
+   // Once it selects another one, failed evaluation keeps the dirty bit for retry.
+   CHECK(!dev.vsKey && !dev.psKey);
+   const unsigned drawn = indexedDraws;
+   for (auto bit : {DIRTY_RASTERIZER, DIRTY_VERTEX_INPUT, DIRTY_BLEND, DIRTY_SHADERS, DIRTY_STATIC}) {
+      if (bit != DIRTY_SHADERS && bit != DIRTY_STATIC) dev.vsKey = dev.psKey = 1;
+      dev.dirty |= bit;
+      table.pfnDrawIndexed({&dev}, 3, 0, 0);
+      CHECK(indexedDraws == drawn && (dev.dirty & bit));
+      dev.dirty = dev.vsKey = dev.psKey = 0;
+   }
+   dev.vsKey = 1; dev.dirty |= DIRTY_VERTEX_INPUT;
    shaders[0].error = S_OK;
    table.pfnDrawIndexed({&dev}, 3, 0, 0);
-   CHECK(indexedDraws == 5 && !dev.dirty);
+   CHECK(indexedDraws == drawn + 1 && !dev.dirty && !dev.vsKey);
    table.pfnIaSetInputLayout({&dev}, {});
    table.pfnDraw({&dev}, 3, 0);
-   CHECK(vertexUpdates == 4 && streamUpdates == 1 &&
+   CHECK(vertexUpdates == 5 && streamUpdates == 1 &&
          vertexBindings.empty() && vertexAttributes.empty());
    static VkPrimitiveTopology emittedTopology;
    static VkBool32 emittedRestart;
@@ -2351,7 +2401,7 @@ static void descriptor_contract()
          topology==D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
       CHECK(emittedRestart==(topology==D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP));
       table.pfnIaSetTopology({&dev},topology); table.pfnDraw({&dev},4,0);
-      CHECK(topologyWrites==writes+1 && vertexUpdates==4 && streamUpdates==1);
+      CHECK(topologyWrites==writes+1 && vertexUpdates==5 && streamUpdates==1);
    }
    static VkLineRasterizationModeEXT lineMode;
    static UINT lineWrites,stippleWrites;
@@ -2785,6 +2835,62 @@ static void repeated_draw_contract()
    table.pfnSoSetTargets(h, 0, 4, nullptr, nullptr);
    CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
    table.pfnGsSetShader(h, {}); draw(); CHECK(draw() == one);
+   /* Other state records itself, but no shaders unless it selects others. */
+   vs.inputRegisters = 1; vs.variants.push_back({1, handle<VkShaderEXT>(610)}); // an integer in the first register
+   ps.outputRegisters = 1; ps.variants.push_back({1, handle<VkShaderEXT>(611)}); // an integer target
+   ps.variants.push_back({1u << 31, handle<VkShaderEXT>(612)});                 // a second colour to blend with
+   ElementLayout layouts[3] = {};
+   for (unsigned i = 0; i < 3; ++i) {
+      layouts[i].count = 1; layouts[i].numericClasses = i == 2; // of a register nothing reads otherwise
+      layouts[i].elements[0].Format = i == 2 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R32_FLOAT;
+      layouts[i].elements[0].AlignedByteOffset = 4 * i; layouts[i].elements[0].InputSlot = 3;
+   }
+   const Commands input{"CmdSetVertexInputEXT", "CmdDraw"}, streams{"CmdBindVertexBuffers2", "CmdDraw"};
+   const Commands inputVariant{"CmdBindShadersEXT", "CmdSetVertexInputEXT", "CmdDraw"};
+   table.pfnIaSetInputLayout(h, {&layouts[0]});
+   CHECK(draw() == Commands({"CmdSetVertexInputEXT", "CmdBindVertexBuffers2", "CmdDraw"}) && draw() == one);
+   table.pfnIaSetInputLayout(h, {&layouts[1]}); CHECK(draw() == input && draw() == one);
+   table.pfnIaSetInputLayout(h, {&layouts[2]}); CHECK(draw() == inputVariant && dev.vsKey == 1 && draw() == one);
+   table.pfnIaSetInputLayout(h, {&layouts[1]}); CHECK(draw() == inputVariant && !dev.vsKey);
+   auto stream = [&](UINT slot, UINT stride, UINT start) {
+      const D3D10DDI_HRESOURCE b{&buffers[1]}; table.pfnIaSetVertexBuffers(h, slot, 1, &b, &stride, &start);
+   };
+   stream(3, 8, 0); CHECK(draw() == streams && draw() == one && buffers[1].sliceLastUse == dev.recordingSeq());
+   stream(3, 8, 0); CHECK(draw() == one);
+   stream(3, 12, 0); CHECK(draw() == streams && dev.emittedVB.strides[3] == 12);
+   stream(3, 12, 16); CHECK(draw() == streams && dev.emittedVB.offsets[3] == 256 + 16 && dev.emittedVB.sizes[3] == 240);
+   stream(2, 12, 16); CHECK(draw() == one && !dev.emittedVB.buffers[2]); // the layout does not read it
+   stream(3, 12, 256); CHECK(draw() == streams && !dev.emittedVB.buffers[3] && dev.emittedVB.sizes[3] == VK_WHOLE_SIZE);
+   BlendState blends[2]; FLOAT factor[4] = {}; blends[1].dualSourceEncoded = blends[1].dualSource = true;
+   Commands blending{"CmdSetLogicOpEnableEXT", "CmdSetColorBlendEnableEXT", "CmdSetColorBlendEquationEXT",
+                     "CmdSetColorWriteMaskEXT", "CmdSetBlendConstants", "CmdSetAlphaToCoverageEnableEXT", "CmdDraw"};
+   table.pfnSetBlendState(h, {&blends[0]}, factor, ~0u); CHECK(draw() == blending && draw() == one);
+   table.pfnSetBlendState(h, {&blends[0]}, factor, 1); Commands masked = blending;
+   masked.insert(masked.begin(), {"CmdSetRasterizationSamplesEXT", "CmdSetSampleMaskEXT"}); CHECK(draw() == masked);
+   table.pfnSetBlendState(h, {&blends[1]}, factor, 1); Commands dual = blending;
+   dual.insert(dual.begin(), "CmdBindShadersEXT"); CHECK(draw() == dual && dev.psKey == 1u << 31);
+   table.pfnSetBlendState(h, {&blends[0]}, factor, 1); CHECK(draw() == dual && !dev.psKey);
+   RasterizerState rasters[2]; rasters[1].desc.ScissorEnable = TRUE;
+   Commands raster{"CmdSetCullMode", "CmdSetFrontFace", "CmdSetPolygonModeEXT", "CmdSetDepthBiasEnable", "CmdSetDepthBias",
+                   "CmdSetDepthClampEnableEXT", "CmdSetDepthClipEnableEXT", "CmdDraw"};
+   table.pfnSetRasterizerState(h, {&rasters[0]}); CHECK(draw() == raster && draw() == one);
+   raster.insert(raster.end() - 1, "CmdSetScissorWithCount");
+   table.pfnSetRasterizerState(h, {&rasters[1]}); CHECK(draw() == raster && draw() == one);
+   const D3D10_DDI_RECT scissor{0, 0, 8, 8}; table.pfnSetScissorRects(h, 1, 15, &scissor);
+   CHECK(draw() == Commands({"CmdSetScissorWithCount", "CmdDraw"}) && draw() == one);
+   viewport.Width = 16; table.pfnSetViewports(h, 1, 15, &viewport);
+   CHECK(draw() == Commands({"CmdSetRasterizerDiscardEnable", "CmdSetViewportWithCount", "CmdDraw"}) && draw() == one);
+   table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   CHECK(draw() == Commands({"CmdSetPrimitiveTopology", "CmdSetPrimitiveRestartEnable", "CmdDraw"}) && draw() == one);
+   /* A target of the same kind needs a pass and nothing else. */
+   Resource others[2]; View otherViews[2];
+   for (unsigned i = 0; i < 2; ++i) view(otherViews[i], others[i], ViewType::RTV);
+   otherViews[1].formatFlags = FMT_UINT;
+   auto retarget = [&](View *v) { D3D10DDI_HRENDERTARGETVIEW t{v}; table.pfnSetRenderTargets(h, &t, 1, 7, {}); return draw(); };
+   CHECK(retarget(&otherViews[0]) == restarted && draw() == one);
+   dual.insert(dual.begin(), {"CmdPipelineBarrier2", "CmdBeginRendering"});
+   CHECK(retarget(&otherViews[1]) == dual && dev.psKey == 1 && draw() == one);
+   CHECK(retarget(&rtv) == dual && !dev.psKey && draw() == one);
    /* Nothing is drawn without a viewport, whatever was ready. */
    table.pfnSetViewports(h, 0, 16, nullptr); CHECK(draw().empty() && draw().empty());
    table.pfnSetViewports(h, 1, 15, &viewport); CHECK(draw().back() == "CmdDraw" && draw() == one);
@@ -2795,8 +2901,8 @@ static void repeated_draw_contract()
    CHECK(!setErrorCalls);
    dev.lost = DXGI_ERROR_DEVICE_REMOVED; CHECK(draw().empty() && indexed().empty());
    cmd_destroy(&dev);
-   std::puts("PASS: a repeated draw is one command; index, constant and texture bindings, ended passes, dependencies, feedback, "
-             "stream output, no-ops, new recordings and device loss (CPU control)");
+   std::puts("PASS: a repeated draw is one command and a changed state costs what depends on it; index, constant and texture bindings, "
+             "ended passes, dependencies, feedback, stream output, no-ops, new recordings and device loss (CPU control)");
 }
 
 static VkResult drawFailure;
