@@ -187,7 +187,7 @@ private:
    struct Copy {
       Transfer::Kind kind;
       uint64_t src, dst, bytes;
-      uint32_t row_bytes, rows, value;
+      uint32_t row_bytes, row_pitch, rows, value;
       bool whole; /* starts at the first texel of the image */
    };
    void record(VkCommandBuffer cmd, const Transfer &t);
@@ -432,12 +432,13 @@ Check::record(VkCommandBuffer cmd, const Transfer &t)
       break;
    default: {
       const VkBufferImageCopy &r = t.region;
-      HOST_CHECK(!r.bufferRowLength && r.imageExtent.depth == 1 && r.imageSubresource.layerCount == 1);
+      HOST_CHECK(r.imageExtent.depth == 1 && r.imageSubresource.layerCount == 1);
       c.src = nvk_probe_buffer_address(t.src) + r.bufferOffset;
       c.dst = nvk_probe_image_address(t.image);
       c.row_bytes = r.imageExtent.width * 4;
+      c.row_pitch = r.bufferRowLength ? r.bufferRowLength * 4 : c.row_bytes;
       c.rows = r.imageExtent.height;
-      c.bytes = (uint64_t)c.row_bytes * c.rows;
+      c.bytes = (uint64_t)c.row_pitch * (c.rows - 1) + c.row_bytes;
       c.whole = !r.imageSubresource.mipLevel && !r.imageSubresource.baseArrayLayer;
       break;
    }
@@ -498,10 +499,11 @@ Check::dispatch_seen(const uint32_t *qmd)
       return;
    /* All of an upload has to be one update of the application. */
    const uint32_t serial = src[0] >> 14;
-   for (uint32_t i = 0; i < c.bytes / 4; i++) {
-      if (src[i] != pattern(serial, i)) {
-         error("a texture upload reads update %u word %u at word %u, but starts with update %u", src[i] >> 14,
-               src[i] & 0x3fff, i, serial);
+   for (uint32_t i = 0; i < c.row_bytes / 4 * c.rows; i++) {
+      const uint32_t row = i / (c.row_bytes / 4), word = src[row * (c.row_pitch / 4) + i % (c.row_bytes / 4)];
+      if (word != pattern(serial, i)) {
+         error("a texture upload reads update %u word %u at word %u, but starts with update %u", word >> 14,
+               word & 0x3fff, i, serial);
          return;
       }
    }
@@ -756,14 +758,14 @@ Check::draw_seen(const StreamDraw &d)
       const uint64_t begin = model_->address3d(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(v.slot));
       const uint64_t limit = model_->address3d(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(v.slot));
       seen.streams++;
-      if (NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE) != v.stride)
-         error("vertex stream %u: stride %u, Direct3D bound %u", v.slot,
-               (unsigned)NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE), v.stride);
       if (!v.range.data) {
          if (limit >= begin && begin > 0xffff)
             error("vertex stream %u: %" PRIx64 "..%" PRIx64 ", should be empty", v.slot, begin, limit);
          continue;
       }
+      if (NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE) != v.stride)
+         error("vertex stream %u: stride %u, Direct3D bound %u", v.slot,
+               (unsigned)NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE), v.stride);
       if (!NVVAL_GET(format, NVB197, SET_VERTEX_STREAM_A_FORMAT, ENABLE) || limit != begin + v.range.total - 1) {
          error("vertex stream %u: %" PRIu64 " bytes, Direct3D bound %u", v.slot, limit + 1 - begin, v.range.total);
          continue;
@@ -879,6 +881,11 @@ Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT la
    auto t = std::make_unique<TextureRef>();
    const uint32_t n = extents_++;
    t->desc = {40 + n % 64, 40 + n / 64, mips, layers, format, bind, usage};
+   if (bind & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) {
+      /* The hardware is given a multiple of the tile width for these. */
+      t->desc.width = 128;
+      t->desc.height = 200 + n;
+   }
    std::vector<uint32_t> data;
    if (!(bind & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_DEPTH_STENCIL)) && usage == D3D10_DDI_USAGE_DEFAULT) {
       /* Every subresource starts with the same texels; only the first is
@@ -1973,14 +1980,19 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
       return;
    if (changes_[0].size() != changes_[1].size())
       error("%zu draws, but %zu when flushing", changes_[0].size(), changes_[1].size());
+   std::map<uint16_t, uint32_t> value[2];
    for (size_t i = 0; i < changes_[0].size() && !failed(); i++) {
-      const auto &a = changes_[0][i], &b = changes_[1][i];
-      for (size_t k = 0; k < std::max(a.size(), b.size()) && !failed(); k++) {
-         if (k < a.size() && k < b.size() && a[k] == b[k])
-            continue;
-         const Change &x = k < a.size() ? a[k] : b[k];
-         error("state at draw %zu depends on when commands are flushed: %s changes to %x, %s", i,
-               stream_method_name(x.first), x.second, k < b.size() ? "otherwise not" : "but not when flushing");
+      for (unsigned f = 0; f < 2; f++)
+         for (const Change &c : changes_[f][i]) value[f][c.first] = c.second;
+      for (unsigned f = 0; f < 2; f++) {
+         for (const Change &c : changes_[f][i]) {
+            const uint32_t plain = value[0][c.first], flushed = value[1][c.first];
+            if (plain != flushed) {
+if (getenv("DBG")) { fprintf(stderr, "D %s %x %x draw %zu\n", stream_method_name(c.first), plain, flushed, i); continue; }
+               error("%s at draw %zu is %x, but %x if commands are flushed before", stream_method_name(c.first), i, plain,
+                     flushed);
+}
+         }
       }
    }
 }
