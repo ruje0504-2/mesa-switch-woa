@@ -102,6 +102,7 @@ struct LegacyDevice {
    DeviceSlot slot{};
    D3D10DDI_DEVICEFUNCS graphics{};
    decltype(&constants_replace) replaceConstants = nullptr; // For shader registers, otherwise mapped like the rest.
+   decltype(&texture_replace) replaceTexture = nullptr; // For textures and samplers, otherwise through `graphics`.
    HRESULT error = S_OK;
    uint32_t stale = STALE_ALL;
    PFND3DDDI_PRESENTCB present = nullptr;

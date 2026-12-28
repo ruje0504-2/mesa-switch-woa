@@ -255,6 +255,19 @@ HRESULT cpu_replace(Device *dev, uint32_t stage, uint32_t slot, Resource *r, con
    return S_OK;
 }
 
+// texture_replace(): binds the same as the two functions of the table do.
+bool texturesAtOnce;
+void cpu_texture(Device *dev, uint32_t stage, uint32_t slot, View *view, uint32_t samplerSlot, Sampler *sampler)
+{
+   const LegacyDevice &legacy = *nativeIo->owner;
+   CHECK(dev == legacy.slot.state && (stage == STAGE_VS || stage == STAGE_PS) && slot / 3 == samplerSlot);
+   const D3D10DDI_HSHADERRESOURCEVIEW srv{view};
+   const D3D10DDI_HSAMPLER state{sampler};
+   const bool vertex = stage == STAGE_VS;
+   (vertex ? legacy.graphics.pfnVsSetShaderResources : legacy.graphics.pfnPsSetShaderResources)({dev}, slot, 1, &srv);
+   (vertex ? legacy.graphics.pfnVsSetSamplers : legacy.graphics.pfnPsSetSamplers)({dev}, samplerSlot, 1, &state);
+}
+
 // Where the GPU finds the first vertex. A draw may reach it through the binding
 // or through its own first (or base) vertex; `first` is what the draw adds.
 bool stream_offset(const VertexBinding &vb, UINT expected, int64_t first)
@@ -528,6 +541,7 @@ struct NativeFixture : Fixture {
          CHECK(nativeIo->images.count(R(res)) && sub < R(res)->subresources());
       };
       legacy.replaceConstants = cpu_replace;
+      legacy.replaceTexture = texturesAtOnce ? cpu_texture : nullptr;
       legacy.graphics.pfnDynamicConstantBufferMapDiscard = cpu_map;
       legacy.graphics.pfnDynamicIABufferMapDiscard = cpu_map;
       legacy.graphics.pfnDynamicIABufferMapNoOverwrite = cpu_map;
@@ -2296,7 +2310,7 @@ void native_state_reuse()
    CHECK(t.pfnSetPixelShader(device, pixel[0]) == S_OK && draw() == S_OK && complete());
    unseen(stages, 0, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_MODULATE); }); // Of no use to an application's shader.
    // Queries count what is drawn between their calls, but change nothing about it.
-   static UINT began, ended, asked;
+   static UINT began, ended, asked; began = ended = asked = 0;
    f.legacy.graphics.pfnCreateQuery = [](D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEQUERY *, D3D10DDI_HQUERY query,
                                          D3D10DDI_HRTQUERY) APIENTRY {
       new (query.pDrvPrivate) Query{D(h)};
@@ -6150,8 +6164,16 @@ void legacy9_shader_ddi_contracts()
    native_draw_controls();
    native_constant_ranges();
    render_state_groups();
-   native_state_reuse();
-   for (UINT seed = 0; seed < 8; ++seed) native_shader_switches(seed);
+   for (const bool atOnce : {false, true}) {
+      texturesAtOnce = atOnce;
+      native_state_reuse();
+      for (UINT seed = 0; seed < 8; ++seed) native_shader_switches(seed);
+      native_dynamic_textures();
+      native_fixed_stages();
+      native_render_target_textures();
+      native_shared_textures();
+   }
+   texturesAtOnce = false;
    native_resident_buffers();
    native_buffer_reuse();
    for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed);
@@ -6167,7 +6189,6 @@ void legacy9_shader_ddi_contracts()
    CHECK(destroys == creates);
    native_sampler_states();
    common_sampler_cube_mode();
-   native_dynamic_textures();
    native_missing_vertex_inputs();
    native_diffuse_input();
    native_vertex_formats();
@@ -6179,7 +6200,6 @@ void legacy9_shader_ddi_contracts()
    native_scene_capture();
    native_w_info();
    native_validate_device();
-   native_fixed_stages();
    native_fragment_states();
    native_points();
    native_all_streams();
@@ -6187,8 +6207,6 @@ void legacy9_shader_ddi_contracts()
    native_depth_states();
    native_multisample_format_caps();
    native_mrt_outputs();
-   native_render_target_textures();
-   native_shared_textures();
    native_color_formats();
    native_system_surface_notifications();
    native_compressed_updates();

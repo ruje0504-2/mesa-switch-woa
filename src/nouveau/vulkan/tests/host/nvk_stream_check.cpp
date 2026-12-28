@@ -27,6 +27,7 @@
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
  */
+#include "host_arguments.h"
 #include "nvk_dispatches.h"
 #include "nvk_internal.h"
 #include "nvk_passes.h"
@@ -2111,19 +2112,21 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
 static int
 run_checks(int argc, char **argv)
 {
-   if (argc < 4) {
-      fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n", argv[0]);
+   if (argc < 4 || argc > 7) {
+      fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n"
+                      "       %s <driver> <spirv-dir> <log> --transfer-queries\n", argv[0], argv[0]);
       return 2;
    }
-   const unsigned seeds = argc > 4 ? atoi(argv[4]) : 20;
-   const unsigned draws = argc > 5 ? atoi(argv[5]) : 2000;
+   const bool transfer = argc == 5 && !strcmp(argv[4], "--transfer-queries");
+   const unsigned seeds = transfer ? 0 : host_count(argc, argv, 4, 20);
+   const unsigned draws = host_count(argc, argv, 5, 2000);
    StreamFault fault;
    if (argc > 6 && !fault.parse(argv[6])) {
       fprintf(stderr, "unknown fault %s\n", argv[6]);
       return 2;
    }
    Check check(argv[1], argv[2], argv[3], fault);
-   if (argc == 5 && !strcmp(argv[4], "--transfer-queries")) {
+   if (transfer) {
       check.transfer_queries();
       if (check.failed()) {
          printf("FAIL: %s\n", check.message().c_str());
@@ -2132,8 +2135,8 @@ run_checks(int argc, char **argv)
       printf("PASS: inherited compute statistics with cold and cached transfers\n");
       return 0;
    }
-   for (unsigned seed = 1; seed <= seeds && !check.failed(); seed++)
-      check.run(seed, draws, false);
+   for (unsigned seed = 0; seed < seeds && !check.failed(); seed++)
+      check.run(seed + 1, draws, false);
    const auto report = [&](const char *what) {
       const StreamCounters &c = check.counters();
       printf("%s: draws %" PRIu64 ", dispatches %" PRIu64 ", clears %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
@@ -2143,7 +2146,7 @@ run_checks(int argc, char **argv)
    report("Vulkan");
    if (check.has_private() && !check.failed()) {
       check.open_log(std::string(argv[3]) + ".private");
-      for (unsigned seed = 1; seed <= (seeds + 1) / 2 && !check.failed(); seed++)
+      for (unsigned seed = 1; seed <= seeds - seeds / 2 && !check.failed(); seed++)
          check.run(1000 + seed, draws, true);
       report("with the private interface");
    }
