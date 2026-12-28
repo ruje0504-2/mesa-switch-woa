@@ -1399,6 +1399,23 @@ void reflection_controls() {
    // An interface which bytes cannot tell is not kept.
    ShaderInterface none, twice;
    require(reflection_bytes(none).empty(), "an interface without maps");
+   require(!reflection_from_bytes(ShaderStage::Vertex, nullptr, 0), "no interface bytes");
+   ShaderInterface partial = *producer;
+   for (size_t size = 0; size < 12; ++size) {
+      partial.outputIdentity.resize(size);
+      require(reflection_bytes(partial).empty(), "incomplete output map header");
+   }
+   // Cacheable varyings must fit the linker's 32 four-component locations.
+   const auto cacheable = [](uint32_t place, uint32_t mask) {
+      ShaderInterface test;
+      auto io = std::make_shared<ir::IoMap>();
+      io->add(ir::IoLocation(ir::IoEntryType::ePerVertex, place, mask), {"texcoord", 0});
+      test.inputs = test.outputs = io;
+      test.outputIdentity = shader_link_identity(*io);
+      return !reflection_bytes(test).empty();
+   };
+   require(cacheable(31, 8) && !cacheable(32, 1) && !cacheable(0, 0) && !cacheable(0, 16),
+      "only representable varying locations and components");
    auto map = std::make_shared<ir::IoMap>();
    for (uint32_t mask : {1u, 3u}) map->add(ir::IoLocation(ir::IoEntryType::ePerVertex, 2, mask), {"texcoord", mask});
    twice.inputs = twice.outputs = map;

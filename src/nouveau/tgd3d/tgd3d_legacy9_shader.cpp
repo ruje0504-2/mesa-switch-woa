@@ -666,19 +666,30 @@ bool take_u32(const uint8_t *&at, const uint8_t *end, uint32_t &value)
    return true;
 }
 
+// TGIO tag, version and entry count, then five words and a name per entry.
+constexpr size_t mapHeaderBytes = 3 * sizeof(uint32_t);
+constexpr size_t mapEntryBytes = 5 * sizeof(uint32_t);
+
 // The map of which shader_link_identity() gives just these bytes.
 std::shared_ptr<const ir::IoMap> link_map(const uint8_t *data, size_t size)
 {
+   if (size < mapHeaderBytes) return {};
    const uint8_t *at = data + 8, *const end = data + size;
    uint32_t count;
-   if (size < 12 || !take_u32(at, end, count)) return {};
+   if (!take_u32(at, end, count) || count > size_t(end - at) / mapEntryBytes) return {};
    auto map = std::make_shared<ir::IoMap>();
    while (count--) {
       uint32_t type, place, mask, index, length;
       if (!take_u32(at, end, type) || !take_u32(at, end, place) || !take_u32(at, end, mask) || !take_u32(at, end, index) ||
-          !take_u32(at, end, length) || length > size_t(end - at) || type > uint32_t(ir::IoEntryType::eBuiltIn) || place >= 64)
+          !take_u32(at, end, length) || length > size_t(end - at) || !mask)
          return {};
-      const auto location = type == uint32_t(ir::IoEntryType::eBuiltIn) ? ir::IoLocation(ir::BuiltIn(place), mask) :
+      // LowerIoPass indexes 32 locations with four components each. Built-in
+      // arrays (e.g. clip distances) can use the full eight-bit mask.
+      const bool builtin = type == uint32_t(ir::IoEntryType::eBuiltIn);
+      if (builtin ? (place > uint32_t(ir::BuiltIn::eLegacyConstFloat) || mask > 0xff) :
+                    (type != uint32_t(ir::IoEntryType::ePerVertex) || place >= 32 || mask > 0xf))
+         return {};
+      const auto location = builtin ? ir::IoLocation(ir::BuiltIn(place), mask) :
          ir::IoLocation(ir::IoEntryType(type), place, mask);
       map->add(location, {std::string(reinterpret_cast<const char *>(at), length), index});
       at += length;
@@ -705,6 +716,7 @@ std::vector<uint8_t> reflection_bytes(const ShaderInterface &reflection)
 
 std::shared_ptr<const ShaderInterface> reflection_from_bytes(ShaderStage stage, const uint8_t *data, size_t size)
 {
+   if (!data || size < (2 * shader_buffer_count + 1) * sizeof(uint32_t) + 2 * mapHeaderBytes) return {};
    auto result = std::make_shared<ShaderInterface>();
    const uint8_t *const end = data + size;
    for (auto *values : {&result->bufferBytes, &result->usedBytes})

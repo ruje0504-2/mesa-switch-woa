@@ -319,6 +319,8 @@ static void legacy_shortcut_contracts(Device &dev, const VkShaderCreateInfoEXT &
 
       Shader second = fresh();
       CHECK(lookup_graphics_shader(&second, 0, nullptr, container, key) && key.legacy && !second.legacy->known_reflection());
+      CHECK(!lookup_graphics_shader(&second, 1, nullptr, container, key) && !key.legacy && !second.legacy->known_reflection());
+      CHECK(lookup_graphics_shader(&second, 0, nullptr, container, key) && key.legacy);
       binaryResult = VK_ERROR_OUT_OF_HOST_MEMORY;
       CHECK(import_graphics_shader(key, info, &handle) == binaryResult && !second.legacy->known_reflection());
       binaryResult = VK_SUCCESS;
@@ -335,6 +337,7 @@ static void legacy_shortcut_contracts(Device &dev, const VkShaderCreateInfoEXT &
 
       size_t length = 0;
       auto *stored = static_cast<uint8_t *>(disk_cache_get(cache, key.key, &length));
+      CHECK(stored && length > sizeof(GraphicsShaderRecord));
       const std::vector<uint8_t> wire(stored, stored + length);
       free(stored);
       const auto tail = reflection_bytes(*expected);
@@ -349,6 +352,9 @@ static void legacy_shortcut_contracts(Device &dev, const VkShaderCreateInfoEXT &
       for (size_t cut : {size_t(1), tail.size() / 2, tail.size() - 1})
          CHECK(!looks({wire.begin(), wire.end() - cut}, fourth, container) && !key.legacy && !fourth.legacy->known_reflection());
       auto wrong = wire;
+      wrong[offsetof(GraphicsShaderRecord, stage)] = STAGE_CS;
+      CHECK(!looks(wrong, fourth, container) && !key.legacy && !fourth.legacy->known_reflection());
+      wrong = wire;
       wrong[sizeof(GraphicsShaderRecord) + 4 * shader_buffer_count + 3] = 1; // More is read than the buffer has.
       CHECK(!looks(wrong, fourth, container));
       // A record without this part is as good as those of the other shaders: the front end finds it out.
