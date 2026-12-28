@@ -21,6 +21,7 @@ struct Shader9Desc {
    uint32_t constants = 4;    /* float registers c0..cN-1 */
    uint32_t textures = 0;     /* pixel shader: 2D samplers s0..sN-1 */
    uint32_t salt = 0;         /* makes otherwise equal shaders differ */
+   bool second = false;       /* also passes on TEXCOORD1 */
    /* vertex shader */
    bool color = true, coordinates = true; /* reads COLOR0, TEXCOORD0 */
    bool relative = false;     /* also reads c[a0.x + 4] */

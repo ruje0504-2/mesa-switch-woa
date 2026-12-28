@@ -48,6 +48,7 @@ std::vector<UINT> assemble9_vertex(const Shader9Desc &d)
    if (d.relative) append(code, {MOVA, D_ADDRESS_X, S_INPUT | 0, ADD_RELATIVE, D_TEMP | 0, S_TEMP | 0, S_CONST | 4 | RELATIVE, S_ADDRESS_X});
    if (d.loop) append(code, {REP, S_INTEGER | 0, ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | 0, ENDREP,
                              IF, S_BOOLEAN | 0, ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | 1, ENDIF});
+   if (d.second) append(code, {MOV, D_COORD | 1, S_TEMP | 0});
    append(code, {MOV, D_COLOR | 0, S_TEMP | 0, MOV, D_COORD | 0, S_INPUT | (d.coordinates ? 2u : 0u), END});
    return code;
 }
@@ -59,10 +60,12 @@ std::vector<UINT> assemble9_pixel(const Shader9Desc &d)
    define_salt(code, 31, d.salt);
    append(code, {DCL, 0x80000000u, D_INPUT | 0});
    if (d.textures) append(code, {DCL, 0x80000000u, D_TEXCOORD | 0});
+   if (d.second) append(code, {DCL, 0x80000000u, D_TEXCOORD | 1});
    for (UINT i = 0; i < d.textures; i++) append(code, {DCL, 0x90000000u, D_SAMPLER | i});
    append(code, {MUL, D_TEMP | 0, S_INPUT | 0, S_CONST | 31});
    for (UINT i = 0; i < d.textures; i++)
       append(code, {TEXLD, D_TEMP | 1, S_TEXCOORD | 0, S_SAMPLER | i, MUL, D_TEMP | 0, S_TEMP | 0, S_TEMP | 1});
+   if (d.second) append(code, {ADD, D_TEMP | 0, S_TEMP | 0, S_TEXCOORD | 1});
    for (UINT i = 0; i < d.constants; i++) append(code, {ADD, D_TEMP | 0, S_TEMP | 0, S_CONST | i});
    append(code, {MOV, D_TARGET, S_TEMP | 0, END});
    return code;

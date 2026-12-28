@@ -641,6 +641,13 @@ std::vector<uint8_t> shader_link_identity(const dxbc_spv::ir::IoMap &outputs)
    return out;
 }
 
+bool pixel_takes_over(const ShaderInterface &pixel, const ShaderInterface &vertex)
+{
+   using namespace dxbc_spv;
+   return pixel.inputs && vertex.outputs && ir::IoMap::checkCompatibility(ir::ShaderStage::eVertex, *vertex.outputs,
+      ir::ShaderStage::ePixel, *pixel.inputs, true);
+}
+
 std::shared_ptr<const ShaderSource> ShaderSource::link_pixel(const std::shared_ptr<const ShaderSource> &source,
    const std::shared_ptr<const dxbc_spv::ir::IoMap> &producerOutputs, bool linePerspective)
 {

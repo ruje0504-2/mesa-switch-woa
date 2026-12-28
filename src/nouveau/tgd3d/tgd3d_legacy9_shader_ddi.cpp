@@ -7,19 +7,27 @@
 #include <cstring>
 
 namespace tgd3d::legacy9 {
+struct ShaderObject;
+// What a pixel shader is behind a vertex shader which writes certain outputs.
+struct ShaderLink {
+   uint32_t outputs = 0;
+   bool linePerspective = false;
+   ShaderObject *object = nullptr;      // Mostly the pixel shader as it was created,
+   std::unique_ptr<ShaderObject> other; // unless it takes over something else.
+};
+
 struct ShaderObject {
    LegacyDevice *owner;
    ShaderStage stage;
    bool ready = false;
    bool usable = false; // By a draw, as far as the shader alone tells.
-   bool linePerspective = false;
-   // The number of what a vertex shader writes or a linked pixel shader takes
-   // over, see ShaderState::outputs. Zero until somebody asks.
+   // The number of what a vertex shader writes, see ShaderState::outputs. Zero
+   // until somebody asks.
    uint32_t outputs = 0;
    alignas(Shader) BYTE storage[sizeof(Shader)];
-   std::vector<std::unique_ptr<ShaderObject>> links; // Of a pixel shader, for each number.
+   std::vector<ShaderLink> links; // Of a pixel shader, for each number.
    std::vector<uint8_t> linkIdentity;
-   ShaderObject *activeLink = nullptr;
+   ShaderLink active; // The one for the previous draw, without `other`.
    const ShaderInterface *known = nullptr;
    LayoutChoice layout;
    Shader *shader() { return reinterpret_cast<Shader *>(storage); }
@@ -495,8 +503,7 @@ static HRESULT link_shaders(LegacyDevice *dev, ShaderState &state, ShaderObject 
                             bool linePerspective, ShaderObject **out)
 {
    if (!vs.usable || !ps.usable) return D3DERR_NOTAVAILABLE;
-   ShaderObject *linked = ps.activeLink;
-   if (!linked || linked->outputs != vs.outputs || linked->linePerspective != linePerspective) {
+   if (!ps.active.object || ps.active.outputs != vs.outputs || ps.active.linePerspective != linePerspective) {
       const auto *signature = vs.reflection();
       if (!signature) return D3DERR_NOTAVAILABLE;
       if (!vs.outputs) {
@@ -505,21 +512,27 @@ static HRESULT link_shaders(LegacyDevice *dev, ShaderState &state, ShaderObject 
          if (known == state.outputs.end()) state.outputs.push_back(signature->outputIdentity);
          vs.outputs = number;
       }
-      linked = nullptr;
-      for (const auto &candidate : ps.links)
-         if (candidate->outputs == vs.outputs && candidate->linePerspective == linePerspective) { linked = candidate.get(); break; }
-      if (!linked) {
-         std::unique_ptr<ShaderObject> next;
-         const HRESULT hr = compile_object(dev, ShaderSource::link_pixel(ps.shader()->legacy, signature->outputs, linePerspective), next);
-         if (FAILED(hr)) return hr;
-         next->outputs = vs.outputs;
-         next->linePerspective = linePerspective;
-         linked = next.get();
-         ps.links.push_back(std::move(next));
+      ShaderObject *object = nullptr;
+      for (const auto &known : ps.links)
+         if (known.outputs == vs.outputs && known.linePerspective == linePerspective) { object = known.object; break; }
+      if (!object) {
+         ShaderLink link{vs.outputs, linePerspective};
+         const auto *inputs = linePerspective ? nullptr : ps.reflection();
+         if (inputs && pixel_takes_over(*inputs, *signature)) {
+            link.object = &ps;
+         } else {
+            const HRESULT hr = compile_object(dev, ShaderSource::link_pixel(ps.shader()->legacy, signature->outputs, linePerspective), link.other);
+            if (FAILED(hr)) return hr;
+            link.object = link.other.get();
+         }
+         object = link.object;
+         ps.links.push_back(std::move(link));
       }
-      ps.activeLink = linked;
+      ps.active.outputs = vs.outputs;
+      ps.active.linePerspective = linePerspective;
+      ps.active.object = object;
    }
-   *out = linked;
+   *out = ps.active.object;
    return S_OK;
 }
 

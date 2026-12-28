@@ -116,6 +116,10 @@ private:
 // truncated hash. Used for linked shader reuse and appended to the cache source.
 std::vector<uint8_t> shader_link_identity(const dxbc_spv::ir::IoMap &outputs);
 
+// Whether the vertex shader writes everything the pixel shader reads, and at
+// the same places. Then link_pixel() would give a source of the same meaning.
+bool pixel_takes_over(const ShaderInterface &pixel, const ShaderInterface &vertex);
+
 // The otherwise unused numeric class 3 means a native packed XYZ input must
 // supply W=1. The existing per-register variant key also keys persistent caches.
 // Classes 1/2 remain invalid for legacy float-register shaders.
