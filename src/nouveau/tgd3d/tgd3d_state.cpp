@@ -473,7 +473,7 @@ void set_shader_resources(Device *dev, Stage stage, UINT start, UINT count,
          s.srvDirty[(start + i) / 32] |= 1u << ((start + i) % 32);
          /* Other slots matter once a shader which reads them gets bound. */
          if (s.shader && s.shader->reads_srv(start + i))
-            dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+            dev->dirty |= dirty_textures(stage) | DIRTY_TEXEL_BUFFERS;
       }
    }
 }
@@ -493,7 +493,7 @@ void set_samplers(Device *dev, Stage stage, UINT start, UINT count,
          s.sampler[start + i] = sampler;
          s.samplerDirty |= 1u << (start + i);
          if (s.shader && s.shader->samplerMask >> (start + i) & 1)
-            dev->dirty |= DIRTY_TEXTURES;
+            dev->dirty |= dirty_textures(stage);
       }
    }
 }

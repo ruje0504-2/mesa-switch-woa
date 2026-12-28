@@ -340,6 +340,7 @@ void storage_destroy(Device *dev, ImageStorage &storage, bool immediate)
          if (entry.view && entry.image == storage.image) {
             retire_view(entry.view);
             entry = {};
+            view->handle = 0; /* may be that of this entry */
          }
       }
    }
@@ -899,6 +900,7 @@ static const View::Entry *view_entry(View *view, bool arrayed)
        * passed every use of it. */
       slot = &view->cache[0];
       defer(dev, DeferredType::ImageView, (uint64_t)slot->view, dev->lastSeq(), slot->image);
+      view->handle = 0; /* may be that of this entry */
       for (size_t i = 0; i + 1 < sizeof(view->cache) / sizeof(view->cache[0]); i++)
          view->cache[i] = view->cache[i + 1];
       slot = &view->cache[sizeof(view->cache) / sizeof(view->cache[0]) - 1];
@@ -951,12 +953,19 @@ VkBufferView view_get_buffer(View *view)
    return view->bufferView;
 }
 
-uint32_t view_get_handle(View *view, bool arrayed)
+bool view_find_handle(View *view, uint8_t kind, uint32_t *handle)
 {
-   if (view->res->kind == ResKind::Buffer)
-      return view_get_buffer(view) ? view->bufferHandle : 0;
-   const View::Entry *entry = view_entry(view, arrayed);
-   return entry ? entry->handle : 0;
+   *handle = 0;
+   if (!view || !srv_matches(kind, view))
+      return true;
+   if (view->res->kind == ResKind::Buffer) {
+      *handle = view_get_buffer(view) ? view->bufferHandle : 0;
+   } else if (const View::Entry *entry = view_entry(view, srv_arrayed(kind))) {
+      *handle = view->handle = entry->handle;
+      view->handleKind = kind;
+      view->handleImage = entry->image;
+   }
+   return *handle != 0;
 }
 
 static View *view_init(Device *dev, void *memory, Resource *res, ViewType type, DXGI_FORMAT format)
@@ -1350,9 +1359,15 @@ static void buffer_renamed(Device *dev, Resource *res)
       if (res->cbSlots[s]) constants_changed(dev, s, res->cbSlots[s]);
    if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE) {
       dev->dirty |= DIRTY_TEXEL_BUFFERS;
-      for (auto &stage : dev->stage)
-         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); ++word)
+      /* set_shader() does this for the shaders bound later. */
+      for (uint32_t s = 0; dev->directSrvs && s < GRAPHICS_STAGE_COUNT; ++s) {
+         StageBindings &stage = dev->stage[s];
+         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); ++word) {
             stage.srvDirty[word] |= stage.shader->srvBufferMask[word];
+            if (stage.shader->srvBufferMask[word])
+               dev->dirty |= dirty_textures(s);
+         }
+      }
    }
    if (res->bind & D3D11_DDI_BIND_UNORDERED_ACCESS)
       dev->dirty |= DIRTY_GRAPHICS_UAVS;

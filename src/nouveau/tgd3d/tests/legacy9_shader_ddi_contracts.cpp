@@ -5,11 +5,13 @@
 #include "tgd3d_legacy9.h"
 #include "tgd3d_shader_shortcut.h"
 #include "tgd3d_legacy9_shader.h"
+#include "tgd3d_legacy9_constants.h"
 #include "tgd3d_legacy9_sampler.h"
 #include "tgd3d_legacy9_depth.h"
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 
 namespace {
 using namespace tgd3d;
@@ -1692,19 +1694,20 @@ void native_state_reuse()
    const auto texture = [&](UINT sampler, Surface *surface) {
       return [&t, device, sampler, surface] { return t.pfnSetTexture(device, sampler, surface); };
    };
-   step(SLOT(pfnSetTexture), STALE_TEXTURE, DIRTY_TEXTURES, texture(0, textures[1]));
-   step(SLOT(pfnSetTexture), STALE_TEXTURE << 1, DIRTY_TEXTURES, texture(1, textures[2]));
-   step(SLOT(pfnSetTexture), vertexSampler, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, textures[1]));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(0, nullptr));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(0, textures[0]));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, nullptr));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, textures[2]));
+   const uint32_t vertexTextures = dirty_textures(STAGE_VS), pixelTextures = dirty_textures(STAGE_PS);
+   step(SLOT(pfnSetTexture), STALE_TEXTURE, pixelTextures, texture(0, textures[1]));
+   step(SLOT(pfnSetTexture), STALE_TEXTURE << 1, pixelTextures, texture(1, textures[2]));
+   step(SLOT(pfnSetTexture), vertexSampler, vertexTextures, texture(D3DVERTEXTEXTURESAMPLER0, textures[1]));
+   step(SLOT(pfnSetTexture), STALE_ALL, pixelTextures, texture(0, nullptr));
+   step(SLOT(pfnSetTexture), STALE_ALL, pixelTextures, texture(0, textures[0]));
+   step(SLOT(pfnSetTexture), STALE_ALL, vertexTextures, texture(D3DVERTEXTEXTURESAMPLER0, nullptr));
+   step(SLOT(pfnSetTexture), STALE_ALL, vertexTextures, texture(D3DVERTEXTEXTURESAMPLER0, textures[2]));
    const UINT stages = SLOT(pfnSetTextureStageState);
-   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
-   step(stages, STALE_TEXTURE << 1, DIRTY_TEXTURES, [&] { return stage(1, D3DDDITSS_ADDRESSU, D3DTADDRESS_CLAMP); });
-   step(stages, vertexSampler, DIRTY_TEXTURES, [&] { return stage(D3DVERTEXTEXTURESAMPLER0, D3DDDITSS_ADDRESSV, D3DTADDRESS_CLAMP); });
-   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 1); });
-   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 0); });
+   step(stages, STALE_TEXTURE, pixelTextures, [&] { return stage(0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
+   step(stages, STALE_TEXTURE << 1, pixelTextures, [&] { return stage(1, D3DDDITSS_ADDRESSU, D3DTADDRESS_CLAMP); });
+   step(stages, vertexSampler, vertexTextures, [&] { return stage(D3DVERTEXTEXTURESAMPLER0, D3DDDITSS_ADDRESSV, D3DTADDRESS_CLAMP); });
+   step(stages, STALE_TEXTURE, pixelTextures, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 1); });
+   step(stages, STALE_TEXTURE, pixelTextures, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 0); });
    step(stages, STALE_ALL, 0, [&] { return stage(1, D3DDDITSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED | D3DTTFF_COUNT4); });
    unseen(stages, STALE_TEXTURE << 5, [&] { return stage(5, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
    step(SLOT(pfnSetTexture), STALE_ALL, 0, texture(5, textures[0])); // The sampler constants describe it.
@@ -1742,8 +1745,8 @@ void native_state_reuse()
    unseen(states, 0, [&] { return state(D3DRS_DITHERENABLE, TRUE); });
 
    // Shaders and vertex layouts, and vertices.
-   step(SLOT(pfnSetVertexShaderFunc), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
-   step(SLOT(pfnSetPixelShader), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetPixelShader(device, pixel[1]); });
+   step(SLOT(pfnSetVertexShaderFunc), STALE_SHADERS, dirty_shader(STAGE_VS), [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
+   step(SLOT(pfnSetPixelShader), STALE_SHADERS, dirty_shader(STAGE_PS), [&] { return t.pfnSetPixelShader(device, pixel[1]); });
    step(SLOT(pfnSetVertexShaderDecl), STALE_ALL, DIRTY_VERTEX_INPUT, [&] { return t.pfnSetVertexShaderDecl(device, layouts[1]); });
    unseen(SLOT(pfnSetStreamSource), STALE_STREAMS, [&] { return stream(streams[1]); });
    CHECK(f.device.vb[0].buffer == R(streams[1]->resource()));
@@ -1854,14 +1857,14 @@ void native_state_reuse()
    render(STALE_PIXEL_CONSTANTS, 0, D3DRS_TEXTUREFACTOR, 0x11223344);
    step(stages, STALE_PIXEL_CONSTANTS, 0, [&] { return stage(0, D3DDDITSS_CONSTANT, 0x55667788); });
    unseen(stages, STALE_PIXEL_CONSTANTS, [&] { return stage(0, D3DDDITSS_BUMPENVMAT00, bits(.5f)); }); // Not read here.
-   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
-   render(STALE_ALL, DIRTY_SHADERS, D3DRS_SPECULARENABLE, TRUE);
+   step(stages, STALE_ALL, dirty_shader(STAGE_PS), [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
+   render(STALE_ALL, dirty_shader(STAGE_PS), D3DRS_SPECULARENABLE, TRUE);
    unseen(stages, 0, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 1); }); // The vertex shader's business here.
    // Going back to earlier combinations neither generates nor compiles again.
    // Whatever comes to the same program shares its shader.
    auto *added = f.device.stage[STAGE_PS].shader;
    UINT known = creates;
-   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1); });
+   step(stages, STALE_ALL, dirty_shader(STAGE_PS), [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1); });
    auto *first = f.device.stage[STAGE_PS].shader;
    CHECK(creates > known);
    known = creates;
@@ -1941,6 +1944,450 @@ void native_state_reuse()
       if (surface->next == &depth) surface->next = depth.next;
    reinterpret_cast<View *>(depth.view)->~View();
    std::printf("draws after %u single changes equal complete draws\n", steps);
+}
+
+// Counts the calls of one function of the common device.
+template<auto member> struct Counted {
+   static inline UINT calls;
+   static inline std::decay_t<decltype(std::declval<D3D10DDI_DEVICEFUNCS &>().*member)> function;
+   template<typename... Args> static void APIENTRY call(Args... args) { ++calls; function(args...); }
+   static void install(D3D10DDI_DEVICEFUNCS &table) { calls = 0; function = table.*member; table.*member = call; }
+};
+
+// Another application shader finds in place what earlier ones read as well.
+// Switches in any order, with all kinds of changes and failures in between:
+// every draw has to have what the API bound, whichever draw brought it.
+void native_shader_switches(UINT seed)
+{
+   NativeFixture f;
+   auto &t = f.table;
+   const HANDLE device = &f.legacy;
+   auto &caps = f.adapter.vk.caps;
+   caps.bresenhamLines = caps.geometryShader = caps.depthClamp = true;
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY { ++nativeIo->draws; };
+   std::mt19937 random(seed);
+   const auto pick = [&](UINT n) { return UINT(random() % n); };
+
+   constexpr UINT unread = 3, any = dynamic_texture_dimension, vertexPrograms = 6, programs = vertexPrograms + 8;
+   struct Program {
+      std::vector<UINT> code;
+      UINT dimension[2]; // Of the textures which it reads from its first two samplers.
+      HANDLE handle;
+   } program[programs]{
+      {{0xfffe0300,
+         0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0xe00f0000, // dcl_position v0; dcl_position o0
+         0x0200001f, 0x80000005, 0xe00f0001,                                     // dcl_texcoord o1
+         0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0xa0e40000, 0xffff}, {unread, unread}},
+      // Writes the same, but reads registers of all banks, and more of them.
+      {{0xfffe0300,
+         0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0xe00f0000,
+         0x0200001f, 0x80000005, 0xe00f0001,
+         0x02000001, 0x800f0000, 0xa0e40009,                                     // mov r0, c9
+         0x01000026, 0xf0e40001, 0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001, 0x00000027, // rep i1; add r0, r0, c1; endrep
+         0x01000028, 0xe0e40802, 0x03000002, 0x800f0000, 0x80e40000, 0xa0e40002, 0x0000002b, // if b2; add r0, r0, c2; endif
+         0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0x80e40000, 0xffff}, {unread, unread}},
+      // Textures, and a color for the pixel shader.
+      {{0xfffe0300,
+         0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0xe00f0000,
+         0x0200001f, 0x80000005, 0xe00f0001, 0x0200001f, 0x8000000a, 0xe00f0002, // dcl_texcoord o1; dcl_color o2
+         0x0200001f, 0x90000000, 0xa00f0800,                                     // dcl_2d s0
+         0x0300005f, 0x800f0000, 0xa0e40003, 0xa0e40800,                         // texldl r0, c3, s0
+         0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0x80e40000,
+         0x02000001, 0xe00f0002, 0xa0e40000, 0xffff}, {0, unread}},
+      {{0xfffe0300,
+         0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0xe00f0000,
+         0x0200001f, 0x80000005, 0xe00f0001,
+         0x0200001f, 0x98000000, 0xa00f0800, 0x0200001f, 0x90000000, 0xa00f0801, // dcl_cube s0; dcl_2d s1
+         0x0300005f, 0x800f0000, 0xa0e40000, 0xa0e40800, 0x0300005f, 0x800f0001, 0xa0e40000, 0xa0e40801,
+         0x02000001, 0xe00f0000, 0x90e40000, 0x03000002, 0xe00f0001, 0x80e40000, 0x80e40001, 0xffff}, {1, 0}},
+      {{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000,                          // mov oPos, v0; mov oT0, c2
+         0x02000001, 0xc00f0000, 0x90e40000, 0x02000001, 0xe00f0000, 0xa0e40002, 0xffff}, {unread, unread}},
+      // Reads another stream and no register at all.
+      {{0xfffe0300,
+         0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000005, 0x900f0001, // dcl_position v0; dcl_texcoord v1
+         0x0200001f, 0x80000000, 0xe00f0000, 0x0200001f, 0x80000005, 0xe00f0001,
+         0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0x90e40001, 0xffff}, {unread, unread}},
+
+      {{0xffff0300,
+         0x0200001f, 0x80000005, 0x900f0000, 0x0200001f, 0x90000000, 0xa00f0800, // dcl_texcoord v0; dcl_2d s0
+         0x03000042, 0x800f0000, 0x90e40000, 0xa0e40800, 0x03000005, 0x800f0800, 0x80e40000, 0xa0e40000, 0xffff}, {0, unread}},
+      {{0xffff0300,                                                              // The same with another instruction.
+         0x0200001f, 0x80000005, 0x900f0000, 0x0200001f, 0x90000000, 0xa00f0800,
+         0x03000042, 0x800f0000, 0x90e40000, 0xa0e40800, 0x03000002, 0x800f0800, 0x80e40000, 0xa0e40000, 0xffff}, {0, unread}},
+      {{0xffff0300,
+         0x0200001f, 0x80000005, 0x900f0000, 0x0200001f, 0x98000000, 0xa00f0800, // dcl_cube s0
+         0x03000042, 0x800f0000, 0x90e40000, 0xa0e40800, 0x03000005, 0x800f0800, 0x80e40000, 0xa0e40006, 0xffff}, {1, unread}},
+      {{0xffff0300,
+         0x0200001f, 0x80000005, 0x900f0000,
+         0x0200001f, 0x90000000, 0xa00f0800, 0x0200001f, 0x90000000, 0xa00f0801, // dcl_2d s0; dcl_2d s1
+         0x03000042, 0x800f0000, 0x90e40000, 0xa0e40800, 0x03000042, 0x800f0001, 0x90e40000, 0xa0e40801,
+         0x03000005, 0x800f0000, 0x80e40000, 0x80e40001,
+         0x01000026, 0xf0e40000, 0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001, 0x00000027,
+         0x01000028, 0xe0e40800, 0x03000002, 0x800f0000, 0x80e40000, 0xa0e40002, 0x0000002b,
+         0x02000001, 0x800f0800, 0x80e40000, 0xffff}, {0, 0}},
+      {{0xffff0300,
+         0x0200001f, 0x80000005, 0x900f0000, 0x0200001f, 0xa0000000, 0xa00f0801, // dcl_volume s1
+         0x03000042, 0x800f0000, 0x90e40000, 0xa0e40801, 0x03000005, 0x800f0800, 0x80e40000, 0xa0e40002, 0xffff}, {unread, 2}},
+      {{0xffff0300, 0x02000001, 0x800f0800, 0xa0e40003, 0xffff}, {unread, unread}}, // mov oC0, c3
+      // These do not say what they read: tex t0 and one more.
+      {{0xffff0101, 0x42, 0xb00f0000, 1, 0x800f0000, 0xb0e40000, 0xffff}, {any, unread}},
+      {{0xffff0101, 0x42, 0xb00f0000, 0x42, 0xb00f0001, 5, 0x800f0000, 0xb0e40000, 0xb0e40001, 0xffff}, {any, any}},
+   };
+   const auto create = [&](UINT i) {
+      if (i < vertexPrograms) {
+         D3DDDIARG_CREATEVERTEXSHADERFUNC args{UINT(program[i].code.size() * 4)};
+         CHECK(t.pfnCreateVertexShaderFunc(device, &args, program[i].code.data()) == S_OK);
+         program[i].handle = args.ShaderHandle;
+      } else {
+         D3DDDIARG_CREATEPIXELSHADER args{UINT(program[i].code.size() * 4)};
+         CHECK(t.pfnCreatePixelShader(device, &args, program[i].code.data()) == S_OK);
+         program[i].handle = args.ShaderHandle;
+      }
+   };
+   for (UINT i = 0; i < programs; ++i) create(i);
+
+   const D3DDDIVERTEXELEMENT elements[][2]{
+      {{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0}},
+      {{0, 4, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+       {1, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0}},
+      {{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITIONT, 0}}};
+   HANDLE layouts[3];
+   const auto create_layout = [&](UINT i) {
+      D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+      decl.NumVertexElements = i == 1 ? 2 : 1;
+      CHECK(t.pfnCreateVertexShaderDecl(device, &decl, elements[i]) == S_OK);
+      layouts[i] = decl.ShaderHandle;
+   };
+   for (UINT i = 0; i < 3; ++i) create_layout(i);
+   const float vertices[16]{-1, -1, .5f, 1, 1, -1, .5f, 1, 0, 1, .5f, 1};
+   Surface *buffers[3];
+   for (auto *&buffer : buffers) buffer = native_buffer(f, vertices, sizeof(vertices));
+   Surface *textures[6]{}; // Two flat ones, two cubes, a volume and none.
+   for (UINT i = 0; i < 5; ++i) {
+      const UINT dimension = i / 2;
+      D3DDDI_SURFACEINFO surfaces[6]{};
+      D3DDDIARG_CREATERESOURCE2 args{};
+      args.Format = D3DDDIFMT_A8R8G8B8;
+      args.Pool = D3DDDIPOOL_VIDEOMEMORY;
+      args.MipLevels = args.Flags.Texture = 1;
+      args.SurfCount = dimension == 1 ? 6 : 1;
+      args.Flags.CubeMap = dimension == 1;
+      args.Flags.Volume = dimension == 2;
+      args.pSurfList = surfaces;
+      for (auto &surface : surfaces) surface = {2, 2, dimension == 2 ? 2u : 1u};
+      CHECK(t.pfnCreateResource2(device, &args) == S_OK);
+      textures[i] = static_cast<Surface *>(args.hResource);
+   }
+
+   // What the API bound; stage 0 is the vertex shader.
+   constexpr UINT none = programs;
+   UINT bound[2]{none, none}, layout = 0;
+   struct { Surface *texture; bool srgb, linear, clamp; } sampled[2][2]{};
+   Surface *stream[2]{};
+   ShaderConstants registers;
+   const auto bind = [&](UINT stage, UINT i) {
+      bound[stage] = i;
+      const HANDLE handle = i == none ? nullptr : program[i].handle;
+      CHECK((stage ? t.pfnSetPixelShader : t.pfnSetVertexShaderFunc)(device, handle) == S_OK);
+   };
+   const auto sampler = [](UINT stage, UINT i) { return stage ? i : D3DVERTEXTEXTURESAMPLER0 + i; };
+   const auto bind_texture = [&](UINT stage, UINT i, Surface *texture) {
+      sampled[stage][i].texture = texture;
+      CHECK(t.pfnSetTexture(device, sampler(stage, i), texture) == S_OK);
+   };
+   const auto filter = [&](UINT stage, UINT i, UINT what) {
+      auto &s = sampled[stage][i];
+      bool &flag = what == 0 ? s.srgb : what == 1 ? s.linear : s.clamp;
+      flag = !flag;
+      const D3DDDIARG_TEXTURESTAGESTATE args{sampler(stage, i),
+         what == 0 ? D3DDDITSS_SRGBTEXTURE : what == 1 ? D3DDDITSS_MAGFILTER : D3DDDITSS_ADDRESSU,
+         what == 0 ? UINT(flag) : what == 1 ? UINT(flag ? D3DTEXF_LINEAR : D3DTEXF_POINT) :
+         UINT(flag ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP)};
+      CHECK(t.pfnSetTextureStageState(device, &args) == S_OK);
+   };
+   const auto constants = [&](UINT stage, UINT bank, UINT first, UINT count, const void *data) {
+      CHECK(registers.update(ShaderStage(stage), ShaderBuffer(bank), first, count, data) != ConstantUpdate::Invalid);
+      const D3DDDIARG_SETVERTEXSHADERCONST vf{first, count};
+      const D3DDDIARG_SETVERTEXSHADERCONSTI vi{first, count};
+      const D3DDDIARG_SETVERTEXSHADERCONSTB vb{first, count};
+      const D3DDDIARG_SETPIXELSHADERCONST pf{first, count};
+      const D3DDDIARG_SETPIXELSHADERCONSTI pi{first, count};
+      const D3DDDIARG_SETPIXELSHADERCONSTB pb{first, count};
+      const auto *f4 = static_cast<const FLOAT *>(data);
+      const auto *i4 = static_cast<const INT *>(data);
+      const auto *b1 = static_cast<const BOOL *>(data);
+      CHECK((stage ? bank == 0 ? t.pfnSetPixelShaderConst(device, &pf, f4) : bank == 1 ? t.pfnSetPixelShaderConstI(device, &pi, i4) :
+                     t.pfnSetPixelShaderConstB(device, &pb, b1) :
+                     bank == 0 ? t.pfnSetVertexShaderConst(device, &vf, f4) : bank == 1 ? t.pfnSetVertexShaderConstI(device, &vi, i4) :
+                     t.pfnSetVertexShaderConstB(device, &vb, b1)) == S_OK);
+   };
+   const auto bind_layout = [&](UINT i) {
+      layout = i;
+      CHECK(t.pfnSetVertexShaderDecl(device, layouts[i]) == S_OK);
+   };
+   const auto bind_stream = [&](UINT i, Surface *buffer) {
+      stream[i] = buffer;
+      const D3DDDIARG_SETSTREAMSOURCE args{i, buffer, 0, 16};
+      CHECK(t.pfnSetStreamSource(device, &args) == S_OK);
+   };
+   const auto state = [&](D3DRENDERSTATETYPE id, UINT value) {
+      const D3DDDIARG_RENDERSTATE args{D3DDDIRENDERSTATETYPE(id), value};
+      CHECK(t.pfnSetRenderState(device, &args) == S_OK);
+   };
+   const auto draw = [&](D3DPRIMITIVETYPE type = D3DPT_TRIANGLELIST) {
+      const D3DDDIARG_DRAWPRIMITIVE args{type, 0, 1};
+      return t.pfnDrawPrimitive(device, &args, nullptr);
+   };
+
+   // Whether the shader takes the textures which are bound.
+   const auto fits = [&](UINT stage, UINT i) {
+      for (UINT s = 0; s < 2 && i != none; ++s) {
+         const UINT dimension = program[i].dimension[s];
+         const auto *texture = sampled[stage][s].texture;
+         if (dimension < unread && texture && texture->textureDimension() != dimension) return false;
+      }
+      return true;
+   };
+   const auto expected = [&] {
+      if (layout == 2) return fits(1, bound[1]) ? S_OK : D3DERR_INVALIDCALL; // Has its own vertex shader.
+      return bound[0] == none ? D3DERR_NOTAVAILABLE : fits(0, bound[0]) && fits(1, bound[1]) ? S_OK : D3DERR_INVALIDCALL;
+   };
+   const auto verify = [&] {
+      auto &d = f.device;
+      const auto *vertex = d.stage[STAGE_VS].shader;
+      CHECK(vertex && !d.stage[STAGE_GS].shader);
+      for (UINT stage = layout == 2; stage < 2; ++stage) {
+         if (bound[stage] == none) continue;
+         const auto &program_ = program[bound[stage]];
+         const auto &s = d.stage[stage ? STAGE_PS : STAGE_VS];
+         CHECK(s.shader && s.shader->legacy->code() == program_.code);
+         if (stage) // As it follows this vertex shader.
+            CHECK(ShaderSource::link_pixel(s.shader->legacy, vertex->legacy->reflection()->outputs)->identity() == s.shader->legacy->identity());
+         const auto reflection = s.shader->legacy->reflection();
+         for (uint32_t banks = s.shader->cbMask & 7; banks; banks &= banks - 1) {
+            const UINT bank = __builtin_ctz(banks);
+            CHECK(s.cb[bank] && reflection->usedBytes[bank]);
+            CHECK(!std::memcmp(f.io.memory.at(s.cb[bank]).data(), registers.data(ShaderStage(stage), ShaderBuffer(bank)), reflection->usedBytes[bank]));
+         }
+         for (UINT i = 0; i < 2; ++i) {
+            const auto &sampling = sampled[stage][i];
+            const auto *texture = sampling.texture;
+            const UINT dimension = shader_texture_dimension(i, s.shader->srvMask);
+            CHECK(dimension == program_.dimension[i]);
+            if (dimension == unread) continue;
+            for (UINT kind = 0; kind < 3; ++kind) {
+               if (dimension != any && dimension != kind) continue;
+               const auto *view = !texture || texture->textureDimension() != kind ? nullptr :
+                  reinterpret_cast<const View *>(sampling.srgb ? texture->srgbView : texture->view);
+               CHECK(s.srv[shader_texture_slot(i, kind)] == view);
+            }
+            const auto &description = f.io.samplerDescriptions.at(s.sampler[i]);
+            CHECK(bool(UINT(description.Filter) & 4) == sampling.linear);
+            CHECK(description.AddressU == (sampling.clamp ? D3D10_DDI_TEXTURE_ADDRESS_CLAMP : D3D10_DDI_TEXTURE_ADDRESS_WRAP));
+            if (dimension != any) continue;
+            UINT words[4];
+            std::memcpy(words, f.io.memory.at(s.cb[UINT(ShaderBuffer::Sampler)]).data() + i * 28, sizeof(words));
+            CHECK(words[0] == (texture ? shader_sampler_type(texture->textureDimension()) : 0) && words[3] == !texture);
+         }
+      }
+      CHECK(d.inputLayout && d.inputLayout->registerMask == vertex->inputRegisters);
+      for (UINT i = 0; i < d.inputLayout->count; ++i) {
+         const auto &element = d.inputLayout->elements[i];
+         if (element.InputRegister && layout != 1) continue; // The declaration does not have it.
+         const auto &wanted = elements[layout][element.InputRegister];
+         const auto &vb = d.vb[element.InputSlot];
+         CHECK(element.InputSlot == wanted.Stream && element.AlignedByteOffset == wanted.Offset);
+         CHECK(vb.buffer == R(stream[wanted.Stream]->resource()) && vb.stride == 16 && !vb.offset);
+      }
+   };
+   // As in native_state_reuse(): a complete draw finds nothing to do.
+   const auto complete = [&] {
+      const auto reused = handed_over(f);
+      const UINT maps = f.io.cbMapAttempts, samplers = f.io.samplerCreates, compiled = creates;
+      f.changed();
+      CHECK(draw() == S_OK && handed_over(f) == reused);
+      CHECK(f.io.cbMapAttempts == maps && f.io.samplerCreates == samplers && creates == compiled);
+   };
+
+   for (UINT i = 0; i < 2; ++i) bind_stream(i, buffers[i]);
+   bind_layout(0);
+   bind(0, 0);
+   bind(1, vertexPrograms);
+   bind_texture(1, 0, textures[0]);
+   CHECK(draw() == S_OK);
+   verify();
+   complete();
+
+   // One after another without any other change, and only what each needs.
+   using SetTextures = Counted<&D3D10DDI_DEVICEFUNCS::pfnPsSetShaderResources>;
+   using SetSamplers = Counted<&D3D10DDI_DEVICEFUNCS::pfnPsSetSamplers>;
+   using SetVertexTextures = Counted<&D3D10DDI_DEVICEFUNCS::pfnVsSetShaderResources>;
+   using SetVertexConstants = Counted<&D3D10DDI_DEVICEFUNCS::pfnVsSetConstantBuffers>;
+   using SetPixelConstants = Counted<&D3D10DDI_DEVICEFUNCS::pfnPsSetConstantBuffers>;
+   using SetVertexShader = Counted<&D3D10DDI_DEVICEFUNCS::pfnVsSetShader>;
+   using SetPixelShader = Counted<&D3D10DDI_DEVICEFUNCS::pfnPsSetShader>;
+   using SetLayout = Counted<&D3D10DDI_DEVICEFUNCS::pfnIaSetInputLayout>;
+   using SetBlend = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetBlendState>;
+   SetTextures::install(f.legacy.graphics);
+   SetSamplers::install(f.legacy.graphics);
+   SetVertexTextures::install(f.legacy.graphics);
+   SetVertexConstants::install(f.legacy.graphics);
+   SetPixelConstants::install(f.legacy.graphics);
+   SetVertexShader::install(f.legacy.graphics);
+   SetPixelShader::install(f.legacy.graphics);
+   SetLayout::install(f.legacy.graphics);
+   SetBlend::install(f.legacy.graphics);
+   struct Work { UINT textures, vertexTextures, constants, uploads; };
+   const auto costs = [&](Work work, UINT vertexShaders, UINT pixelShaders) {
+      SetTextures::calls = SetSamplers::calls = SetVertexTextures::calls = SetVertexConstants::calls = SetPixelConstants::calls = 0;
+      SetVertexShader::calls = SetPixelShader::calls = SetLayout::calls = SetBlend::calls = 0;
+      const UINT maps = f.io.cbMapAttempts;
+      CHECK(f.legacy.stale & STALE_SHADERS && !(f.legacy.stale & ~(STALE_PARTS | STALE_SHADERS)));
+      CHECK(draw() == S_OK && !(f.legacy.stale & ~STALE_INDICES));
+      verify();
+      CHECK(SetTextures::calls == work.textures && SetSamplers::calls == work.textures);
+      CHECK(SetVertexTextures::calls == work.vertexTextures);
+      CHECK(SetVertexConstants::calls + SetPixelConstants::calls == work.constants && f.io.cbMapAttempts - maps == work.uploads);
+      CHECK(SetVertexShader::calls == vertexShaders && SetPixelShader::calls == pixelShaders && !SetLayout::calls && !SetBlend::calls);
+   };
+   const UINT pixel = vertexPrograms;
+   bind(1, pixel + 1);
+   costs({}, 0, 1);
+   bind(1, pixel);
+   costs({}, 0, 1);
+   bind(1, pixel + 3); // Reads one more texture and other banks.
+   costs({1, 0, 2, 2 + 1}, 0, 1);
+   for (UINT i = 0; i < 2; ++i) {
+      bind(1, pixel);
+      costs({}, 0, 1);
+      bind(1, pixel + 3);
+      costs({}, 0, 1);
+      bind(1, pixel + 5); // No texture at all.
+      costs({0, 0, 0, i ? 0u : 1u}, 0, 1);
+      bind(1, pixel + 3);
+      costs({}, 0, 1);
+   }
+   bind(1, pixel);
+   bind_texture(1, 1, textures[1]); // Leaves everything to do, but not to this shader.
+   CHECK(f.legacy.stale == STALE_ALL && draw() == S_OK);
+   bind(1, pixel + 3);
+   costs({1, 0, 0, 0}, 0, 1);
+   bind(1, pixel);
+   bind_texture(1, 1, textures[0]); // Read by neither of the next two draws.
+   costs({}, 0, 1);
+   bind(1, pixel + 1);
+   costs({}, 0, 1);
+   bind(1, pixel + 3);
+   costs({1, 0, 0, 0}, 0, 1);
+   bind_texture(1, 0, textures[1]);
+   bind(1, pixel + 1);
+   costs({1, 0, 0, 0}, 0, 1);
+   const FLOAT number[]{1, 2, 3, 4};
+   constants(1, 0, 1, 1, number); // Unread as well, until the last one.
+   bind(1, pixel);
+   costs({}, 0, 1);
+   bind(1, pixel + 3);
+   costs({0, 0, 0, 1}, 0, 1);
+   // Vertex shaders which write the same leave the pixel shader alone.
+   bind(0, 1);
+   costs({0, 0, 2, 2 + 1}, 1, 0);
+   bind(0, 0);
+   costs({}, 1, 0);
+   bind(0, 1);
+   costs({}, 1, 0);
+   bind(0, 2); // The first one which reads the sampler constants.
+   costs({0, 1, 1, 1}, 1, 1);
+   bind(0, 1);
+   costs({}, 1, 1);
+   bind(0, 2);
+   costs({}, 1, 1);
+
+   constexpr UINT operations = 1500;
+   UINT switches = 0, draws = 0, refused = 0, failures = 0;
+   for (UINT operation = 0; operation < operations; ++operation) {
+      for (UINT changes = pick(4); changes; --changes) {
+         const UINT stage = pick(2), i = pick(2);
+         switch (pick(20)) {
+         default: {
+            UINT next;
+            do next = stage ? vertexPrograms + pick(programs - vertexPrograms) : pick(vertexPrograms);
+            while (!fits(stage, next) && pick(12));
+            bind(stage, next);
+            break;
+         }
+         case 0: if (!pick(8)) bind(stage, none); break;
+         case 1: case 2: bind_texture(stage, i, textures[pick(2)]); break;
+         case 3: if (!pick(5)) bind_texture(stage, i, textures[pick(6)]); break;
+         case 4: case 5: filter(stage, i, pick(3)); break;
+         case 6: case 7: case 8: {
+            const UINT bank = pick(5) < 3 ? 0 : 1 + pick(2);
+            const UINT first = pick(bank ? 4 : 12), count = 1 + pick(4);
+            UINT data[16];
+            for (UINT &value : data) value = pick(3);
+            constants(stage, bank, first, count, data);
+            break;
+         }
+         case 9: state(D3DRS_ALPHABLENDENABLE, pick(2)); break;
+         case 10:
+            switch (pick(5)) {
+            case 0: state(D3DRS_FOGENABLE, pick(2)); break;
+            case 1: state(D3DRS_ALPHAREF, pick(200)); break;
+            case 2: state(D3DRS_ALPHATESTENABLE, pick(2)); break;
+            case 3: state(D3DRS_CLIPPLANEENABLE, pick(3)); break;
+            default: state(D3DRS_TEXTUREFACTOR, pick(100)); break;
+            }
+            break;
+         case 11: if (!pick(3)) bind_layout(pick(9) ? pick(2) : 2); else bind_stream(i, buffers[pick(3)]); break;
+         case 12: { // The next object may get the same address.
+            if (pick(3)) break;
+            const UINT old = pick(programs), stage_ = old >= vertexPrograms;
+            CHECK((stage_ ? t.pfnDeletePixelShader : t.pfnDeleteVertexShaderFunc)(device, program[old].handle) == S_OK);
+            create(old);
+            if (bound[stage_] == old) bind(stage_, old);
+            break;
+         }
+         case 13: {
+            if (pick(3)) break;
+            const UINT old = pick(3);
+            CHECK(t.pfnDeleteVertexShaderDecl(device, layouts[old]) == S_OK);
+            create_layout(old);
+            if (layout == old) bind_layout(old);
+            break;
+         }
+         }
+      }
+      const HRESULT result = expected();
+      if (!pick(20)) CHECK(draw(D3DPT_LINELIST) == result && f.legacy.stale == STALE_ALL); // With shaders of its own.
+      bool *const faults[]{&f.io.failConstantMap, &f.io.failSamplerCreate, &f.io.failViewCreate};
+      bool *const fault = pick(5) ? nullptr : faults[pick(3)];
+      if (fault) *fault = true;
+      const bool compiles = !fault && !pick(40);
+      if (compiles) backendResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+      switches += f.legacy.stale & STALE_SHADERS && !(f.legacy.stale & ~(STALE_PARTS | STALE_SHADERS));
+      const UINT before = f.io.draws;
+      HRESULT hr = draw();
+      const bool failed = (fault && !*fault) || (compiles && hr == E_OUTOFMEMORY);
+      if (fault) *fault = false;
+      backendResult = VK_SUCCESS;
+      if (failed) {
+         ++failures;
+         CHECK(hr == E_OUTOFMEMORY && f.io.draws == before && f.legacy.stale == STALE_ALL);
+         if (pick(2)) continue; // More changes before the next one.
+         hr = draw();
+      }
+      CHECK(hr == result && f.io.draws == before + (hr == S_OK));
+      if (hr != S_OK) {
+         ++refused;
+         CHECK(f.legacy.stale == STALE_ALL);
+         continue;
+      }
+      ++draws;
+      CHECK(!(f.legacy.stale & ~STALE_INDICES));
+      verify();
+      if (!pick(3)) complete();
+   }
+   CHECK(switches > operations / 6 && draws > operations * 3 / 4 && refused > operations / 60 && failures > operations / 300);
+   std::printf("%u draws after %u switches of shaders have what the API bound, %u refused, %u failed\n", draws, switches, refused, failures);
 }
 
 void native_texture_controls()
@@ -4951,6 +5398,7 @@ void legacy9_shader_ddi_contracts()
    native_draw_controls();
    native_constant_ranges();
    native_state_reuse();
+   for (UINT seed = 0; seed < 8; ++seed) native_shader_switches(seed);
    native_resident_buffers();
    native_buffer_reuse();
    shader_storage_rebind();

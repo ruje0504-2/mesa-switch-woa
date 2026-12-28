@@ -12,6 +12,7 @@ tgd3d_h = (root / "tgd3d.h").read_text()
 device_cpp = (root / "tgd3d_device.cpp").read_text()
 cmd_cpp = (root / "tgd3d_cmd.cpp").read_text()
 upload_cpp = (root / "tgd3d_upload.cpp").read_text()
+draw_cpp = (root / "tgd3d_draw.cpp").read_text()
 resource_cpp = (root / "tgd3d_resource.cpp").read_text()
 dxgi_cpp = (root / "tgd3d_dxgi.cpp").read_text()
 runtime_cpp = (root / "tgd3d_runtime.cpp").read_text()
@@ -51,7 +52,12 @@ upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.r
 
 res_image_storage = slice_between(resource_cpp, "HRESULT image_create(Device *dev, Resource *res)\n{", "/* ------------------------------------------------------------------ */\n/* Texel transfer helpers")
 res_retire_image = slice_between(resource_cpp, "static void retire_resource_image(", "static void resource_fail(")
-res_view_get = slice_between(resource_cpp, "static const View::Entry *view_entry(", "static View *view_init(")
+res_view_get = "\n".join((
+    slice_between(draw_cpp, "bool srv_matches(", "\n}", include_end=True),
+    slice_between(tgd3d_h, "static inline bool srv_arrayed(", "\n}", include_end=True),
+    slice_between(resource_cpp, "static const View::Entry *view_entry(", "static View *view_init("),
+    slice_between(tgd3d_h, "static inline bool view_get_handle(", "\n}", include_end=True),
+))
 res_view_destroy = slice_between(resource_cpp, "static void view_destroy(", "   view->~View();\n}", include_end=True)
 
 dxgi_present = slice_between(dxgi_cpp, "static HRESULT present_result(", "static bool inside(")
@@ -68,11 +74,13 @@ rt_lifetime = slice_between(runtime_cpp, "bool runtime_requires_resource_lifetim
 rt_park = slice_between(runtime_cpp, "void park_image(Device *dev, ImageStorage &storage)\n{", "void seal_runtime_owners(")
 
 # Uses by the recording keep storage alive and bring evicted allocations back.
-# Only these two functions do both, so nothing else may record a use.
+# Only these functions do both, so nothing else may record a use. image_read()
+# leaves the second part out as long as nothing was ever evicted or offered.
 uses = [(path.name, line.strip()) for path in sorted(root.glob("tgd3d*.*")) if path.suffix in (".cpp", ".h")
         for line in path.read_text().splitlines()
         if re.search(r"\b(lastUse|sliceLastUse|sliceLastWrite) = [^=].*recordingSeq\(\)", line)]
 assert uses == [("tgd3d.h", "res->sliceLastUse = dev->recordingSeq();"),
+                ("tgd3d.h", "storage.lastUse = dev->recordingSeq();"),
                 ("tgd3d_cmd.cpp", "storage.lastUse = dev->recordingSeq();")], uses
 
 source = r'''
@@ -262,7 +270,7 @@ struct wsi_win32_written_primaries {
 };
 enum VkFormat { VK_FORMAT_UNDEFINED = 0, VK_FORMAT_R8G8B8A8_UNORM = 37 };
 enum VkImageType { VK_IMAGE_TYPE_2D = 1, VK_IMAGE_TYPE_3D = 2 };
-enum VkImageViewType { VK_IMAGE_VIEW_TYPE_2D = 1, VK_IMAGE_VIEW_TYPE_3D = 2, VK_IMAGE_VIEW_TYPE_CUBE = 3, VK_IMAGE_VIEW_TYPE_2D_ARRAY = 5 };
+enum VkImageViewType { VK_IMAGE_VIEW_TYPE_1D = 0, VK_IMAGE_VIEW_TYPE_2D = 1, VK_IMAGE_VIEW_TYPE_3D = 2, VK_IMAGE_VIEW_TYPE_CUBE = 3, VK_IMAGE_VIEW_TYPE_2D_ARRAY = 5 };
 enum VkImageTiling { VK_IMAGE_TILING_OPTIMAL = 0, VK_IMAGE_TILING_LINEAR = 1 };
 enum VkImageLayout { VK_IMAGE_LAYOUT_UNDEFINED = 0, VK_IMAGE_LAYOUT_GENERAL = 1, VK_IMAGE_LAYOUT_PREINITIALIZED = 8 };
 enum VkSampleCountFlagBits { VK_SAMPLE_COUNT_1_BIT = 1 };
@@ -511,6 +519,9 @@ struct View {
    Resource *res = nullptr;
    View *next = nullptr;
    ViewType type = ViewType::SRV;
+   uint32_t handle = 0;
+   uint8_t handleKind = 0;
+   VkImage handleImage = VK_NULL_HANDLE;
    struct Entry { VkImage image = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; bool arrayed = false; uint32_t handle = 0; };
    Entry cache[4]{};
    VkImageViewCreateInfo info{};
@@ -1219,14 +1230,17 @@ int main() {
       dev.vk.Binding.get_texel_buffer_handle = [](VkBufferView view) { return uint32_t(view); };
       g_fail_stage = 0;
       CHECK(view_get_buffer(&bv) != VK_NULL_HANDLE && dev.deferredReserved == 3 && g_bvs_live == 1);
-      const uint32_t firstHandle = view_get_handle(&bv, false);
+      uint32_t firstHandle = 0;
+      CHECK(view_get_handle(&bv, 0, &firstHandle));
       CHECK(firstHandle && firstHandle == bv.bufferView);
       buf.slice.offset = 64;
       g_fail_stage = 5;
       CHECK(view_get_buffer(&bv) == VK_NULL_HANDLE && dev.deferredReserved == 3 && g_bvs_live == 1);
-      CHECK(!view_get_handle(&bv, false) && bv.bufferHandle == firstHandle);
+      uint32_t nextHandle = firstHandle;
+      CHECK(!view_get_handle(&bv, 0, &nextHandle) && !nextHandle && bv.bufferHandle == firstHandle);
       g_fail_stage = 0;
-      CHECK(view_get_handle(&bv, false) && bv.bufferHandle != firstHandle && g_bvs_live == 2);
+      CHECK(view_get_handle(&bv, 0, &nextHandle) && nextHandle && nextHandle == bv.bufferHandle);
+      CHECK(nextHandle != firstHandle && g_bvs_live == 2);
       retire(&dev, false);
       CHECK(g_bvs_live == 1 && dev.deferredReserved == 3);
 

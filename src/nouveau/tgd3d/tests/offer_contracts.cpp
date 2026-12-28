@@ -337,7 +337,10 @@ static void residency_use_contracts()
       // Uses are not looked at before anything was evicted or offered.
       CHECK(cmd_begin(&dev));
       for (UINT i = 0; i < image; ++i) buffer_use(&dev, res[i], i & 1);
-      image_use(&dev, res[image]->storage, false);
+      image_use(&dev, res[image]->storage, false); CHECK(res[image]->storage.layoutReady);
+      submit(0);
+      CHECK(cmd_begin(&dev));
+      image_read(&dev, res[image]->storage); CHECK(res[image]->storage.lastUse == 2);
       CHECK(!dev.residencyChanged && !dev.usedAbsent);
       submit(0);
       for (UINT i = 0; i < image; ++i) CHECK(res[i]->sliceLastUse == 1 && res[i]->sliceLastWrite == (i & 1));
@@ -358,7 +361,9 @@ static void residency_use_contracts()
       CHECK(cmd_begin(&dev));
       buffer_use(&dev, res[0]); CHECK(!dev.usedAbsent);
       buffer_use(&dev, res[2]); CHECK(dev.usedAbsent == resource_runtime(res[2]));
-      image_use(&dev, res[image]->storage, true);
+      if (failure) image_use(&dev, res[image]->storage, true);
+      else image_read(&dev, res[image]->storage);
+      CHECK(dev.usedAbsent == res[image]->storage.runtime && res[image]->storage.lastUse == dev.recordingSeq());
       buffer_use(&dev, res[2], true); buffer_use(&dev, res[1]);
       CHECK(!resident(res[2]) && !resident(res[image]));
       ResidencyRestore restore = {99, 99};
@@ -524,7 +529,9 @@ static void buffer_rename_contracts()
    CHECK(!(renamed(b) & DIRTY_CONSTANTS) && !ps.cbDirty);
    bind(2, nullptr); bind(7, nullptr); CHECK(!renamed(a) && !ps.cbDirty);
    a->bind = D3D10_DDI_BIND_SHADER_RESOURCE;
-   CHECK(renamed(a) == DIRTY_TEXEL_BUFFERS && ps.srvDirty[1] == 1 << 3 && !ps.srvDirty[0] && !ps.srvDirty[2]);
+   CHECK(renamed(a) == DIRTY_TEXEL_BUFFERS);
+   dev.directSrvs = 32; CHECK(renamed(a) == (DIRTY_TEXEL_BUFFERS | dirty_textures(STAGE_PS)));
+   CHECK(ps.srvDirty[1] == 1 << 3 && !ps.srvDirty[0] && !ps.srvDirty[2]); dev.directSrvs = 0;
    a->bind = D3D10_DDI_BIND_INDEX_BUFFER; CHECK(renamed(a) == DIRTY_INDEX_BUFFER);
    a->bind = D3D10_DDI_BIND_VERTEX_BUFFER; ps.shader = nullptr;
    // A destroyed resource leaves its slot to the GPU, also when a new resource
@@ -609,7 +616,8 @@ static void buffer_rename_contracts()
    CHECK(!s.errors && a->views == view);
    const VkBuffer original = a->slice.buffer();
    const uint64_t address = a->slice.address();
-   const uint32_t first = view_get_handle(view, false);
+   uint32_t first = 0;
+   CHECK(view_get_handle(view, 0, &first));
    CHECK(first && !a->slice.offset);
    a->sliceLastUse = ++dev.submitted;
    CHECK(map(a, true) && a->slice.buffer() != original);
@@ -619,7 +627,8 @@ static void buffer_rename_contracts()
    a->sliceLastUse = ++dev.submitted;
    CHECK(map(a, true) && a->slice.buffer() == original && !a->slice.offset);
    CHECK(a->slice.address() != address);
-   const uint32_t second = view_get_handle(view, false);
+   uint32_t second = 0;
+   CHECK(view_get_handle(view, 0, &second));
    CHECK(second && second != first);
    table.pfnDestroyShaderResourceView({&dev}, {view});
    table.pfnDestroyResource({&dev}, {a});

@@ -211,28 +211,43 @@ bool srv_matches(uint8_t kind, const View *view)
 }
 
 /* Makes every image a bound shader reads usable for sampling: initial layout
- * and ordering after an earlier write. May end the current render pass. */
-static bool prepare_reads(Device *dev)
+ * and ordering after an earlier write. May end the current render pass.
+ *
+ * A draw of this command buffer has used the slots which are not dirty, see
+ * bind_textures_direct(). And while a pass is ready, nothing but its targets
+ * gets written. Then only new textures are left to look at, and for another
+ * shader whether it reads a target in one of the slots which the shaders
+ * before did not read. */
+[[nodiscard]] static bool prepare_reads(Device *dev)
 {
    const Resource *depth = dev->dsv ? dev->dsv->res : nullptr;
+   const bool ready = dev->passReady && dev->directSrvs;
+   const uint32_t dirty = ready ? dev->dirty : ~0u;
+   const uint32_t shaders = (dirty & DIRTY_SHADERS) >> DIRTY_SHADERS_SHIFT;
+   const uint32_t textures = (dirty & DIRTY_TEXTURES) >> DIRTY_TEXTURES_SHIFT;
    bool sampled = false;
-   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+   for (uint32_t stages = shaders | textures; stages; stages &= stages - 1) {
+      const uint32_t s = __builtin_ctz(stages);
       const StageBindings &stage = dev->stage[s];
       const Shader *shader = stage.shader;
-      if (!shader)
-         continue;
-      for (uint32_t word = 0; word < 4; word++) {
+      for (uint32_t word = 0; shader && word < std::size(shader->srvMask); word++) {
          uint32_t mask = shader->srvMask[word];
-         while (mask) {
+         if (!mask)
+            continue;
+         const uint32_t fresh = ready ? stage.srvDirty[word] : ~0u;
+         if (!(shaders >> s & 1))
+            mask &= fresh;
+         for (; mask; mask &= mask - 1) {
             const uint32_t bit = __builtin_ctz(mask);
-            mask &= mask - 1;
             View *view = stage.srv[word * 32 + bit];
             if (!view)
                continue;
             Resource *res = view->res;
             if (res->kind == ResKind::Image) {
-               image_use(dev, res->storage, false);
-               barrier_for_read(dev, res->storage.writeSerial);
+               if (fresh >> bit & 1)
+                  image_read(dev, res->storage);
+               if (res->storage.writeSerial > dev->barrierSerial)
+                  command_barrier(dev);
                sampled |= res == depth;
             } else if (res->kind == ResKind::Buffer) {
                buffer_use(dev, res);
@@ -243,9 +258,13 @@ static bool prepare_reads(Device *dev)
    return sampled;
 }
 
-static bool srv_arrayed(uint8_t kind)
+/* Only keep the read on a surviving pass. If a barrier split it, enter_pass()
+ * rechecks every bound slot for the pass that receives the draw. */
+static void prepare_pass_reads(Device *dev)
 {
-   return kind == 4 || kind == 6 || kind == 8 || kind == 10;
+   const bool samplesDepth = prepare_reads(dev);
+   if (dev->rendering)
+      dev->depthSampled |= samplesDepth;
 }
 
 /* Brings Device::handles and its copy in the command buffer up to date. Only
@@ -334,15 +353,16 @@ static bool bind_indirect_srvs(Device *dev, VkCommandBuffer cmd)
 }
 
 /* A handle stays in the command buffer until another one takes its place, so
- * a draw only has to look at the slots which changed since the last draw with
- * the same shader. */
+ * a draw only has to look at the slots which changed since the last draw that
+ * read them. */
 static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
 {
    const uint32_t direct = dev->directSrvs;
    bool indirect = false;
    {
       HandleWriter out(dev, cmd);
-      for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      for (uint32_t dirty = dev->dirty & DIRTY_TEXTURES; dirty; dirty &= dirty - 1) {
+         const uint32_t s = __builtin_ctz(dirty) - DIRTY_TEXTURES_SHIFT;
          StageBindings &stage = dev->stage[s];
          const Shader *shader = stage.shader;
          if (!shader)
@@ -355,31 +375,33 @@ static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
          }
          stage.samplerDirty &= ~shader->samplerMask;
          for (uint32_t word = 0; word < std::size(stage.srvDirty); word++) {
-            for (uint32_t mask = stage.srvDirty[word] & shader->srvMask[word]; mask; mask &= mask - 1) {
+            const uint32_t slots = stage.srvDirty[word] & shader->srvMask[word];
+            if (!slots)
+               continue;
+            uint32_t mask = slots;
+            for (; mask; mask &= mask - 1) {
                const uint32_t slot = word * 32 + __builtin_ctz(mask);
                if (slot >= direct) {
                   indirect = true;
                   break;
                }
-               View *view = stage.srv[slot];
-               uint32_t handle = 0;
-               /* An empty or mismatched slot reads zero, as Direct3D defines. */
-               if (view && srv_matches(shader->srvKind[slot], view)) {
-                  handle = view_get_handle(view, srv_arrayed(shader->srvKind[slot]));
-                  if (!handle)
-                     return false;
-               }
+               const uint8_t kind = stage.srvKind[slot] = shader->srvKind[slot];
+               uint32_t handle;
+               if (!view_get_handle(stage.srv[slot], kind, &handle))
+                  return false;
                out.set(direct_srv_binding(dev, s, slot), handle);
             }
+            stage.srvDirty[word] ^= slots ^ mask;
          }
       }
    }
-   if (indirect && !bind_indirect_srvs(dev, cmd))
-      return false;
-   for (auto &stage : dev->stage)
-      if (stage.shader)
-         for (uint32_t word = 0; word < std::size(stage.srvDirty); word++)
+   if (indirect) {
+      if (!bind_indirect_srvs(dev, cmd))
+         return false;
+      for (auto &stage : dev->stage)
+         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); word++)
             stage.srvDirty[word] &= ~stage.shader->srvMask[word];
+   }
    return true;
 }
 
@@ -837,7 +859,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       vk.CmdSetAlphaToOneEnableEXT(cmd, VK_FALSE);
    }
 
-   if (dirty & (DIRTY_STATIC | DIRTY_SHADERS | DIRTY_VIEWPORTS)) {
+   if (dirty & (DIRTY_STATIC | dirty_shader(STAGE_GS) | DIRTY_VIEWPORTS)) {
       const Shader *gs = dev->stage[STAGE_GS].shader;
       vk.CmdSetRasterizerDiscardEnable(cmd, gs && gs->so && (gs->so->discardRaster || (gs->so->stride && !dev->viewportCount)));
    }
@@ -1160,8 +1182,10 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    Shader *ds = dev->stage[STAGE_DS].shader;
    if (!vs)
       return false;
-   /* The classes of the inputs, see ElementLayout::numericClasses. */
-   const uint32_t vs_key = dev->inputLayout ? dev->inputLayout->numericClasses & register_pairs(vs->inputRegisters) : 0;
+   /* The classes of the inputs, see ElementLayout::numericClasses. Mostly all
+    * of them are zero, for floating-point numbers. */
+   const uint32_t classes = dev->inputLayout ? dev->inputLayout->numericClasses : 0;
+   const uint32_t vs_key = classes ? classes & register_pairs(vs->inputRegisters) : 0;
    // Low16 encode output numeric classes, bit31 encodes dual-source. The
    // previously unused high bits distinguish the actual storage sample count.
    uint64_t ps_key = uint64_t(dev->renderSamples - 1) << 32;
@@ -1179,10 +1203,38 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
       if (blend_uses_dual_source(dev->blend))
          ps_key |= 1u << 31;
    }
-   if (!(dev->dirty & (DIRTY_SHADERS | DIRTY_STATIC)) && vs_key == dev->vsKey && ps_key == dev->psKey)
+   constexpr uint32_t VS = 1 << STAGE_VS, PS = 1 << STAGE_PS;
+   const uint32_t changed = (dev->dirty & DIRTY_SHADERS) >> DIRTY_SHADERS_SHIFT |
+                            (vs_key != dev->vsKey ? VS : 0) | (ps_key != dev->psKey ? PS : 0);
+   if (!changed && !(dev->dirty & DIRTY_STATIC))
       return true;
-   VkShaderEXT handles[GRAPHICS_STAGE_COUNT]{};
    const bool passthrough = gs && gs->soPassthrough;
+   if (!(changed & ~(VS | PS)) && !(dev->dirty & DIRTY_STATIC) && !passthrough) {
+      /* The usual case. What the two are does not depend on each other, nor
+       * on the other stages, unless the vertex shader captures its outputs. */
+      VkShaderEXT &vertex = dev->stage[STAGE_VS].bound, &pixel = dev->stage[STAGE_PS].bound;
+      const VkShaderEXT v = changed & VS ? first_shader_variant(vs, vs_key) : vertex;
+      const VkShaderEXT p = !(changed & PS) ? pixel : ps ? first_shader_variant(ps, ps_key) : VK_NULL_HANDLE;
+      if (!v || (ps && !p))
+         return false;
+      VkShaderStageFlagBits stages[2];
+      VkShaderEXT shaders[2];
+      uint32_t count = 0;
+      if (vertex != v) {
+         stages[count] = VK_SHADER_STAGE_VERTEX_BIT;
+         shaders[count++] = vertex = v;
+      }
+      if (pixel != p) {
+         stages[count] = VK_SHADER_STAGE_FRAGMENT_BIT;
+         shaders[count++] = pixel = p;
+      }
+      if (count)
+         dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+      dev->vsKey = vs_key;
+      dev->psKey = ps_key;
+      return true;
+   }
+   VkShaderEXT handles[GRAPHICS_STAGE_COUNT]{};
    if (passthrough && !ds) handles[STAGE_VS] = shader_variant(vs, vs_key, gs->so);
    else handles[STAGE_VS] = shader_variant(vs, vs_key);
    if (gs && !passthrough) handles[STAGE_GS] = shader_variant(gs, 0);
@@ -1212,6 +1264,10 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    dev->psKey = ps_key;
    return true;
 }
+
+/* What constants, textures and samplers change. Nothing else in a draw
+ * depends on that. */
+constexpr uint32_t DIRTY_SLOTS = DIRTY_CONSTANTS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
 
 /* What a draw writes besides the targets. */
 struct DrawOutput {
@@ -1329,18 +1385,18 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
        writes_depth(dev))
       depth_written(dev);
    /* This ends the pass if a new resource has to be waited for. */
-   if (dev->passReady && (dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS))) {
-      const bool samplesDepth = prepare_reads(dev);
-      if (dev->rendering)
-         dev->depthSampled |= samplesDepth;
-   }
+   if (dev->passReady && (dev->dirty & (DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
+      prepare_pass_reads(dev);
    if (!dev->passReady && !enter_pass(dev, output))
       return VK_NULL_HANDLE;
    const VkCommandBuffer cmd = dev->cmd;
    constexpr uint32_t shaderState = DIRTY_SHADERS | DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_VERTEX_INPUT | DIRTY_STATIC;
    if ((dev->dirty & shaderState) && !bind_shaders(dev, cmd))
       return VK_NULL_HANDLE;
-   emit_state(dev, cmd);
+   constexpr uint32_t bindings = DIRTY_SLOTS | DIRTY_GRAPHICS_UAVS | DIRTY_INDEX_BUFFER |
+                                 (DIRTY_SHADERS & ~dirty_shader(STAGE_GS));
+   if (dev->dirty & ~bindings)
+      emit_state(dev, cmd);
    if ((dev->dirty & DIRTY_CONSTANTS) && !bind_constant_buffers(dev, cmd))
       return VK_NULL_HANDLE;
    if (!bind_textures(dev, cmd))
@@ -1379,20 +1435,34 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
    return cmd;
 }
 
+static bool bind_changed_textures(Device *dev)
+{
+   RemovalOnlyErrorScope errors(dev);
+   prepare_pass_reads(dev);
+   return dev->passReady && SUCCEEDED(dev->lost) && bind_textures_direct(dev, dev->cmd);
+}
+
+/* Brings the bindings of a draw up to date for which nothing else changed.
+ * False if it has to go the general way. */
+static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
+{
+   if ((dirty & ~DIRTY_SLOTS) || !dev->directSrvs || ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)))
+      return false;
+   if (dirty & DIRTY_CONSTANTS)
+      set_constant_buffers_direct(dev, dev->cmd);
+   dev->dirty &= ~DIRTY_SLOTS;
+   return true;
+}
+
 /* Scope feedback to one draw. A pass split, failed state bind or internal
  * blit cannot leave feedback active. The next draw resumes the GPU cursor. */
 template<typename DrawCommand>
 static void record_draw(Device *dev, bool indexed, DrawCommand draw)
 {
-   /* Most draws have the state of the one before or just other constants,
-    * which nothing else depends on. */
+   /* Most draws have the state of the one before or just other slots. */
    if (dev->passReady && SUCCEEDED(dev->lost)) {
       const uint32_t dirty = dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER));
-      if (!dirty || (!(dirty & ~DIRTY_CONSTANTS) && dev->vk.Binding.owner)) {
-         if (dirty) {
-            set_constant_buffers_direct(dev, dev->cmd);
-            dev->dirty &= ~DIRTY_CONSTANTS;
-         }
+      if (!dirty || bind_changed_slots(dev, dirty)) {
          ++dev->stats.draws;
          draw(dev->cmd);
          return;

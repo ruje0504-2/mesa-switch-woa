@@ -868,21 +868,50 @@ void APIENTRY DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle)
    shader->~Shader();
 }
 
+/* Marks the slots for which the shader just bound needs another handle than
+ * the one in the command buffer. False if the shader reads no such slot. */
+static bool mark_textures(const Device *dev, StageBindings &s)
+{
+   const Shader *shader = s.shader;
+   bool stale = (s.samplerDirty & shader->samplerMask) != 0;
+   for (uint32_t word = 0; word < std::size(s.srvDirty); ++word) {
+      const uint32_t reads = shader->srvMask[word];
+      if (!reads)
+         continue;
+      /* A buffer may have got other storage while no shader read it. */
+      uint32_t dirty = s.srvDirty[word] | shader->srvBufferMask[word];
+      for (uint32_t mask = reads & ~dirty; mask; mask &= mask - 1) {
+         const uint32_t slot = word * 32 + __builtin_ctz(mask);
+         /* A descriptor set has no other slots than its shaders read. */
+         if (slot >= dev->directSrvs || (s.srvKind[slot] != shader->srvKind[slot] && s.srv[slot]))
+            dirty |= mask & -mask;
+      }
+      s.srvDirty[word] = dirty;
+      stale |= (dirty & reads) != 0;
+   }
+   return stale;
+}
+
 void set_shader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle, Stage stage)
 {
    Device *dev = D(hDevice);
    Shader *shader = static_cast<Shader *>(handle.pDrvPrivate);
    if (shader && (shader->dev != dev || shader->stage != stage)) { TG_ERROR(dev, E_INVALIDARG); return; }
-   if (dev->stage[stage].shader == shader)
+   StageBindings &s = dev->stage[stage];
+   if (s.shader == shader)
       return;
-   dev->stage[stage].shader = shader;
+   s.shader = shader;
+   dev->dirty |= dirty_shader(stage) | DIRTY_GRAPHICS_UAVS;
    /* A different shader reads a different set of slots. The last descriptor
-    * set may lack them, while directly bound slots are independent of it. But
-    * the handle of a view depends on the shader, see srv_arrayed(). */
+    * set may lack them, while directly bound slots are independent of it. */
    if (!dev->vk.Binding.owner)
-      dev->stage[stage].cbDirty = ~0u;
-   dev->stage[stage].textures_changed();
-   dev->dirty |= DIRTY_SHADERS | dirty_constants(stage) | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS | DIRTY_GRAPHICS_UAVS;
+      s.cbDirty = ~0u;
+   if (shader && (s.cbDirty & shader->cbMask))
+      dev->dirty |= dirty_constants(stage);
+   if (!dev->directSrvs)
+      dev->dirty |= DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+   else if (shader && mark_textures(dev, s))
+      dev->dirty |= dirty_textures(stage);
 }
 
 void APIENTRY VsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER s) { set_shader(h, s, STAGE_VS); }

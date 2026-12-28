@@ -60,7 +60,8 @@ enum : uint32_t {
    STALE_INDICES = STALE_STREAMS << 1, // The index buffer, for indexed draws.
    STALE_BUFFERS = STALE_STREAMS | STALE_INDICES,
    STALE_PARTS = STALE_STATE | STALE_BUFFERS,
-   STALE_ALL = UINT32_MAX, // Also what has no part of its own: targets, shaders, layouts.
+   STALE_SHADERS = STALE_INDICES << 1, // Which application shaders are bound, see switch_shaders().
+   STALE_ALL = UINT32_MAX, // Also what has no part of its own: targets, generated shaders, layouts.
 };
 
 // The calls between the draws of a frame. Each adds to `stale` what it changes
@@ -296,6 +297,12 @@ void install_shader_functions(D3DDDI_DEVICEFUNCS *table);
 bool has_programmable_shaders(const LegacyDevice *dev);
 UINT programmable_shader_mask(const LegacyDevice *dev);
 bool legacy_pixel_projection(const LegacyDevice *dev);
+struct NativeLayout;
+// The layout which a vertex shader had last, and what it was found for.
+struct LayoutChoice {
+   NativeLayout *layout = nullptr;
+   uint64_t declaration = 0, rates = 0; // Declaration::id and DrawState::rateVersion; zero for none.
+};
 struct FixedShader {
    std::shared_ptr<const ShaderSource> source;
    const float *constants = nullptr;
@@ -310,6 +317,11 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
 // Other values for the shaders which the call above prepared, in the stages of
 // the given STALE_CONSTANTS and STALE_REGISTERS.
 HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
+// The same with STALE_SHADERS, after a draw which had no generated ones and
+// while an application shader is bound to each stage.
+HRESULT switch_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, uint32_t stale);
+// Of the vertex shader which one of these calls prepared last.
+LayoutChoice &layout_choice(LegacyDevice *dev);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,
                             uint64_t version, bool inclusive, uint32_t lastPrimitive);
 void destroy_shader_state(LegacyDevice *dev);

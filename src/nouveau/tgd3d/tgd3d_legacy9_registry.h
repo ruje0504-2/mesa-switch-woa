@@ -9,10 +9,36 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <vector>
 
 namespace tgd3d::legacy9 {
+
+/* Objects which were found lately, because the same handles come again and
+ * again. Compares handle values only. Whoever destroys an object takes it out. */
+template <typename T> class RecentHandles {
+public:
+   T *find(const void *handle) const noexcept
+   {
+      T *item = items[place(handle)];
+      return item == handle ? item : nullptr;
+   }
+   void insert(T *item) noexcept { items[place(item)] = item; }
+   void erase(const T *item) noexcept
+   {
+      if (find(item))
+         items[place(item)] = nullptr;
+   }
+
+private:
+   static constexpr unsigned bits = 6;
+   static size_t place(const void *handle) noexcept
+   {
+      return uint32_t(reinterpret_cast<uintptr_t>(handle) >> 4) * 0x9e3779b1u >> (32 - bits);
+   }
+   T *items[size_t(1) << bits] = {};
+};
 
 template <typename T> class HandleIndex {
 public:
