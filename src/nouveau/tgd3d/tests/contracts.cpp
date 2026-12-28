@@ -257,7 +257,8 @@ static void shared_ownership_contract()
       CHECK(release.srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT &&
             (release.srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) && !release.dstStageMask);
       CHECK((events == std::vector<unsigned>{1, 2, 3}) && dev.submitted == 1 && dev.completed() == 0);
-      image_use(&dev, moved, false);
+      image_read(&dev, moved); // as for a texture, once more by a second draw
+      image_read(&dev, moved);
       CHECK(transitions.size() == 3 && transitions[2].oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
             transitions[2].srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL && moved.acquireSeq == 2);
       CHECK(flush(&dev, false) == S_OK && transitions.size() == 4 && dev.submitted == 2 &&
@@ -1932,6 +1933,7 @@ static void rotated_views()
    View va, vb; va.res = &a; vb.res = &b;
    va.cache[0] = {a.storage.image, handle<VkImageView>(30), false};
    vb.cache[0] = {a.storage.image, handle<VkImageView>(31), false};
+   va.handle = 7; va.handleImage = vb.handleImage = a.storage.image; vb.handle = 8;
    dev.views = {&va, &vb};
    defer(&dev, DeferredType::ImageView, 32, 0, a.storage.image);
    DXGI1_1_DDI_BASE_FUNCTIONS table = {}; dxgi_fill_table(&table, true);
@@ -1943,6 +1945,7 @@ static void rotated_views()
    storage_destroy(&dev, b.storage, true);
    CHECK(events == std::vector<unsigned>({4,4,4,5,6}) && dev.deferred.empty());
    CHECK(!va.cache[0].view && !vb.cache[0].view);
+   CHECK(!va.handle && !vb.handle); // The next image may have the same address.
    events.clear();
    a.storage.lastUse = 2;
    va.cache[0] = {a.storage.image, handle<VkImageView>(33), false};
@@ -2543,7 +2546,7 @@ static void descriptor_scratch_contract()
 static std::vector<std::pair<uint32_t, std::vector<uint32_t>>> handleWrites;
 static std::vector<std::pair<uint32_t, VkDescriptorType>> indirectWrites;
 static uint32_t handleBindings;
-static unsigned directDraws;
+static unsigned directDraws, directViews;
 static bool directViewFails;
 static void direct_binding_contract()
 {
@@ -2572,8 +2575,11 @@ static void direct_binding_contract()
       dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *, VkImageView *out) VKAPI_CALL {
          *out = VK_NULL_HANDLE;
          if (directViewFails) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         const bool arrayed = info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+         const bool arrayed = info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY; ++directViews;
          *out = handle<VkImageView>(uintptr_t(info->image) + (arrayed ? 0x1000 : 0)); return VK_SUCCESS;
+      };
+      dev.vk.CreateBufferView = [](VkDevice, const VkBufferViewCreateInfo *info, const VkAllocationCallbacks *, VkBufferView *out) VKAPI_CALL {
+         *out = handle<VkBufferView>(0x2000 + info->offset); return VK_SUCCESS;
       };
       static unsigned layouts; layouts = 0;
       dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *info, const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
@@ -2629,7 +2635,7 @@ static void direct_binding_contract()
       ps.samplerMask = 5; ps.srvMask[0] = 1u << 0 | 1u << 1 | 1u << 9;
       ps.srvKind[0] = ps.srvKind[1] = ps.srvKind[9] = 5; // Texture2D
       arrays.srvMask[0] = 1; arrays.srvKind[0] = 6; // Texture2DArray
-      Resource target, images[3]; View rtv, views[3]; Sampler sampler{&dev, handle<VkSampler>(7), 7u << 20};
+      Resource target, images[4]; View rtv, views[4]; Sampler sampler{&dev, handle<VkSampler>(7), 7u << 20};
       auto image = [&](Resource &res, View &view, uint32_t id, ViewType type) {
          res.dev = &dev; res.kind = ResKind::Image; res.storage.image = handle<VkImage>(id); res.storage.layoutReady = true;
          res.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -2637,11 +2643,13 @@ static void direct_binding_contract()
          view.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
       };
       image(target, rtv, 0x70, ViewType::RTV);
-      for (unsigned i = 0; i < 3; ++i) image(images[i], views[i], 0x80 + i, ViewType::SRV);
+      for (unsigned i = 0; i < 4; ++i) image(images[i], views[i], 0x80 + i, ViewType::SRV);
+      images[3].samples = VK_SAMPLE_COUNT_4_BIT;
       dev.rtv[0] = &rtv; dev.viewportCount = 1; dev.viewports[0].Width = dev.viewports[0].Height = 32;
       dev.stage[STAGE_VS].shader = &vs; dev.stage[STAGE_PS].shader = &ps;
       auto draw = [&] { handleWrites.clear(); constantWrites.clear(); directDraws = 0; table.pfnDraw({&dev}, 3, 0); return directDraws == 1; };
-      auto clean = [&] { return !(dev.dirty & ~DIRTY_INDEX_BUFFER); };
+      auto only = [&](uint32_t dirty) { return (dev.dirty & ~DIRTY_INDEX_BUFFER) == dirty; };
+      auto clean = [&] { return only(0); };
       auto srv = [&](UINT slot, View *view) { D3D10DDI_HSHADERRESOURCEVIEW h{view}; table.pfnPsSetShaderResources({&dev}, slot, 1, &h); };
       auto wrote = [&](std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> want) {
          return handleWrites == std::vector<std::pair<uint32_t, std::vector<uint32_t>>>(want);
@@ -2657,13 +2665,59 @@ static void direct_binding_contract()
       srv(9, &views[2]); CHECK(draw() && wrote({{first + 25, {0x82}}}));
       srv(9, &views[1]); srv(9, &views[2]); CHECK(draw() && wrote({})); // back before the draw
       srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x80}}}));
-      images[1].samples = VK_SAMPLE_COUNT_4_BIT;                        // not what the shader declares
-      srv(1, &views[0]); srv(1, &views[1]); CHECK(draw() && wrote({{first + 17, {0}}}));
-      images[1].samples = VK_SAMPLE_COUNT_1_BIT;
+      srv(1, &views[3]); CHECK(draw() && wrote({{first + 17, {0}}}));  // not what the shader declares
+      srv(1, &views[1]); CHECK(only(dirty_textures(STAGE_PS) | DIRTY_TEXEL_BUFFERS) && draw() && wrote({{first + 17, {0x81}}}));
       /* The same view in the same slot, but the shader wants an array. */
-      table.pfnPsSetShader({&dev}, {&arrays});
-      CHECK(draw() && wrote({{first + 16, {0x1080}}}));
-      table.pfnPsSetShader({&dev}, {&ps}); CHECK(draw() && wrote({{first + 16, {0x80, 0x81}}}));
+      constexpr uint32_t another = dirty_shader(STAGE_PS) | DIRTY_GRAPHICS_UAVS;
+      auto shader = [&](Shader *s) { table.pfnPsSetShader({&dev}, {s}); };
+      shader(&arrays); CHECK(only(another | dirty_textures(STAGE_PS)) && draw() && wrote({{first + 16, {0x1080}}}) && clean());
+      shader(&ps); CHECK(only(another | dirty_textures(STAGE_PS)) && draw() && wrote({{first + 16, {0x80}}}));
+      /* Slots which both shaders read the same way keep their handles. The
+       * others get them as soon as a shader reads them. */
+      Shader more, texels; more.dev = texels.dev = &dev; more.stage = texels.stage = STAGE_PS;
+      more.variants.push_back({0, handle<VkShaderEXT>(604)}); texels.variants.push_back({0, handle<VkShaderEXT>(605)});
+      more.samplerMask = 3; more.srvMask[0] = 7; more.srvKind[0] = more.srvKind[1] = more.srvKind[2] = 5;
+      srv(2, &views[2]); CHECK(clean());
+      shader(&more); CHECK(only(another | dirty_textures(STAGE_PS)) && draw());
+      CHECK(wrote({{first + 14, {0x55u << 20}}, {first + 18, {0x82}}}) && images[2].storage.lastUse == dev.recordingSeq());
+      shader(&ps); CHECK(only(another) && draw() && wrote({}) && clean());
+      shader(&more); CHECK(only(another) && draw() && wrote({}));
+      srv(9, &views[0]); table.pfnPsSetSamplers({&dev}, 1, 1, &bound); // The next shader does not read the sampler.
+      CHECK(only(dirty_textures(STAGE_PS))); shader(&ps); CHECK(draw() && wrote({{first + 25, {0x80}}}));
+      shader(&more); CHECK(only(another | dirty_textures(STAGE_PS)) && draw() && wrote({{first + 14, {7u << 20}}}));
+      shader(nullptr); CHECK(only(another) && draw() && wrote({})); shader(&ps); CHECK(only(another) && draw() && wrote({}));
+      srv(9, &views[2]); CHECK(draw() && wrote({{first + 25, {0x82}}}));
+      /* Nothing is in the slot, whichever way it is read. */
+      srv(0, nullptr); CHECK(draw() && wrote({{first + 16, {0}}}));
+      shader(&arrays); CHECK(only(another) && draw() && wrote({}));
+      srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x1080}}}));
+      shader(&more); CHECK(draw() && wrote({{first + 16, {0x80}}})); shader(&ps); CHECK(only(another) && draw() && wrote({}));
+      /* A buffer can get other storage while no shader reads it. */
+      Chunk texelChunk; Resource texelBuffer; View texelView; texelBuffer.dev = texelView.dev = &dev;
+      texelBuffer.kind = ResKind::Buffer; texelBuffer.size = 256; texelBuffer.slice = {&texelChunk, 0x100, 256}; texelView.res = &texelBuffer;
+      texels.srvMask[0] = 1 << 4 | 1 << 0; texels.srvBufferMask[0] = 1 << 4; texels.srvKind[0] = 5; texels.usesTexelBuffers = true;
+      srv(4, &texelView); shader(&texels); CHECK(draw() && wrote({{first + 20, {0x2100}}}) && draw() && wrote({}));
+      CHECK(texelBuffer.sliceLastUse == dev.recordingSeq());
+      shader(&ps); CHECK(only(another) && draw() && wrote({})); texelBuffer.slice.offset = 0x200;
+      shader(&texels); CHECK(only(another | dirty_textures(STAGE_PS)) && draw() && wrote({{first + 20, {0x2200}}}));
+      shader(&ps); CHECK(draw() && wrote({})); srv(4, nullptr);
+      /* A view remembers its last handle, but not longer than the Vulkan view exists. */
+      directViews = 0; srv(0, nullptr); draw(); srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x80}}}) && !directViews);
+      for (unsigned i = 0; i < std::size(views[0].cache); ++i) {
+         images[0].storage.image = handle<VkImage>(0x90 + i); CHECK(view_get(&views[0]) == handle<VkImageView>(0x90 + i));
+      }
+      CHECK(directViews == std::size(views[0].cache)); images[0].storage.image = handle<VkImage>(0x80);
+      srv(0, &views[2]); srv(0, &views[0]); CHECK(draw() && wrote({}) && directViews == std::size(views[0].cache) + 1);
+      /* A shader may read a target in a slot which had its handle before the
+       * pass began, and which the shaders since then did not read. */
+      View second; image(images[2], second, 0x82, ViewType::RTV);
+      auto retarget = [&](View *v) { end_rendering(&dev); dev.rtv[0] = v; dev.dirty |= DIRTY_BLEND; };
+      shader(&arrays); retarget(&second); CHECK(draw() && dev.passReady && images[2].storage.writeSerial > dev.barrierSerial);
+      const uint64_t passes = dev.stats.renderPasses;
+      shader(&more); CHECK(draw() && wrote({{first + 16, {0x80}}}) && !dev.passReady && dev.stats.renderPasses == passes + 1);
+      CHECK(draw() && dev.stats.renderPasses == passes + 2); // Each draw waits for the one before.
+      shader(&arrays); CHECK(draw() && draw() && dev.passReady && dev.stats.renderPasses == passes + 2);
+      retarget(&rtv); shader(&ps); CHECK(draw() && dev.passReady);
       CHECK(!descriptorSets && !setErrorCalls);
 
       if (!legacy) {
@@ -2678,6 +2732,14 @@ static void direct_binding_contract()
          CHECK(draw() && descriptorSets == 1);
          srv(0, &views[2]); CHECK(draw() && wrote({{first + 16, {0x82}}}) && descriptorSets == 1);
          srv(0, &views[0]); CHECK(draw());
+         /* It only has what the shaders read, so the next one needs its own,
+          * even for an empty slot. */
+         more.srvMask[1] = 1u << 10; more.srvKind[42] = 5;
+         shader(&more); CHECK(draw() && wrote({}) && descriptorSets == 2 && indirectWrites.size() == 1 && draw() && descriptorSets == 2);
+         shader(&ps); CHECK(draw() && wrote({}) && descriptorSets == 3 && indirectWrites.size() == 3);
+         shader(&more); CHECK(draw() && wrote({}) && descriptorSets == 4 && indirectWrites.size() == 1); // Not the first draw with it.
+         shader(&arrays); CHECK(draw() && descriptorSets == 4); shader(&ps); CHECK(draw() && descriptorSets == 5);
+         more.srvMask[1] = 0;
          ps.srvMask[1] = ps.srvMask[3] = ps.srvBufferMask[1] = 0; ps.usesTexelBuffers = false;
       }
       /* A new command buffer knows no handles. */
@@ -2704,7 +2766,6 @@ static void direct_binding_contract()
                 std::equal(want.begin(), want.end(), constantWrites.begin(), [](const auto &x, const auto &y) {
                    return x.address == y.address && x.size == y.size && x.slot == y.slot; });
       };
-      auto only = [&](uint32_t dirty) { return (dev.dirty & ~DIRTY_INDEX_BUFFER) == dirty; };
       CHECK(draw() && wrote({}) && recorded({}) && dev.passReady);
       constants(STAGE_PS, 3, 0); CHECK(only(dirty_constants(STAGE_PS)));
       CHECK(draw() && wrote({}) && recorded({constant(STAGE_PS, 3, 0)}) && clean() && buffers[0].sliceLastUse == dev.recordingSeq());
@@ -2727,6 +2788,7 @@ static void direct_binding_contract()
          Shader any; any.cbMask = 1 << 4; dev.stage[s].shader = &any; dev.dirty = 0;
          constants_changed(&dev, s, 1 << 5); CHECK(!dev.dirty);
          constants_changed(&dev, s, 1 << 4); CHECK(dev.dirty == dirty_constants(s) && !(dev.dirty & ~DIRTY_CONSTANTS));
+         CHECK(!(dirty_textures(s) & ~DIRTY_TEXTURES) && !(DIRTY_CONSTANTS & DIRTY_TEXTURES));
          dev.stage[s] = before; dev.dirty = dirty;
       }
       for (UINT slot : {0, 1, 2, 3}) { constants(STAGE_VS, slot, -1); constants(STAGE_PS, slot, -1); }
@@ -2756,10 +2818,11 @@ static void direct_binding_contract()
       CHECK(draw() && wrote({{first + 17, {0x82}}, {first + 25, {0x81}}}));
       resource_unbind(&dev, &images[1]);
       CHECK(!dev.stage[STAGE_PS].srv[1] && draw() && wrote({{first + 17, {0}}}));
-      /* A draw without its textures must not happen. */
+      /* A draw without its textures must not happen. It reports that once,
+       * and the only way a draw may: the device is gone. */
       for (auto &entry : views[0].cache) entry = {};
-      srv(9, &views[0]); directViewFails = true;
-      CHECK(!draw() && wrote({}) && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
+      views[0].handle = 0; srv(9, &views[0]); directViewFails = true; CHECK(dev.passReady && !setErrorCalls);
+      CHECK(!draw() && wrote({}) && setErrorCalls == 1 && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
       constantWrites.clear(); directDraws = 0; dev.dirty = dirty_constants(STAGE_PS); // Nor does one follow.
       table.pfnDraw({&dev}, 3, 0); CHECK(!directDraws && constantWrites.empty());
       cmd_destroy(&dev);
@@ -2789,7 +2852,7 @@ static void repeated_draw_contract()
    using Commands = std::vector<std::string>;
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
    auto &caps = adapter.vk.caps;
-   caps.transformFeedback = true; caps.maxFeedbackBuffer = UINT_MAX;
+   caps.geometryShader = caps.transformFeedback = true; caps.maxFeedbackBuffer = UINT_MAX;
    caps.maxFramebufferWidth = caps.maxFramebufferHeight = 1024;
 #define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
    TGD3D_VK_DEVICE_FUNCS(X)
@@ -2864,10 +2927,25 @@ static void repeated_draw_contract()
    srv(4, 1); CHECK(draw() == one);
    srv(2, 0); CHECK(draw() == bound && draw() == one && textures[0].storage.lastUse == dev.recordingSeq());
    table.pfnPsSetShader(h, {&reader});
-   CHECK(draw() == Commands({"CmdBindShadersEXT", "CmdSetRasterizerDiscardEnable", "CmdBindDescriptorSets",
-                             "CmdBindDescriptorSets", "CmdDraw"}) && draw() == one);
+   CHECK(draw() == Commands({"CmdBindShadersEXT", "CmdBindDescriptorSets", "CmdBindDescriptorSets", "CmdDraw"}) && draw() == one);
    CHECK(buffers[0].sliceLastUse == dev.recordingSeq() && textures[1].storage.lastUse == dev.recordingSeq());
-   table.pfnPsSetShader(h, {&ps}); draw(); CHECK(draw() == one && dev.stats.renderPasses == 1);
+   Shader texels; texels.dev = &dev; texels.stage = STAGE_PS; texels.variants.push_back({0, handle<VkShaderEXT>(604)});
+   texels.srvMask[0] = texels.srvBufferMask[0] = 1 << 6; texels.usesTexelBuffers = true;
+   Resource formatted; formatted.dev = &dev; formatted.kind = ResKind::Buffer; formatted.size = 256; formatted.slice = {&chunk, 768, 256};
+   View formattedView; formattedView.dev = &dev; formattedView.res = &formatted;
+   dev.vk.CreateBufferView = [](VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *out) VKAPI_CALL {
+      *out = handle<VkBufferView>(700); return VK_SUCCESS;
+   };
+   const D3D10DDI_HSHADERRESOURCEVIEW formattedSrv{&formattedView}; table.pfnPsSetShaderResources(h, 6, 1, &formattedSrv);
+   table.pfnPsSetShader(h, {&texels});
+   CHECK(draw() == Commands({"CmdBindShadersEXT", "CmdBindDescriptorSets", "CmdDraw"}) && draw() == one);
+   /* The storage it gets by a rename is in use as well. */
+   formatted.slice.offset = 1024; formatted.sliceLastUse = 0; dev.dirty |= DIRTY_TEXEL_BUFFERS;
+   CHECK(draw() == bound && formatted.sliceLastUse == dev.recordingSeq() && draw() == one);
+   /* The last descriptor sets lack what this shader reads. */
+   table.pfnPsSetShader(h, {&ps});
+   CHECK(draw() == Commands({"CmdBindShadersEXT", "CmdBindDescriptorSets", "CmdBindDescriptorSets", "CmdDraw"}) && draw() == one);
+   CHECK(dev.stats.renderPasses == 1);
    /* A pass which ended begins again, with all state still in place. */
    end_rendering(&dev); CHECK(!dev.passReady && draw() == restarted && draw() == one);
    /* A texture which was written has to be waited for, once. */
@@ -2898,6 +2976,51 @@ static void repeated_draw_contract()
          has(captured, "CmdBeginTransformFeedbackEXT") && !dev.passReady);
    table.pfnGsSetShader(h, {}); table.pfnSoSetTargets(h, 0, 4, nullptr, nullptr);
    draw(); CHECK(draw() == one);
+   /* The stage decides whether anything reaches the target. */
+   static VkBool32 discards;
+   dev.vk.CmdSetRasterizerDiscardEnable = [](VkCommandBuffer, VkBool32 enable) VKAPI_CALL {
+      commands.push_back("CmdSetRasterizerDiscardEnable"); discards = enable;
+   };
+   static VkShaderEXT stages[6]; // As bound, by the bits of VkShaderStageFlagBits.
+   dev.vk.CmdBindShadersEXT = [](VkCommandBuffer, uint32_t count, const VkShaderStageFlagBits *flags, const VkShaderEXT *shaders) VKAPI_CALL {
+      commands.push_back("CmdBindShadersEXT");
+      for (uint32_t i = 0; i < count; ++i) stages[__builtin_ctz(flags[i])] = shaders[i];
+   };
+   Shader bare[3], silent, broken[2]; // These read nothing: vertex and pixel shaders, one which streams out, ones without a program.
+   silent.dev = &dev; silent.stage = STAGE_GS; silent.variants.push_back({0, handle<VkShaderEXT>(620)});
+   silent.so = std::make_shared<StreamOutput>(StreamOutput{{}, 16, true});
+   for (unsigned i = 0; i < 3; ++i) {
+      bare[i].dev = &dev; bare[i].stage = i ? STAGE_PS : STAGE_VS;
+      bare[i].variants.push_back({0, handle<VkShaderEXT>(621 + i)});
+   }
+   for (Shader *v : {&vs, &bare[0]}) v->variants.push_back({0, handle<VkShaderEXT>(v == &vs ? 625 : 626), silent.so});
+   for (unsigned i = 0; i < 2; ++i) { broken[i].dev = &dev; broken[i].stage = i ? STAGE_PS : STAGE_VS; broken[i].error = E_NOTIMPL; }
+   auto vertex_shader = [&](Shader &s) { table.pfnVsSetShader(h, {&s}); };
+   auto pixel_shader = [&](Shader &s) { table.pfnPsSetShader(h, {&s}); };
+   auto are_bound = [&](unsigned v, unsigned g, unsigned p) {
+      return stages[0] == handle<VkShaderEXT>(v) && stages[3] == handle<VkShaderEXT>(g) && stages[4] == handle<VkShaderEXT>(p);
+   };
+   const Commands rebound{"CmdBindShadersEXT", "CmdDraw"}, discarding{"CmdBindShadersEXT", "CmdSetRasterizerDiscardEnable", "CmdDraw"};
+   vertex_shader(bare[0]); pixel_shader(bare[1]); CHECK(draw() == rebound && draw() == one);
+   table.pfnGsSetShader(h, {&silent}); CHECK(draw() == discarding && discards && draw() == one && are_bound(621, 620, 622));
+   /* It leaves other shaders beside it alone. */
+   vertex_shader(vs); pixel_shader(bare[2]); CHECK(draw() == rebound && draw() == one && are_bound(600, 620, 623));
+   /* Unless it only captures what the vertex shader writes: that does it then. */
+   table.pfnGsSetShader(h, {}); CHECK(draw() == discarding && !discards && are_bound(600, 0, 623));
+   silent.soPassthrough = true; table.pfnGsSetShader(h, {&silent});
+   CHECK(draw() == discarding && discards && draw() == one && are_bound(625, 0, 623));
+   vertex_shader(bare[0]); CHECK(draw() == rebound && draw() == one && are_bound(626, 0, 623));
+   pixel_shader(bare[1]); CHECK(draw() == rebound && draw() == one && are_bound(626, 0, 622));
+   table.pfnGsSetShader(h, {}); CHECK(draw() == discarding && !discards && are_bound(621, 0, 622));
+   /* A shader which cannot be used draws nothing, and hides no other one. */
+   pixel_shader(broken[1]); CHECK(draw().empty() && draw().empty()); pixel_shader(bare[1]); CHECK(draw() == one);
+   vertex_shader(broken[0]); CHECK(draw().empty() && draw().empty()); vertex_shader(bare[0]); CHECK(draw() == one);
+   vertex_shader(vs); pixel_shader(broken[1]); CHECK(draw().empty());
+   pixel_shader(bare[1]); CHECK(draw() == rebound && draw() == one && are_bound(600, 0, 622));
+   vertex_shader(broken[0]); pixel_shader(bare[2]); CHECK(draw().empty());
+   vertex_shader(vs); CHECK(draw() == rebound && draw() == one && are_bound(600, 0, 623));
+   vertex_shader(bare[0]); pixel_shader(ps); draw(); vertex_shader(vs); draw();
+   CHECK(draw() == one && are_bound(600, 0, 602) && !setErrorCalls);
    /* Nothing is drawn while there is no vertex shader. */
    table.pfnVsSetShader(h, {}); CHECK(draw().empty() && draw().empty());
    table.pfnVsSetShader(h, {&vs}); draw(); CHECK(draw() == one);
@@ -3785,10 +3908,19 @@ static void indirect_draw_contract()
 
 /* Shaders may read the depth target while no draw writes it. Only what
  * changes it has to wait for them, and they for that. */
-static void sampled_depth_contract()
+static void sampled_depth_contract(bool direct = false)
 {
    using Commands = std::vector<std::string>;
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   if (direct) {
+      auto &binding = dev.vk.Binding; binding.owner = dev.vkdev;
+      binding.set_handles = [](VkCommandBuffer, uint32_t, uint32_t, const uint32_t *) VKAPI_CALL { };
+      binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL { };
+      binding.get_sampler_handle = [](VkSampler) VKAPI_CALL { return 1u << 20; };
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL {
+         *out = handle<VkSampler>(1); return VK_SUCCESS;
+      };
+   }
    adapter.vk.caps.maxFramebufferWidth = adapter.vk.caps.maxFramebufferHeight = 1024;
 #define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
    TGD3D_VK_DEVICE_FUNCS(X)
@@ -3825,7 +3957,7 @@ static void sampled_depth_contract()
       res.storage.image = handle<VkImage>(uintptr_t(&res)); res.storage.layoutReady = true;
       v.dev = &dev; v.res = &res; v.type = type; v.width = v.height = 32; v.layers = 1; v.dsvFlags = flags; v.formatFlags = format;
       v.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-      v.cache[0] = {res.storage.image, handle<VkImageView>(uintptr_t(&v)), false};
+      v.cache[0] = {res.storage.image, handle<VkImageView>(uintptr_t(&v)), false, 1};
    };
    constexpr UINT noDepth = D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH, noStencil = D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL;
    view(rtv, target, ViewType::RTV);
@@ -3893,6 +4025,10 @@ static void sampled_depth_contract()
    shader(&plain); CHECK(same_pass() && draw() == one);
    state(Depth); CHECK(new_pass() && depth.storage.writeSerial > written && draw() == one && draw() == one);
    written = depth.storage.writeSerial; state(Test); CHECK(same_pass()); state(Stencil); CHECK(same_pass() && draw() == one && depth.storage.writeSerial == written);
+   // A shader may read it from a slot which nobody touched since an earlier pass.
+   end_rendering(&dev); state(Test); CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
+   shader(&reader); CHECK(same_pass() && draw() == one); shader(&plain); state(Depth); CHECK(new_pass() && draw() == one);
+   written = depth.storage.writeSerial;
    // Nobody has read it: the pass goes on. Who reads it now has to wait.
    end_rendering(&dev); state(Off); CHECK(has(draw(), "CmdBeginRendering") && depth.storage.writeSerial == written);
    state(Depth); CHECK(same_pass() && draw() == one && depth.storage.writeSerial > written);
@@ -3920,7 +4056,8 @@ static void sampled_depth_contract()
    shader(&reader); CHECK(new_pass() && draw() == one);
    end_rendering(&dev);
    CHECK(!dev.depthSampled && !cpuWaits && !setErrorCalls);
-   std::puts("PASS: shaders read a depth target in one pass until something writes it (CPU control)");
+   printf("PASS: shaders read a depth target through %s in one pass until something writes it (CPU control)\n",
+          direct ? "handles" : "descriptor sets");
 }
 
 static void readonly_depth_contract(bool packed=false)
@@ -5174,7 +5311,7 @@ int main(int argc, char **argv)
    clear_view_contract();
    device_error_contract();
    rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
-   packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract();
+   packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();
    msaa_draw_resolve_contract();

@@ -50,7 +50,7 @@ upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.r
 
 res_image_storage = slice_between(resource_cpp, "HRESULT image_create(Device *dev, Resource *res)\n{", "/* ------------------------------------------------------------------ */\n/* Texel transfer helpers")
 res_retire_image = slice_between(resource_cpp, "static void retire_resource_image(", "static void resource_fail(")
-res_view_get = slice_between(resource_cpp, "static const View::Entry *view_entry(", "static View *view_init(")
+res_view_get = slice_between(resource_cpp, "static const View::Entry *view_entry(", "bool view_find_handle(")
 res_view_destroy = slice_between(resource_cpp, "static void view_destroy(", "   view->~View();\n}", include_end=True)
 
 dxgi_present = slice_between(dxgi_cpp, "static HRESULT present_result(", "static bool inside(")
@@ -67,11 +67,13 @@ rt_lifetime = slice_between(runtime_cpp, "bool runtime_requires_resource_lifetim
 rt_park = slice_between(runtime_cpp, "void park_image(Device *dev, ImageStorage &storage)\n{", "void seal_runtime_owners(")
 
 # Uses by the recording keep storage alive and bring evicted allocations back.
-# Only these two functions do both, so nothing else may record a use.
+# Only these functions do both, so nothing else may record a use. image_read()
+# leaves the second part out as long as nothing was ever evicted or offered.
 uses = [(path.name, line.strip()) for path in sorted(root.glob("tgd3d*.*")) if path.suffix in (".cpp", ".h")
         for line in path.read_text().splitlines()
         if re.search(r"\b(lastUse|sliceLastUse|sliceLastWrite) = [^=].*recordingSeq\(\)", line)]
 assert uses == [("tgd3d.h", "res->sliceLastUse = dev->recordingSeq();"),
+                ("tgd3d.h", "storage.lastUse = dev->recordingSeq();"),
                 ("tgd3d_cmd.cpp", "storage.lastUse = dev->recordingSeq();")], uses
 
 source = r'''
@@ -510,6 +512,7 @@ struct View {
    Resource *res = nullptr;
    View *next = nullptr;
    ViewType type = ViewType::SRV;
+   uint32_t handle = 0;
    struct Entry { VkImage image = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; bool arrayed = false; uint32_t handle = 0; };
    Entry cache[4]{};
    VkImageViewCreateInfo info{};

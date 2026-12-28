@@ -1684,19 +1684,20 @@ void native_state_reuse()
    const auto texture = [&](UINT sampler, Surface *surface) {
       return [&t, device, sampler, surface] { return t.pfnSetTexture(device, sampler, surface); };
    };
-   step(SLOT(pfnSetTexture), STALE_TEXTURE, DIRTY_TEXTURES, texture(0, textures[1]));
-   step(SLOT(pfnSetTexture), STALE_TEXTURE << 1, DIRTY_TEXTURES, texture(1, textures[2]));
-   step(SLOT(pfnSetTexture), vertexSampler, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, textures[1]));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(0, nullptr));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(0, textures[0]));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, nullptr));
-   step(SLOT(pfnSetTexture), STALE_ALL, DIRTY_TEXTURES, texture(D3DVERTEXTEXTURESAMPLER0, textures[2]));
+   const uint32_t vertexTextures = dirty_textures(STAGE_VS), pixelTextures = dirty_textures(STAGE_PS);
+   step(SLOT(pfnSetTexture), STALE_TEXTURE, pixelTextures, texture(0, textures[1]));
+   step(SLOT(pfnSetTexture), STALE_TEXTURE << 1, pixelTextures, texture(1, textures[2]));
+   step(SLOT(pfnSetTexture), vertexSampler, vertexTextures, texture(D3DVERTEXTEXTURESAMPLER0, textures[1]));
+   step(SLOT(pfnSetTexture), STALE_ALL, pixelTextures, texture(0, nullptr));
+   step(SLOT(pfnSetTexture), STALE_ALL, pixelTextures, texture(0, textures[0]));
+   step(SLOT(pfnSetTexture), STALE_ALL, vertexTextures, texture(D3DVERTEXTEXTURESAMPLER0, nullptr));
+   step(SLOT(pfnSetTexture), STALE_ALL, vertexTextures, texture(D3DVERTEXTEXTURESAMPLER0, textures[2]));
    const UINT stages = SLOT(pfnSetTextureStageState);
-   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
-   step(stages, STALE_TEXTURE << 1, DIRTY_TEXTURES, [&] { return stage(1, D3DDDITSS_ADDRESSU, D3DTADDRESS_CLAMP); });
-   step(stages, vertexSampler, DIRTY_TEXTURES, [&] { return stage(D3DVERTEXTEXTURESAMPLER0, D3DDDITSS_ADDRESSV, D3DTADDRESS_CLAMP); });
-   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 1); });
-   step(stages, STALE_TEXTURE, DIRTY_TEXTURES, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 0); });
+   step(stages, STALE_TEXTURE, pixelTextures, [&] { return stage(0, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
+   step(stages, STALE_TEXTURE << 1, pixelTextures, [&] { return stage(1, D3DDDITSS_ADDRESSU, D3DTADDRESS_CLAMP); });
+   step(stages, vertexSampler, vertexTextures, [&] { return stage(D3DVERTEXTEXTURESAMPLER0, D3DDDITSS_ADDRESSV, D3DTADDRESS_CLAMP); });
+   step(stages, STALE_TEXTURE, pixelTextures, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 1); });
+   step(stages, STALE_TEXTURE, pixelTextures, [&] { return stage(0, D3DDDITSS_SRGBTEXTURE, 0); });
    step(stages, STALE_ALL, 0, [&] { return stage(1, D3DDDITSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED | D3DTTFF_COUNT4); });
    unseen(stages, STALE_TEXTURE << 5, [&] { return stage(5, D3DDDITSS_MINFILTER, D3DTEXF_LINEAR); });
    step(SLOT(pfnSetTexture), STALE_ALL, 0, texture(5, textures[0])); // The sampler constants describe it.
@@ -1734,8 +1735,8 @@ void native_state_reuse()
    unseen(states, 0, [&] { return state(D3DRS_DITHERENABLE, TRUE); });
 
    // Shaders and vertex layouts, and vertices.
-   step(SLOT(pfnSetVertexShaderFunc), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
-   step(SLOT(pfnSetPixelShader), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetPixelShader(device, pixel[1]); });
+   step(SLOT(pfnSetVertexShaderFunc), STALE_ALL, dirty_shader(STAGE_VS), [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
+   step(SLOT(pfnSetPixelShader), STALE_ALL, dirty_shader(STAGE_PS), [&] { return t.pfnSetPixelShader(device, pixel[1]); });
    step(SLOT(pfnSetVertexShaderDecl), STALE_ALL, DIRTY_VERTEX_INPUT, [&] { return t.pfnSetVertexShaderDecl(device, layouts[1]); });
    unseen(SLOT(pfnSetStreamSource), STALE_STREAMS, [&] { return stream(streams[1]); });
    CHECK(f.device.vb[0].buffer == R(streams[1]->resource()));
@@ -1846,14 +1847,14 @@ void native_state_reuse()
    render(STALE_PIXEL_CONSTANTS, 0, D3DRS_TEXTUREFACTOR, 0x11223344);
    step(stages, STALE_PIXEL_CONSTANTS, 0, [&] { return stage(0, D3DDDITSS_CONSTANT, 0x55667788); });
    unseen(stages, STALE_PIXEL_CONSTANTS, [&] { return stage(0, D3DDDITSS_BUMPENVMAT00, bits(.5f)); }); // Not read here.
-   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
-   render(STALE_ALL, DIRTY_SHADERS, D3DRS_SPECULARENABLE, TRUE);
+   step(stages, STALE_ALL, dirty_shader(STAGE_PS), [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
+   render(STALE_ALL, dirty_shader(STAGE_PS), D3DRS_SPECULARENABLE, TRUE);
    unseen(stages, 0, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 1); }); // The vertex shader's business here.
    // Going back to earlier combinations neither generates nor compiles again.
    // Whatever comes to the same program shares its shader.
    auto *added = f.device.stage[STAGE_PS].shader;
    UINT known = creates;
-   step(stages, STALE_ALL, DIRTY_SHADERS, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1); });
+   step(stages, STALE_ALL, dirty_shader(STAGE_PS), [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_SELECTARG1); });
    auto *first = f.device.stage[STAGE_PS].shader;
    CHECK(creates > known);
    known = creates;

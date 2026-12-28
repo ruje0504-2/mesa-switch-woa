@@ -283,6 +283,10 @@ struct View {
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
    uint16_t formatFlags = 0;
    UINT dsvFlags = 0;
+   /* An image SRV: what view_get_handle() returned last, and for what. */
+   uint8_t handleKind = 0;
+   uint32_t handle = 0;
+   VkImage handleImage = VK_NULL_HANDLE;
    VkImageViewCreateInfo info = {};
    /* One Vulkan view per backing image: a flip chain settles after one
     * rotation of every buffer and then creates nothing per frame. */
@@ -511,7 +515,6 @@ struct Shader {
 /* Device                                                              */
 
 enum Dirty : uint32_t {
-   DIRTY_SHADERS = 1u << 0,
    DIRTY_VERTEX_INPUT = 1u << 1,
    DIRTY_VERTEX_BUFFERS = 1u << 2,
    DIRTY_INDEX_BUFFER = 1u << 3,
@@ -521,12 +524,15 @@ enum Dirty : uint32_t {
    DIRTY_BLEND = 1u << 7,
    DIRTY_VIEWPORTS = 1u << 8,
    DIRTY_SCISSORS = 1u << 9,
-   DIRTY_TEXTURES = 1u << 10,
-   DIRTY_TEXEL_BUFFERS = 1u << 11,
+   DIRTY_TEXEL_BUFFERS = 1u << 11, /* only means something for descriptor sets */
    DIRTY_STATIC = 1u << 12,       /* state set once per command buffer */
    DIRTY_GRAPHICS_UAVS = 1u << 13,
    DIRTY_CONSTANTS_SHIFT = 14,    /* a bit for each graphics stage */
    DIRTY_CONSTANTS = 0x1fu << DIRTY_CONSTANTS_SHIFT, /* which slots: StageBindings::cbDirty */
+   DIRTY_TEXTURES_SHIFT = 19,     /* likewise, with samplers: srvDirty and samplerDirty */
+   DIRTY_TEXTURES = 0x1fu << DIRTY_TEXTURES_SHIFT,
+   DIRTY_SHADERS_SHIFT = 24,
+   DIRTY_SHADERS = 0x1fu << DIRTY_SHADERS_SHIFT,
    DIRTY_ALL = 0xffffffffu,
 };
 
@@ -540,8 +546,11 @@ struct StageBindings {
    Sampler *sampler[D3D_SAMPLER_SLOTS] = {};
    uint32_t cbDirty = 0;
    /* With direct bindings: slots whose handle in the command buffer may not
-    * be the one the current shader has to see. */
+    * be the one the current shader has to see. That of a view depends on the
+    * kind of resource which the shader declares; srvKind has the one of the
+    * last draw which read the slot. */
    uint32_t samplerDirty = ~0u, srvDirty[D3D_SRV_SLOTS / 32] = {~0u, ~0u, ~0u, ~0u};
+   uint8_t srvKind[D3D_SRV_SLOTS] = {};
    VkShaderEXT bound = VK_NULL_HANDLE;
 
    void textures_changed() { samplerDirty = ~0u; for (auto &word : srvDirty) word = ~0u; }
@@ -1026,10 +1035,20 @@ static inline uint32_t indirect_srv_binding(uint32_t stage, uint32_t slot, bool 
 {
    return (2 * stage + !buffer) * D3D_SRV_SLOTS + slot;
 }
-static inline uint32_t dirty_constants(uint32_t stage)
+static constexpr uint32_t dirty_shader(uint32_t stage)
+{
+   static_assert(DIRTY_SHADERS >> DIRTY_SHADERS_SHIFT == (1u << GRAPHICS_STAGE_COUNT) - 1);
+   return 1u << (DIRTY_SHADERS_SHIFT + stage);
+}
+static constexpr uint32_t dirty_constants(uint32_t stage)
 {
    static_assert(DIRTY_CONSTANTS >> DIRTY_CONSTANTS_SHIFT == (1u << GRAPHICS_STAGE_COUNT) - 1);
    return 1u << (DIRTY_CONSTANTS_SHIFT + stage);
+}
+static constexpr uint32_t dirty_textures(uint32_t stage)
+{
+   static_assert(DIRTY_TEXTURES >> DIRTY_TEXTURES_SHIFT == (1u << GRAPHICS_STAGE_COUNT) - 1);
+   return 1u << (DIRTY_TEXTURES_SHIFT + stage);
 }
 /* Slots of a stage hold other constant buffers or other storage of them. */
 static inline void constants_changed(Device *dev, uint32_t stage, uint32_t slots)
@@ -1126,7 +1145,17 @@ void create_resource_with_stride(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATERESOU
 void resource_creation_error(Device *dev, HRESULT hr, DXGI_DDI_PRIMARY_DESC *primary = nullptr);
 VkImageView view_get(View *view, bool arrayed = false);
 VkBufferView view_get_buffer(View *view);
-uint32_t view_get_handle(View *view, bool arrayed); /* of an SRV, for direct bindings; zero on failure */
+/* The handle of an SRV for a shader which declares this kind of resource. An
+ * empty or mismatched slot reads zero, as Direct3D defines. False on failure. */
+bool view_find_handle(View *view, uint8_t kind, uint32_t *handle);
+static inline bool view_get_handle(View *view, uint8_t kind, uint32_t *handle)
+{
+   if (view && view->handle && view->handleKind == kind && view->handleImage == view->res->storage.image) {
+      *handle = view->handle;
+      return true;
+   }
+   return view_find_handle(view, kind, handle);
+}
 void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCILVIEW *args,
                                void *memory, UINT flags);
 void resource_unbind(Device *dev, Resource *res);
@@ -1150,6 +1179,14 @@ void shader_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::
 // Constructs at caller-owned storage on success; failure leaves no live Shader.
 HRESULT create_legacy9_shader(Device *dev, const std::shared_ptr<const legacy9::ShaderSource> &source, Shader *storage);
 VkShaderEXT shader_variant(Shader *shader, uint64_t key, const std::shared_ptr<const StreamOutput> &capture = {});
+/* The same without capture, faster for the variant which nearly always is the one. */
+static inline VkShaderEXT first_shader_variant(Shader *shader, uint64_t key)
+{
+   if (!shader->variants.empty() && shader->variants[0].key == key && !shader->variants[0].capture &&
+       SUCCEEDED(shader->error) && SUCCEEDED(shader->dev->lost))
+      return shader->variants[0].shader;
+   return shader_variant(shader, key);
+}
 void create_shader11(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, Stage,
                      const D3D11_1DDIARG_STAGE_IO_SIGNATURES *, const D3D11_1DDIARG_SIGNATURE_ENTRY2 *patch = nullptr,
                      UINT patchCount = 0, const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *so = nullptr);
@@ -1172,6 +1209,10 @@ void device_layouts_destroy(Device *dev);
 VkDescriptorSet descriptor_set_alloc(Device *dev, uint32_t set);
 VkDescriptorSet alloc_descriptor_snapshot(Device *dev, VkDescriptorSetLayout layout);
 bool srv_matches(uint8_t kind, const View *view);
+static inline bool srv_arrayed(uint8_t kind)
+{
+   return kind == 4 || kind == 6 || kind == 8 || kind == 10;
+}
 void APIENTRY CreateComputeShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER);
 void APIENTRY CsSetShader(D3D10DDI_HDEVICE, D3D10DDI_HSHADER);
 void APIENTRY CsSetShaderResources(D3D10DDI_HDEVICE, UINT, UINT, const D3D10DDI_HSHADERRESOURCEVIEW *);
@@ -1298,6 +1339,15 @@ inline void buffer_use(Device *dev, Resource *res, bool write)
       res->sliceLastWrite = res->sliceLastUse;
    if (dev->residencyChanged)
       runtime_use(dev, resource_runtime(res));
+}
+
+/* image_use() for reading, which rarely has anything else to do. */
+inline void image_read(Device *dev, ImageStorage &storage)
+{
+   if (storage.layoutReady && !storage.externalShared && !dev->residencyChanged)
+      storage.lastUse = dev->recordingSeq();
+   else
+      image_use(dev, storage, false);
 }
 
 }
