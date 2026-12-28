@@ -180,6 +180,7 @@ private:
    void update_texture(TextureRef &t);
    void clear();
    void event();
+   void query();
    void read_back();
    void offer();
    void reclaim();
@@ -220,12 +221,21 @@ private:
    std::vector<DepthObject> depths_;
    std::vector<RasterObject> rasters_;
    Buffer staging_;
-   struct Event {
-      Object<D3D10DDI_HQUERY> object;
-      uint64_t draws = 0, samples = 0;
-      bool pending = false, active = false; /* ended, begun */
+   struct QueryRef {
+      QueryObject object;
+      D3D10DDI_QUERY type;
+      bool active = false, ended = false;
+      uint64_t draws = 0;    /* until it ended */
+      uint64_t vertices = 0; /* drawn while it was active */
+      uint64_t number = 0;   /* of its end among those of all queries */
    };
-   Event event_, occlusion_;
+   std::unique_ptr<QueryRef> new_query(D3D10DDI_QUERY type);
+   bool ready(const QueryRef &q, bool flush, void *data, UINT bytes);
+   bool look_at(const QueryRef &q, bool flush);
+   std::unique_ptr<QueryRef> event_;
+   std::vector<std::unique_ptr<QueryRef>> queries_;
+   uint64_t queries_ended_ = 0;
+   std::map<uint64_t, uint64_t> times_; /* read from timestamps, by the number of their end */
 };
 
 /* ------------------------------------------------------------------ */
@@ -761,11 +771,12 @@ Check::create()
    rasters_.push_back(d3d_->raster(D3D10_DDI_CULL_FRONT, false, 16));
    rasters_.push_back(d3d_->raster(D3D10_DDI_CULL_NONE, true, 0, D3D10_DDI_FILL_WIREFRAME));
    staging_ = d3d_->buffer(65536, 0, D3D10_DDI_USAGE_STAGING);
-   for (Event *q : {&event_, &occlusion_}) {
-      const D3D10DDIARG_CREATEQUERY desc = {q == &event_ ? D3D10DDI_QUERY_EVENT : D3D10DDI_QUERY_OCCLUSION, 0};
-      q->object.reset(d3d_->ddi.pfnCalcPrivateQuerySize(d3d_->h, &desc));
-      d3d_->ddi.pfnCreateQuery(d3d_->h, &desc, q->object.handle, {q->object.memory.get()});
-      q->pending = q->active = false;
+   event_ = new_query(D3D10DDI_QUERY_EVENT);
+   if (with_queries_) {
+      for (D3D10DDI_QUERY type : {D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSION,
+                                  D3D10DDI_QUERY_OCCLUSIONPREDICATE, D3D10DDI_QUERY_PIPELINESTATS,
+                                  D3D11DDI_QUERY_PIPELINESTATS, D3D11DDI_QUERY_PIPELINESTATS, D3D10DDI_QUERY_TIMESTAMP})
+         queries_.push_back(new_query(type));
    }
    healthy("creation");
 }
@@ -777,8 +788,8 @@ Check::destroy()
 {
    auto &ddi = d3d_->ddi;
    const D3D10DDI_HDEVICE h = d3d_->h;
-   if (occlusion_.active) ddi.pfnQueryEnd(h, occlusion_.object.handle);
-   for (Event *q : {&event_, &occlusion_}) ddi.pfnDestroyQuery(h, q->object.handle);
+   ddi.pfnDestroyQuery(h, event_->object.handle);
+   for (auto &q : queries_) ddi.pfnDestroyQuery(h, q->object.handle);
    for (auto &v : views_) ddi.pfnDestroyShaderResourceView(h, v->object.handle);
    for (auto *list : {&textures_, &colors_, &zetas_}) {
       for (auto &t : *list) {
@@ -816,7 +827,9 @@ Check::forget()
    depths_.clear();
    rasters_.clear();
    event_ = {};
-   occlusion_ = {};
+   queries_.clear();
+   times_.clear();
+   queries_ended_ = 0;
    staging_ = {};
 }
 
@@ -1163,54 +1176,128 @@ Check::clear()
    }
 }
 
-/* An event signals only after everything before it has finished. */
+static const char *
+query_name(D3D10DDI_QUERY type)
+{
+   switch (type) {
+   case D3D10DDI_QUERY_EVENT: return "an event";
+   case D3D10DDI_QUERY_OCCLUSION: return "an occlusion query";
+   case D3D10DDI_QUERY_OCCLUSIONPREDICATE: return "a predicate";
+   case D3D10DDI_QUERY_TIMESTAMP: return "a timestamp";
+   default: return "a statistics query";
+   }
+}
+
+std::unique_ptr<Check::QueryRef>
+Check::new_query(D3D10DDI_QUERY type)
+{
+   auto q = std::make_unique<QueryRef>();
+   q->type = type;
+   q->object = d3d_->query(type);
+   return q;
+}
+
+/* Asks for a result, which only a query that has ended can have, and not
+ * before the GPU has done all that came before its end. */
+bool
+Check::ready(const QueryRef &q, bool flush, void *data, UINT bytes)
+{
+   d3d_->ddi.pfnQueryGetData(d3d_->h, q.object.handle, data, bytes, flush ? 0 : D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+   const bool done = !device_->errors;
+   if (!done && device_->error != DXGI_DDI_ERR_WASSTILLDRAWING)
+      error("%s reported 0x%08x", query_name(q.type), (unsigned)device_->error);
+   device_->errors = 0;
+   if (done && !q.ended)
+      error("%s which has not ended has a result", query_name(q.type));
+   if (done && executed_ < q.draws)
+      error("%s was ready after %" PRIu64 " of %" PRIu64 " draws", query_name(q.type), executed_, q.draws);
+   return done && !failed();
+}
+
+/* Compares the result, if there is one. The model of the GPU counts a sample
+ * for each vertex. It may be asked for as often as the application likes. */
+bool
+Check::look_at(const QueryRef &q, bool flush)
+{
+   union {
+      UINT64 samples, time;
+      BOOL any;
+      D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS statistics;
+   } data;
+   memset(&data, 0xcd, sizeof(data));
+   const UINT bytes = q.type == D3D11DDI_QUERY_PIPELINESTATS ? sizeof(data.statistics) :
+                      q.type == D3D10DDI_QUERY_PIPELINESTATS ? sizeof(D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS) :
+                      q.type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ? sizeof(data.any) : sizeof(data.samples);
+   if (!ready(q, flush, &data, bytes))
+      return false;
+   seen.queries++;
+   if (q.type == D3D10DDI_QUERY_TIMESTAMP) {
+      const auto next = times_.insert_or_assign(q.number, data.time).first;
+      if ((next != times_.begin() && std::prev(next)->second >= data.time) ||
+          (std::next(next) != times_.end() && std::next(next)->second <= data.time))
+         error("a timestamp says %" PRIu64 ", which was another time", data.time);
+   } else if (q.type == D3D10DDI_QUERY_OCCLUSIONPREDICATE) {
+      if (data.any != BOOL(q.vertices != 0))
+         error("a predicate is %d after %" PRIu64 " samples", data.any, q.vertices);
+   } else if (data.samples != q.vertices) { /* also the vertices of statistics */
+      error("%s counted %" PRIu64 " of %" PRIu64, query_name(q.type), data.samples, q.vertices);
+   }
+   return !failed();
+}
+
+/* How far the GPU is must not change what the rest of the run does. */
 void
 Check::event()
 {
-   auto &ddi = d3d_->ddi;
-   /* How far the GPU is must not change what the rest of the run does. */
-   const bool flush = chance(50), occlusion = chance(60);
-   const auto poll = [&](const Event &q, void *data, UINT bytes, const char *what) {
-      ddi.pfnQueryGetData(d3d_->h, q.object.handle, data, bytes, flush ? 0 : D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
-      const bool done = !device_->errors;
-      if (!done && device_->error != DXGI_DDI_ERR_WASSTILLDRAWING)
-         error("%s reported 0x%08x", what, (unsigned)device_->error);
-      device_->errors = 0;
-      if (done && executed_ < q.draws)
-         error("%s was ready after %" PRIu64 " of %" PRIu64 " draws", what, executed_, q.draws);
-      return done && !failed();
-   };
-   if (occlusion && !occlusion_.active) {
-      /* Its last result, if the GPU is done, and the next one. */
-      UINT64 samples = 0;
-      if (occlusion_.pending && poll(occlusion_, &samples, sizeof(samples), "an occlusion query")) {
-         if (samples != occlusion_.samples)
-            error("an occlusion query counted %" PRIu64 " samples of %" PRIu64, samples, occlusion_.samples);
-         seen.queries++;
-      }
-      ddi.pfnQueryBegin(d3d_->h, occlusion_.object.handle);
-      occlusion_.active = true;
-      occlusion_.pending = false;
-      occlusion_.samples = 0;
-   } else if (occlusion) {
-      ddi.pfnQueryEnd(d3d_->h, occlusion_.object.handle);
-      occlusion_.active = false;
-      occlusion_.pending = true;
-      occlusion_.draws = draws_expected_;
-   }
-   if (!event_.pending) {
-      ddi.pfnQueryEnd(d3d_->h, event_.object.handle);
-      event_.pending = true;
-      event_.draws = draws_expected_;
+   const bool flush = chance(50);
+   if (!event_->ended) {
+      d3d_->ddi.pfnQueryEnd(d3d_->h, event_->object.handle);
+      event_->ended = true;
+      event_->draws = draws_expected_;
    } else {
       BOOL done = FALSE;
-      if (!poll(event_, &done, sizeof(done), "an event"))
+      if (!ready(*event_, flush, &done, sizeof(done)))
          return;
       if (!done)
          error("an event is ready, but not signalled");
-      event_.pending = false;
+      event_->ended = false;
       seen.events++;
    }
+}
+
+/* Queries overlap, begin again before they have ended or before anybody has
+ * looked at their result, end without having begun, or go away. */
+void
+Check::query()
+{
+   if (queries_.empty())
+      return;
+   auto &ddi = d3d_->ddi;
+   auto &q = queries_[pick(queries_.size())];
+   const unsigned action = pick(100);
+   const bool timestamp = q->type == D3D10DDI_QUERY_TIMESTAMP;
+   if (action < 45) {
+      look_at(*q, chance(30));
+   } else if (action < (q->active || timestamp ? 88 : 48)) {
+      ddi.pfnQueryEnd(d3d_->h, q->object.handle);
+      if (!q->active)
+         q->vertices = 0;
+      q->active = false;
+      q->ended = true;
+      q->draws = draws_expected_;
+      q->number = ++queries_ended_;
+   } else if (action < 95) {
+      if (timestamp)
+         return;
+      ddi.pfnQueryBegin(d3d_->h, q->object.handle);
+      q->active = true;
+      q->ended = false;
+      q->vertices = 0;
+   } else {
+      ddi.pfnDestroyQuery(d3d_->h, q->object.handle);
+      q = new_query(q->type);
+   }
+   healthy("a query");
 }
 
 /* Copies to memory the CPU can read, which has to wait for the GPU. */
@@ -1579,8 +1666,9 @@ Check::draw()
       return;
    }
    expect(e, indexed);
-   if (occlusion_.active)
-      occlusion_.samples += uint64_t(e.call.count) * e.call.instances;
+   for (auto &q : queries_)
+      if (q->active)
+         q->vertices += uint64_t(e.call.count) * e.call.instances;
    expected_.push_back(std::move(e));
    draws_expected_++;
 }
@@ -1707,6 +1795,8 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
          for (unsigned i = 0; i < ops && !failed(); i++) {
             for (unsigned n = pick(4); n; n--)
                step();
+            if (chance(20))
+               query();
             draw();
          }
          /* Every other run destroys its objects while the last commands are
@@ -1715,6 +1805,9 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
             d3d.ddi.pfnFlush(d3d.h, 0);
             healthy("the last flush");
             complete_submissions(0);
+            for (auto &q : queries_)
+               if (q->ended && !look_at(*q, false))
+                  error("%s has no result, but the GPU is idle", query_name(q->type));
          }
          destroy();
       }
@@ -1740,7 +1833,7 @@ Check::report() const
    printf("shader resources and samplers found through handles %" PRIu64 ", through descriptor sets %" PRIu64 "\n",
           gpu_.handles, gpu_.descriptors);
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
-          ", events %" PRIu64 ", occlusion queries %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
+          ", events %" PRIu64 ", query results %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
    printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
 }

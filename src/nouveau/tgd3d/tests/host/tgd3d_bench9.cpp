@@ -14,7 +14,7 @@ using namespace host;
 namespace {
 
 enum : unsigned {
-   TARGETS = 2, TEXTURES = 32, MESHES = 32, SHADERS = 8,
+   TARGETS = 2, TEXTURES = 32, MESHES = 32, SHADERS = 8, FRAMES = 3, QUERIES = 64,
    BATCH = 24,                     /* vertices an append adds */
    RING_VERTICES = 40000, RING_INDICES = 60000, SMALL_VERTICES = 170,
 };
@@ -25,10 +25,10 @@ struct Scene : Device9 {
    HANDLE colors[TARGETS], depth, textures[TEXTURES];
    HANDLE vertices[MESHES], mesh_indices[MESHES], big_vertices;
    HANDLE ring, ring_indices, small;
-   HANDLE decl, vs[SHADERS], ps[SHADERS];
+   HANDLE decl, vs[SHADERS], ps[SHADERS], queries[FRAMES][QUERIES];
    std::vector<Vertex9> batch;
    std::vector<uint16_t> batch_indices;
-   unsigned ring_at = 0, index_at = 0;
+   unsigned ring_at = 0, index_at = 0, frame = 0;
 
    explicit Scene(Adapter &adapter) : Device9(adapter)
    {
@@ -54,6 +54,8 @@ struct Scene : Device9 {
          vs[i] = vertex_shader(assemble9_vertex({16, 0, i}));
          ps[i] = pixel_shader(assemble9_pixel({4, 2, i}));
       }
+      for (auto &row : queries)
+         for (auto &q : row) q = occlusion_query();
       batch.assign(BATCH, Vertex9{4, 5, 6, 0xff00ff00, 1, 1});
       for (unsigned i = 0; i < 36; i++) batch_indices.push_back(i % BATCH);
    }
@@ -75,6 +77,18 @@ struct Scene : Device9 {
       vs_constants(0, 4, m);
    }
    void draw_mesh() { draw_indexed(0, 0, 24, 0, 12); }
+   /* As games find out what is hidden: a count for each of some objects, and
+    * a look at the one of an earlier frame. The last one ends the frame. */
+   void count(unsigned i)
+   {
+      const HANDLE q = queries[frame % FRAMES][i % QUERIES];
+      UINT samples;
+      result(q, &samples);
+      issue(q, true);
+      draw_mesh();
+      issue(q, false);
+      if (i % QUERIES == QUERIES - 1) { flush(); frame++; }
+   }
 
    /* Streamed geometry: append without overwriting, start over when full. */
    unsigned append_vertices()
@@ -153,6 +167,8 @@ const BenchCase<Scene> cases[] = {
    {"9_viewport", [](Scene &s, unsigned i) { s.viewport(1280, 720 - i % 2 * 100); s.draw_mesh(); }, 1000, "another viewport"},
    {"9_scissor", [](Scene &s, unsigned i) {
        s.state(D3DRS_SCISSORTESTENABLE, TRUE); s.scissor(i % 64, 0, 640, 480); s.draw_mesh(); }, 1000, "another scissor rectangle"},
+   {"9_query", [](Scene &s, unsigned i) { s.count(i); }, 1024,
+    "a count of the samples which pass, 64 for a submission, and a look at an earlier one"},
    {"9_mesh", [](Scene &s, unsigned i) { s.mesh(i); s.draw_mesh(); }, 1000, "another vertex and index buffer"},
    {"9_mesh_part", [](Scene &s, unsigned i) { s.draw_indexed(i % 32 * 24, 0, 24, i % 32 * 36, 12); }, 1000,
     "another part of the same buffers"},

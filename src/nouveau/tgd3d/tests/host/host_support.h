@@ -41,6 +41,8 @@ struct VulkanConfig {
    unsigned latency = 0;
    bool count = false;     /* count calls per entry point; costs time */
    bool listings = false;  /* have the driver keep the listings of shaders */
+   bool objects = false;   /* everything has to be destroyed before the device */
+   bool dry = false;       /* nothing executes the commands; the results of queries are what their memory holds */
 };
 void vulkan_configure(const VulkanConfig &config);
 PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance instance, const char *name);

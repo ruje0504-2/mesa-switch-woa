@@ -876,7 +876,6 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
    dev->vk.CmdBeginRendering(cmd, &info);
    dev->rendering = true;
    ++dev->stats.renderPasses;
-   query_pass_begin(dev, cmd);
    if (dev->renderWidth != width || dev->renderHeight != height || dev->boundColorCount != colors)
       dev->dirty |= DIRTY_SCISSORS | DIRTY_BLEND;
    dev->renderWidth = width;
@@ -1443,7 +1442,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
    constexpr uint32_t shaderState = DIRTY_SHADERS | DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_VERTEX_INPUT | DIRTY_STATIC;
    if ((dev->dirty & shaderState) && !bind_shaders(dev, cmd))
       return VK_NULL_HANDLE;
-   constexpr uint32_t bindings = DIRTY_SLOTS | DIRTY_GRAPHICS_UAVS | DIRTY_INDEX_BUFFER |
+   constexpr uint32_t bindings = DIRTY_SLOTS | DIRTY_GRAPHICS_UAVS | DIRTY_INDEX_BUFFER | DIRTY_QUERIES |
                                  (DIRTY_SHADERS & ~dirty_shader(STAGE_GS));
    if (dev->dirty & ~bindings)
       emit_state(dev, cmd);
@@ -1478,6 +1477,8 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
          buffer_written(dev);
       }
    }
+   if (dev->dirty & DIRTY_QUERIES)
+      queries_update(dev);
    if (FAILED(dev->lost)) return VK_NULL_HANDLE;
    dev->dirty &= DIRTY_INDEX_BUFFER;
    if (!dev->passReady)
@@ -1492,15 +1493,20 @@ static bool bind_changed_textures(Device *dev)
    return dev->passReady && SUCCEEDED(dev->lost) && bind_textures_direct(dev, dev->cmd);
 }
 
-/* Brings the bindings of a draw up to date for which nothing else changed.
- * False if it has to go the general way. */
+/* Brings the bindings of a draw up to date for which nothing else changed but
+ * queries. False if it has to go the general way. */
 static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
 {
-   if ((dirty & ~DIRTY_SLOTS) || !dev->directSrvs || ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)))
+   if ((dirty & ~(DIRTY_SLOTS | DIRTY_QUERIES)) || !dev->directSrvs ||
+       ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)))
       return false;
    if (dirty & DIRTY_CONSTANTS)
       set_constant_buffers_direct(dev, dev->cmd);
-   dev->dirty &= ~DIRTY_SLOTS;
+   if (dirty & DIRTY_QUERIES) {
+      queries_update(dev);
+      if (FAILED(dev->lost)) return false;
+   }
+   dev->dirty &= ~(DIRTY_SLOTS | DIRTY_QUERIES);
    return true;
 }
 

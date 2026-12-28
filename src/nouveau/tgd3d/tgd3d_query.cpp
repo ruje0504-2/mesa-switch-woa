@@ -5,27 +5,54 @@
  */
 #include "tgd3d.h"
 
+#include <algorithm>
 #include <string.h>
 
 namespace tgd3d {
 
 static inline Query *Q(D3D10DDI_HQUERY h) { return static_cast<Query *>(h.pDrvPrivate); }
 
-static bool pass_query(const Query *q)
+/* Which Vulkan queries give the result; QUERY_TYPES for none. */
+static QueryType query_type(const Query *q)
 {
-   return q->type == D3D10DDI_QUERY_OCCLUSION || q->type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ||
-          q->type == D3D10DDI_QUERY_PIPELINESTATS || q->type == D3D11DDI_QUERY_PIPELINESTATS;
+   switch (q->type) {
+   case D3D10DDI_QUERY_OCCLUSION:
+   case D3D10DDI_QUERY_OCCLUSIONPREDICATE: return QUERY_OCCLUSION;
+   case D3D10DDI_QUERY_PIPELINESTATS:
+   case D3D11DDI_QUERY_PIPELINESTATS: return QUERY_STATISTICS;
+   case D3D10DDI_QUERY_TIMESTAMP: return QUERY_TIMESTAMP;
+   default: return QUERY_TYPES;
+   }
 }
 
-static const VkQueryPipelineStatisticFlags statistics =
-   VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
-   VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+/* Does it count something between Begin and End? */
+static bool counts(QueryType type) { return type == QUERY_OCCLUSION || type == QUERY_STATISTICS; }
+
+/* In bit order, like Vulkan returns them. The first eight are what Direct3D 10
+ * knows, the last one is that of compute shaders. */
+static VkQueryPipelineStatisticFlags statistics(const Device *dev)
+{
+   VkQueryPipelineStatisticFlags flags =
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+   if (dev->caps->tessellationShader)
+      flags |= VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
+               VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT;
+   return flags;
+}
+
+/* How many numbers a Vulkan query of the type returns. */
+static uint32_t counters(const Device *dev, QueryType type)
+{
+   return type == QUERY_STATISTICS ? __builtin_popcount(statistics(dev)) : 1;
+}
 
 /* Recording/GetData cannot report allocation errors to the runtime. Once a
  * query has lost part of its result, the device must stop; neither retrying
@@ -45,226 +72,196 @@ static bool query_usable(Query *q)
    return false;
 }
 
-static uint32_t pool_query_count(const Query *q)
-{
-   return q->type == D3D10DDI_QUERY_TIMESTAMP ? 1 : QUERY_SLOTS;
-}
+/* ------------------------------------------------------------------ */
+/* Pools                                                               */
 
-static HRESULT pool_create(Device *dev, Query *q)
+static HRESULT pool_create(Device *dev, QueryType type, QueryPool **out)
 {
+   QueryCounter &counter = dev->queries[type];
    VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-   info.queryCount = pool_query_count(q);
-   if (q->type == D3D10DDI_QUERY_TIMESTAMP) {
-      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-   } else if (q->type == D3D10DDI_QUERY_PIPELINESTATS || q->type == D3D11DDI_QUERY_PIPELINESTATS) {
-      info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
-      info.pipelineStatistics = statistics;
-      if (q->type == D3D11DDI_QUERY_PIPELINESTATS) {
-         info.pipelineStatistics |= VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
-         if (dev->caps->tessellationShader)
-            info.pipelineStatistics |= VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
-                                       VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT;
-      }
-   } else {
+   info.queryCount = query_pool_size[type];
+   if (type == QUERY_OCCLUSION) {
       info.queryType = VK_QUERY_TYPE_OCCLUSION;
+   } else if (type == QUERY_STATISTICS) {
+      info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+      info.pipelineStatistics = statistics(dev);
+   } else {
+      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
    }
-   DeferredReserveScope deferredReserve(dev, 1);
-   if (!deferredReserve.ok())
+   std::unique_ptr<QueryPool> pool(new (std::nothrow) QueryPool);
+   DeferredReserveScope deferredReserve(dev, 1); /* for pools_trim() */
+   if (!pool || !deferredReserve.ok())
       return E_OUTOFMEMORY;
-   VkQueryPool pool = VK_NULL_HANDLE;
-   VkResult result = dev->vk.CreateQueryPool(dev->vkdev, &info, nullptr, &pool);
+   try {
+      counter.pools.reserve(counter.pools.size() + 1);
+   } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+   }
+   const VkResult result = dev->vk.CreateQueryPool(dev->vkdev, &info, nullptr, &pool->pool);
    if (result != VK_SUCCESS)
       return resource_result(result);
    deferredReserve.commit();
-   dev->vk.ResetQueryPool(dev->vkdev, pool, 0, info.queryCount);
-   q->pool = pool;
+   dev->vk.ResetQueryPool(dev->vkdev, pool->pool, 0, info.queryCount);
+   counter.pools.push_back(pool.get());
+   *out = pool.release();
    return S_OK;
 }
 
-/* Take the oldest spare out of both caches before a Vulkan call can reenter
- * Trim. The pool keeps its deferred reservation until defer() consumes it. */
-static VkQueryPool take_spare(Device *dev, Query *q)
+/* Hands out one more query, the last one of `current`, for the open command
+ * buffer. */
+static HRESULT query_take(Device *dev, QueryType type)
 {
-   VkQueryPool pool = q->spare[0];
-   for (uint32_t i = 1; i < q->spareCount; ++i) {
-      q->spare[i - 1] = q->spare[i];
-      q->spareSeq[i - 1] = q->spareSeq[i];
-   }
-   --q->spareCount;
-   --dev->querySparePools;
-   q->spare[q->spareCount] = VK_NULL_HANDLE;
-   q->spareSeq[q->spareCount] = 0;
-   if (!q->spareCount) {
-      if (q->sparePrev) q->sparePrev->spareNext = q->spareNext;
-      else dev->queriesWithSpares = q->spareNext;
-      if (q->spareNext) q->spareNext->sparePrev = q->sparePrev;
-      q->sparePrev = q->spareNext = nullptr;
-   }
-   return pool;
-}
-
-static void defer_spares(Device *dev, Query *q)
-{
-   while (q->spareCount) {
-      const uint64_t seq = q->spareSeq[0];
-      defer(dev, DeferredType::QueryPool, (uint64_t)take_spare(dev, q), seq);
-   }
-}
-
-void query_trim(Device *dev)
-{
-   while (Query *q = dev->queriesWithSpares)
-      defer_spares(dev, q);
-}
-
-/* A query reused every frame needs a new pool for each Begin, or for each
- * timestamp End, while queued commands may still write the old one. Each new
- * NVK pool is a KMT allocation plus a GPU VA mapping, and each destroyed one
- * reverses both. Reuse the oldest spare after its last recorded sequence has
- * completed instead. The host reset matches a newly created pool. */
-static HRESULT pool_acquire(Device *dev, Query *q)
-{
-   const VkQueryPool candidate = q->spare[0];
-   if (candidate && SUCCEEDED(dev->lost) && sequence_done(dev, q->spareSeq[0]) &&
-       q->spare[0] == candidate) {
-      VkQueryPool pool = take_spare(dev, q);
-      dev->vk.ResetQueryPool(dev->vkdev, pool, 0, pool_query_count(q));
-      q->pool = pool;
-      return S_OK;
-   }
-   /* The completion query can discover removal. Allocate nothing for it. */
-   if (FAILED(dev->lost))
-      return D3DDDIERR_DEVICEREMOVED;
-   return pool_create(dev, q);
-}
-
-/* Takes a pool this query no longer records into, with the sequence of its
- * last recorded use, after pool_acquire succeeded on a live device. Spares
- * keep their creation-time reservation. */
-static void pool_retire(Device *dev, Query *q, VkQueryPool pool, uint64_t lastUse)
-{
-   if (q->spareCount < QUERY_SPARE_POOLS && dev->querySparePools < QUERY_SPARE_POOL_BUDGET) {
-      if (!q->spareCount) {
-         q->spareNext = dev->queriesWithSpares;
-         if (q->spareNext) q->spareNext->sparePrev = q;
-         dev->queriesWithSpares = q;
+   QueryCounter &counter = dev->queries[type];
+   if (!counter.current || counter.current->used == query_pool_size[type]) {
+      QueryPool *next = nullptr;
+      for (QueryPool *pool : counter.pools)
+         if (!pool->users && (!next || pool->lastUse < next->lastUse))
+            next = pool;
+      /* Looking for completion can discover that the device is removed, and can
+       * lead to a trim, which may destroy this very pool. */
+      if (next && sequence_done(dev, next->lastUse) &&
+          std::find(counter.pools.begin(), counter.pools.end(), next) != counter.pools.end()) {
+         if (next->used)
+            dev->vk.ResetQueryPool(dev->vkdev, next->pool, 0, next->used);
+         next->used = 0;
+      } else {
+         if (FAILED(dev->lost))
+            return D3DDDIERR_DEVICEREMOVED;
+         const HRESULT hr = pool_create(dev, type, &next);
+         if (FAILED(hr))
+            return hr;
       }
-      q->spare[q->spareCount] = pool;
-      q->spareSeq[q->spareCount++] = lastUse;
-      ++dev->querySparePools;
-      return;
+      counter.current = next;
    }
-   defer(dev, DeferredType::QueryPool, (uint64_t)pool, lastUse);
+   counter.current->lastUse = dev->recordingSeq();
+   ++counter.current->used;
+   return S_OK;
 }
 
-void query_pass_begin(Device *dev, VkCommandBuffer cmd, bool compute)
+/* Destroys pools nobody needs until at most `keep` of those are left, but
+ * leaves a Vulkan query for each Direct3D query. */
+static void pools_trim(Device *dev, QueryType type, uint32_t keep)
 {
-   for (Query *q : dev->activeQueries) {
-      if (compute && q->type != D3D11DDI_QUERY_PIPELINESTATS)
-         continue;
-      if (!query_usable(q))
+   QueryCounter &counter = dev->queries[type];
+   uint32_t unused = 0;
+   for (const QueryPool *pool : counter.pools)
+      unused += !pool->users && pool != counter.current;
+   for (size_t i = 0; unused > keep && i < counter.pools.size();) {
+      QueryPool *pool = counter.pools[i];
+      if ((counter.pools.size() - 1) * query_pool_size[type] < counter.queries)
          return;
-      if (q->used == QUERY_SLOTS) {
-         VkQueryPool previous = q->pool;
-         try {
-            q->fullPools.push_back(previous);
-         } catch (const std::bad_alloc &) {
-            query_error(q, E_OUTOFMEMORY);
-            return;
-         }
-         HRESULT hr = pool_acquire(dev, q);
-         if (FAILED(hr)) {
-            q->fullPools.pop_back(); /* q->pool still owns the previous pool */
-            query_error(q, hr);
-            return;
-         }
-         q->used = 0;
-      }
-      const VkQueryControlFlags flags = q->type == D3D10DDI_QUERY_OCCLUSION &&
-         dev->caps->occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
-      dev->vk.CmdBeginQuery(cmd, q->pool, q->used, flags);
-      q->inPass = true;
-   }
-}
-
-void query_pass_end(Device *dev, VkCommandBuffer cmd)
-{
-   for (Query *q : dev->activeQueries) {
-      if (!q->inPass)
+      if (pool->users || pool == counter.current) {
+         ++i;
          continue;
-      dev->vk.CmdEndQuery(cmd, q->pool, q->used++);
-      q->inPass = false;
-   }
-}
-
-static SIZE_T APIENTRY CalcPrivateQuerySize(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATEQUERY *)
-{
-   return sizeof(Query);
-}
-
-static void APIENTRY CreateQuery(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATEQUERY *args,
-                                 D3D10DDI_HQUERY handle, D3D10DDI_HRTQUERY)
-{
-   Device *dev = D(hDevice);
-   if (FAILED(dev->lost)) {
-      TG_ERROR(dev, D3DDDIERR_DEVICEREMOVED);
-      return;
-   }
-   Query *q = new (handle.pDrvPrivate) Query();
-   q->dev = dev;
-   q->type = args->Query;
-   q->misc = args->MiscFlags;
-   q->state = QueryState::Idle;
-   q->pool = VK_NULL_HANDLE;
-   q->seq = 0;
-   q->used = 0;
-   q->inPass = false;
-   HRESULT hr = S_OK;
-   switch (q->type) {
-   case D3D10DDI_QUERY_EVENT:
-   case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
-      break;
-   case D3D10DDI_QUERY_TIMESTAMP:
-      if (!dev->caps->timestampValidBits)
-         hr = E_NOTIMPL;
-      else
-         hr = pool_create(dev, q);
-      break;
-   case D3D11DDI_QUERY_PIPELINESTATS:
-   case D3D10DDI_QUERY_PIPELINESTATS:
-      if (!dev->caps->pipelineStatistics) {
-         hr = E_NOTIMPL;
-         break;
       }
-      /* fallthrough */
-   case D3D10DDI_QUERY_OCCLUSION:
-   case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
-      hr = pool_create(dev, q);
-      break;
-   default:
-      /* Stream-output statistics and performance counters are not offered. */
-      hr = E_NOTIMPL;
-      break;
+      counter.pools.erase(counter.pools.begin() + i);
+      --unused;
+      defer(dev, DeferredType::QueryPool, (uint64_t)pool->pool, pool->lastUse);
+      delete pool;
    }
+}
+
+void queries_trim(Device *dev)
+{
+   for (QueryType type : {QUERY_OCCLUSION, QUERY_STATISTICS, QUERY_TIMESTAMP})
+      pools_trim(dev, type, 0);
+}
+
+/* The device is idle and its queries are gone. */
+void queries_destroy(Device *dev)
+{
+   for (QueryCounter &counter : dev->queries) {
+      for (QueryPool *pool : counter.pools) {
+         dev->vk.DestroyQueryPool(dev->vkdev, pool->pool, nullptr);
+         delete pool;
+      }
+      counter = {};
+   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Recording                                                           */
+
+/* Adds the last query of `current` to those which make up the result. */
+static bool query_add(QueryCounter &counter, Query *q)
+{
+   QueryPool *pool = counter.current;
+   const uint32_t index = pool->used - 1;
+   if (!q->ranges.empty()) {
+      QueryRange &last = q->ranges.back();
+      if (last.pool == pool && last.first + last.count == index) {
+         ++last.count;
+         return true;
+      }
+   }
+   try {
+      q->ranges.push_back({pool, index, 1});
+   } catch (const std::bad_alloc &) {
+      query_error(q, E_OUTOFMEMORY);
+      return false;
+   }
+   ++pool->users;
+   return true;
+}
+
+static void counting_starts(Device *dev, QueryType type)
+{
+   QueryCounter &counter = dev->queries[type];
+   const HRESULT hr = query_take(dev, type);
    if (FAILED(hr)) {
-      /* Runtime invalidates a failed handle and never calls DestroyQuery.
-       * Unsupported query/capability paths remain failures, not fake data
-       * or a fictitious OOM. Only allocation failure is recoverable here. */
-      q->~Query();
-      trace_error(hr, __FILE__, __LINE__);
-      TG_ERROR(dev, hr == E_OUTOFMEMORY ? hr : D3DDDIERR_DEVICEREMOVED);
+      query_error(counter.active.front(), hr);
+      return;
+   }
+   VkQueryControlFlags flags = 0;
+   for (Query *q : counter.active) {
+      if (!query_add(counter, q))
+         return;
+      if (q->type == D3D10DDI_QUERY_OCCLUSION && dev->caps->occlusionQueryPrecise)
+         flags = VK_QUERY_CONTROL_PRECISE_BIT;
+   }
+   dev->vk.CmdBeginQuery(dev->cmd, counter.current->pool, counter.current->used - 1, flags);
+   counter.counting = true;
+   counter.changed = false;
+}
+
+static void counting_ends(Device *dev, QueryCounter &counter)
+{
+   dev->vk.CmdEndQuery(dev->cmd, counter.current->pool, counter.current->used - 1);
+   counter.counting = false;
+}
+
+void queries_update(Device *dev)
+{
+   for (QueryType type : {QUERY_OCCLUSION, QUERY_STATISTICS}) {
+      QueryCounter &counter = dev->queries[type];
+      if (counter.counting) {
+         if (!counter.changed)
+            continue;
+         counting_ends(dev, counter);
+      }
+      if (!counter.active.empty() && SUCCEEDED(dev->lost))
+         counting_starts(dev, type);
    }
 }
 
-static void query_deactivate(Device *dev, Query *q)
+void queries_stop(Device *dev)
 {
-   for (size_t i = 0; i < dev->activeQueries.size(); i++) {
-      if (dev->activeQueries[i] == q) {
-         end_rendering(dev);     /* closes the slot opened for the current pass */
-         dev->activeQueries.erase(dev->activeQueries.begin() + i);
-         return;
+   for (QueryType type : {QUERY_OCCLUSION, QUERY_STATISTICS}) {
+      QueryCounter &counter = dev->queries[type];
+      if (counter.counting) {
+         counting_ends(dev, counter);
+         dev->dirty |= DIRTY_QUERIES; /* The next pass may have to go on. */
       }
    }
+}
+
+void queries_dispatch(Device *dev, bool begin)
+{
+   QueryCounter &counter = dev->queries[QUERY_STATISTICS];
+   if (!begin && counter.counting)
+      counting_ends(dev, counter);
+   else if (begin && !counter.active.empty())
+      counting_starts(dev, QUERY_STATISTICS);
 }
 
 /* Copy group dimensions in GPU execution order. GM20B's older resident
@@ -273,7 +270,7 @@ static void query_deactivate(Device *dev, Query *q)
 bool capture_indirect_invocations(Device *dev, VkCommandBuffer cmd, Resource *arguments, UINT offset, UINT groupSize)
 {
    bool recorded = false;
-   for (Query *q : dev->activeQueries) {
+   for (Query *q : dev->queries[QUERY_STATISTICS].active) {
       if (q->type != D3D11DDI_QUERY_PIPELINESTATS) continue;
       Slice captured{};
       HRESULT hr = slice_alloc(dev, 3 * sizeof(UINT), 16, &captured);
@@ -298,24 +295,116 @@ bool capture_indirect_invocations(Device *dev, VkCommandBuffer cmd, Resource *ar
    return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* Direct3D queries                                                    */
+
+static SIZE_T APIENTRY CalcPrivateQuerySize(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATEQUERY *)
+{
+   return sizeof(Query);
+}
+
+/* What later calls need and could not say if there is no memory for it: room
+ * in the lists, and Vulkan queries for its first result. */
+static HRESULT query_reserve(Device *dev, Query *q, QueryType type)
+{
+   QueryCounter &counter = dev->queries[type];
+   try {
+      q->ranges.reserve(1);
+      if (counter.active.capacity() <= counter.queries)
+         counter.active.reserve(std::max<size_t>(16, 2 * counter.queries));
+   } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+   }
+   if (counter.pools.size() * query_pool_size[type] <= counter.queries) {
+      QueryPool *pool = nullptr;
+      const HRESULT hr = pool_create(dev, type, &pool);
+      if (FAILED(hr))
+         return hr;
+   }
+   ++counter.queries;
+   return S_OK;
+}
+
+static void APIENTRY CreateQuery(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CREATEQUERY *args,
+                                 D3D10DDI_HQUERY handle, D3D10DDI_HRTQUERY)
+{
+   Device *dev = D(hDevice);
+   if (FAILED(dev->lost)) {
+      TG_ERROR(dev, D3DDDIERR_DEVICEREMOVED);
+      return;
+   }
+   Query *q = new (handle.pDrvPrivate) Query();
+   q->dev = dev;
+   q->type = args->Query;
+   q->misc = args->MiscFlags;
+   const QueryType type = query_type(q);
+   HRESULT hr = S_OK;
+   if ((type == QUERY_TIMESTAMP && !dev->caps->timestampValidBits) ||
+       (type == QUERY_STATISTICS && !dev->caps->pipelineStatistics) ||
+       /* Stream-output statistics and performance counters are not offered. */
+       (type == QUERY_TYPES && q->type != D3D10DDI_QUERY_EVENT && q->type != D3D10DDI_QUERY_TIMESTAMPDISJOINT))
+      hr = E_NOTIMPL;
+   else if (type != QUERY_TYPES)
+      hr = query_reserve(dev, q, type);
+   if (FAILED(hr)) {
+      /* Runtime invalidates a failed handle and never calls DestroyQuery.
+       * Unsupported query/capability paths remain failures, not fake data
+       * or a fictitious OOM. Only allocation failure is recoverable here. */
+      q->~Query();
+      trace_error(hr, __FILE__, __LINE__);
+      TG_ERROR(dev, hr == E_OUTOFMEMORY ? hr : D3DDDIERR_DEVICEREMOVED);
+   }
+}
+
+/* The next draw does not count for it any more. */
+static void query_deactivate(Device *dev, Query *q, QueryType type)
+{
+   QueryCounter &counter = dev->queries[type];
+   const auto found = std::find(counter.active.begin(), counter.active.end(), q);
+   if (found == counter.active.end())
+      return;
+   counter.active.erase(found);
+   counter.changed = true;
+   dev->dirty |= DIRTY_QUERIES;
+}
+
 static void release_invocations(Device *dev, Query *q)
 {
    for (auto &sample : q->indirectInvocations) slice_release(dev, sample.counts, dev->lastSeq());
    q->indirectInvocations.clear();
-   q->explicitInvocations = 0;
+}
+
+static void release_ranges(Query *q)
+{
+   for (const QueryRange &range : q->ranges)
+      --range.pool->users;
+   q->ranges.clear();
 }
 
 static void APIENTRY DestroyQuery(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
 {
    Device *dev = D(hDevice);
    Query *q = Q(handle);
-   query_deactivate(dev, q);
-   release_invocations(dev, q);
-   defer(dev, DeferredType::QueryPool, (uint64_t)q->pool, dev->lastSeq());
-   for (VkQueryPool pool : q->fullPools)
-      defer(dev, DeferredType::QueryPool, (uint64_t)pool, dev->lastSeq());
-   defer_spares(dev, q);
+   const QueryType type = query_type(q);
+   if (type != QUERY_TYPES) {
+      if (counts(type))
+         query_deactivate(dev, q, type);
+      release_invocations(dev, q);
+      release_ranges(q);
+      /* Applications which create queries again and again find a pool. */
+      if (!--dev->queries[type].queries)
+         pools_trim(dev, type, 2);
+   }
    q->~Query();
+}
+
+/* Begins an empty result. What is recorded already stays in the pools. */
+static void query_restart(Device *dev, Query *q)
+{
+   release_invocations(dev, q);
+   release_ranges(q);
+   q->explicitInvocations = 0;
+   memset(q->sums, 0, sizeof(q->sums));
 }
 
 static void APIENTRY QueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
@@ -324,35 +413,16 @@ static void APIENTRY QueryBegin(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle
    Query *q = Q(handle);
    if (!query_usable(q))
       return;
-   if (!pass_query(q)) {
-      q->state = QueryState::Active;
-      return;
+   const QueryType type = query_type(q);
+   if (counts(type)) {
+      query_deactivate(dev, q, type);
+      query_restart(dev, q);
+      QueryCounter &counter = dev->queries[type];
+      counter.active.push_back(q); /* query_reserve() made room */
+      counter.changed = true;
+      dev->dirty |= DIRTY_QUERIES;
    }
-   query_deactivate(dev, q);
-   release_invocations(dev, q);
-   for (VkQueryPool pool : q->fullPools)
-      defer(dev, DeferredType::QueryPool, (uint64_t)pool, dev->lastSeq());
-   q->fullPools.clear();
-   if (q->used) {
-      /* Earlier slots may still be written by queued commands. End recorded
-       * the last slot before q->seq; an active query may use the open buffer. */
-      const uint64_t lastUse = q->state == QueryState::Ended ? q->seq : dev->lastSeq();
-      VkQueryPool previous = q->pool;
-      HRESULT hr = pool_acquire(dev, q);
-      if (FAILED(hr)) {
-         query_error(q, hr);
-         return;
-      }
-      pool_retire(dev, q, previous, lastUse);
-   }
-   q->used = 0;
    q->state = QueryState::Active;
-   end_rendering(dev);            /* the next pass opens a slot for this query */
-   try {
-      dev->activeQueries.push_back(q);
-   } catch (const std::bad_alloc &) {
-      query_error(q, E_OUTOFMEMORY);
-   }
 }
 
 static void APIENTRY QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
@@ -361,36 +431,57 @@ static void APIENTRY QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
    Query *q = Q(handle);
    if (!query_usable(q))
       return;
-   /* End without Begin is a new empty query, not the previous result. */
-   if (pass_query(q) && q->state != QueryState::Active) {
-      QueryBegin(hDevice, handle);
-      if (FAILED(dev->lost))
-         return;
-   }
+   const QueryType type = query_type(q);
    /* Deferred clears precede this event/timestamp in the D3D command stream. */
    flush_pending_clears(dev, nullptr);
    if (FAILED(dev->lost))
       return;
-   if (pass_query(q)) {
-      query_deactivate(dev, q);
-   } else if (q->type == D3D10DDI_QUERY_TIMESTAMP && q->pool) {
-      if (q->seq) {
-         VkQueryPool previous = q->pool;
-         HRESULT hr = pool_acquire(dev, q);
-         if (FAILED(hr)) {
-            query_error(q, hr);
-            return;
-         }
-         pool_retire(dev, q, previous, q->seq); /* sequence of its only write */
-      }
+   if (counts(type)) {
+      /* End without Begin is a new empty query, not the previous result. */
+      if (q->state == QueryState::Active)
+         query_deactivate(dev, q, type);
+      else
+         query_restart(dev, q);
+   } else if (type == QUERY_TIMESTAMP) {
       VkCommandBuffer cmd = cmd_begin(dev);
       if (!cmd)
          return;
-      dev->vk.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, q->pool, 0);
+      release_ranges(q);
+      q->sums[0] = 0;
+      const HRESULT hr = query_take(dev, type);
+      if (FAILED(hr)) {
+         query_error(q, hr);
+         return;
+      }
+      QueryCounter &counter = dev->queries[type];
+      if (!query_add(counter, q))
+         return;
+      dev->vk.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, counter.current->pool, counter.current->used - 1);
    }
    /* Ready once everything recorded so far has executed. */
    q->seq = dev->cmd && dev->cmdHasWork ? dev->recordingSeq() : dev->submitted;
    q->state = QueryState::Ended;
+}
+
+/* Reads the Vulkan queries of the result, for which the GPU is done, and has
+ * no use for them any more. */
+static VkResult query_read(Device *dev, Query *q, QueryType type)
+{
+   const uint32_t values = counters(dev, type);
+   uint64_t sums[QUERY_COUNTERS] = {};
+   for (const QueryRange &range : q->ranges) {
+      uint64_t results[std::max(query_pool_size[QUERY_OCCLUSION], query_pool_size[QUERY_STATISTICS] * QUERY_COUNTERS)];
+      const VkResult result = dev->vk.GetQueryPoolResults(dev->vkdev, range.pool->pool, range.first, range.count,
+         size_t(range.count) * values * sizeof(uint64_t), results, values * sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+      if (result != VK_SUCCESS)
+         return result;
+      for (uint32_t i = 0; i < range.count * values; i++)
+         sums[i % values] += results[i];
+   }
+   for (uint32_t i = 0; i < values; i++)
+      q->sums[i] += sums[i];
+   release_ranges(q);
+   return VK_SUCCESS;
 }
 
 static void APIENTRY QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle, VOID *data,
@@ -418,6 +509,13 @@ static void APIENTRY QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hand
    }
    if (!data)
       return;
+   if (!q->ranges.empty()) {
+      const VkResult result = query_read(dev, q, query_type(q));
+      if (result != VK_SUCCESS) {
+         TG_ERROR(dev, result == VK_NOT_READY ? DXGI_DDI_ERR_WASSTILLDRAWING : DXGI_ERROR_DEVICE_REMOVED);
+         return;
+      }
+   }
    switch (q->type) {
    case D3D10DDI_QUERY_TIMESTAMPDISJOINT: {
       D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {UINT64_C(1000000000), FALSE};
@@ -430,88 +528,50 @@ static void APIENTRY QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hand
          *static_cast<BOOL *>(data) = TRUE;
       break;
    case D3D10DDI_QUERY_TIMESTAMP: {
-      uint64_t ticks = 0;
-      VkResult result = dev->vk.GetQueryPoolResults(dev->vkdev, q->pool, 0, 1, sizeof(ticks),
-                                                    &ticks, sizeof(ticks), VK_QUERY_RESULT_64_BIT);
-      if (result != VK_SUCCESS) {
-         TG_ERROR(dev, result == VK_NOT_READY ? DXGI_DDI_ERR_WASSTILLDRAWING : DXGI_ERROR_DEVICE_REMOVED);
-         return;
-      }
-      const uint64_t ns = (uint64_t)((double)ticks * dev->caps->timestampPeriod);
+      const uint64_t ns = (uint64_t)((double)q->sums[0] * dev->caps->timestampPeriod);
       if (size >= sizeof(ns))
          memcpy(data, &ns, sizeof(ns));
       break;
    }
    case D3D10DDI_QUERY_OCCLUSION:
-   case D3D10DDI_QUERY_OCCLUSIONPREDICATE: {
-      uint64_t total = 0;
-      for (size_t p = 0; p <= q->fullPools.size(); p++) {
-         const bool full = p < q->fullPools.size();
-         const uint32_t count = full ? QUERY_SLOTS : q->used;
-         if (!count) continue;
-         uint64_t slots[QUERY_SLOTS];
-         VkResult result = dev->vk.GetQueryPoolResults(dev->vkdev, full ? q->fullPools[p] : q->pool,
-            0, count, count * sizeof(slots[0]), slots, sizeof(slots[0]), VK_QUERY_RESULT_64_BIT);
-         if (result != VK_SUCCESS) {
-            TG_ERROR(dev, result == VK_NOT_READY ? DXGI_DDI_ERR_WASSTILLDRAWING : DXGI_ERROR_DEVICE_REMOVED);
-            return;
-         }
-         for (uint32_t i = 0; i < count; i++) total += slots[i];
-      }
-      if (q->type == D3D10DDI_QUERY_OCCLUSION) {
-         if (size >= sizeof(total))
-            memcpy(data, &total, sizeof(total));
-      } else if (size >= sizeof(BOOL)) {
-         *static_cast<BOOL *>(data) = total != 0;
-      }
+      if (size >= sizeof(q->sums[0]))
+         memcpy(data, &q->sums[0], sizeof(q->sums[0]));
       break;
-   }
+   case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
+      if (size >= sizeof(BOOL))
+         *static_cast<BOOL *>(data) = q->sums[0] != 0;
+      break;
    case D3D10DDI_QUERY_PIPELINESTATS:
    case D3D11DDI_QUERY_PIPELINESTATS: {
       const bool modern = q->type == D3D11DDI_QUERY_PIPELINESTATS;
-      const bool tess = modern && dev->caps->tessellationShader;
-      const UINT counters = tess ? 11 : modern ? 9 : 8;
-      D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS out = {};
-      out.CSInvocations = q->explicitInvocations;
-      // QueryGetData has checked q->seq against the actual completed fence.
+      // This has checked q->seq against the actual completed fence.
       for (const auto &sample : q->indirectInvocations) {
          HRESULT hr = slice_map(dev, sample.counts);
          if (FAILED(hr)) { query_error(q, hr); return; }
+      }
+      for (const auto &sample : q->indirectInvocations) {
          uint32_t groups[3];
          memcpy(groups, sample.counts.cpu(), sizeof(groups));
-         out.CSInvocations += uint64_t(groups[0]) * groups[1] * groups[2] * sample.groupSize;
+         q->explicitInvocations += uint64_t(groups[0]) * groups[1] * groups[2] * sample.groupSize;
       }
+      release_invocations(dev, q);
+      const uint64_t *v = q->sums;
+      D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS out = {};
+      out.IAVertices = v[0];
+      out.IAPrimitives = v[1];
+      out.VSInvocations = v[2];
+      out.GSInvocations = v[3];
+      out.GSPrimitives = v[4];
+      out.CInvocations = v[5];
+      out.CPrimitives = v[6];
+      out.PSInvocations = v[7];
+      if (dev->caps->tessellationShader) {
+         out.HSInvocations = v[8];
+         out.DSInvocations = v[9];
+      }
+      out.CSInvocations = v[counters(dev, QUERY_STATISTICS) - 1] + q->explicitInvocations;
       static_assert(offsetof(D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS, HSInvocations) ==
                     sizeof(D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS));
-      for (size_t p = 0; p <= q->fullPools.size(); p++) {
-         const bool full = p < q->fullPools.size();
-         const uint32_t count = full ? QUERY_SLOTS : q->used;
-         if (!count) continue;
-         uint64_t slots[QUERY_SLOTS * 11];
-         VkResult result = dev->vk.GetQueryPoolResults(dev->vkdev, full ? q->fullPools[p] : q->pool,
-            0, count, size_t(count) * counters * sizeof(uint64_t), slots, counters * sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
-         if (result != VK_SUCCESS) {
-            TG_ERROR(dev, result == VK_NOT_READY ? DXGI_DDI_ERR_WASSTILLDRAWING : DXGI_ERROR_DEVICE_REMOVED);
-            return;
-         }
-         for (uint32_t i = 0; i < count; i++) {
-            /* Vulkan returns the enabled statistics in bit order. */
-            const uint64_t *v = &slots[size_t(i) * counters];
-            out.IAVertices += v[0];
-            out.IAPrimitives += v[1];
-            out.VSInvocations += v[2];
-            out.GSInvocations += v[3];
-            out.GSPrimitives += v[4];
-            out.CInvocations += v[5];
-            out.CPrimitives += v[6];
-            out.PSInvocations += v[7];
-            if (tess) {
-               out.HSInvocations += v[8];
-               out.DSInvocations += v[9];
-            }
-            if (modern) out.CSInvocations += v[counters - 1];
-         }
-      }
       const size_t bytes = modern ? sizeof(out) : sizeof(D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS);
       if (size >= bytes) memcpy(data, &out, bytes);
       break;

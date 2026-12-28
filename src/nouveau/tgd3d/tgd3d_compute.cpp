@@ -248,7 +248,7 @@ void APIENTRY Dispatch11(D3D10DDI_HDEVICE h, UINT x, UINT y, UINT z)
    if (VkCommandBuffer cmd = prepare_compute(dev)) {
       const Shader *shader = dev->stage[STAGE_CS].shader;
       const bool countExplicit = gm20b_statistics(dev);
-      if (!countExplicit) query_pass_begin(dev, cmd, true);
+      if (!countExplicit) queries_dispatch(dev, true);
       if (FAILED(dev->lost)) return;
       dev->vk.CmdDispatch(cmd, x, y, z);
       if (countExplicit) {
@@ -256,10 +256,10 @@ void APIENTRY Dispatch11(D3D10DDI_HDEVICE h, UINT x, UINT y, UINT z)
          // The older desktop ICD can execute them but return a zero counter.
          // GetData still gates the computed total on this submission's fence.
          const uint64_t invocations = uint64_t(x) * y * z * shader->groupSize;
-         for (Query *q : dev->activeQueries)
-            if (q->type == D3D11DDI_QUERY_PIPELINESTATS) q->explicitInvocations += invocations;
+         for (Query *q : dev->queries[QUERY_STATISTICS].active)
+            q->explicitInvocations += invocations;
       } else {
-         query_pass_end(dev, cmd);
+         queries_dispatch(dev, false);
       }
       buffer_written(dev);
    }
@@ -279,12 +279,12 @@ void APIENTRY DispatchIndirect11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, 
          if (!capture_indirect_invocations(dev, cmd, args, offset, dev->stage[STAGE_CS].shader->groupSize))
             return;
       } else {
-         query_pass_begin(dev, cmd, true);
+         queries_dispatch(dev, true);
       }
       if (FAILED(dev->lost)) return;
       dev->vk.CmdDispatchIndirect(cmd, args->slice.buffer(), args->slice.offset + offset);
       buffer_written(dev); // Also marks work after the argument capture barrier.
-      if (!capture) query_pass_end(dev, cmd);
+      if (!capture) queries_dispatch(dev, false);
       buffer_use(dev, args);
    }
 }

@@ -62,6 +62,9 @@ public:
    void viewport(UINT width, UINT height, UINT x = 0, UINT y = 0);
    void scissor(LONG left, LONG top, LONG right, LONG bottom);
    void clear(UINT color, bool depth);
+   HANDLE occlusion_query();
+   void issue(HANDLE query, bool begin);
+   bool result(HANDLE query, UINT *count); /* whether it is there */
    enum Lock { Plain, NoOverwrite, Discard, ReadOnly };
    void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind);
    void unlock(HANDLE buffer);

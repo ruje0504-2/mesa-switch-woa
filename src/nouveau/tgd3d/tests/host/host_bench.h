@@ -64,6 +64,7 @@ struct BenchOptions {
    BenchOptions(int argc, char **argv)
    {
       config.latency = 2;
+      config.dry = true;
       for (int i = 1; i < argc; i++) {
          if (!strcmp(argv[i], "--calls")) config.count = true;
          else if (!config.library) config.library = argv[i];

@@ -158,6 +158,7 @@ struct Memory { VkDeviceSize size; uintptr_t mapping; };
 std::unordered_map<VkDeviceMemory, Memory> memories;
 std::map<uintptr_t, uintptr_t> mappings; /* start, end */
 
+int64_t living_memory;
 PFN_vkAllocateMemory driver_allocate;
 PFN_vkFreeMemory driver_free;
 PFN_vkMapMemory driver_map;
@@ -166,6 +167,7 @@ VkResult VKAPI_PTR allocate_memory(VkDevice device, const VkMemoryAllocateInfo *
    if (take(Fault::OutOfMemory)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    const VkResult result = driver_allocate(device, info, a, out);
    if (config.count && result == VK_SUCCESS) memories[*out] = {info->allocationSize, 0};
+   living_memory += result == VK_SUCCESS;
    return result;
 }
 void VKAPI_PTR free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *a)
@@ -175,6 +177,7 @@ void VKAPI_PTR free_memory(VkDevice device, VkDeviceMemory memory, const VkAlloc
       mappings.erase(it->second.mapping);
       memories.erase(it);
    }
+   living_memory -= memory != VK_NULL_HANDLE;
    driver_free(device, memory, a);
 }
 VkResult VKAPI_PTR map_memory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **out)
@@ -229,14 +232,81 @@ void VKAPI_PTR upload(VkCommandBuffer cmd, VkBuffer src, VkImage dst, VkImageLay
    driver_upload(cmd, src, dst, layout, count, regions);
 }
 
+/* The work of the driver is the same as for results which are there. */
+PFN_vkGetQueryPoolResults driver_results;
+VkResult VKAPI_PTR unwritten_results(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count, size_t bytes,
+                                     void *data, VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   return driver_results(device, pool, first, count, bytes, data, stride, flags | VK_QUERY_RESULT_PARTIAL_BIT);
+}
+
+/* ------------------------------------------------------------------ */
+/* Objects of the device                                                */
+
+#define HOST_OBJECTS(X) \
+   X(Buffer) X(BufferView) X(Image) X(ImageView) X(Sampler) X(QueryPool) X(DescriptorPool) X(DescriptorSetLayout) \
+   X(PipelineLayout) X(CommandPool)
+enum : unsigned {
+#define X(n) OBJECT_##n,
+   HOST_OBJECTS(X)
+#undef X
+   OBJECT_Shader, OBJECT_KINDS
+};
+const char *const object_names[OBJECT_KINDS] = {
+#define X(n) #n,
+   HOST_OBJECTS(X)
+#undef X
+   "Shader"
+};
+int64_t living[OBJECT_KINDS];
+
+template<unsigned kind, typename Create, typename Destroy> struct Object;
+template<unsigned kind, typename Info, typename Handle>
+struct Object<kind, VkResult (VKAPI_PTR *)(VkDevice, const Info *, const VkAllocationCallbacks *, Handle *),
+              void (VKAPI_PTR *)(VkDevice, Handle, const VkAllocationCallbacks *)> {
+   static inline VkResult (VKAPI_PTR *driver_create)(VkDevice, const Info *, const VkAllocationCallbacks *, Handle *);
+   static inline void (VKAPI_PTR *driver_destroy)(VkDevice, Handle, const VkAllocationCallbacks *);
+   static VkResult VKAPI_PTR create(VkDevice device, const Info *info, const VkAllocationCallbacks *a, Handle *out)
+   {
+      const VkResult result = driver_create(device, info, a, out);
+      living[kind] += result == VK_SUCCESS;
+      return result;
+   }
+   static void VKAPI_PTR destroy(VkDevice device, Handle object, const VkAllocationCallbacks *a)
+   {
+      living[kind] -= object != VK_NULL_HANDLE;
+      driver_destroy(device, object, a);
+   }
+};
+
 PFN_vkCreateShadersEXT driver_create_shaders;
+PFN_vkDestroyShaderEXT driver_destroy_shader;
 VkResult VKAPI_PTR create_shaders(VkDevice device, uint32_t count, const VkShaderCreateInfoEXT *infos,
                                   const VkAllocationCallbacks *a, VkShaderEXT *out)
 {
    std::vector<VkShaderCreateInfoEXT> kept(infos, infos + count);
    for (auto &info : kept)
       if (config.listings) info.flags |= VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
-   return driver_create_shaders(device, count, kept.data(), a, out);
+   const VkResult result = driver_create_shaders(device, count, kept.data(), a, out);
+   if (result == VK_SUCCESS) living[OBJECT_Shader] += count;
+   return result;
+}
+void VKAPI_PTR destroy_shader(VkDevice device, VkShaderEXT shader, const VkAllocationCallbacks *a)
+{
+   living[OBJECT_Shader] -= shader != VK_NULL_HANDLE;
+   driver_destroy_shader(device, shader, a);
+}
+
+PFN_vkDestroyDevice driver_destroy_device;
+void VKAPI_PTR destroy_device(VkDevice device, const VkAllocationCallbacks *a)
+{
+   for (unsigned i = 0; config.objects && i < OBJECT_KINDS; i++) {
+      if (!living[i]) continue;
+      fprintf(stderr, "%lld objects of the kind %s are left when their device goes\n", (long long)living[i], object_names[i]);
+      abort();
+   }
+   HOST_CHECK(!config.objects || !living_memory);
+   driver_destroy_device(device, a);
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,7 +375,25 @@ PFN_vkVoidFunction VKAPI_PTR get_device_proc_addr(VkDevice device, const char *n
    FOLLOW(CmdFillBuffer, fill_buffer, driver_fill_buffer);
    FOLLOW(CmdCopyBufferToImage, upload, driver_upload);
    FOLLOW(CreateShadersEXT, create_shaders, driver_create_shaders);
+   FOLLOW(DestroyShaderEXT, destroy_shader, driver_destroy_shader);
+   FOLLOW(DestroyDevice, destroy_device, driver_destroy_device);
+   if (config.dry) {
+      FOLLOW(GetQueryPoolResults, unwritten_results, driver_results);
+   }
 #undef FOLLOW
+#define X(n) { \
+      using O = Object<OBJECT_##n, PFN_vkCreate##n, PFN_vkDestroy##n>; \
+      if (config.objects && !strcmp(name, "vkCreate" #n)) \
+         O::driver_create = reinterpret_cast<PFN_vkCreate##n>(driver_gdpa(device, name)); \
+      if (config.objects && !strcmp(name, "vkDestroy" #n)) \
+         O::driver_destroy = reinterpret_cast<PFN_vkDestroy##n>(driver_gdpa(device, name)); \
+      if (config.objects) { \
+         REPLACE(Create##n, O::create); \
+         REPLACE(Destroy##n, O::destroy); \
+      } \
+   }
+   HOST_OBJECTS(X)
+#undef X
 #undef REPLACE
    return counted(name, driver_gdpa(device, name));
 }

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run the production tgd3d query DDI code against a host GPU model.
+"""Run the production tgd3d query code against a host GPU model.
 
-The model tracks, for every VkQueryPool, the last submission sequence that
-recorded into each slot. A host reset, a destroy or a result read of a slot
-that the modeled GPU has not finished fails the run, and so does a read of a
-slot that was not written after its last reset. Pool create/destroy counts are
-the measured quantity; they are CPU-side controls, not GPU time or FPS.
+The model records what the driver does with Vulkan queries and executes it when
+the modeled GPU gets there. It fails the run for anything Vulkan forbids: two
+open queries of a type, one which is open where a render pass ends, a slot used
+again without a reset, and a host reset, a destroy or a read of a slot which
+the GPU has not finished with. Random programs of overlapping Direct3D queries
+of all types must get the counts of exactly the draws and dispatches between
+their Begin and End. Then every allocation fails once. The numbers of pools and
+resets are CPU-side controls, not GPU time or FPS.
 """
 import os
 from pathlib import Path
@@ -44,7 +47,10 @@ program = r'''
 #include <map>
 #include <memory>
 #include <new>
+#include <random>
+#include <set>
 #include <string.h>
+#include <utility>
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
@@ -127,6 +133,7 @@ struct VulkanCaps {
 };
 struct VkDeviceApi {
    void (*DestroyDescriptorPool)(VkDevice, VkDescriptorPool, const VkAllocationCallbacks *);
+   void (*DestroyQueryPool)(VkDevice, VkQueryPool, const VkAllocationCallbacks *);
    void (*FreeCommandBuffers)(VkDevice, uintptr_t, uint32_t, const VkCommandBuffer *);
    VkResult (*CreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo *, const VkAllocationCallbacks *, VkQueryPool *);
    void (*ResetQueryPool)(VkDevice, VkQueryPool, uint32_t, uint32_t);
@@ -139,14 +146,14 @@ struct VkDeviceApi {
 ''' + h_query + r'''
 static uint64_t g_completed;             /* modeled GPU completion */
 static bool g_completion_fails;          /* the fence query reports removal */
+enum : uint32_t { DIRTY_QUERIES = 1u << 10 };
 struct Device {
    HRESULT lost = S_OK;
    VkDevice vkdev = 1;
    VkDeviceApi vk{};
    const VulkanCaps *caps = nullptr;
-   std::vector<Query *> activeQueries;
-   size_t querySparePools = 0;
-   Query *queriesWithSpares = nullptr;
+   QueryCounter queries[QUERY_TYPES];
+   uint32_t dirty = 0;
    std::vector<VkDescriptorPool> freePools;
    std::vector<VkCommandBuffer> freeCommands;
    uintptr_t cmdPool = 1;
@@ -163,25 +170,79 @@ struct Device {
 };
 enum class DeferredType : uint8_t { QueryPool };
 
+/* Fails one allocation of the driver, the countdown'th from now. */
+static unsigned g_fail_allocation;
+static bool allocation_fails() { return g_fail_allocation && !--g_fail_allocation; }
+void *operator new(size_t size)
+{
+   if (allocation_fails()) throw std::bad_alloc();
+   if (void *p = std::malloc(size ? size : 1)) return p;
+   throw std::bad_alloc();
+}
+void *operator new(size_t size, const std::nothrow_t &) noexcept { return allocation_fails() ? nullptr : std::malloc(size ? size : 1); }
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, size_t) noexcept { std::free(p); }
+struct NoFailure { /* for what the model allocates itself */
+   const unsigned kept = std::exchange(g_fail_allocation, 0);
+   ~NoFailure() { g_fail_allocation = kept; }
+};
+
 /* ---- Host GPU model ---------------------------------------------------- */
 static Device *g_dev;
-static unsigned g_creates, g_destroys, g_resets, g_fail_create_at, g_unexpected_errors;
-struct PoolModel { bool live = true; std::vector<uint64_t> written; /* 0 = reset */ uint64_t lastUse = 0; };
+static unsigned g_creates, g_destroys, g_resets, g_fail_create_at, g_errors;
+static HRESULT g_error;                  /* the last one, other than "still drawing" */
+/* A new pool has to be reset before use as well. */
+struct SlotModel { bool recorded = true, written = false; uint64_t samples = 0, groups = 0; };
+struct PoolModel { VkQueryType type; VkFlags statistics; std::vector<SlotModel> slots; uint64_t lastUse = 0; bool live = true; };
 static std::map<VkQueryPool, PoolModel> g_pools;
 static VkQueryPool g_next_pool = 0x100;
 struct DeferredPool { VkQueryPool pool; uint64_t seq; };
 static std::vector<DeferredPool> g_deferred;
+struct Command { enum { Begin, End, Timestamp, Draw, Dispatch } what; VkQueryPool pool; uint32_t slot; uint64_t count, seq; };
+static std::vector<Command> g_commands;  /* which the GPU has yet to execute */
+struct Open { VkQueryPool pool = 0; uint32_t slot = 0; uint64_t samples = 0, groups = 0; };
+static Open g_open[2], g_running[2];     /* by type: while recording, on the GPU */
+static bool g_pass;                      /* a render pass is open */
+static uint64_t g_time;
 
-static void use(VkQueryPool pool, uint32_t slot) {
-   auto it = g_pools.find(pool);
-   CHECK(it != g_pools.end() && it->second.live && slot < it->second.written.size());
-   /* cmd_draw/cmd_begin mark the open command buffer first, so lastSeq() covers it. */
-   CHECK(g_dev->cmd && g_dev->cmdHasWork);
-   const uint64_t seq = g_dev->recordingSeq();
-   it->second.written[slot] = seq;
-   it->second.lastUse = std::max(it->second.lastUse, seq);
+static void record(Command c) {
+   NoFailure model;
+   /* cmd_begin and the draws mark the open command buffer first, so lastSeq() covers it. */
+   CHECK(g_dev->cmd && g_dev->cmdHasWork && SUCCEEDED(g_dev->lost));
+   c.seq = g_dev->recordingSeq();
+   if (c.pool) g_pools.at(c.pool).lastUse = c.seq;
+   g_commands.push_back(c);
 }
-static bool gpu_done_with(const PoolModel &pool) { return pool.lastUse <= g_completed; }
+static SlotModel &slot_model(VkQueryPool pool, uint32_t slot) {
+   auto it = g_pools.find(pool);
+   CHECK(it != g_pools.end() && it->second.live && slot < it->second.slots.size());
+   return it->second.slots[slot];
+}
+/* The GPU executes everything up to a submission. */
+static void complete(uint64_t seq) {
+   NoFailure model;
+   CHECK(seq <= g_dev->submitted);
+   size_t n = 0;
+   for (; n < g_commands.size() && g_commands[n].seq <= seq; ++n) {
+      const Command &c = g_commands[n];
+      switch (c.what) {
+      case Command::Begin: g_running[g_pools.at(c.pool).type] = {c.pool, c.slot}; break;
+      case Command::End: {
+         Open &open = g_running[g_pools.at(c.pool).type];
+         SlotModel &slot = slot_model(c.pool, c.slot);
+         CHECK(open.pool == c.pool && open.slot == c.slot && !slot.written);
+         slot = {true, true, open.samples, open.groups};
+         open = {};
+         break;
+      }
+      case Command::Timestamp: slot_model(c.pool, c.slot) = {true, true, ++g_time}; break;
+      case Command::Draw: for (Open &open : g_running) open.samples += c.count; break;
+      case Command::Dispatch: g_running[VK_QUERY_TYPE_PIPELINE_STATISTICS].groups += c.count; break;
+      }
+   }
+   g_commands.erase(g_commands.begin(), g_commands.begin() + n);
+   g_completed = std::max(g_completed, seq);
+}
 
 static void trace_error(HRESULT, const char *, unsigned) {}
 /* Device::setError without the removal-only scope: only removal codes mark the device lost. */
@@ -208,38 +269,46 @@ uint64_t Device::completed() {
 }
 static inline Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 ''' + resource_result + r'''
-bool reserve_deferred(Device *dev, size_t count) { dev->deferredReserved += count; return true; }
-void unreserve_deferred(Device *dev, size_t count) { dev->deferredReserved -= std::min(count, dev->deferredReserved); }
+bool reserve_deferred(Device *dev, size_t count) { if (allocation_fails()) return false; dev->deferredReserved += count; return true; }
+void unreserve_deferred(Device *dev, size_t count) { CHECK(dev->deferredReserved >= count); dev->deferredReserved -= count; }
 ''' + h_reserve + r'''
 void defer(Device *dev, DeferredType, uint64_t handle, uint64_t seq) {
    if (!handle) return;
+   NoFailure model;
    /* Every live pool holds one reservation; this record consumes it. */
    CHECK(dev->deferredReserved > 0);
    --dev->deferredReserved;
    g_deferred.push_back({VkQueryPool(handle), seq});
 }
+static void destroy_pool(VkQueryPool handle) {
+   auto &pool = g_pools.at(handle);
+   for (const Command &c : g_commands) CHECK(c.pool != handle);
+   CHECK(pool.live && pool.lastUse <= g_completed);
+   pool.live = false; ++g_destroys;
+}
 /* tgd3d retire() for query pools: nothing while lost unless forced, then
  * destroy each record whose sequence has completed. */
 static void retire_pools(Device *dev, bool force = false) {
    if (!force && FAILED(dev->lost)) return;
+   if (force) { g_commands.clear(); g_completed = UINT64_MAX; } /* the GPU has stopped for good */
    for (auto it = g_deferred.begin(); it != g_deferred.end();) {
-      if (force || it->seq <= g_completed) {
-         auto &pool = g_pools.at(it->pool);
-         CHECK(pool.live && (force || gpu_done_with(pool)));
-         pool.live = false; ++g_destroys;
-         it = g_deferred.erase(it);
-      } else ++it;
+      if (it->seq <= g_completed) { destroy_pool(it->pool); it = g_deferred.erase(it); }
+      else ++it;
    }
 }
 ''' + sequence_done + r'''
+void queries_stop(Device *);
 static void end_rendering(Device *dev) {
-   extern void query_pass_end(Device *, VkCommandBuffer);
-   if (dev->cmd) query_pass_end(dev, dev->cmd);
+   if (!g_pass) return;
+   queries_stop(dev);
+   CHECK(!g_open[0].pool && !g_open[1].pool);
+   g_pass = false;
 }
 static void flush_pending_clears(Device *, const void *) {}
-static VkCommandBuffer cmd_begin(Device *dev) { dev->cmd = 1; dev->cmdHasWork = true; return dev->cmd; }
+static VkCommandBuffer cmd_begin(Device *dev) { end_rendering(dev); dev->cmd = 1; dev->cmdHasWork = true; return dev->cmd; }
 static HRESULT flush(Device *dev, bool) {
-   if (dev->cmd && dev->cmdHasWork) { ++dev->submitted; dev->cmdHasWork = false; }
+   end_rendering(dev);
+   if (dev->cmd && dev->cmdHasWork) { ++dev->submitted; dev->cmdHasWork = false; dev->cmd = 0; }
    retire_pools(dev);
    return S_OK;
 }
@@ -257,347 +326,410 @@ static void retire(Device *dev) { retire_pools(dev); }
 
 /* ---- Harness ----------------------------------------------------------- */
 static void reset_model() {
-   g_creates = g_destroys = g_resets = g_fail_create_at = g_unexpected_errors = 0;
-   g_completed = 0; g_completion_fails = false; g_pools.clear(); g_deferred.clear();
+   g_creates = g_destroys = g_resets = g_fail_create_at = g_errors = g_fail_allocation = 0;
+   g_error = S_OK;
+   g_completed = g_time = 0; g_completion_fails = g_trim_on_completion = g_pass = false;
+   g_pools.clear(); g_deferred.clear(); g_commands.clear();
+   for (unsigned i = 0; i < 2; ++i) g_open[i] = g_running[i] = {};
 }
 
 static void install(Device &dev) {
    g_dev = &dev;
    dev.vk.CreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo *info, const VkAllocationCallbacks *, VkQueryPool *out) VKAPI_CALL {
+      NoFailure model;
       ++g_creates;
       if (g_creates == g_fail_create_at) { *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+      /* No memory at first can also lead to a trim, after which it works. */
+      if (g_trim_on_completion) { g_trim_on_completion = false; CHECK(trim_memory(g_dev) == S_OK); }
       *out = ++g_next_pool;
-      PoolModel model; model.written.assign(info->queryCount, 0);
-      g_pools[*out] = model;
+      g_pools[*out] = {info->queryType, info->pipelineStatistics, std::vector<SlotModel>(info->queryCount)};
       return VK_SUCCESS;
    };
+   dev.vk.DestroyQueryPool = [](VkDevice, VkQueryPool pool, const VkAllocationCallbacks *) VKAPI_CALL { destroy_pool(pool); };
    dev.vk.ResetQueryPool = [](VkDevice, VkQueryPool pool, uint32_t first, uint32_t count) VKAPI_CALL {
       auto &model = g_pools.at(pool);
       /* vkResetQueryPool: submitted commands using the range must have completed. */
-      CHECK(model.live && gpu_done_with(model) && first + count <= model.written.size());
-      std::fill(model.written.begin() + first, model.written.begin() + first + count, 0);
+      CHECK(model.live && model.lastUse <= g_completed && first + count <= model.slots.size());
+      for (const Command &c : g_commands) CHECK(c.pool != pool);
+      std::fill(model.slots.begin() + first, model.slots.begin() + first + count, SlotModel{false});
       ++g_resets;
    };
-   dev.vk.CmdBeginQuery = [](VkCommandBuffer, VkQueryPool pool, uint32_t slot, VkQueryControlFlags) VKAPI_CALL {
-      auto &model = g_pools.at(pool);
-      CHECK(model.live && slot < model.written.size() && !model.written[slot]); /* reset before reuse */
+   dev.vk.CmdBeginQuery = [](VkCommandBuffer, VkQueryPool pool, uint32_t slot, VkQueryControlFlags flags) VKAPI_CALL {
+      SlotModel &model = slot_model(pool, slot);
+      const VkQueryType type = g_pools.at(pool).type;
+      Open &open = g_open[type];
+      CHECK(!model.recorded && !open.pool); /* reset before use, and the only one of its type */
+      const auto &active = g_dev->queries[type].active; /* same numbers as QueryType */
+      CHECK(!active.empty()); /* somebody wants it */
+      const bool counts = std::any_of(active.begin(), active.end(), [](const Query *q) { return q->type == D3D10DDI_QUERY_OCCLUSION; });
+      CHECK(flags == (counts && g_dev->caps->occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0));
+      model.recorded = true;
+      open = {pool, slot};
+      record({Command::Begin, pool, slot});
    };
-   dev.vk.CmdEndQuery = [](VkCommandBuffer, VkQueryPool pool, uint32_t slot) VKAPI_CALL { use(pool, slot); };
+   dev.vk.CmdEndQuery = [](VkCommandBuffer, VkQueryPool pool, uint32_t slot) VKAPI_CALL {
+      Open &open = g_open[g_pools.at(pool).type];
+      CHECK(open.pool == pool && open.slot == slot);
+      open = {};
+      record({Command::End, pool, slot});
+   };
    dev.vk.CmdWriteTimestamp = [](VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool pool, uint32_t slot) VKAPI_CALL {
-      CHECK(!g_pools.at(pool).written[slot]); use(pool, slot);
+      SlotModel &model = slot_model(pool, slot);
+      CHECK(!model.recorded);
+      model.recorded = true;
+      record({Command::Timestamp, pool, slot});
    };
    dev.vk.CmdCopyBuffer = [](VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *) VKAPI_CALL {};
    dev.vk.GetQueryPoolResults = [](VkDevice, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data,
                                    VkDeviceSize stride, VkQueryResultFlags) VKAPI_CALL {
-      auto &model = g_pools.at(pool);
-      CHECK(model.live && first + count <= model.written.size() && size >= count * stride);
+      const VkFlags statistics = g_pools.at(pool).statistics;
+      const uint32_t values = statistics ? __builtin_popcount(statistics) : 1;
+      CHECK(stride == values * sizeof(uint64_t) && size == count * stride);
+      auto *out = static_cast<uint64_t *>(data);
       for (uint32_t i = 0; i < count; ++i) {
-         const uint64_t seq = model.written[first + i];
-         /* QueryGetData reads only after q->seq completed: every slot it asks
-          * for must be written since the last reset and finished on the GPU. */
-         CHECK(seq && seq <= g_completed);
-         BYTE *slot = static_cast<BYTE *>(data) + i * stride;
-         std::memset(slot, 0, stride);
-         const uint64_t one = 1;
-         std::memcpy(slot, &one, sizeof(one));
+         /* It is read only when the GPU is done with it. */
+         const SlotModel &slot = slot_model(pool, first + i);
+         CHECK(slot.written);
+         if (!statistics) { *out++ = slot.samples; continue; }
+         for (uint32_t bit = 0; bit < 11; ++bit) /* a different number for each counter */
+            if (statistics & 1u << bit) *out++ = bit == 10 ? slot.groups : slot.samples * (bit + 1);
       }
       return VK_SUCCESS;
    };
    dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) {
-      if (hr != DXGI_DDI_ERR_WASSTILLDRAWING) ++g_unexpected_errors;
+      if (hr != DXGI_DDI_ERR_WASSTILLDRAWING) { ++g_errors; g_error = hr; }
    };
 }
 
-/* Returns whether QueryGetData produced data, and checks its value. */
-static bool read_result(Device &dev, BYTE *storage, D3D10DDI_QUERY type, unsigned passes, UINT flags) {
-   D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS out;
-   std::memset(&out, 0xff, sizeof(out));
-   const bool stats = type == D3D10DDI_QUERY_PIPELINESTATS || type == D3D11DDI_QUERY_PIPELINESTATS;
-   const UINT size = stats ? UINT(sizeof(out)) :
-      type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ? UINT(sizeof(BOOL)) : UINT(sizeof(uint64_t));
-   QueryGetData({&dev}, {storage}, &out, size, flags);
-   if (type == D3D10DDI_QUERY_OCCLUSIONPREDICATE) {
-      BOOL value; std::memcpy(&value, &out, sizeof(value));
-      if (value == BOOL(-1)) return false;
-      CHECK(value == (passes != 0));
-      return true;
-   }
-   if (out.IAVertices == UINT64_MAX) return false;
-   if (type == D3D10DDI_QUERY_OCCLUSION || stats) CHECK(out.IAVertices == passes);
-   else CHECK(out.IAVertices == 1);  /* timestamp ticks from the model */
-   return true;
+/* What tgd3d_draw.cpp and tgd3d_compute.cpp do about queries. */
+static void draw(Device &dev, uint64_t samples) {
+   if (FAILED(dev.lost)) return;
+   dev.cmd = 1; dev.cmdHasWork = true;
+   g_pass = true;
+   if (dev.dirty & DIRTY_QUERIES) queries_update(&dev);
+   if (FAILED(dev.lost)) return;
+   dev.dirty &= ~DIRTY_QUERIES;
+   record({Command::Draw, 0, 0, samples});
+}
+static void dispatch(Device &dev, uint64_t groups) {
+   if (FAILED(dev.lost)) return;
+   cmd_begin(&dev);
+   queries_dispatch(&dev, true);
+   if (FAILED(dev.lost)) return;
+   record({Command::Dispatch, 0, 0, groups});
+   queries_dispatch(&dev, false);
 }
 
-struct Totals { unsigned creates, destroys, resets, values; };
-
-/* One D3D query object reused every frame, as applications do for occlusion
- * culling or GPU timing. The GPU finishes `latency` submissions behind.
- * `midframe` records a draw into the open command buffer before Begin. */
-static Totals frame_loop(D3D10DDI_QUERY type, unsigned frames, unsigned latency, unsigned passes, bool midframe) {
-   reset_model();
-   VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
+/* A Direct3D query and what it should count. */
+struct Object {
    alignas(Query) BYTE storage[sizeof(Query)];
-   D3D10DDIARG_CREATEQUERY desc{type, 0};
-   CreateQuery({&dev}, &desc, {storage}, {});
-   CHECK(SUCCEEDED(dev.lost) && dev.deferredReserved == 1);
-   unsigned values = 0;
-   for (unsigned frame = 0; frame < frames; ++frame) {
-      const bool timestamp = type == D3D10DDI_QUERY_TIMESTAMP;
-      if (midframe) { dev.cmd = 1; dev.cmdHasWork = true; }
-      if (!timestamp) QueryBegin({&dev}, {storage});
-      for (unsigned p = 0; p < passes; ++p) {
-         dev.cmd = 1; dev.cmdHasWork = true;           /* cmd_draw */
-         query_pass_begin(&dev, dev.cmd, false);
-         query_pass_end(&dev, dev.cmd);
-      }
-      QueryEnd({&dev}, {storage});
-      CHECK(SUCCEEDED(dev.lost));
-      flush(&dev, false);
-      g_completed = dev.submitted > latency ? dev.submitted - latency : 0;
-      retire_pools(&dev);
-      values += read_result(dev, storage, type, passes, D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+   D3D10DDI_QUERY type;
+   bool exists = false, active = false, ended = false;
+   uint64_t samples = 0, groups = 0, seq = 0, order = 0;
+   D3D10DDI_HQUERY handle() { return {storage}; }
+};
+static bool is_statistics(D3D10DDI_QUERY type) { return type == D3D10DDI_QUERY_PIPELINESTATS || type == D3D11DDI_QUERY_PIPELINESTATS; }
+
+struct World {
+   VulkanCaps caps;
+   Device dev;
+   std::vector<Object> objects;
+   std::map<uint64_t, uint64_t> times; /* read from timestamps, by the order of their End */
+   uint64_t ends = 0;
+   unsigned results = 0;
+
+   explicit World(size_t count) : objects(count) { reset_model(); dev.caps = &caps; install(dev); }
+   size_t pools() const { size_t n = 0; for (const auto &c : dev.queries) n += c.pools.size(); return n; }
+   void consistent() {
+      CHECK(dev.deferredReserved == pools());
+      for (const auto &c : dev.queries)
+         for (const QueryPool *pool : c.pools) CHECK(g_pools.at(pool->pool).live);
    }
-   /* Drain: every result becomes available, then the query is destroyed. */
-   g_completed = dev.submitted;
-   CHECK(read_result(dev, storage, type, passes, 0));
-   DestroyQuery({&dev}, {storage});
-   retire_pools(&dev);
-   CHECK(g_deferred.empty() && dev.deferredReserved == 0 && !dev.querySparePools && !g_unexpected_errors);
-   for (const auto &entry : g_pools) CHECK(!entry.second.live);   /* nothing leaked */
-   CHECK(g_creates == g_destroys);
-   return {g_creates, g_destroys, g_resets, values};
+   bool create(Object &o, D3D10DDI_QUERY type) {
+      D3D10DDIARG_CREATEQUERY desc{type, 0};
+      const unsigned before = g_errors;
+      CreateQuery({&dev}, &desc, o.handle(), {});
+      if (g_errors != before) return false; /* The handle is invalid and never destroyed. */
+      o.type = type;
+      o.exists = true;
+      o.active = o.ended = false;
+      return true;
+   }
+   void destroy(Object &o) { DestroyQuery({&dev}, o.handle()); o.exists = o.active = false; }
+   void begin(Object &o) {
+      QueryBegin({&dev}, o.handle());
+      o.active = o.type != D3D10DDI_QUERY_TIMESTAMP;
+      o.ended = false;
+      o.samples = o.groups = 0;
+   }
+   void end(Object &o) {
+      if (!o.active) o.samples = o.groups = 0;
+      QueryEnd({&dev}, o.handle());
+      o.active = false;
+      o.ended = SUCCEEDED(dev.lost);
+      o.seq = dev.lastSeq();
+      o.order = ++ends;
+   }
+   void count_draw(uint64_t samples) {
+      draw(dev, samples);
+      for (Object &o : objects) if (o.active) o.samples += samples;
+   }
+   void count_dispatch(uint64_t groups) {
+      dispatch(dev, groups);
+      for (Object &o : objects) if (o.active && is_statistics(o.type)) o.groups += groups;
+   }
+   /* Whether there is a result, which has to be there exactly when the GPU is done, and to be right. */
+   bool read(Object &o, UINT flags) {
+      if (!(flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) && o.ended && o.seq > dev.submitted) flush(&dev, false);
+      union { UINT64 wide; BOOL any; D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS all; } data;
+      std::memset(&data, 0xcd, sizeof(data));
+      const decltype(data) untouched = data;
+      const UINT size = o.type == D3D11DDI_QUERY_PIPELINESTATS ? sizeof(data.all) : is_statistics(o.type) ?
+         sizeof(D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS) : o.type == D3D10DDI_QUERY_OCCLUSIONPREDICATE ? sizeof(BOOL) : sizeof(UINT64);
+      QueryGetData({&dev}, o.handle(), &data, size, flags);
+      const bool ready = SUCCEEDED(dev.lost) && o.ended && o.seq <= g_completed;
+      CHECK((std::memcmp(&data, &untouched, sizeof(data)) != 0) == ready);
+      CHECK(!std::memcmp(reinterpret_cast<BYTE *>(&data) + size, reinterpret_cast<const BYTE *>(&untouched) + size, sizeof(data) - size));
+      if (!ready) return false;
+      ++results;
+      if (o.type == D3D10DDI_QUERY_TIMESTAMP) {
+         const auto next = times.insert_or_assign(o.order, data.wide).first;
+         CHECK(next == times.begin() || std::prev(next)->second < data.wide);
+         CHECK(std::next(next) == times.end() || std::next(next)->second > data.wide);
+      } else if (o.type == D3D10DDI_QUERY_OCCLUSIONPREDICATE) {
+         CHECK(data.any == BOOL(o.samples != 0));
+      } else if (o.type == D3D10DDI_QUERY_OCCLUSION) {
+         CHECK(data.wide == o.samples);
+      } else {
+         const UINT64 *v = &data.wide;
+         for (unsigned i = 0; i < 8; ++i) CHECK(v[i] == o.samples * (i + 1));
+         if (o.type == D3D11DDI_QUERY_PIPELINESTATS) {
+            CHECK(v[8] == (caps.tessellationShader ? o.samples * 9 : 0) && v[9] == (caps.tessellationShader ? o.samples * 10 : 0));
+            CHECK(v[10] == o.groups);
+         }
+      }
+      return true;
+   }
+   /* The GPU finishes, every result is there, and nothing is left. */
+   void finish() {
+      flush(&dev, false);
+      complete(dev.submitted);
+      for (Object &o : objects) if (o.exists && o.ended) CHECK(read(o, D3D10_DDI_GET_DATA_DO_NOT_FLUSH));
+      for (Object &o : objects) if (o.exists) destroy(o);
+      consistent();
+      for (const auto &c : dev.queries) {
+         CHECK(!c.queries && c.active.empty() && c.pools.size() <= 3); /* two to use again and the current one */
+         for (const QueryPool *pool : c.pools) CHECK(!pool->users);
+      }
+      retire_pools(&dev);
+      queries_destroy(&dev);
+      CHECK(g_deferred.empty() && !pools() && !g_errors);
+      for (const auto &entry : g_pools) CHECK(!entry.second.live);
+      CHECK(g_pools.size() == g_destroys);
+   }
+};
+
+constexpr D3D10DDI_QUERY types[] = {D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSIONPREDICATE,
+   D3D10DDI_QUERY_PIPELINESTATS, D3D11DDI_QUERY_PIPELINESTATS, D3D10DDI_QUERY_TIMESTAMP};
+
+/* Overlapping queries in any order, for a GPU which is any distance behind. */
+struct Totals { unsigned results = 0, creates = 0, trims = 0, changes = 0; size_t most = 0; };
+static void random_program(unsigned seed, unsigned steps, Totals &totals) {
+   std::mt19937 rng(seed);
+   const auto pick = [&](unsigned n) { return unsigned(rng() % n); };
+   World w(1 + pick(seed % 4 ? 12 : 400));
+   w.caps.tessellationShader = seed % 2;
+   w.caps.occlusionQueryPrecise = seed % 3;
+   const unsigned busy = 1 + pick(8); /* how often queries change between draws */
+   for (unsigned step = 0; step < steps; ++step) {
+      Object &o = w.objects[pick(unsigned(w.objects.size()))];
+      if (pick(200) == 0) { g_trim_on_completion = true; ++totals.trims; }
+      const unsigned what = pick(8 + busy);
+      if (what < 3) w.count_draw(1 + pick(1000));
+      else if (what == 3) { if (pick(3) == 0) w.count_dispatch(1 + pick(100)); }
+      else if (what == 4) end_rendering(&w.dev);
+      else if (what == 5) { if (pick(3) == 0) flush(&w.dev, false); }
+      else if (what == 6) { if (w.dev.submitted > g_completed) complete(g_completed + 1 + pick(unsigned(w.dev.submitted - g_completed))); }
+      else if (what == 7) { if (pick(50) == 0) { CHECK(trim_memory(&w.dev) == S_OK); ++totals.trims; } }
+      else if (!o.exists) CHECK(w.create(o, types[pick(6)]));
+      else {
+         ++totals.changes;
+         const unsigned action = pick(20);
+         if (action < 7) w.read(o, pick(4) ? D3D10_DDI_GET_DATA_DO_NOT_FLUSH : 0);
+         else if (action < 13) { if (o.active || o.type == D3D10DDI_QUERY_TIMESTAMP || action == 7) w.end(o); else w.begin(o); }
+         else if (action < 18) { if (o.active) w.end(o); else w.begin(o); }
+         else if (action == 18) w.begin(o);
+         else w.destroy(o);
+      }
+      CHECK(!g_errors && SUCCEEDED(w.dev.lost));
+      w.consistent();
+      totals.most = std::max(totals.most, w.pools());
+   }
+   g_trim_on_completion = false;
+   w.finish();
+   totals.results += w.results;
+   totals.creates += g_creates;
+}
+
+/* The same frames with one failure in them, at a different place each time.
+ * What cannot get memory says so when a query is created, and the program goes
+ * on without it. Later the device must stop: no more commands, no incomplete
+ * results, and everything the GPU may use stays until the device is torn down. */
+static unsigned failing_program(unsigned fail_create_at, unsigned fail_allocation, bool *reached) {
+   World w(300);
+   unsigned refused = 0;
+   g_fail_create_at = fail_create_at;
+   g_fail_allocation = fail_allocation;
+   for (Object &o : w.objects) {
+      if (w.create(o, types[(&o - w.objects.data()) % 6])) continue;
+      CHECK(g_error == E_OUTOFMEMORY && SUCCEEDED(w.dev.lost) && ++refused == 1);
+      g_errors = 0;
+   }
+   for (unsigned frame = 0; frame < 6 && SUCCEEDED(w.dev.lost); ++frame) {
+      for (Object &o : w.objects) {
+         if (!o.exists) continue;
+         if (o.type != D3D10DDI_QUERY_TIMESTAMP) w.begin(o);
+         if (SUCCEEDED(w.dev.lost)) w.count_draw(frame + 1);
+         w.end(o);
+         if (FAILED(w.dev.lost)) break;
+      }
+      if (SUCCEEDED(w.dev.lost)) flush(&w.dev, false);
+      if (w.dev.submitted > 3 && SUCCEEDED(w.dev.lost)) complete(w.dev.submitted - 3);
+   }
+   *reached = !g_fail_allocation && (!fail_create_at || g_creates >= fail_create_at);
+   g_fail_allocation = 0;
+   if (SUCCEEDED(w.dev.lost)) { w.finish(); return refused; }
+   CHECK(!refused && g_errors >= 1 && g_error == D3DDDIERR_DEVICEREMOVED);
+   const size_t commands = g_commands.size(), pools = w.pools(), deferred = g_deferred.size();
+   const unsigned creates = g_creates, resets = g_resets, destroys = g_destroys;
+   complete(w.dev.submitted);
+   for (Object &o : w.objects) {
+      if (!o.exists) continue;
+      QueryBegin({&w.dev}, o.handle());
+      draw(w.dev, 1);
+      dispatch(w.dev, 1);
+      QueryEnd({&w.dev}, o.handle());
+      CHECK(!w.read(o, 0));
+   }
+   CHECK(FAILED(trim_memory(&w.dev)));
+   CHECK(g_commands.size() <= commands && g_creates == creates && g_resets == resets && g_destroys == destroys);
+   for (Object &o : w.objects) if (o.exists) w.destroy(o);
+   retire_pools(&w.dev);
+   CHECK(g_destroys == destroys && w.pools() + g_deferred.size() == pools + deferred); /* a removed device fakes no completion */
+   retire_pools(&w.dev, true); /* teardown */
+   queries_destroy(&w.dev);
+   for (const auto &entry : g_pools) CHECK(!entry.second.live);
+   return 0;
+}
+
+/* Direct3D query objects used once in every frame, as applications do for
+ * occlusion culling or GPU timing. The GPU is `latency` submissions behind. */
+static void frames(const char *name, D3D10DDI_QUERY type, unsigned count, unsigned latency, unsigned passes, unsigned most) {
+   constexpr unsigned frames = 240;
+   World w(count);
+   for (Object &o : w.objects) CHECK(w.create(o, type));
+   for (unsigned frame = 0; frame < frames; ++frame) {
+      for (Object &o : w.objects) {
+         w.read(o, D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+         if (type != D3D10DDI_QUERY_TIMESTAMP) w.begin(o);
+         for (unsigned p = 0; p < passes; ++p) { w.count_draw(1); end_rendering(&w.dev); }
+         w.end(o);
+      }
+      flush(&w.dev, false);
+      if (w.dev.submitted > latency) complete(w.dev.submitted - latency);
+   }
+   if (!latency) CHECK(w.results == (frames - 1) * count);
+   const unsigned creates = g_creates, resets = g_resets;
+   CHECK(creates <= most);
+   w.finish();
+   std::printf("CONTROL %s: queries=%u frames=%u latency=%u passes=%u pool creates=%u host resets=%u\n",
+               name, count, frames, latency, passes, creates, resets);
 }
 
 int main() {
    std::setvbuf(stdout, nullptr, _IONBF, 0);
-   constexpr unsigned frames = 240;
-   struct Case { const char *name; D3D10DDI_QUERY type; unsigned latency, passes; bool midframe; };
-   const Case cases[] = {
-      {"occlusion", D3D10DDI_QUERY_OCCLUSION, 2, 3, false},
-      {"occlusion-midframe", D3D10DDI_QUERY_OCCLUSION, 2, 3, true},
-      {"occlusion-latency0", D3D10DDI_QUERY_OCCLUSION, 0, 2, true},
-      {"occlusion-predicate", D3D10DDI_QUERY_OCCLUSIONPREDICATE, 2, 1, true},
-      {"pipeline-stats", D3D11DDI_QUERY_PIPELINESTATS, 2, 2, true},
-      {"timestamp", D3D10DDI_QUERY_TIMESTAMP, 2, 1, true},
-      {"timestamp-latency1", D3D10DDI_QUERY_TIMESTAMP, 1, 1, true},
-      {"occlusion-rollover", D3D10DDI_QUERY_OCCLUSION, 2, QUERY_SLOTS + 1, true},
-      {"occlusion-deep-queue", D3D10DDI_QUERY_OCCLUSION, 4, 1, true},
-   };
-   unsigned steadyCreates = 0;
-   for (const auto &c : cases) {
-      const Totals t = frame_loop(c.type, frames, c.latency, c.passes, c.midframe);
-      std::printf("CONTROL %s: frames=%u latency=%u passes=%u pool creates=%u destroys=%u host resets=%u ready results=%u\n",
-                  c.name, frames, c.latency, c.passes, t.creates, t.destroys, t.resets, t.values);
-      if (!c.latency) CHECK(t.values == frames);
-      if (c.latency <= QUERY_SPARE_POOLS && c.passes <= QUERY_SLOTS) steadyCreates = std::max(steadyCreates, t.creates);
-   }
-   /* Steady state: the current pool plus QUERY_SPARE_POOLS still in flight. */
-   CHECK(steadyCreates <= 1 + QUERY_SPARE_POOLS);
+   Totals totals;
+   for (unsigned seed = 1; seed <= 300; ++seed) random_program(seed, 3000, totals);
+   CHECK(totals.results > 20000);
+   std::printf("CONTROL random programs: %u results of %u uses of queries right, %u pools created, at most %zu at a time, %u trims\n",
+               totals.results, totals.changes, totals.creates, totals.most, totals.trims);
 
-   /* Many query objects: the device budget bounds spares held by queries that
-    * go idle; retirements past it are destroyed after completion as before. */
-   {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      constexpr unsigned count = 300, frames = 12;
-      std::vector<std::vector<BYTE>> storage(count, std::vector<BYTE>(sizeof(Query) + alignof(Query)));
-      std::vector<BYTE *> handles(count);
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_OCCLUSION, 0};
-      for (unsigned i = 0; i < count; ++i) {
-         void *p = storage[i].data(); size_t space = storage[i].size();
-         handles[i] = static_cast<BYTE *>(std::align(alignof(Query), sizeof(Query), p, space));
-         CreateQuery({&dev}, &desc, {handles[i]}, {});
+   unsigned failures = 0, refused = 0;
+   for (unsigned kind = 0; kind < 2; ++kind) {
+      bool reached = true;
+      for (unsigned n = 1; reached; ++n) {
+         refused += failing_program(kind ? 0 : n, kind ? n : 0, &reached);
+         failures += reached;
       }
-      size_t peak = 0;
-      for (unsigned frame = 0; frame < frames; ++frame) {
-         for (unsigned i = 0; i < count; ++i) {
-            dev.cmd = 1; dev.cmdHasWork = true;
-            QueryBegin({&dev}, {handles[i]});
-            query_pass_begin(&dev, dev.cmd, false); query_pass_end(&dev, dev.cmd);
-            QueryEnd({&dev}, {handles[i]});
-            peak = std::max(peak, dev.querySparePools);
-         }
-         flush(&dev, false);
-         g_completed = dev.submitted > 2 ? dev.submitted - 2 : 0;
-         retire_pools(&dev);
+   }
+   CHECK(refused > 3 && failures > refused + 3);
+   std::printf("CONTROL failures: %u places, %u of them refuse a query, the rest stop the device without a wrong result\n", failures, refused);
+
+   /* Few pools, however many queries and passes there are. */
+   frames("occlusion", D3D10DDI_QUERY_OCCLUSION, 1, 2, 3, 2);
+   frames("occlusion-latency0", D3D10DDI_QUERY_OCCLUSION, 1, 0, 2, 2);
+   frames("occlusion-predicate", D3D10DDI_QUERY_OCCLUSIONPREDICATE, 1, 2, 1, 2);
+   frames("occlusion-deep-queue", D3D10DDI_QUERY_OCCLUSION, 1, 4, 1, 2);
+   frames("occlusion-long", D3D10DDI_QUERY_OCCLUSION, 1, 2, 600, 11);
+   frames("occlusion-many", D3D10DDI_QUERY_OCCLUSION, 300, 2, 1, 6);
+   frames("pipeline-stats", D3D11DDI_QUERY_PIPELINESTATS, 1, 2, 2, 2);
+   frames("timestamp", D3D10DDI_QUERY_TIMESTAMP, 1, 2, 1, 2);
+   frames("timestamp-many", D3D10DDI_QUERY_TIMESTAMP, 100, 2, 1, 7);
+
+   /* Trim keeps what the GPU uses, what somebody may still read, and a Vulkan
+    * query for each Direct3D query. */
+   for (unsigned type = 0; type < QUERY_TYPES; ++type) {
+      constexpr D3D10DDI_QUERY kinds[] = {D3D10DDI_QUERY_OCCLUSION, D3D11DDI_QUERY_PIPELINESTATS, D3D10DDI_QUERY_TIMESTAMP};
+      World w(query_pool_size[type] * 5 / 2);
+      for (Object &o : w.objects) CHECK(w.create(o, kinds[type]));
+      CHECK(g_creates == 3);
+      for (unsigned frame = 0; frame < 4; ++frame) {
+         for (Object &o : w.objects) { if (type != QUERY_TIMESTAMP) w.begin(o); w.count_draw(1); w.end(o); }
+         flush(&w.dev, false);
       }
-      size_t held = 0;
-      for (BYTE *h : handles) held += reinterpret_cast<Query *>(h)->spareCount;
-      CHECK(peak <= QUERY_SPARE_POOL_BUDGET && held == dev.querySparePools && SUCCEEDED(dev.lost));
       const unsigned creates = g_creates;
-      g_completed = dev.submitted;
-      for (BYTE *h : handles) { CHECK(read_result(dev, h, D3D10DDI_QUERY_OCCLUSION, 1, 0)); DestroyQuery({&dev}, {h}); }
-      retire_pools(&dev);
-      CHECK(!dev.querySparePools && !dev.deferredReserved && g_deferred.empty() && g_creates == g_destroys && !g_unexpected_errors);
-      std::printf("CONTROL many-queries: %u queries x %u frames, budget %d, peak spares %zu, pool creates %u (%u without reuse)\n",
-                  count, frames, int(QUERY_SPARE_POOL_BUDGET), peak, creates, count * frames);
+      CHECK(creates >= 10 && !g_destroys && trim_memory(&w.dev) == S_OK && !g_destroys); /* all are in use by the GPU */
+      complete(w.dev.submitted);
+      CHECK(trim_memory(&w.dev) == S_OK && g_destroys > 5);
+      for (Object &o : w.objects) CHECK(w.read(o, D3D10_DDI_GET_DATA_DO_NOT_FLUSH));
+      CHECK(trim_memory(&w.dev) == S_OK && w.pools() == 3 && g_creates == creates);
+      CHECK(w.pools() * query_pool_size[type] >= w.objects.size());
+      std::printf("CONTROL trim: %u of %u pools destroyed, results preserved\n", g_destroys, creates);
+      /* Queries which come and go find two pools behind the current one. */
+      for (unsigned i = 0; i < 2; ++i) for (Object &o : w.objects) { if (type != QUERY_TIMESTAMP) w.begin(o); w.count_draw(1); w.end(o); }
+      flush(&w.dev, false);
+      complete(w.dev.submitted);
+      CHECK(w.pools() >= 5);
+      for (Object &o : w.objects) w.destroy(o);
+      CHECK(w.pools() == 3);
+      const unsigned before = g_creates;
+      for (Object &o : w.objects) CHECK(w.create(o, kinds[type]));
+      CHECK(g_creates == before);
+      w.finish();
    }
 
-   /* Trim must reclaim completed spares and defer those still in use.
-    * Destroy a middle owner first, then exercise a second trim after reuse. */
+   /* Removal which the driver finds while it looks for a pool to use again:
+    * nothing is reset or created for the removed device. */
    {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      alignas(Query) BYTE storage[3][sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_TIMESTAMP, 0};
-      for (auto &h : storage) CreateQuery({&dev}, &desc, {h}, {});
-      for (unsigned frame = 0; frame < 3; ++frame) {
-         for (auto &h : storage) QueryEnd({&dev}, {h});
-         flush(&dev, false);
-      }
-      CHECK(dev.querySparePools == 6 && g_creates == 9);
-      DestroyQuery({&dev}, {storage[1]});
-      CHECK(dev.querySparePools == 4);
-      g_completed = 1;
-      CHECK(trim_memory(&dev) == S_OK);
-      CHECK(!dev.querySparePools && !dev.queriesWithSpares);
-      CHECK(g_destroys == 3 && g_deferred.size() == 4 && dev.deferredReserved == 2);
-      CHECK(dev.submitted == 3 && g_completed == 1 && g_resets == 9);
-      g_completed = 3;
-      CHECK(trim_memory(&dev) == S_OK && g_destroys == 7 && g_deferred.empty());
-      for (unsigned i : {0u, 2u}) {
-         CHECK(read_result(dev, storage[i], desc.Query, 1, 0));
-         QueryEnd({&dev}, {storage[i]});
-      }
-      CHECK(dev.querySparePools == 2 && g_creates == 11);
-      CHECK(trim_memory(&dev) == S_OK && g_destroys == 9 && !dev.queriesWithSpares);
-      flush(&dev, false);
-      g_completed = dev.submitted;
-      for (unsigned i : {0u, 2u}) DestroyQuery({&dev}, {storage[i]});
-      retire_pools(&dev);
-      CHECK(!dev.deferredReserved && g_deferred.empty() && g_destroys == g_creates && !g_unexpected_errors);
-      std::puts("CONTROL trim: completed spares freed, queued spares deferred, current results preserved");
-   }
-
-   /* A nested Trim during the fence read can take the very spare being
-    * considered for reuse. Never reset the removed pool or uncharge it twice. */
-   {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      alignas(Query) BYTE storage[sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_TIMESTAMP, 0};
-      CreateQuery({&dev}, &desc, {storage}, {});
-      for (int i = 0; i < 2; ++i) { QueryEnd({&dev}, {storage}); flush(&dev, false); }
-      g_completed = dev.submitted;
-      g_trim_on_completion = true;
-      QueryEnd({&dev}, {storage});
-      CHECK(!g_trim_on_completion && g_creates == 3 && g_destroys == 1);
-      CHECK(dev.querySparePools == 1 && dev.deferredReserved == 2);
-      DestroyQuery({&dev}, {storage});
-      CHECK(!dev.queriesWithSpares && !dev.querySparePools && !dev.deferredReserved);
-      flush(&dev, false);
-      CHECK(g_destroys == 2 && g_deferred.size() == 1);
-      g_completed = dev.submitted;
-      retire_pools(&dev);
-      CHECK(g_creates == g_destroys && g_deferred.empty() && !g_unexpected_errors);
-      std::puts("CONTROL nested trim: no stale reset or double release after a fence callback");
-   }
-
-   /* Begin on a still-active query: the open command buffer recorded into the
-    * pool after the last End, so q->seq no longer bounds its use. A stale
-    * bound would let the next Begin reset a pool the GPU may still write. */
-   {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      alignas(Query) BYTE storage[sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_OCCLUSION, 0};
-      CreateQuery({&dev}, &desc, {storage}, {});
-      auto pass = [&] { dev.cmd = 1; dev.cmdHasWork = true; query_pass_begin(&dev, dev.cmd, false); query_pass_end(&dev, dev.cmd); };
-      QueryBegin({&dev}, {storage}); pass(); QueryEnd({&dev}, {storage});
-      flush(&dev, false); g_completed = dev.submitted;              /* seq 1 done */
-      QueryBegin({&dev}, {storage}); pass();                         /* P2 in open seq 2 */
-      QueryBegin({&dev}, {storage}); pass(); QueryEnd({&dev}, {storage}); /* reuses P1, P2 spare */
-      QueryBegin({&dev}, {storage});                                 /* P2 is still in seq 2 */
-      CHECK(g_creates == 3 && SUCCEEDED(dev.lost));
-      pass(); QueryEnd({&dev}, {storage});
-      flush(&dev, false); g_completed = dev.submitted; retire_pools(&dev);
-      CHECK(read_result(dev, storage, D3D10DDI_QUERY_OCCLUSION, 1, 0));
-      DestroyQuery({&dev}, {storage}); retire_pools(&dev);
-      CHECK(g_deferred.empty() && dev.deferredReserved == 0 && !dev.querySparePools && g_creates == g_destroys && !g_unexpected_errors);
-      std::printf("CONTROL rebegin-active: pool creates=%u, no reset of a pool used by the open command buffer\n", g_creates);
-   }
-
-   /* A GPU that never completes: every Begin must still get a fresh pool, and
-    * no spare may be reset or reused. Overflow keeps the old deferred path. */
-   {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      alignas(Query) BYTE storage[sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_OCCLUSION, 0};
-      CreateQuery({&dev}, &desc, {storage}, {});
-      for (unsigned frame = 0; frame < 16; ++frame) {
-         QueryBegin({&dev}, {storage});
-         dev.cmd = 1; dev.cmdHasWork = true;
-         query_pass_begin(&dev, dev.cmd, false); query_pass_end(&dev, dev.cmd);
-         QueryEnd({&dev}, {storage});
-         flush(&dev, false);
-      }
-      CHECK(g_creates == 16 && g_resets == 16 && !g_destroys && !g_unexpected_errors);
-      /* Failure while the older pools are still in flight: q->pool keeps ownership. */
-      Query *q = reinterpret_cast<Query *>(storage);
-      const VkQueryPool owned = q->pool;
-      g_fail_create_at = g_creates + 1;
-      QueryBegin({&dev}, {storage});
-      CHECK(FAILED(dev.lost) && q->pool == owned && g_unexpected_errors == 1);
-      DestroyQuery({&dev}, {storage});
-      CHECK(dev.deferredReserved == 0 && !dev.querySparePools);
-      retire_pools(&dev);
-      CHECK(!g_destroys);                 /* a removed device fakes no completion */
-      retire_pools(&dev, true);           /* teardown */
-      CHECK(g_deferred.empty() && g_creates - 1 == g_destroys);
-      std::printf("CONTROL stalled-gpu: begins=16 pool creates=%u (one per Begin), failed acquire keeps current pool\n", g_creates - 1);
-   }
-
-   /* Removal with reusable spares: no further reuse or creation, the spares
-    * stay owned until teardown, and DestroyQuery hands each one to retire. */
-   {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      alignas(Query) BYTE storage[sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_TIMESTAMP, 0};
-      CreateQuery({&dev}, &desc, {storage}, {});
-      for (unsigned frame = 0; frame < 3; ++frame) { QueryEnd({&dev}, {storage}); flush(&dev, false); }
-      Query *q = reinterpret_cast<Query *>(storage);
-      CHECK(g_creates == 3 && q->spareCount == 2);
-      g_completed = dev.submitted;
-      dev.lost = DXGI_ERROR_DEVICE_REMOVED;
-      CHECK(FAILED(trim_memory(&dev)) && dev.querySparePools == 2 && !g_destroys);
+      World w(1);
+      Object &o = w.objects[0];
+      CHECK(w.create(o, D3D10DDI_QUERY_TIMESTAMP));
+      for (unsigned i = 0; i < query_pool_size[QUERY_TIMESTAMP]; ++i) w.end(o);
+      flush(&w.dev, false);
       const unsigned resets = g_resets;
-      QueryEnd({&dev}, {storage});
-      CHECK(g_creates == 3 && g_resets == resets && q->spareCount == 2);
-      DestroyQuery({&dev}, {storage});
-      CHECK(g_deferred.size() == 3 && dev.deferredReserved == 0 && !dev.querySparePools);
-      retire_pools(&dev);
-      CHECK(g_deferred.size() == 3 && !g_destroys);
-      retire_pools(&dev, true);
-      CHECK(g_deferred.empty() && g_destroys == 3);
-   }
-
-   /* Removal discovered by the spare's completion query: nothing is reset or
-    * allocated for the removed device, and every pool keeps one owner. */
-   {
-      reset_model();
-      VulkanCaps caps; Device dev; dev.caps = &caps; install(dev);
-      alignas(Query) BYTE storage[sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc{D3D10DDI_QUERY_TIMESTAMP, 0};
-      CreateQuery({&dev}, &desc, {storage}, {});
-      for (unsigned frame = 0; frame < 3; ++frame) { QueryEnd({&dev}, {storage}); flush(&dev, false); }
-      Query *q = reinterpret_cast<Query *>(storage);
-      const VkQueryPool owned = q->pool;
-      const unsigned resets = g_resets;
-      CHECK(g_creates == 3 && q->spareCount == 2 && !g_unexpected_errors);
       g_completion_fails = true;
-      QueryEnd({&dev}, {storage});
-      CHECK(FAILED(dev.lost) && g_creates == 3 && g_resets == resets && q->pool == owned && q->spareCount == 2);
-      DestroyQuery({&dev}, {storage});
-      CHECK(g_deferred.size() == 3 && dev.deferredReserved == 0 && !dev.querySparePools);
-      retire_pools(&dev);
+      w.begin(o); /* gives up the last result, so the pool has no users */
+      w.end(o);
+      CHECK(FAILED(w.dev.lost) && g_creates == 1 && g_resets == resets);
+      w.destroy(o);
+      retire_pools(&w.dev);
       CHECK(!g_destroys);
-      retire_pools(&dev, true);
-      CHECK(g_deferred.empty() && g_destroys == 3);
-      std::puts("CONTROL completion-removal: acquire allocates no pool after the fence query removes the device");
+      retire_pools(&w.dev, true);
+      queries_destroy(&w.dev);
+      CHECK(g_destroys == 1);
+      std::puts("CONTROL completion-removal: no pool is created after the fence query removes the device");
    }
-   std::puts("PASS query pool reuse: no host reset/destroy/read before modeled GPU completion; failure keeps ownership; reservations balance");
+   std::puts("PASS query pool reuse: overlapping queries count exactly their draws; no host reset/destroy/read before modeled GPU completion; failures keep ownership and never give a wrong result; reservations balance");
    return 0;
 }
 '''
