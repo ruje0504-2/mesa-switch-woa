@@ -83,12 +83,22 @@ struct VertexStream {
    UINT capacity = 0;
 };
 
+// Generated shaders by the state they are for. Titles go through the same few
+// combinations many times per frame, so each is generated once, and those used
+// last are found without going through the hash of a whole key.
+template<typename Key> struct GeneratedShaders {
+   std::unordered_map<Key, GeneratedShader, FixedKeyHash> all;
+   std::array<typename decltype(all)::value_type *, 4> recent{};
+   uint32_t oldest = 0;
+};
+
 constexpr UINT vertex_ring_bytes = 2 * 1024 * 1024;
 // Larger windows of a buffer in use get new storage instead of a private copy.
 constexpr UINT buffer_copy_limit = vertex_ring_bytes / 8;
 
 struct DrawState {
    Declaration *declarations = nullptr;
+   HandleIndex<Declaration> declarationIndex; // The same, for lookup.
    Declaration *decl = nullptr;
    uint64_t declarationIds = 0;
    std::array<VertexStream, max_vertex_streams> streams{};
@@ -119,14 +129,12 @@ struct DrawState {
    std::array<SamplingState, legacy_sampler_count> samplers{};
    std::array<uint64_t, 2> handedTextures{}; // By stage, see texture_bits().
    std::unordered_map<SamplerDescription, Sampler, SamplerHash> samplerCache;
-   FixedPixelKey fixedPixel;
-   // Titles go through the same few combinations of stage state many times per
-   // frame, so the shader source for each is generated once.
-   std::unordered_map<FixedTransformedKey, std::shared_ptr<const ShaderSource>, FixedKeyHash> vertexSources;
-   std::unordered_map<FixedPixelKey, std::shared_ptr<const ShaderSource>, FixedKeyHash> pixelSources;
-   FixedShader fixedShaders[2];
+   FixedPixelKey fixedPixel;          // Apart from what complete_stages() adds.
+   GeneratedShaders<FixedTransformedKey> vertexShaders;
+   GeneratedShaders<FixedPixelKey> pixelShaders;
    std::array<std::array<float, 256 * 4>, 2> fixedConstants{};
-   uint64_t fixedVersions[2]{1, 1};
+   FixedShader fixedShaders[2]{{nullptr, fixedConstants[0].data(), sizeof(fixedConstants[0])},
+                               {nullptr, fixedConstants[1].data(), sizeof(fixedConstants[1])}};
    bool fixedPixelDirty = true, fixedVertexDirty = true;
    std::array<UINT, fixed_texture_stages> coordinateIndex{0,1,2,3,4,5,6,7};
    std::array<UINT, fixed_texture_stages> textureTransforms{};
@@ -150,11 +158,11 @@ void draw_texture_changed(LegacyDevice *dev, UINT index)
 }
 
 // For state which only selects a generated pixel shader. It means nothing to
-// application shaders, and changing to or from one leaves everything stale.
+// the application's.
 static void fixed_pixel_changed(LegacyDevice *dev)
 {
    dev->draw->fixedPixelDirty = true;
-   if (!(programmable_shader_mask(dev) & 2)) dev->stale = STALE_ALL;
+   if (!(programmable_shader_mask(dev) & 2)) dev->stale |= STALE_SHADERS;
 }
 
 static void fixed_viewport_constants(DrawState &s)
@@ -167,7 +175,7 @@ static void fixed_viewport_constants(DrawState &s)
                       interval > 0 ? -s.depthRange.MinZ / interval : 0.0f, 0};
    if (std::memcmp(data, s.fixedConstants[0].data(), sizeof(data))) {
       std::memcpy(s.fixedConstants[0].data(), data, sizeof(data));
-      ++s.fixedVersions[0];
+      ++s.fixedShaders[0].constantVersion;
    }
 }
 
@@ -179,7 +187,7 @@ static void fixed_color_constant(LegacyDevice *dev, UINT index, UINT argb)
    auto *stored = s.fixedConstants[1].data() + index * 4;
    if (std::memcmp(color, stored, sizeof(color))) {
       std::memcpy(stored, color, sizeof(color));
-      ++s.fixedVersions[1];
+      ++s.fixedShaders[1].constantVersion;
       generated_floats_changed(dev, ShaderStage::Pixel);
    }
 }
@@ -450,6 +458,7 @@ static HRESULT APIENTRY create_decl(HANDLE handle, D3DDDIARG_CREATEVERTEXSHADERD
    if (!decl)
       return E_OUTOFMEMORY;
    s->declarations = decl;
+   s->declarationIndex.insert(decl);
    args->ShaderHandle = decl;
    return S_OK;
 }
@@ -461,13 +470,15 @@ static HRESULT APIENTRY bind_decl(HANDLE handle, HANDLE object)
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
    if (dev->draw && dev->draw->decl == object) return S_OK;
-   Declaration *decl = dev->draw ? dev->draw->declarations : nullptr;
-   while (decl && decl != object) decl = decl->next;
+   Declaration *decl = dev->draw ? find_linked(dev->draw->declarationIndex, dev->draw->declarations, object) : nullptr;
    if (object && !decl) return E_INVALIDARG;
    if (dev->draw) {
-      dev->draw->decl = decl;
-      dev->draw->fixedVertexDirty = true;
-      dev->stale = STALE_ALL;
+      auto &s = *dev->draw;
+      // Whether there is one and a vertex shader for it is for check_state().
+      const bool refusable = !decl || !s.decl || s.decl->positionT != decl->positionT;
+      s.decl = decl;
+      s.fixedVertexDirty = true;
+      dev->stale |= refusable ? STALE_ALL : STALE_SHADERS;
    }
    return S_OK;
 }
@@ -486,6 +497,7 @@ static HRESULT APIENTRY delete_decl(HANDLE handle, HANDLE object)
    for (const auto &layout : decl->layouts)
       if (dev->slot.state->inputLayout == &layout->layout) dev->graphics.pfnIaSetInputLayout(dev->handle(), {});
    *prev = decl->next;
+   s.declarationIndex.erase(decl);
    delete decl;
    return S_OK;
 }
@@ -762,6 +774,12 @@ static StateGroup state_group(UINT state)
    return state < state_groups.size() ? state_groups[state] : StateGroup::Other;
 }
 
+static void parameters_changed(LegacyDevice *dev, ShaderBuffer bank)
+{
+   buffer_changed(dev, ShaderStage::Vertex, bank);
+   buffer_changed(dev, ShaderStage::Pixel, bank);
+}
+
 static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERSTATE *args)
 {
    if (!handle || !args)
@@ -782,14 +800,14 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
    case StateGroup::Fragment:
       switch (dev->fragment.update(UINT(args->State), args->Value)) {
       case FragmentUpdate::Changed:
-         buffer_changed(dev, FragmentParameters::is_alpha(UINT(args->State)) ? ShaderBuffer::AlphaTest : ShaderBuffer::Fog);
+         parameters_changed(dev, FragmentParameters::is_alpha(UINT(args->State)) ? ShaderBuffer::AlphaTest : ShaderBuffer::Fog);
          return S_OK;
       case FragmentUpdate::Unchanged: return S_OK;
       default: return E_INVALIDARG;
       }
    case StateGroup::Point:
       switch (dev->points.update(UINT(args->State), args->Value)) {
-      case PointUpdate::Changed: buffer_changed(dev, ShaderBuffer::Point); return S_OK;
+      case PointUpdate::Changed: parameters_changed(dev, ShaderBuffer::Point); return S_OK;
       case PointUpdate::Unchanged: return S_OK;
       default: return E_INVALIDARG;
       }
@@ -822,7 +840,7 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
       return !args->Value || (args->Value == 1 && rgb8_dither_targets(dev)) ? S_OK : D3DERR_NOTAVAILABLE;
    case D3DRS_CLIPPLANEENABLE: {
       const ClipUpdate update = dev->clip.enable(args->Value);
-      if (update == ClipUpdate::Changed) buffer_changed(dev, ShaderBuffer::ClipPlanes);
+      if (update == ClipUpdate::Changed) parameters_changed(dev, ShaderBuffer::ClipPlanes);
       return update == ClipUpdate::Invalid ? E_INVALIDARG : S_OK;
    }
    case D3DRS_TEXTUREFACTOR:
@@ -978,7 +996,7 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
          UINT(args->State - (matrix ? D3DDDITSS_BUMPENVMAT00 : D3DDDITSS_BUMPENVLSCALE));
       if (s->fixedConstants[1][slot] != number) {
          s->fixedConstants[1][slot] = number;
-         ++s->fixedVersions[1];
+         ++s->fixedShaders[1].constantVersion;
          generated_floats_changed(dev, ShaderStage::Pixel);
       }
       return S_OK;
@@ -1016,7 +1034,7 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       if (s->coordinateIndex[index] != coordinate) {
          s->coordinateIndex[index] = coordinate;
          s->fixedVertexDirty = true;
-         if (!(active_shader_mask(dev, *s) & 1)) dev->stale = STALE_ALL;
+         if (!(active_shader_mask(dev, *s) & 1)) dev->stale |= STALE_SHADERS;
       }
       return S_OK;
    }
@@ -1028,12 +1046,13 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
          s->textureTransforms[index] = value;
          s->fixedPixelDirty = true;
          s->fixedVertexDirty = true;
-         dev->stale = STALE_ALL;
+         if (active_shader_mask(dev, *s) != 3) dev->stale |= STALE_SHADERS;
          const uint32_t mask = 1u << index;
          const uint32_t projected = (value & D3DTTFF_PROJECTED) ? mask : 0u;
          if ((dev->projectedSamplers & mask) != projected) {
             dev->projectedSamplers = (dev->projectedSamplers & ~mask) | projected;
             dev->samplerBindingDirty[uint32_t(ShaderStage::Pixel)] |= mask;
+            buffer_changed(dev, ShaderStage::Pixel, ShaderBuffer::Sampler);
          }
       }
       return S_OK;
@@ -1339,17 +1358,18 @@ static UINT active_shader_mask(const LegacyDevice *dev, const DrawState &s)
    return s.decl && s.decl->positionT ? bound & ~1u : bound;
 }
 
-static FixedPixelKey fixed_pixel_key(LegacyDevice *dev, const DrawState &s, UINT shaderMask)
+// The rest of the key of a generated pixel shader. What it says about stages
+// behind the last active one means nothing.
+static void complete_stages(const LegacyDevice *dev, const DrawState &s, UINT shaderMask, FixedPixelKey &key)
 {
-   auto key = s.fixedPixel;
    for (UINT i = 0; i < fixed_texture_stages; ++i) {
       const auto *texture = dev->sampled[i];
       key.stages[i].dimension = texture ? texture->textureDimension() + 2 : 0;
       const UINT count = s.textureTransforms[i] & 7u;
       key.stages[i].projected = (s.textureTransforms[i] & D3DTTFF_PROJECTED) ?
          ((shaderMask & 1) || !count ? 4u : count) : 0;
+      if (!key.active(i)) break;
    }
-   return key;
 }
 
 static HRESULT APIENTRY validate_device(HANDLE handle, D3DDDIARG_VALIDATETEXTURESTAGESTATE *result)
@@ -1365,44 +1385,42 @@ static HRESULT APIENTRY validate_device(HANDLE handle, D3DDDIARG_VALIDATETEXTURE
       // Every accepted combiner is lowered to one pixel shader by the same
       // generator used for drawing. Validate without requiring a vertex buffer,
       // compiling a GPU shader, changing bindings or submitting work.
-      if (!(mask & 2) && fixed_pixel_code(fixed_pixel_key(dev, *s, mask)).empty())
-         return D3DERR_NOTAVAILABLE;
+      if (!(mask & 2)) {
+         auto key = s->fixedPixel;
+         complete_stages(dev, *s, mask, key);
+         if (fixed_pixel_code(key).empty()) return D3DERR_NOTAVAILABLE;
+      }
       result->NumPasses = 1;
       return S_OK;
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
 
-static void prepare_fixed_constants(DrawState &s)
+template<typename Key>
+static HRESULT choose_generated(GeneratedShaders<Key> &shaders, const Key &key, std::vector<uint32_t> (*generate)(const Key &),
+                                ShaderStage stage, FixedShader &fixed)
 {
-   for (UINT stage = 0; stage < 2; ++stage) {
-      s.fixedShaders[stage].constants = s.fixedConstants[stage].data();
-      s.fixedShaders[stage].constantBytes = sizeof(s.fixedConstants[stage]);
-      s.fixedShaders[stage].constantVersion = s.fixedVersions[stage];
-   }
-}
-
-template<typename Sources, typename Key>
-static HRESULT fixed_source(Sources &sources, const Key &key, std::vector<uint32_t> (*generate)(const Key &),
-                            ShaderStage stage, FixedShader &fixed)
-{
-   auto found = sources.find(key);
-   if (found == sources.end()) {
+   for (auto *known : shaders.recent)
+      if (known && known->first == key) { fixed.shader = &known->second; return S_OK; }
+   auto found = shaders.all.find(key);
+   if (found == shaders.all.end()) {
       const std::vector<uint32_t> code = generate(key);
-      std::shared_ptr<const ShaderSource> source;
-      for (const auto &known : sources) // Another combination may come to the same program: share its shader.
-         if (known.second->code() == code) { source = known.second; break; }
-      if (!source) {
+      GeneratedShader shader;
+      for (const auto &known : shaders.all) // Another combination may come to the same program: share it.
+         if (known.second.source->code() == code) { shader = known.second; break; }
+      if (!shader.source) {
          ShaderError error;
-         source = ShaderSource::snapshot(code.data(), code.size() * sizeof(uint32_t), stage, error);
-         if (!source) return D3DERR_NOTAVAILABLE;
+         shader.source = ShaderSource::snapshot(code.data(), code.size() * sizeof(uint32_t), stage, error);
+         if (!shader.source) return D3DERR_NOTAVAILABLE;
       }
-      found = sources.emplace(key, std::move(source)).first;
+      found = shaders.all.emplace(key, std::move(shader)).first;
    }
-   if (fixed.source != found->second) fixed.source = found->second;
+   shaders.recent[shaders.oldest++ % shaders.recent.size()] = &*found;
+   fixed.shader = &found->second;
    return S_OK;
 }
 
-static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shaderMask)
+// Chooses the shaders for the stages where a draw has none of the application's.
+static HRESULT prepare_generated(LegacyDevice *dev, DrawState &s, UINT shaderMask)
 {
    try {
       s.fixedPixelDirty |= ((s.previousFixedMask ^ shaderMask) & 1u) != 0;
@@ -1417,17 +1435,16 @@ static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shade
             for (UINT i = 0; i < fixed_texture_stages; ++i)
                if (s.textureTransforms[i] & D3DTTFF_PROJECTED)
                   key.projected[i] = (s.textureTransforms[i] & 7u) ? s.textureTransforms[i] & 7u : 4u;
-         const HRESULT hr = fixed_source(s.vertexSources, key, fixed_transformed_vertex_code, ShaderStage::Vertex, s.fixedShaders[0]);
+         const HRESULT hr = choose_generated(s.vertexShaders, key, fixed_transformed_vertex_code, ShaderStage::Vertex, s.fixedShaders[0]);
          if (FAILED(hr)) return hr;
          s.fixedVertexDirty = false;
       }
       if (!(shaderMask & 2) && s.fixedPixelDirty) {
-         const HRESULT hr = fixed_source(s.pixelSources, fixed_pixel_key(dev, s, shaderMask), fixed_pixel_code,
-                                         ShaderStage::Pixel, s.fixedShaders[1]);
+         complete_stages(dev, s, shaderMask, s.fixedPixel);
+         const HRESULT hr = choose_generated(s.pixelShaders, s.fixedPixel, fixed_pixel_code, ShaderStage::Pixel, s.fixedShaders[1]);
          if (FAILED(hr)) return hr;
          s.fixedPixelDirty = false;
       }
-      prepare_fixed_constants(s);
       return S_OK;
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
@@ -1576,12 +1593,12 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
       dev->slot.state->dirty |= DIRTY_RASTERIZER;
    }
    if (shaderMask != 3) {
-      const HRESULT hr = prepare_fixed_sources(dev, s, shaderMask);
+      const HRESULT hr = prepare_generated(dev, s, shaderMask);
       if (FAILED(hr)) return hr;
    }
    HRESULT hr = prepare_programmable_shaders(dev, &s.vertex, &s.pixel, shaderMask == 3 ? nullptr : s.fixedShaders, style.inclusive,
                                              s.decl->positionT);
-   if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, s.vertex, s.viewport, s.fixedVersions[0], style.inclusive,
+   if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, s.vertex, s.viewport, s.fixedShaders[0].constantVersion, style.inclusive,
       primitive == D3DPT_LINESTRIP ? primitives - 1 : ~0u);
    if (FAILED(hr)) return hr;
    const DrawResult chosen = choose_layout(dev, s);
@@ -1600,7 +1617,6 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
 static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
    if (stale & (STALE_CONSTANTS | STALE_REGISTERS)) {
-      if (stale & STALE_CONSTANTS) prepare_fixed_constants(s);
       const HRESULT hr = update_shader_constants(dev, s.fixedShaders, stale);
       if (FAILED(hr)) return hr;
    }
@@ -1612,19 +1628,20 @@ static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
    return dev->error;
 }
 
-// The same with STALE_SHADERS. A failure leaves everything stale, success no
-// more than STALE_BUFFERS, if they are or the vertex shader needs others.
+// The same with STALE_SHADERS: other shaders of the application or other state
+// for generated ones, another vertex declaration, a texture of another kind.
+// A failure leaves everything stale, success no more than STALE_BUFFERS, if
+// they are or the vertices come in another way.
 static DrawResult switch_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
-   const Shader *vertex = s.vertex;
-   HRESULT hr = switch_shaders(dev, &s.vertex, &s.pixel, stale);
+   const UINT shaderMask = active_shader_mask(dev, s);
+   HRESULT hr = shaderMask != 3 ? prepare_generated(dev, s, shaderMask) : S_OK;
+   if (SUCCEEDED(hr)) hr = switch_shaders(dev, &s.vertex, &s.pixel, shaderMask != 3 ? s.fixedShaders : nullptr, s.decl->positionT, stale);
    if (FAILED(hr)) return hr;
-   if (s.vertex != vertex) {
-      const NativeLayout *native = s.native;
-      const DrawResult chosen = choose_layout(dev, s);
-      if (FAILED(chosen.value)) return chosen;
-      if (s.native != native) stale |= STALE_STREAMS;
-   }
+   const NativeLayout *native = s.native;
+   const DrawResult chosen = choose_layout(dev, s);
+   if (FAILED(chosen.value)) return chosen;
+   if (s.native != native) stale |= STALE_STREAMS;
    hr = programmable_textures(dev, s, stale);
    if (FAILED(hr)) return hr;
    update_output_state(dev, s, stale);

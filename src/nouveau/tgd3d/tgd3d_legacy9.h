@@ -35,6 +35,10 @@ struct Surface;
 struct LegacyQuery;
 struct LegacyDevice;
 void draw_texture_changed(LegacyDevice *dev, UINT index);
+// The values of a buffer are others now, if they do not come from registers.
+// Those of a generated shader's Float buffer do not either.
+void buffer_changed(LegacyDevice *dev, ShaderStage stage, ShaderBuffer bank);
+void generated_floats_changed(LegacyDevice *dev, ShaderStage stage);
 
 inline constexpr D3DDDIQUERYTYPE query_types[] = {
    D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION,
@@ -63,8 +67,8 @@ enum : uint32_t {
    STALE_INDICES = STALE_STREAMS << 1, // The index buffer, for indexed draws.
    STALE_BUFFERS = STALE_STREAMS | STALE_INDICES,
    STALE_PARTS = STALE_STATE | STALE_BUFFERS,
-   STALE_SHADERS = STALE_INDICES << 1, // Which application shaders are bound, see switch_shaders().
-   STALE_ALL = UINT32_MAX, // Also what has no part of its own: targets, generated shaders, layouts.
+   STALE_SHADERS = STALE_INDICES << 1, // Which shaders the draw has and what feeds them, see switch_state().
+   STALE_ALL = UINT32_MAX, // Also what has no part of its own, like targets and what check_state() looks at.
 };
 static_assert(STALE_SHADERS != 0 && (STALE_ALL & ~(STALE_PARTS | STALE_SHADERS)) != 0, "STALE_ALL has to be more than all parts");
 
@@ -261,10 +265,13 @@ inline void LegacyDevice::bind_texture(UINT index, Surface *texture) {
    const auto *previous = sampled[index];
    if (bool(previous) != bool(texture) ||
        (previous && texture && previous->textureDimension() != texture->textureDimension())) {
+      // Sampler constants and generated shaders depend on the kind, and what
+      // the device has of the texture suits no shader for another one.
       const auto stage = index < pixel_sampler_count ? ShaderStage::Pixel : ShaderStage::Vertex;
       samplerBindingDirty[uint32_t(stage)] |= 1u << (index - shader_sampler_base(stage));
+      buffer_changed(this, stage, ShaderBuffer::Sampler);
       draw_texture_changed(this, index);
-      stale = STALE_ALL; // Fixed-function shaders and the sampler constants depend on the kind.
+      stale |= STALE_SHADERS;
    }
    stale |= STALE_TEXTURE << index;
    sampled[index] = texture;
@@ -308,11 +315,17 @@ struct LayoutChoice {
    NativeLayout *layout = nullptr;
    uint64_t declaration = 0, rates = 0; // Declaration::id and DrawState::rateVersion; zero for none.
 };
-struct FixedShader {
+struct ShaderObject;
+// A shader generated from draw state, kept together with that.
+struct GeneratedShader {
    std::shared_ptr<const ShaderSource> source;
+   ShaderObject *object = nullptr; // What the first draw with it made of it.
+};
+struct FixedShader {
+   GeneratedShader *shader = nullptr;
    const float *constants = nullptr;
    UINT constantBytes = 0;
-   uint64_t constantVersion = 0;
+   uint64_t constantVersion = 1;
 };
 // transformed: this draw's declaration carries POSITIONT, so the generated
 // vertex stage replaces an application shader that stays bound.
@@ -322,13 +335,10 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
 // Other values for the shaders which the call above prepared, in the stages of
 // the given STALE_CONSTANTS and STALE_REGISTERS.
 HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
-// The values of a buffer are others now, if they do not come from registers.
-// Those of a generated shader's Float buffer do not either.
-void buffer_changed(LegacyDevice *dev, ShaderBuffer bank);
-void generated_floats_changed(LegacyDevice *dev, ShaderStage stage);
-// The same with STALE_SHADERS, after a draw which had no generated ones and
-// while an application shader is bound to each stage.
-HRESULT switch_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, uint32_t stale);
+// Both with STALE_SHADERS: other shaders than those of the previous draw and
+// whatever their buffers lack.
+HRESULT switch_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, const FixedShader *fixed, bool transformed,
+                       uint32_t stale);
 // Of the vertex shader which one of these calls prepared last.
 LayoutChoice &layout_choice(LegacyDevice *dev);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,
