@@ -1696,6 +1696,17 @@ static void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice)
 
 /* ------------------------------------------------------------------ */
 
+/* Can two views reach the same texels? */
+static bool overlap(const View &a, const View &b)
+{
+   const ImageStorage &x = a.res->storage, &y = b.res->storage;
+   if (x.image != y.image) /* An allocation which is made to be opened can have two images here. */
+      return (x.preinitialized || x.externalShared) && (y.preinitialized || y.externalShared);
+   const VkImageSubresourceRange &p = a.info.subresourceRange, &q = b.info.subresourceRange;
+   return p.baseMipLevel == q.baseMipLevel && p.baseArrayLayer < q.baseArrayLayer + q.layerCount &&
+          q.baseArrayLayer < p.baseArrayLayer + p.layerCount;
+}
+
 static void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, const VkClearValue &value)
 {
    if (!view || view->res->kind != ResKind::Image)
@@ -1730,6 +1741,13 @@ static void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, cons
             clear.value.depthStencil.stencil = value.depthStencil.stencil;
          clear.aspects |= aspects;
          return;
+      }
+   }
+   /* Those which wait can happen in any order: each has its own texels. */
+   for (const auto &clear : dev->pendingClears) {
+      if (overlap(*clear.view, *view)) {
+         flush_pending_clears(dev, nullptr);
+         break;
       }
    }
    dev->pendingClears.push_back({view, value, aspects});

@@ -533,13 +533,14 @@ static bool notes(const CopyRange &range, const Image &i, const VkImageSubresour
 }
 /* The levels a render target view stands for. */
 struct Target {
-   Image *image; UINT mip, layers;
+   Image *image; UINT mip, first, layers;
    View view;
-   void init(Device &dev, Resource &r, UINT level, UINT count)
+   void init(Device &dev, Resource &r, UINT level, UINT layer, UINT count)
    {
-      image = object<Image>(r.storage.image); mip = level; layers = count;
+      image = object<Image>(r.storage.image); mip = level; first = layer; layers = count;
       view.dev = &dev; view.res = &r; view.type = ViewType::RTV;
       view.width = r.mipWidth(mip); view.height = r.mipHeight(mip); view.layers = layers;
+      view.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, first, layers};
       view.cache[0] = {r.storage.image, handle<VkImageView>(this), false, 0};
    }
 };
@@ -631,7 +632,7 @@ static void init_rows(Device &dev, Adapter &adapter)
       Command c; c.seen = std::make_shared<Seen>();
       c.seen->got.assign(t.image->size(t.mip), uint8_t(in->pColorAttachments->clearValue.color.float32[0] * 255 + 0.5f));
       for (UINT i = 0; i < t.layers; ++i)
-         c.moves.push_back({&c.seen->got, &t.image->memory(), 0, t.image->at(t.mip, i), t.image->size(t.mip)});
+         c.moves.push_back({&c.seen->got, &t.image->memory(), 0, t.image->at(t.mip, t.first + i), t.image->size(t.mip)});
       otherWork = true; record(std::move(c));
    };
    dev.vk.CmdEndRendering = [](VkCommandBuffer) VKAPI_CALL {};
@@ -729,8 +730,9 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
       object<Image>(r.storage.image)->shared = i >= 3 && i <= 6;
       if (i == 4 || i == 6) { object<Image>(r.storage.image)->alias = object<Image>(textures[i - 1].r.storage.image); a.want = &textures[i - 1].own; }
    }
-   Target targets[PLAIN];
-   for (UINT i = 0; i < PLAIN; ++i) targets[i].init(dev, textures[i].r, i & 1 ? shapes[i].mips - 1 : 0, i & 1 ? 1 : shapes[i].layers);
+   Target targets[PLAIN][4]; // The last level, the first one, and the first and the last layer of that.
+   for (UINT i = 0; i < PLAIN; ++i) for (UINT j = 0; j < 4; ++j)
+      targets[i][j].init(dev, textures[i].r, j ? 0 : shapes[i].mips - 1, j == 3 ? shapes[i].layers - 1 : 0, j < 2 ? shapes[i].layers : 1);
    for (UINT i = 0; i < 2; ++i) {
       Thing &a = stagings[i]; Resource &r = a.r; const auto &s = shapes[i ? 2 : 0];
       r.dev = &dev; r.kind = ResKind::Staging; r.format = s.format; r.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -833,21 +835,33 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
       use(from, begin, begin + count); use(to, where, where + count);
    };
    /* Clears wait for the render pass of their image, or for a copy of it. */
-   const auto clear = [&](UINT i) {
-      Thing &a = textures[i]; const Target &to = targets[i];
+   const auto clear = [&](UINT i, UINT j) {
+      Thing &a = textures[i]; const Target &to = targets[i][j];
       const uint8_t value = uint8_t(random()); FLOAT color[4]; std::fill_n(color, 4, value / 255.0f);
-      const size_t commands = recorded.size();
-      t.pfnClearRenderTargetView({&dev}, {&targets[i].view}, color);
-      CHECK(recorded.size() == commands && !dev.pendingClears.empty());
+      /* Only one which reaches the same texels through another view has to
+       * come first, and takes along those before it. */
+      const size_t commands = recorded.size(), waiting = dev.pendingClears.size();
+      bool again = false, meets = false;
+      for (const PendingClear &c : dev.pendingClears) {
+         const Target &other = *object<Target>(c.view->cache[0].view);
+         again |= &other == &to;
+         const bool layers = other.first < to.first + to.layers && to.first < other.first + other.layers;
+         meets |= &other != &to && (other.image == to.image ? other.mip == to.mip && layers : other.image->shared && to.image->shared);
+      }
+      t.pfnClearRenderTargetView({&dev}, {&targets[i][j].view}, color);
+      CHECK(!again || !meets);
+      CHECK(recorded.size() == commands + (meets ? waiting : 0) && dev.pendingClears.size() == (meets ? 1 : waiting + !again));
       for (UINT layer = 0; layer < to.layers; ++layer)
-         std::fill_n(a.want->begin() + a.shape.at(to.mip, layer), a.shape.size(to.mip), value);
+         std::fill_n(a.want->begin() + a.shape.at(to.mip, to.first + layer), a.shape.size(to.mip), value);
    };
    UINT passed = 0;
    const auto beside = [&](const Thing &x, const Thing &y, auto &&copy) {
-      size_t waiting = dev.pendingClears.size();
+      const size_t before = dev.pendingClears.size(), commands = recorded.size();
+      size_t waiting = before;
       for (const PendingClear &c : dev.pendingClears) for (const Thing *thing : {&x, &y})
          if (thing->r.kind == ResKind::Image && (c.view->res == &thing->r || object<Image>(thing->r.storage.image)->shared)) waiting = 0;
       copy();
+      if (recorded.size() == commands) waiting = before; // From a place to the same place.
       CHECK(dev.pendingClears.size() == waiting); passed += waiting != 0;
    };
    const auto any = [&]() -> Thing & {
@@ -878,7 +892,7 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
          else if (kind < 12) { Thing &to = one ? b : buffers_[pick(4)]; beside(to, to, [&] { update_buffer(to); }); }
          else if (kind == 12) { Thing &to = one ? b : buffers_[pick(4)], &from = buffers_[pick(4)]; beside(to, from, [&] { copy_buffer(to, from); }); }
          else if (i > 4) break;
-         else if (kind == 16) { constexpr UINT own[]{0, 1, 2, 3, 5}; clear(own[pick(5)]); }
+         else if (kind == 16) clear(pick(PLAIN), pick(4));
          else if (kind == 13) { Thing &r = any(); draw_reads(dev, r.r, *r.want); use(r, 0, r.r.size); ++draws; }
          else if (kind == 14) { Thing &r = any(); draw_writes(dev, r.r, *r.want, uint8_t(random())); use(r, 0, r.r.size); ++draws; }
          else if (pick(2)) submit(dev);
@@ -892,7 +906,7 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
       /* An image which no command has used yet gets its layout again. */
       if (!pick(20) && a.r.storage.lastUse != dev.recordingSeq()) a.r.storage.layoutReady = false;
    }
-   CHECK(draws > 100 && checks == 15 && separated > 1000 && passed > 200 && (dedup ? joined > 700 : !joined));
+   CHECK(draws > 100 && checks == 15 && separated > 1000 && passed > 100 && (dedup ? joined > 700 : !joined));
    for (auto &a : textures) storage_destroy(&dev, a.r.storage, true);
    for (auto &a : stagings) slice_release(&dev, a.r.slice, 0);
    for (auto &a : buffers_) slice_release(&dev, a.r.slice, 0);
@@ -981,7 +995,7 @@ static void copies_to_displayable_images()
          std::vector<uint8_t> data(64, value); want[i].assign(64, value);
          t.pfnResourceUpdateSubresourceUP({&dev}, {&images_[i]}, 0, nullptr, data.data(), 16, 64);
       };
-      Target last; last.init(dev, images_[16], 0, 1);
+      Target last; last.init(dev, images_[16], 0, 0, 1);
       if (clearing) {
          FLOAT color[]{17 / 255.0f, 17 / 255.0f, 17 / 255.0f, 17 / 255.0f}; want[16].assign(64, 17);
          t.pfnClearRenderTargetView({&dev}, {&last.view}, color);
