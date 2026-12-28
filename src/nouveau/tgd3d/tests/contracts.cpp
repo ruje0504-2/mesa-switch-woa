@@ -3050,7 +3050,7 @@ static void repeated_draw_contract()
    stream(3, 12, 16); CHECK(draw() == streams && dev.emittedVB.offsets[3] == 256 + 16 && dev.emittedVB.sizes[3] == 240);
    stream(2, 12, 16); CHECK(draw() == one && !dev.emittedVB.buffers[2]); // the layout does not read it
    stream(3, 12, 256); CHECK(draw() == streams && !dev.emittedVB.buffers[3] && dev.emittedVB.sizes[3] == VK_WHOLE_SIZE);
-   BlendState blends[2]; FLOAT factor[4] = {}; blends[1].dualSourceEncoded = blends[1].dualSource = true;
+   BlendState blends[2]{}; FLOAT factor[4] = {}; blends[1].dualSourceEncoded = blends[1].dualSource = true;
    Commands blending{"CmdSetLogicOpEnableEXT", "CmdSetColorBlendEnableEXT", "CmdSetColorBlendEquationEXT",
                      "CmdSetColorWriteMaskEXT", "CmdSetBlendConstants", "CmdSetAlphaToCoverageEnableEXT", "CmdDraw"};
    table.pfnSetBlendState(h, {&blends[0]}, factor, ~0u); CHECK(draw() == blending && draw() == one);
@@ -3059,7 +3059,7 @@ static void repeated_draw_contract()
    table.pfnSetBlendState(h, {&blends[1]}, factor, 1); Commands dual = blending;
    dual.insert(dual.begin(), "CmdBindShadersEXT"); CHECK(draw() == dual && dev.psKey == 1u << 31);
    table.pfnSetBlendState(h, {&blends[0]}, factor, 1); CHECK(draw() == dual && !dev.psKey);
-   RasterizerState rasters[2]; rasters[1].desc.ScissorEnable = TRUE;
+   RasterizerState rasters[2]{}; rasters[1].desc.ScissorEnable = TRUE;
    Commands raster{"CmdSetCullMode", "CmdSetFrontFace", "CmdSetPolygonModeEXT", "CmdSetDepthBiasEnable", "CmdSetDepthBias",
                    "CmdSetDepthClampEnableEXT", "CmdSetDepthClipEnableEXT", "CmdDraw"};
    table.pfnSetRasterizerState(h, {&rasters[0]}); CHECK(draw() == raster && draw() == one);
@@ -4022,6 +4022,11 @@ static void sampled_depth_contract(bool direct = false)
    // What the draws before have read counts, not what this one reads.
    state(Test); targets(&dsvs[0]); CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
    CHECK(stored(STORE, STORE));
+   // Re-enter with a pending buffer write. The barrier closes the old
+   // pass after the new draw has already identified its texture reads.
+   buffer_written(&dev);
+   dev.passReady = false;
+   CHECK(new_pass() && dev.depthSampled);
    shader(&plain); CHECK(same_pass() && draw() == one);
    state(Depth); CHECK(new_pass() && depth.storage.writeSerial > written && draw() == one && draw() == one);
    written = depth.storage.writeSerial; state(Test); CHECK(same_pass()); state(Stencil); CHECK(same_pass() && draw() == one && depth.storage.writeSerial == written);
@@ -4054,6 +4059,14 @@ static void sampled_depth_contract(bool direct = false)
    CHECK(clear_waits()); shader(&plain); CHECK(has(draw(), "CmdBeginRendering") && commands.back() == "CmdDraw");
    CHECK(passes.size() == 1 && cleared(passes[0]) && dev.pendingClears.empty() && draw() == one);
    shader(&reader); CHECK(new_pass() && draw() == one);
+   end_rendering(&dev);
+
+   // A texture change alone can introduce a read in an already active pass.
+   srv(0, &srvs[2]);
+   CHECK(has(draw(), "CmdBeginRendering") && dev.passReady && !dev.depthSampled);
+   srv(0, &srvs[0]);
+   CHECK(same_pass() && dev.depthSampled);
+   shader(&plain); state(Depth); CHECK(new_pass() && draw() == one);
    end_rendering(&dev);
    CHECK(!dev.depthSampled && !cpuWaits && !setErrorCalls);
    printf("PASS: shaders read a depth target through %s in one pass until something writes it (CPU control)\n",

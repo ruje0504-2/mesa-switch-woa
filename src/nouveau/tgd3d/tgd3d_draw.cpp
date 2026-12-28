@@ -218,7 +218,7 @@ bool srv_matches(uint8_t kind, const View *view)
  * gets written. Then only new textures are left to look at, and for another
  * shader whether it reads a target in one of the slots which the shaders
  * before did not read. */
-static void prepare_reads(Device *dev)
+[[nodiscard]] static bool prepare_reads(Device *dev)
 {
    const Resource *depth = dev->dsv ? dev->dsv->res : nullptr;
    const bool ready = dev->passReady && dev->directSrvs;
@@ -255,7 +255,16 @@ static void prepare_reads(Device *dev)
          }
       }
    }
-   dev->depthSampled |= sampled; /* in the pass which is open now or comes next */
+   return sampled;
+}
+
+/* Only keep the read on a surviving pass. If a barrier split it, enter_pass()
+ * rechecks every bound slot for the pass that receives the draw. */
+static void prepare_pass_reads(Device *dev)
+{
+   const bool samplesDepth = prepare_reads(dev);
+   if (dev->rendering)
+      dev->depthSampled |= samplesDepth;
 }
 
 /* Brings Device::handles and its copy in the command buffer up to date. Only
@@ -1367,9 +1376,9 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    }
    if (!prepare_image_writes(dev, writes, count))
       return false;
-   prepare_reads(dev);
+   const bool samplesDepth = prepare_reads(dev);
    /* A draw does not wait for the clears its pass begins with. */
-   if (dev->depthSampled)
+   if (samplesDepth)
       flush_pending_clears(dev, nullptr);
    // SO targets may have been read as vertex/indirect data in the preceding
    // draw. Order those reads as well as earlier SO writes before capturing.
@@ -1385,6 +1394,9 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    }
    if (FAILED(dev->lost) || (!dev->rendering && !begin_rendering(dev, bool(output))))
       return false;
+   // The buffer barrier, stream output or a UAV can close the old pass
+   // after prepare_reads(). Record the read in the pass that gets the draw.
+   dev->depthSampled |= samplesDepth;
    return cmd_draw(dev) != VK_NULL_HANDLE;
 }
 
@@ -1424,7 +1436,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       depth_written(dev);
    /* This ends the pass if a new resource has to be waited for. */
    if (dev->passReady && (dev->dirty & (DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
-      prepare_reads(dev);
+      prepare_pass_reads(dev);
    if (!dev->passReady && !enter_pass(dev, output))
       return VK_NULL_HANDLE;
    const VkCommandBuffer cmd = dev->cmd;
@@ -1476,7 +1488,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
 static bool bind_changed_textures(Device *dev)
 {
    RemovalOnlyErrorScope errors(dev);
-   prepare_reads(dev);
+   prepare_pass_reads(dev);
    return dev->passReady && SUCCEEDED(dev->lost) && bind_textures_direct(dev, dev->cmd);
 }
 
