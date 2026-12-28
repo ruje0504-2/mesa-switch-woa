@@ -2637,6 +2637,11 @@ static void direct_binding_contract()
       ps.samplerMask = 5; ps.srvMask[0] = 1u << 0 | 1u << 1 | 1u << 9;
       ps.srvKind[0] = ps.srvKind[1] = ps.srvKind[9] = 5; // Texture2D
       arrays.srvMask[0] = 1; arrays.srvKind[0] = 6; // Texture2DArray
+      for (Shader *s : {&vs, &ps, &arrays}) {
+         CHECK(s->srvWords == 4 && !s->srvFlat[0]); // Right for any shader, only slower.
+         s->srvs_known();
+         CHECK(s->srvWords == (s != &vs) && s->srvFlat[0] == (s == &ps ? ps.srvMask[0] : 0));
+      }
       Resource target, images[4]; View rtv, views[4]; Sampler sampler{&dev, handle<VkSampler>(7), 7u << 20};
       auto image = [&](Resource &res, View &view, uint32_t id, ViewType type) {
          res.dev = &dev; res.kind = ResKind::Image; res.storage.image = handle<VkImage>(id); res.storage.layoutReady = true;
@@ -2679,7 +2684,7 @@ static void direct_binding_contract()
       Shader more, texels; more.dev = texels.dev = &dev; more.stage = texels.stage = STAGE_PS;
       more.variants.push_back({0, handle<VkShaderEXT>(604)}); texels.variants.push_back({0, handle<VkShaderEXT>(605)});
       more.samplerMask = 3; more.srvMask[0] = 7; more.srvKind[0] = more.srvKind[1] = more.srvKind[2] = 5;
-      srv(2, &views[2]); CHECK(clean());
+      more.srvs_known(); srv(2, &views[2]); CHECK(clean());
       shader(&more); CHECK(only(another | dirty_textures(STAGE_PS)) && draw());
       CHECK(wrote({{first + 14, {0x55u << 20}}, {first + 18, {0x82}}}) && images[2].storage.lastUse == dev.recordingSeq());
       shader(&ps); CHECK(only(another) && draw() && wrote({}) && clean());
@@ -2698,6 +2703,7 @@ static void direct_binding_contract()
       Chunk texelChunk; Resource texelBuffer; View texelView; texelBuffer.dev = texelView.dev = &dev;
       texelBuffer.kind = ResKind::Buffer; texelBuffer.size = 256; texelBuffer.slice = {&texelChunk, 0x100, 256}; texelView.res = &texelBuffer;
       texels.srvMask[0] = 1 << 4 | 1 << 0; texels.srvBufferMask[0] = 1 << 4; texels.srvKind[0] = 5; texels.usesTexelBuffers = true;
+      texels.srvs_known(); CHECK(texels.srvWords == 1 && texels.srvFlat[0] == 1);
       srv(4, &texelView); shader(&texels); CHECK(draw() && wrote({{first + 20, {0x2100}}}) && draw() && wrote({}));
       CHECK(texelBuffer.sliceLastUse == dev.recordingSeq());
       shader(&ps); CHECK(only(another) && draw() && wrote({})); texelBuffer.slice.offset = 0x200;
@@ -2726,6 +2732,7 @@ static void direct_binding_contract()
          /* Slots without handles are in one set, whatever they hold. */
          ps.srvMask[1] = 1u << 8 | 1u << 9; ps.srvMask[3] = 1u << 31; ps.srvBufferMask[1] = 1u << 9;
          ps.srvKind[40] = ps.srvKind[127] = 5; ps.usesTexelBuffers = true;
+         ps.srvs_known(); CHECK(ps.srvWords == 4 && ps.srvFlat[1] == 1u << 8 && ps.srvFlat[3] == 1u << 31);
          srv(40, &views[0]); CHECK(draw() && wrote({}) && descriptorSets == 1);
          const uint32_t base = STAGE_PS * 256;
          CHECK((indirectWrites == std::vector<std::pair<uint32_t, VkDescriptorType>>{
@@ -2736,13 +2743,14 @@ static void direct_binding_contract()
          srv(0, &views[0]); CHECK(draw());
          /* It only has what the shaders read, so the next one needs its own,
           * even for an empty slot. */
-         more.srvMask[1] = 1u << 10; more.srvKind[42] = 5;
+         more.srvMask[1] = 1u << 10; more.srvKind[42] = 5; more.srvs_known(); CHECK(more.srvWords == 2);
          shader(&more); CHECK(draw() && wrote({}) && descriptorSets == 2 && indirectWrites.size() == 1 && draw() && descriptorSets == 2);
          shader(&ps); CHECK(draw() && wrote({}) && descriptorSets == 3 && indirectWrites.size() == 3);
          shader(&more); CHECK(draw() && wrote({}) && descriptorSets == 4 && indirectWrites.size() == 1); // Not the first draw with it.
          shader(&arrays); CHECK(draw() && descriptorSets == 4); shader(&ps); CHECK(draw() && descriptorSets == 5);
          more.srvMask[1] = 0;
          ps.srvMask[1] = ps.srvMask[3] = ps.srvBufferMask[1] = 0; ps.usesTexelBuffers = false;
+         for (Shader *s : {&ps, &more}) { s->srvs_known(); CHECK(s->srvWords == 1 && !s->srvFlat[1] && !s->srvFlat[3]); }
       }
       /* A new command buffer knows no handles. */
       CHECK(SUCCEEDED(flush(&dev, false)) && !dev.cmd);
@@ -2820,6 +2828,66 @@ static void direct_binding_contract()
       CHECK(draw() && wrote({{first + 17, {0x82}}, {first + 25, {0x81}}}));
       resource_unbind(&dev, &images[1]);
       CHECK(!dev.stage[STAGE_PS].srv[1] && draw() && wrote({{first + 17, {0}}}));
+      /* All of this in any order. A draw finds for each slot that its shader
+       * reads the handle of what is there now as the shader declares it, and
+       * waits if that is also the target of the pass before. */
+      {
+         CHECK(SUCCEEDED(flush(&dev, false)));
+         uint32_t seed = legacy ? 7 : 5, seen[NVK_TGD3D_MAX_HANDLES], reads = 0, feedback = 0, switches = 0;
+         auto pick = [&](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
+         Shader both; both.dev = &dev; both.stage = STAGE_PS; both.variants.push_back({0, handle<VkShaderEXT>(606)});
+         both.samplerMask = 0xf; both.srvMask[0] = 0x3ff; // Every slot, half of them as arrays.
+         for (unsigned i = 0; i < 10; ++i) both.srvKind[i] = i & 1 ? 6 : 5;
+         both.srvs_known(); CHECK(both.srvFlat[0] == 0x155);
+         Shader *const shaders[]{&ps, &arrays, &more, &both, nullptr};
+         Sampler samplers[2]{{&dev, handle<VkSampler>(11), 11u << 20}, {&dev, handle<VkSampler>(12), 12u << 20}};
+         View *const targets[]{&rtv, &second};
+         auto &stage = dev.stage[STAGE_PS];
+         auto listen = [&] {
+            for (const auto &[n, values] : handleWrites) std::copy(values.begin(), values.end(), seen + n);
+            handleWrites.clear(); constantWrites.clear();
+         };
+         listen();
+         for (unsigned step = 0; step < 20000; ++step) {
+            const VkCommandBuffer previous = dev.cmd;
+            switch (pick(12)) {
+            case 0: case 1: case 2: shader(shaders[pick(5)]); ++switches; break;
+            case 3: case 4: case 5: srv(pick(10), pick(5) ? &views[pick(4)] : nullptr); break;
+            case 6: { D3D10DDI_HSAMPLER s{pick(3) ? &samplers[pick(2)] : nullptr}; table.pfnPsSetSamplers({&dev}, pick(4), 1, &s); break; }
+            case 7: if (!pick(6)) retarget(targets[pick(2)]); break;
+            case 8: if (!pick(30)) CHECK(SUCCEEDED(flush(&dev, false))); break;
+            default: break;
+            }
+            if (!pick(3)) continue;
+            if (!dev.cmd || dev.cmd != previous) std::fill(std::begin(seen), std::end(seen), UINT32_MAX);
+            const Resource *target = dev.rtv[0]->res; const bool open = dev.rendering;
+            bool samplesTarget = false;
+            const uint64_t before = dev.stats.renderPasses;
+            CHECK((table.pfnDraw({&dev}, 3, 0), true)); listen();
+            for (unsigned slot = 0; stage.shader && slot < 10; ++slot) {
+               if (!stage.shader->reads_srv(slot)) continue;
+               const View *view = stage.srv[slot];
+               const uint32_t kind = stage.shader->srvKind[slot];
+               uint32_t want = 0;
+               if (view && view->res->samples == VK_SAMPLE_COUNT_1_BIT)
+                  want = uint32_t(uintptr_t(view->res->storage.image)) + (kind == 6 ? 0x1000 : 0);
+               CHECK(seen[first + 16 + slot] == want && dev.handles[first + 16 + slot] == want); ++reads;
+               if (!view) continue;
+               CHECK(view->res->storage.lastUse == dev.recordingSeq());
+               samplesTarget |= view->res == target;
+               CHECK(view->res == target || view->res->storage.writeSerial <= dev.barrierSerial);
+            }
+            for (unsigned slot = 0; stage.shader && slot < 4; ++slot)
+               if (stage.shader->samplerMask >> slot & 1)
+                  CHECK(seen[first + 15 - slot] == (stage.sampler[slot] ? stage.sampler[slot]->handle : 0x55u << 20));
+            CHECK(dev.stats.renderPasses == before + (samplesTarget || !open)); feedback += samplesTarget && open;
+            CHECK(dev.passReady == !samplesTarget && FAILED(dev.lost) == false);
+         }
+         CHECK(reads > 20000 && feedback > 300 && switches > 2000);
+         for (UINT i = 0; i < 4; ++i) { D3D10DDI_HSAMPLER none{}; table.pfnPsSetSamplers({&dev}, i, 1, &none); }
+         for (UINT i = 0; i < 10; ++i) srv(i, nullptr);
+         retarget(&rtv); shader(&ps); CHECK(draw() && draw() && wrote({}));
+      }
       /* A draw without its textures must not happen. It reports that once,
        * and the only way a draw may: the device is gone. */
       for (auto &entry : views[0].cache) entry = {};
@@ -2830,7 +2898,8 @@ static void direct_binding_contract()
       cmd_destroy(&dev);
    }
    std::puts("PASS: handles of 5 x (16 + 32) or 4 x (16 + 48) slots; only changed slots that shaders read are written, in ascending ranges; "
-             "arrays, mismatches, empty slots, slots without handles, new command buffers, destroyed and rotated objects and failures (CPU control)");
+             "arrays, mismatches, empty slots, slots without handles, new command buffers, destroyed and rotated objects and failures; "
+             "2 x 20000 random steps with targets that are read (CPU control)");
 }
 
 /* Every command by name, in the order of recording. */

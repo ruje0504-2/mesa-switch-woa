@@ -404,6 +404,7 @@ void reflect(Shader *shader, const ir::Builder &builder)
          break;
       }
    }
+   shader->srvs_known();
    shader->reflected = true;
 }
 
@@ -868,28 +869,36 @@ void APIENTRY DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle)
    shader->~Shader();
 }
 
+/* Which of these slots the shader declares as another kind than the one before. */
+[[gnu::noinline]]
+static uint32_t other_kinds(const Device *dev, const StageBindings &s, uint32_t word, uint32_t slots)
+{
+   uint32_t others = 0;
+   for (; slots; slots &= slots - 1) {
+      const uint32_t slot = word * 32 + __builtin_ctz(slots);
+      /* A descriptor set has no other slots than its shaders read. */
+      if (slot >= dev->directSrvs || (s.srvKind[slot] != s.shader->srvKind[slot] && s.srv[slot]))
+         others |= slots & -slots;
+   }
+   return others;
+}
+
 /* Marks the slots for which the shader just bound needs another handle than
  * the one in the command buffer. False if the shader reads no such slot. */
-static bool mark_textures(const Device *dev, StageBindings &s)
+static inline bool mark_textures(const Device *dev, StageBindings &s)
 {
    const Shader *shader = s.shader;
-   bool stale = (s.samplerDirty & shader->samplerMask) != 0;
-   for (uint32_t word = 0; word < std::size(s.srvDirty); ++word) {
+   uint32_t stale = s.samplerDirty & shader->samplerMask;
+   for (uint32_t word = 0; word < shader->srvWords; ++word) {
       const uint32_t reads = shader->srvMask[word];
-      if (!reads)
-         continue;
       /* A buffer may have got other storage while no shader read it. */
       uint32_t dirty = s.srvDirty[word] | shader->srvBufferMask[word];
-      for (uint32_t mask = reads & ~dirty; mask; mask &= mask - 1) {
-         const uint32_t slot = word * 32 + __builtin_ctz(mask);
-         /* A descriptor set has no other slots than its shaders read. */
-         if (slot >= dev->directSrvs || (s.srvKind[slot] != shader->srvKind[slot] && s.srv[slot]))
-            dirty |= mask & -mask;
-      }
+      if (const uint32_t slots = reads & ~dirty & ~(s.srvFlat[word] & shader->srvFlat[word]))
+         dirty |= other_kinds(dev, s, word, slots);
       s.srvDirty[word] = dirty;
-      stale |= (dirty & reads) != 0;
+      stale |= dirty & reads;
    }
-   return stale;
+   return stale != 0;
 }
 
 void set_shader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle, Stage stage)

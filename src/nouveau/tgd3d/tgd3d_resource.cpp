@@ -1362,7 +1362,7 @@ static void buffer_renamed(Device *dev, Resource *res)
       /* set_shader() does this for the shaders bound later. */
       for (uint32_t s = 0; dev->directSrvs && s < GRAPHICS_STAGE_COUNT; ++s) {
          StageBindings &stage = dev->stage[s];
-         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); ++word) {
+         for (uint32_t word = 0; stage.shader && word < stage.shader->srvWords; ++word) {
             stage.srvDirty[word] |= stage.shader->srvBufferMask[word];
             if (stage.shader->srvBufferMask[word])
                dev->dirty |= dirty_textures(s);
