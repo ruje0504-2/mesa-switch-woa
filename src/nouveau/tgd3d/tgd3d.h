@@ -497,7 +497,18 @@ struct ShaderVariant {
 
 /* PS key bits32..35 encode storage samples. Forced1 on an MSRT also needs
  * single-point input coverage, independently of its output sample mask. */
+constexpr uint64_t PS_SAMPLES_BITS = UINT64_C(15) << 32;
 constexpr uint64_t PS_FORCED_SINGLE_COVERAGE_BIT = UINT64_C(1) << 36;
+
+/* 0b101 -> 0b110011: the two bits of each register in a key of numeric classes. */
+static inline uint32_t register_pairs(uint32_t mask)
+{
+   mask = (mask | mask << 8) & 0x00ff00ff;
+   mask = (mask | mask << 4) & 0x0f0f0f0f;
+   mask = (mask | mask << 2) & 0x33333333;
+   mask = (mask | mask << 1) & 0x55555555;
+   return mask * 3;
+}
 
 struct ShaderBinding {
    uint32_t binding, slot;
@@ -533,6 +544,11 @@ struct Shader {
    uint64_t uavMask = 0, uavBufferMask = 0;
    uint32_t inputRegisters = 0;     /* VS: v# registers read */
    uint32_t outputRegisters = 0;    /* PS: o# registers written */
+   /* PS: the numeric classes which it declares for them, two bits each. */
+   uint32_t outputClasses = 0;
+   /* PS: which of PS_SAMPLES_BITS and PS_FORCED_SINGLE_COVERAGE_BIT make a
+    * difference. Few shaders ask for the samples or for the coverage. */
+   uint64_t sampleKey = 0;
    bool reads_srv(UINT slot) const { return srvMask[slot / 32] >> (slot % 32) & 1; }
    void srvs_known();
    bool reflected = false;

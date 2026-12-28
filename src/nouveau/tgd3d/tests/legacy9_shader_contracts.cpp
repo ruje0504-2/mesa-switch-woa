@@ -1275,6 +1275,73 @@ void link_controls(const char *out) {
    compile_fixture(volume, out, volumeLinked);
 }
 
+// What a pixel shader becomes behind a vertex shader which writes `outputs`.
+std::vector<uint32_t> linked_code(const std::shared_ptr<const ShaderSource> &pixel, const std::shared_ptr<const ir::IoMap> &outputs) {
+   const auto module = ShaderSource::link_pixel(pixel, outputs)->convert();
+   require(bool(module), "linked module");
+   ir::legalizeIr(*module, {});
+   Mapping mapping;
+   spirv::SpirvBuilder::Options options{};
+   options.floatControls2 = false;
+   spirv::SpirvBuilder builder(*module, mapping, options);
+   builder.buildSpirvBinary();
+   return builder.getSpirvBinary();
+}
+
+// Which pixel shaders are drawn as they were created.
+void takeover_controls() {
+   const auto map = [](std::initializer_list<std::pair<ir::IoLocation, ir::IoSemantic>> entries) {
+      auto result = std::make_shared<ir::IoMap>();
+      for (const auto &entry : entries) result->add(entry.first, entry.second);
+      return result;
+   };
+   const auto place = [](uint32_t location, uint32_t mask) { return ir::IoLocation(ir::IoEntryType::ePerVertex, location, mask); };
+   ShaderInterface pixel, vertex;
+   const auto takes = [&](const std::shared_ptr<const ir::IoMap> &inputs, const std::shared_ptr<const ir::IoMap> &outputs) {
+      pixel.inputs = inputs; vertex.outputs = outputs;
+      return pixel_takes_over(pixel, vertex);
+   };
+   const ir::IoLocation position(ir::BuiltIn::ePosition, 15), face(ir::BuiltIn::eIsFrontFace, 1), planes(ir::BuiltIn::eClipDistance, 63);
+   const auto inputs = map({{place(3, 7), {"texcoord", 1}}, {place(0, 15), {"color", 0}}, {position, {}}, {face, {}}});
+   require(takes(inputs, map({{place(3, 7), {"texcoord", 1}}, {place(0, 15), {"color", 0}}, {position, {"position", 0}}})),
+      "exactly what is read");
+   require(takes(inputs, map({{place(0, 15), {"COLOR", 0}}, {place(1, 15), {"color", 1}}, {place(3, 15), {"TexCoord", 1}}, {planes, {}}})),
+      "more registers, more components, position not among them");
+   require(!takes(inputs, map({{place(3, 3), {"texcoord", 1}}, {place(0, 15), {"color", 0}}})), "a component is not written");
+   require(!takes(inputs, map({{place(0, 15), {"color", 0}}})) && !takes(inputs, map({{place(3, 7), {"texcoord", 1}}})) &&
+      !takes(inputs, map({})), "a register is not written");
+   require(!takes(inputs, map({{place(3, 7), {"texcoord", 2}}, {place(0, 15), {"color", 0}}})) &&
+      !takes(inputs, map({{place(3, 7), {"tangent", 1}}, {place(0, 15), {"color", 0}}})), "something else at the same place");
+   require(!takes(inputs, map({{place(4, 7), {"texcoord", 1}}, {place(0, 15), {"color", 0}}})) &&
+      !takes(inputs, map({{place(3, 7), {"color", 0}}, {place(0, 15), {"texcoord", 1}}})), "the same at another place");
+   require(!takes(map({{place(3, 6), {"texcoord", 1}}}), map({{place(3, 15), {"texcoord", 1}}})),
+      "Vulkan matches variables which begin at the same component");
+   require(takes(map({{place(3, 1), {"fog", 0}}, {place(3, 6), {"texcoord", 1}}}),
+      map({{place(3, 14), {"texcoord", 1}}, {place(3, 1), {"fog", 0}}})), "two of them share a register");
+   require(takes(map({}), map({})) && takes(map({{face, {}}}), map({})), "nothing of the vertex shader is read");
+   require(!takes(nullptr, map({})) && !takes(map({}), nullptr), "an interface is not known");
+
+   // Linking such a shader gives what linking it to its own inputs does: all
+   // of them are there and stay where they are.
+   uint32_t taken = 0, others = 0;
+   for (const auto &p : fixtures) {
+      if (p.stage != ShaderStage::Pixel) continue;
+      const auto source = snapshot(p);
+      const auto created = source->reflection();
+      const auto exact = linked_code(source, created->inputs);
+      for (const auto &v : fixtures) {
+         if (v.stage != ShaderStage::Vertex) continue;
+         const auto producer = snapshot(v)->reflection();
+         const auto linked = ShaderSource::link_pixel(source, producer->outputs)->reflection();
+         require(pixel_takes_over(*linked, *producer), "a linked shader reads only what there is");
+         if (!pixel_takes_over(*created, *producer)) { ++others; continue; }
+         require(linked_code(source, producer->outputs) == exact, "linking would not change this shader");
+         ++taken;
+      }
+   }
+   require(taken > 50 && others > 50, "both kinds of pairs are among them");
+}
+
 void predicate_controls(const char *out) {
    for (uint32_t major : {2u,3u}) for (auto stage : {ShaderStage::Vertex, ShaderStage::Pixel}) {
       for (uint32_t opcode : {1u,0x28u,0x1au,0x60u}) {
@@ -1441,6 +1508,7 @@ void legacy9_shader_contracts() {
    predicate_controls(nullptr);
    vertex_input_controls(nullptr);
    link_controls(nullptr);
+   takeover_controls();
    sampler_controls();
    sampler_state_controls();
    buffer_controls();
@@ -1463,6 +1531,7 @@ int main(int argc, char **argv) {
    predicate_controls(out);
    vertex_input_controls(out);
    link_controls(out);
+   takeover_controls();
    sampler_controls();
    sampler_state_controls();
    buffer_controls();

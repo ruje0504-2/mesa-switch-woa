@@ -22,6 +22,10 @@
  * more: only what draws really referred to since the last lock without it
  * stays as it is.
  *
+ * A pixel shader may follow its vertex shader as it was created or as a version
+ * for that vertex shader. The check finds out whether the first is allowed and
+ * whether NVK makes the same machine code of both.
+ *
  * What the driver derives, like generated shaders and their constants, sampler
  * headers and the state of the 3D engine, goes to <log>; it has to be the same
  * for two trees which should behave alike, and for the second run of every
@@ -34,7 +38,11 @@
 
 #include "tgd3d_legacy9.h"
 
+#include "ir/passes/ir_pass_lower_io.h"
+
+#include <algorithm>
 #include <array>
+#include <map>
 
 using namespace host;
 using namespace tgd3d;
@@ -208,6 +216,8 @@ private:
    void draw_user(D3DPRIMITIVETYPE type, UINT primitives, UINT count);
    using Source = std::array<const uint8_t *, 3>;
    void expect(UINT count, const std::vector<uint32_t> &vertices, const Source &streams, const UINT (&strides)[3]);
+   uint32_t pixel_identity(const Shader &pixel, const Shader &vertex);
+   std::vector<uint8_t> machine_code(const Shader &shader);
    UINT available() const;
    Device *state() const { return static_cast<legacy9::LegacyDevice *>(d3d_->handle)->slot.state; }
    static uint64_t address(HANDLE surface)
@@ -217,7 +227,7 @@ private:
 
    struct {
       uint64_t draws, vertices, attributes, constants, promoted, unread, textures, samplers, indexed, user, moved, promises,
-         discards, instanced, fixed, refused, queries;
+         discards, instanced, fixed, refused, queries, created, linked, compared;
    } seen = {};
 
    Device9 *d3d_ = nullptr;
@@ -228,6 +238,7 @@ private:
    std::vector<std::unique_ptr<BufferRef>> vertices_, indices_;
    std::vector<std::unique_ptr<TextureRef>> textures_;
    std::vector<std::unique_ptr<ShaderRef>> shaders_[2];
+   std::map<std::vector<uint8_t>, uint32_t> follows_; /* pixel shaders drawn as created */
    std::vector<std::unique_ptr<DeclarationRef>> declarations_;
    std::vector<std::unique_ptr<TargetRef>> targets_;
    HANDLE depth_ = nullptr;
@@ -549,6 +560,7 @@ Check9::new_shader(bool pixel)
 {
    auto s = std::make_unique<ShaderRef>();
    s->desc.salt = ++serial_ & 0xffff;
+   s->desc.second = chance(pixel ? 30 : 60);
    if (pixel) {
       s->desc.constants = pick(24);
       s->desc.textures = pick(5);
@@ -1061,6 +1073,58 @@ Check9::available() const
    return count;
 }
 
+/* All that NVK has made of a shader: what it tells the hardware about it, its
+ * code, constants and listings, but not the hashes of what it comes from. */
+std::vector<uint8_t>
+Check9::machine_code(const Shader &shader)
+{
+   Device *dev = state();
+   const VkShaderEXT handle = shader.variants.at(0).shader;
+   size_t size = 0;
+   std::vector<uint8_t> data;
+   if (dev->vk.GetShaderBinaryDataEXT(dev->vkdev, handle, &size, nullptr) == VK_SUCCESS) data.resize(size);
+   if (!size || dev->vk.GetShaderBinaryDataEXT(dev->vkdev, handle, &size, data.data()) != VK_SUCCESS)
+      error("a pixel shader has no code");
+   constexpr size_t digest = 48, digest_size = 32; /* in Mesa's header, over everything behind it */
+   if (data.size() > digest + digest_size) std::fill_n(data.begin() + digest, digest_size, 0);
+   static const char source[] = "source_blake3: {";
+   const auto at = std::search(data.begin(), data.end(), source, source + sizeof(source) - 1);
+   std::fill(at, std::find(at, data.end(), '}'), 0);
+   return data;
+}
+
+/* The name of a pixel shader in the log is that of its version for the vertex
+ * shader, although the driver may draw it as it was created if it takes over
+ * just what that one writes. */
+uint32_t
+Check9::pixel_identity(const Shader &pixel, const Shader &vertex)
+{
+   const auto producer = vertex.legacy->reflection();
+   const auto version = legacy9::ShaderSource::link_pixel(pixel.legacy, producer->outputs);
+   const auto own = pixel.legacy->identity(), linked = version->identity();
+   if (own.size() >= linked.size()) {
+      seen.linked++;
+      return hash(own.data(), own.size());
+   }
+   seen.created++;
+   const auto known = follows_.emplace(linked, hash(linked.data(), linked.size()));
+   if (known.second) {
+      using dxbc_spv::ir::IoMap;
+      using dxbc_spv::ir::ShaderStage;
+      if (!IoMap::checkCompatibility(ShaderStage::eVertex, *producer->outputs, ShaderStage::ePixel,
+                                     *pixel.legacy->reflection()->inputs, true))
+         error("the pixel shader reads something else than the vertex shader writes");
+      auto *dev = static_cast<legacy9::LegacyDevice *>(d3d_->handle);
+      alignas(Shader) char storage[sizeof(Shader)];
+      d3d_->check(create_legacy9_shader(state(), version, reinterpret_cast<Shader *>(storage)), "a linked pixel shader");
+      if (machine_code(pixel) != machine_code(*reinterpret_cast<Shader *>(storage)))
+         error("linking changes the machine code of a pixel shader");
+      dev->graphics.pfnDestroyShader(dev->handle(), {storage});
+      seen.compared++;
+   }
+   return known.first->second;
+}
+
 /* Keeps what the draw just made should find. `vertices` has the number of
  * every vertex in the order they are drawn. */
 void
@@ -1116,7 +1180,8 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
       const ShaderRef *a = application[s];
       if (s != STAGE_GS) {
          const auto identity = shader->legacy->identity();
-         out.identity = hash(identity.data(), identity.size());
+         out.identity = s == STAGE_PS ? pixel_identity(*shader, *dev->stage[STAGE_VS].shader) :
+                                        hash(identity.data(), identity.size());
          if (a && shader->legacy->code() != a->code)
             error("%s is not the application's shader", stage_name[s]);
       }
@@ -1480,6 +1545,8 @@ Check9::report() const
           ", texture uploads %" PRIu64 "\n", s.constants, s.promoted, s.unread, s.textures, s.samplers, gpu_.uploads);
    printf("textures and samplers found through handles %" PRIu64 ", through descriptor sets %" PRIu64 "\n",
           gpu_.handles, gpu_.descriptors);
+   printf("pixel shaders drawn as created %" PRIu64 ", linked to the vertex shader %" PRIu64 "; %" PRIu64
+          " pairs have the same machine code either way\n", s.created, s.linked, s.compared);
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), late submissions %" PRIu64
           ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises, s.discards, gpu_.late, s.refused,
           s.queries);

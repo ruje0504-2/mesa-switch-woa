@@ -172,6 +172,7 @@ std::shared_ptr<const ShaderSource> ShaderSource::link_pixel(const std::shared_p
    linked->m_linePerspective = linePerspective;
    return linked;
 }
+bool pixel_takes_over(const ShaderInterface &, const ShaderInterface &) { return false; }
 std::shared_ptr<const ShaderSource> ShaderSource::line_geometry(const std::shared_ptr<const ShaderSource> &) { return {}; }
 std::shared_ptr<const ShaderInterface> ShaderSource::reflection() const
 {

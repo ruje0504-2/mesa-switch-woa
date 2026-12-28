@@ -7,8 +7,8 @@
  *
  * Left out, because the host cannot run them:
  *  - the shader contracts which compile HLSL (d3dcompiler is a Windows DLL),
- *  - the ones about video, the Direct3D 9 adapter capabilities, child
- *    processes and handle counts.
+ *  - the ones about video, the Direct3D 9 adapter capabilities and handle
+ *    counts.
  * The order of the others is the one of ../contracts.cpp. Those about tracing
  * are here because they need the host's stand-in for ETW.
  *
@@ -33,7 +33,6 @@ ABSENT(video_contracts)
 ABSENT(frame_pacing_contracts)
 ABSENT(legacy9_blend_contracts)
 #undef ABSENT
-void shader_cache_contracts(bool) { absent("shader_cache_contracts"); }
 
 /* The Vulkan driver and the kernel's fences, which other host programs have. */
 namespace host {
@@ -107,11 +106,19 @@ static const Contract contracts[] = {
    {"sampled_depth_contract with handles", [] { sampled_depth_contract(true); }},
    C(device_contracts), C(query_recording_contract),
    {"query_recording_contract with handles", [] { query_recording_contract(true); }}, C(view_lifetime_contract), C(bound_views_contract),
+   C(created_variant_contract), {"created_variant_contract with a disk cache", [] { created_variant_contract(true); }},
+   {"shader_contract", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_contract(g_PS, false, "tgd3d-ps.spv"); }},
+   {"shader_cache_contracts", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_cache_contracts(false); }},
+   C(tess_shader_contract),
 };
 #undef C
 
 int main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--shader-cache-child")) {
+      shader_cache_contracts(true);
+      return 0;
+   }
    const size_t count = std::size(contracts);
    const auto number = [&](int i) {
       size_t value = count;

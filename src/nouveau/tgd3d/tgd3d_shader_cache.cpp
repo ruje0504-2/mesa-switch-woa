@@ -64,6 +64,7 @@ static GraphicsShaderRecord reflection_record(const Shader &s)
    r.tessIoMask = s.tessIoMask;
    r.inputControlPoints = s.inputControlPoints; r.tessDomain = s.tessDomain;
    r.groupSize = s.groupSize; r.bindingCount = s.bindings.size();
+   r.samples = s.sampleKey >> 32;
    return r;
 }
 
@@ -385,7 +386,9 @@ static bool valid_record(const GraphicsShaderRecord &r, const uint8_t *kinds,
    const bool compute = stage == STAGE_CS;
    const bool tess = stage == STAGE_HS || stage == STAGE_DS;
    const unsigned cbLimit = compute ? D3D_CB_SLOTS : std::min<uint32_t>(caps.cbSlots, D3D_CB_SLOTS);
-   if (r.stage != stage || stage >= STAGE_COUNT || r.reserved ||
+   const uint32_t samplesBits = PS_SAMPLES_BITS >> 32, coverageBit = PS_FORCED_SINGLE_COVERAGE_BIT >> 32;
+   if (r.stage != stage || stage >= STAGE_COUNT || (r.samples & ~(samplesBits | coverageBit)) ||
+       ((r.samples & samplesBits) && (r.samples & samplesBits) != samplesBits) || (stage != STAGE_PS && r.samples) ||
        r.bindingCount != bindings.size() || r.bindingCount > maxBindings ||
        (r.cbMask >> cbLimit) || (r.samplerMask >> D3D_SAMPLER_SLOTS) ||
        (r.inputRegisters >> 16) || (r.outputRegisters >> 8) ||
@@ -582,6 +585,7 @@ VkResult import_graphics_shader(GraphicsShaderShortcut &s, const VkShaderCreateI
       shader.samplerMask = r.samplerMask;
       shader.inputRegisters = r.inputRegisters;
       shader.outputRegisters = r.outputRegisters;
+      shader.sampleKey = uint64_t(r.samples) << 32;
       shader.uavMask = r.uavMask;
       shader.uavBufferMask = r.uavBufferMask;
       shader.inputControlPoints = r.inputControlPoints;
@@ -615,6 +619,7 @@ static void remember_graphics_shader(const GraphicsShaderShortcut *s, const cach
    r.samplerMask = shader.samplerMask;
    r.inputRegisters = shader.inputRegisters;
    r.outputRegisters = shader.outputRegisters;
+   r.samples = shader.sampleKey >> 32;
    memcpy(r.srvMask, shader.srvMask, sizeof(r.srvMask));
    memcpy(r.srvBufferMask, shader.srvBufferMask, sizeof(r.srvBufferMask));
    r.uavMask = shader.uavMask;

@@ -28,7 +28,8 @@ struct Scene : Device9 {
    HANDLE decl, vs[SHADERS], ps[SHADERS], queries[FRAMES][QUERIES];
    std::vector<Vertex9> batch;
    std::vector<uint16_t> batch_indices;
-   unsigned ring_at = 0, index_at = 0, frame = 0;
+   unsigned ring_at = 0, index_at = 0, frame = 0, salt = SHADERS;
+   HANDLE newest[2] = {};
 
    explicit Scene(Adapter &adapter) : Device9(adapter)
    {
@@ -69,6 +70,18 @@ struct Scene : Device9 {
    {
       check(ddi.pfnSetVertexShaderFunc(handle, vs[i % SHADERS]), "SetVertexShaderFunc");
       check(ddi.pfnSetPixelShader(handle, ps[i % SHADERS]), "SetPixelShader");
+   }
+   /* Two which nobody has seen before, in place of the previous ones. */
+   void new_shaders()
+   {
+      const HANDLE old[2] = {newest[0], newest[1]};
+      newest[0] = vertex_shader(assemble9_vertex({16, 0, ++salt}));
+      newest[1] = pixel_shader(assemble9_pixel({4, 2, salt}));
+      check(ddi.pfnSetVertexShaderFunc(handle, newest[0]), "SetVertexShaderFunc");
+      check(ddi.pfnSetPixelShader(handle, newest[1]), "SetPixelShader");
+      if (!old[0]) return;
+      check(ddi.pfnDeleteVertexShaderFunc(handle, old[0]), "DeleteVertexShaderFunc");
+      check(ddi.pfnDeletePixelShader(handle, old[1]), "DeletePixelShader");
    }
    void matrix(unsigned i)
    {
@@ -202,6 +215,8 @@ const BenchCase<Scene> cases[] = {
        s.check(s.ddi.pfnDrawIndexedPrimitive2(s.handle, &d, 2, s.batch_indices.data(), nullptr), "DrawIndexedPrimitive2"); }, 1000,
     "24 vertices and 36 indices from user memory"},
    {"9_shader", [](Scene &s, unsigned i) { s.shaders(i); s.draw_mesh(); }, 1000, "another vertex and pixel shader"},
+   {"9_new_shaders", [](Scene &s, unsigned) { s.new_shaders(); s.draw_mesh(); }, 16,
+    "create a vertex and a pixel shader and use them"},
    {"9_fixed", [](Scene &s, unsigned) {
        s.check(s.ddi.pfnSetPixelShader(s.handle, nullptr), "SetPixelShader"); s.draw_mesh(); }, 1000,
     "fixed-function pixel stages, nothing changes"},

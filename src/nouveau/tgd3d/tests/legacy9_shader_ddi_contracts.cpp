@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <random>
 
 namespace {
@@ -2729,6 +2730,9 @@ void native_shader_switches(UINT seed)
       const bool feeds = divisor && (own ? layout == 1 && bound[0] == undeclared - 1 : layout > transformed);
       return (!own || fits(0, bound[0])) && fits(1, bound[1]) && (instances || !feeds) ? S_OK : D3DERR_INVALIDCALL;
    };
+   // Pixel shaders as they were created, and which of them were drawn like that.
+   std::map<std::vector<uint32_t>, std::shared_ptr<const ShaderSource>> originals;
+   UINT unlinked = 0, linked = 0;
    const auto verify = [&] {
       auto &d = f.device;
       const auto *vertex = d.stage[STAGE_VS].shader;
@@ -2737,8 +2741,19 @@ void native_shader_switches(UINT seed)
          const bool fixed = generated(stage);
          const auto &s = d.stage[stage ? STAGE_PS : STAGE_VS];
          CHECK(s.shader && s.shader->legacy->code() == (fixed ? generated_code(stage) : program[bound[stage]].code));
-         if (stage) // As it follows this vertex shader.
-            CHECK(ShaderSource::link_pixel(s.shader->legacy, vertex->legacy->reflection()->outputs)->identity() == s.shader->legacy->identity());
+         if (stage) {
+            // As it was created, or as it follows a vertex shader which does
+            // not write just what it reads.
+            const auto &code = s.shader->legacy->code();
+            auto &original = originals[code];
+            ShaderError error;
+            if (!original) original = ShaderSource::snapshot(code.data(), code.size() * 4, ShaderStage::Pixel, error);
+            const auto outputs = vertex->legacy->reflection();
+            const bool created = pixel_takes_over(*original->reflection(), *outputs);
+            const auto wanted = created ? original : ShaderSource::link_pixel(original, outputs->outputs);
+            CHECK(s.shader->legacy->identity() == wanted->identity());
+            ++(created ? unlinked : linked);
+         }
          const auto reflection = s.shader->legacy->reflection();
          for (uint32_t banks = s.shader->cbMask & 7; banks; banks &= banks - 1) {
             const UINT bank = __builtin_ctz(banks), used = reflection->usedBytes[bank];
@@ -2881,19 +2896,19 @@ void native_shader_switches(UINT seed)
    costs({}, 0, 1);
    bind(1, pixel + 3);
    costs({0, 0, 0, 1}, 0, 1);
-   // Vertex shaders which write the same leave the pixel shader alone.
+   // Vertex shaders which write what it reads leave the pixel shader alone.
    bind(0, 1);
    costs({0, 0, 2, 2 + 1}, 1, 0);
    bind(0, 0);
    costs({}, 1, 0);
    bind(0, 1);
    costs({}, 1, 0);
-   bind(0, 2); // The first one which reads the sampler constants.
-   costs({0, 1, 1, 1}, 1, 1);
+   bind(0, 2); // Writes a color as well. The first one which reads the sampler constants.
+   costs({0, 1, 1, 1}, 1, 0);
    bind(0, 1);
-   costs({}, 1, 1);
+   costs({}, 1, 0);
    bind(0, 2);
-   costs({}, 1, 1);
+   costs({}, 1, 0);
    // Had a flat texture before, but now there is a cube.
    bind_texture(1, 0, textures[2]);
    bind(1, pixel + 2);
@@ -3147,7 +3162,9 @@ void native_shader_switches(UINT seed)
       if (!pick(3)) complete();
    }
    std::printf("%u draws, %u with generated shaders, %u of instances, after %u switches of shaders have what the API bound, "
-               "%u refused, %u failed\n", draws, own, repeated, switches, refused, failures);
+               "%u refused, %u failed; %u times with the pixel shader as created, %u linked\n", draws, own, repeated, switches,
+               refused, failures, unlinked, linked);
+   CHECK(unlinked > operations / 4 && linked > operations / 20);
    CHECK(switches > operations / 6 && draws > operations / 2 && refused > operations / 60 && failures > 1);
    CHECK(own > operations / 4 && repeated > operations / 100);
    CHECK(own > operations / 5);
@@ -4456,6 +4473,131 @@ void native_inclusive_lines()
    }
    texgen.Value=5u<<16;CHECK(t.pfnSetTextureStageState(d,&texgen)==D3DERR_NOTAVAILABLE);
    texgen.Value=0x10008;CHECK(t.pfnSetTextureStageState(d,&texgen)==D3DERR_NOTAVAILABLE);
+}
+
+// A pixel shader that reads just what the vertex shader writes is drawn as it
+// was created. Behind others it is compiled again, once for each set of outputs.
+void native_linked_pixels()
+{
+   const UINT made = creates, gone = destroys;
+   {
+      NativeFixture f;
+      auto &t = f.table;
+      const HANDLE device = &f.legacy;
+      auto &caps = f.adapter.vk.caps;
+      caps.bresenhamLines = caps.geometryShader = caps.depthClamp = true;
+      f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY { ++nativeIo->draws; };
+      f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE, UINT, UINT, INT) APIENTRY { ++nativeIo->draws; };
+      const auto vertices = [&](const std::vector<UINT> &outputs, const std::vector<UINT> &body) {
+         std::vector<UINT> code{0xfffe0300, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0xe00f0000};
+         code.insert(code.end(), outputs.begin(), outputs.end());
+         code.insert(code.end(), {0x02000001, 0xe00f0000, 0x90e40000}); // mov o0, v0
+         code.insert(code.end(), body.begin(), body.end());
+         code.push_back(0xffff);
+         D3DDDIARG_CREATEVERTEXSHADERFUNC args{UINT(code.size() * 4)};
+         CHECK(t.pfnCreateVertexShaderFunc(device, &args, code.data()) == S_OK);
+         return args.ShaderHandle;
+      };
+      // Coordinates and a color in o1 and o2.
+      const std::vector<UINT> both{0x0200001f, 0x80000005, 0xe00f0001, 0x0200001f, 0x8000000a, 0xe00f0002};
+      const HANDLE full = vertices(both, {0x02000001, 0xe00f0001, 0xa0e40000, 0x02000001, 0xe00f0002, 0xa0e40001});
+      const HANDLE same = vertices(both, {0x02000001, 0xe00f0001, 0xa0e40002, 0x02000001, 0xe00f0002, 0xa0e40003});
+      const HANDLE more = vertices({0x0200001f, 0x8000000a, 0xe00f0001, 0x0200001f, 0x80010005, 0xe00f0002, 0x0200001f, 0x80000005, 0xe00f0003},
+         {0x02000001, 0xe00f0001, 0xa0e40000, 0x02000001, 0xe00f0002, 0xa0e40001, 0x02000001, 0xe00f0003, 0xa0e40002});
+      const HANDLE less = vertices({0x0200001f, 0x80000005, 0xe00f0001}, {0x02000001, 0xe00f0001, 0xa0e40000});
+      const HANDLE narrow = vertices({0x0200001f, 0x80000005, 0xe0030001, 0x0200001f, 0x8000000a, 0xe00f0002}, // dcl_texcoord o1.xy
+         {0x02000001, 0xe0030001, 0xa0e40000, 0x02000001, 0xe00f0002, 0xa0e40001});
+      const std::vector<UINT> code{0xffff0300, 0x0200001f, 0x80000005, 0x900f0000, 0x0200001f, 0x8000000a, 0x900f0001,
+         0x03000005, 0x800f0800, 0x90e40000, 0x90e40001, 0xffff}; // mul oC0, v0, v1
+      D3DDDIARG_CREATEPIXELSHADER pixel{UINT(code.size() * 4)};
+      const auto create_pixel = [&] { CHECK(t.pfnCreatePixelShader(device, &pixel, code.data()) == S_OK); };
+      create_pixel();
+      CHECK(creates == made + 6);
+      ShaderError error;
+      const auto original = ShaderSource::snapshot(code.data(), code.size() * 4, ShaderStage::Pixel, error);
+
+      const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+      D3DDDIARG_CREATEVERTEXSHADERDECL declaration{};
+      declaration.NumVertexElements = 1;
+      CHECK(t.pfnCreateVertexShaderDecl(device, &declaration, &element) == S_OK);
+      CHECK(t.pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+      const FLOAT data[][4]{{-1, 0, .25f, 1}, {1, 0, .75f, 1}, {0, 1, .5f, 1}};
+      const D3DDDIARG_SETSTREAMSOURCE stream{0, native_buffer(f, data, sizeof(data)), 0, 16};
+      CHECK(t.pfnSetStreamSource(device, &stream) == S_OK);
+      const auto bind_pixel = [&] { CHECK(t.pfnSetPixelShader(device, pixel.ShaderHandle) == S_OK); };
+      bind_pixel();
+      // Draws and returns the shader. Tells whether the backend had to compile
+      // that many, unless this depends on what is still there of deleted ones.
+      constexpr UINT some = UINT_MAX;
+      const auto draw = [&](HANDLE vertex, UINT compiled, D3DPRIMITIVETYPE type = D3DPT_TRIANGLELIST) {
+         CHECK(t.pfnSetVertexShaderFunc(device, vertex) == S_OK);
+         const UINT before = attempts;
+         const D3DDDIARG_DRAWPRIMITIVE args{type, 0, 1};
+         CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK && (compiled == some || attempts == before + compiled));
+         return f.device.stage[STAGE_PS].shader;
+      };
+      const auto follows = [&](const Shader *shader) { // Which vertex shader is bound now.
+         return shader->legacy->identity() ==
+            ShaderSource::link_pixel(original, f.device.stage[STAGE_VS].shader->legacy->reflection()->outputs)->identity();
+      };
+      const auto *created = draw(full, 0);
+      CHECK(created->legacy->identity() == original->identity());
+      CHECK(draw(same, 0) == created && draw(more, 0) == created && draw(full, 0) == created);
+      const auto *shorter = draw(less, 1);
+      CHECK(shorter != created && follows(shorter));
+      CHECK(draw(more, 0) == created);
+      const auto *flat = draw(narrow, 1);
+      CHECK(flat != created && flat != shorter && follows(flat));
+      for (UINT i = 0; i < 2; ++i)
+         CHECK(draw(less, 0) == shorter && draw(full, 0) == created && draw(narrow, 0) == flat && draw(same, 0) == created);
+      // Lines have a version of their own and a geometry shader.
+      const auto *line = draw(full, 2, D3DPT_LINELIST);
+      CHECK(line != created && f.device.stage[STAGE_GS].shader);
+      CHECK(draw(full, 0) == created && !f.device.stage[STAGE_GS].shader && draw(same, 0) == created);
+      CHECK(draw(full, 0, D3DPT_LINELIST) == line && draw(less, 0) == shorter);
+      // Vertices which are transformed already: their shader is generated.
+      const D3DDDIVERTEXELEMENT elements[]{{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITIONT, 0},
+         {0, 0, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0},
+         {0, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0}};
+      D3DDDIARG_CREATEVERTEXSHADERDECL transformed{};
+      transformed.NumVertexElements = 3;
+      CHECK(t.pfnCreateVertexShaderDecl(device, &transformed, elements) == S_OK);
+      CHECK(t.pfnSetVertexShaderDecl(device, transformed.ShaderHandle) == S_OK);
+      CHECK(draw(nullptr, 1) == created && draw(full, 0) == created);
+      CHECK(t.pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
+
+      // The other way round with a new one: lines before anything else.
+      CHECK(t.pfnDeletePixelShader(device, pixel.ShaderHandle) == S_OK);
+      create_pixel();
+      bind_pixel();
+      line = draw(full, some, D3DPT_LINELIST);
+      created = draw(full, 0);
+      CHECK(created != line && created->legacy->identity() == original->identity());
+      CHECK(draw(full, 0, D3DPT_LINELIST) == line && draw(full, 0) == created);
+
+      // Failures: nothing is kept of a version which could not be compiled.
+      f.device.submitted = 5;
+      completed = 5;
+      retire(&f.device, true); // Else the next one is still there as a program.
+      backendResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+      const UINT drawn = f.io.draws, before = attempts;
+      const D3DDDIARG_DRAWPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 1};
+      CHECK(t.pfnSetVertexShaderFunc(device, less) == S_OK);
+      for (UINT i = 1; i <= 2; ++i)
+         CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && attempts == before + i && f.io.draws == drawn);
+      CHECK(draw(full, 0) == created);
+      backendResult = VK_SUCCESS;
+      shorter = draw(less, 1);
+      CHECK(shorter != created && follows(shorter) && draw(full, 0) == created && draw(less, 0) == shorter);
+      // All of them go with the shader they belong to.
+      const UINT left = creates - destroys;
+      CHECK(t.pfnDeletePixelShader(device, pixel.ShaderHandle) == S_OK && !f.device.stage[STAGE_PS].shader);
+      f.device.submitted = completed = 6;
+      retire(&f.device, true);
+      CHECK(creates - destroys == left - 3);
+      completed = 0;
+   }
+   CHECK(creates - made == destroys - gone);
 }
 
 void native_scene_capture()
@@ -6197,6 +6339,7 @@ void legacy9_shader_ddi_contracts()
    native_small_topology(D3DPT_LINELIST);
    native_small_topology(D3DPT_LINESTRIP);
    native_inclusive_lines();
+   native_linked_pixels();
    native_scene_capture();
    native_w_info();
    native_validate_device();

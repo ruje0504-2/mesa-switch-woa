@@ -686,6 +686,8 @@ Check::new_shader(Stage stage)
    }
    d.texel_buffers &= ~d.textures;
    d.inputs = stage == STAGE_VS ? 1 + pick(4) : stage == STAGE_PS ? 1 + pick(2) : 1;
+   for (UINT i = 0; stage != STAGE_GS && i < d.inputs; i++)
+      if (chance(40)) d.types |= (1 + pick(3)) << 2 * i;
    d.salt = serial_++;
    s->object = d3d_->shader(stage, d);
    s->name = std::string(stage_name[stage]) + " " + std::to_string(d.salt);
@@ -1709,6 +1711,11 @@ Check::recreate()
 /* ------------------------------------------------------------------ */
 /* Draws                                                                */
 
+/* The class which a shader declares for an output counts as long as it has no
+ * target, for drivers which know it. */
+template<typename S, typename = void> struct declares_outputs : std::false_type {};
+template<typename S> struct declares_outputs<S, std::void_t<decltype(S::outputClasses)>> : std::true_type {};
+
 static nvk_probe_shader
 variant(const ShaderRef &s, uint64_t key)
 {
@@ -1746,7 +1753,9 @@ Check::expect(ExpectDraw &e, bool indexed)
    if (const ShaderRef *ps = now_.stage[STAGE_PS].shader) {
       for (unsigned i = 0; i < std::min(2u, ps->desc.inputs); i++) {
          const DXGI_FORMAT f = now_.color[i] ? now_.color[i]->desc.format : DXGI_FORMAT_UNKNOWN;
-         keys[STAGE_PS] |= uint64_t(f == DXGI_FORMAT_R32_UINT ? 1 : f == DXGI_FORMAT_R32_SINT ? 2 : 0) << (2 * i);
+         const uint32_t declared = declares_outputs<Shader>::value ? ps->desc.types >> 2 * i & 3 : 0;
+         keys[STAGE_PS] |= uint64_t(f == DXGI_FORMAT_R32_UINT ? 1 : f == DXGI_FORMAT_R32_SINT ? 2 :
+                                    f == DXGI_FORMAT_UNKNOWN && declared < 3 ? declared : 0) << (2 * i);
       }
    }
    for (unsigned s = 0; s < STAGES; s++) {

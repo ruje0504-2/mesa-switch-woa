@@ -13,8 +13,11 @@
 #include <linux/futex.h>
 #include <linux/membarrier.h>
 #include <sched.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -51,6 +54,7 @@ struct Object {
    volatile uint32_t signaled = 0;
    uint64_t due = 0; /* timers: absolute nanoseconds, zero if not set */
    bool manual = false;
+   DWORD status = 0; /* of a process which has ended */
 };
 
 }
@@ -205,6 +209,43 @@ BOOL GetProcessTimes(HANDLE, FILETIME *a, FILETIME *b, FILETIME *c, FILETIME *d)
 {
    *a = *b = *c = *d = FILETIME{1, 0};
    return TRUE;
+}
+
+BOOL CreateProcessW(LPCWSTR, WCHAR *command, SECURITY_ATTRIBUTES *, SECURITY_ATTRIBUTES *, BOOL, DWORD, void *, LPCWSTR,
+                    STARTUPINFOW *, PROCESS_INFORMATION *info)
+{
+   const WCHAR *rest = wcsrchr(command, L'"');
+   HOST_CHECK(rest && rest[1] == L' ');
+   char argument[128];
+   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, rest + 2, -1, argument, sizeof argument, nullptr, nullptr) <= (int)sizeof argument);
+   char name[] = "child", *argv[] = {name, argument, nullptr};
+   pid_t pid;
+   fflush(nullptr);
+   if (posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, argv, environ)) return FALSE;
+   int status;
+   while (waitpid(pid, &status, 0) != pid) HOST_CHECK(errno == EINTR);
+   auto *process = new Object, *thread = new Object;
+   process->manual = process->signaled = thread->manual = thread->signaled = true;
+   process->status = WIFEXITED(status) ? WEXITSTATUS(status) : ~0u;
+   *info = {process, thread};
+   return TRUE;
+}
+BOOL GetExitCodeProcess(HANDLE process, DWORD *status) { *status = static_cast<Object *>(process)->status; return TRUE; }
+DWORD GetTempPathW(DWORD size, WCHAR *out)
+{
+   char path[1024];
+   if (!getcwd(path, sizeof path - 1)) return 0;
+   strcat(path, "/");
+   const DWORD length = strlen(path);
+   if (length >= size) return length + 1;
+   MultiByteToWideChar(CP_UTF8, 0, path, -1, out, size);
+   return length;
+}
+BOOL CreateDirectoryW(LPCWSTR name, SECURITY_ATTRIBUTES *)
+{
+   char path[1024];
+   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, name, -1, path, sizeof path, nullptr, nullptr) <= (int)sizeof path);
+   return !mkdir(path, 0700);
 }
 
 HANDLE CreateEventW(SECURITY_ATTRIBUTES *, BOOL manual, BOOL initial, LPCWSTR)
