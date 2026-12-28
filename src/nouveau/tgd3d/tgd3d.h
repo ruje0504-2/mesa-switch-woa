@@ -402,15 +402,41 @@ struct ElementLayout {
 
 enum class QueryState : uint8_t { Idle, Active, Ended };
 
-/* Vulkan queries cannot span render passes, D3D queries can: an active
- * occlusion or statistics query takes one pool slot per render pass and the
- * result is the sum of the slots. */
-enum { QUERY_SLOTS = 128 };
+/* Vulkan has at most one query of a type open at a time, and one which begins
+ * in a render pass ends there. Direct3D queries overlap as they like and go on
+ * from pass to pass and from submission to submission. So one Vulkan query
+ * counts for all active Direct3D queries of its type, from a draw until others
+ * are active at a draw or the pass ends, and the result of a Direct3D query is
+ * the sum of the Vulkan queries which counted for it. */
+enum QueryType : uint8_t { QUERY_OCCLUSION, QUERY_STATISTICS, QUERY_TIMESTAMP, QUERY_TYPES };
 
-/* Older pools a query may keep for reuse once the GPU is done with them.
- * Present keeps two earlier frames queued by default (presentLatency). The
- * device budget bounds pools held by idle queries; beyond it they are freed. */
-enum { QUERY_SPARE_POOLS = 2, QUERY_SPARE_POOL_BUDGET = 256 };
+/* Every pool is an allocation of its own, so the Direct3D queries of a type
+ * share them. A pool hands out its queries one after the other and starts over
+ * when nobody needs their results any more and the GPU is done with them. */
+constexpr uint32_t query_pool_size[QUERY_TYPES] = {256, 32, 64};
+struct QueryPool {
+   VkQueryPool pool = VK_NULL_HANDLE;
+   uint32_t used = 0;    /* queries handed out since the last reset */
+   uint32_t users = 0;   /* how many QueryRange refer to it */
+   uint64_t lastUse = 0; /* sequence of the last query handed out */
+};
+struct QueryRange {
+   QueryPool *pool;
+   uint32_t first, count;
+};
+struct Query;
+
+/* What the queries of a type share in a device. */
+struct QueryCounter {
+   std::vector<QueryPool *> pools; /* always enough for one Vulkan query each */
+   QueryPool *current = nullptr;   /* the pool which hands out queries */
+   std::vector<Query *> active;    /* has room for all queries */
+   uint32_t queries = 0;           /* how many Direct3D queries exist */
+   bool counting = false;          /* the last query from `current` is open */
+   bool changed = false;           /* and does not count for the active ones */
+};
+
+enum : uint32_t { QUERY_COUNTERS = 11 }; /* most numbers one Vulkan query returns */
 
 struct IndirectInvocations {
    Slice counts;
@@ -421,21 +447,12 @@ struct Query {
    Device *dev;
    D3D10DDI_QUERY type;
    UINT misc;
-   QueryState state;
-   VkQueryPool pool;
-   uint64_t seq;          /* submit sequence that must complete before data is ready */
-   uint32_t used;         /* slots written since Begin */
-   bool inPass;
+   QueryState state = QueryState::Idle;
+   uint64_t seq = 0;      /* submit sequence that must complete before data is ready */
+   std::vector<QueryRange> ranges; /* Vulkan queries which were not read yet */
+   uint64_t sums[QUERY_COUNTERS] = {}; /* of those which were */
    uint64_t explicitInvocations = 0;
    std::vector<IndirectInvocations> indirectInvocations;
-   std::vector<VkQueryPool> fullPools;
-   /* Pools replaced by Begin or timestamp End, oldest first, each with the
-    * sequence of its last recorded use. Each keeps its deferred reservation. */
-   VkQueryPool spare[QUERY_SPARE_POOLS] = {};
-   uint64_t spareSeq[QUERY_SPARE_POOLS] = {};
-   uint32_t spareCount = 0;
-   /* Only queries with spare pools are linked. Trim needs no allocation. */
-   Query *sparePrev = nullptr, *spareNext = nullptr;
    HRESULT error = S_OK;
 };
 
@@ -524,6 +541,7 @@ enum Dirty : uint32_t {
    DIRTY_BLEND = 1u << 7,
    DIRTY_VIEWPORTS = 1u << 8,
    DIRTY_SCISSORS = 1u << 9,
+   DIRTY_QUERIES = 1u << 10,      /* the open Vulkan queries may be the wrong ones */
    DIRTY_TEXEL_BUFFERS = 1u << 11, /* only means something for descriptor sets */
    DIRTY_STATIC = 1u << 12,       /* state set once per command buffer */
    DIRTY_GRAPHICS_UAVS = 1u << 13,
@@ -959,9 +977,7 @@ struct Device : DeviceSlot {
    bool renderCenteredSamples = false;
    VkDescriptorSet textureSet = VK_NULL_HANDLE, texelBufferSet = VK_NULL_HANDLE;
    std::vector<PendingClear> pendingClears;
-   std::vector<Query *> activeQueries;
-   Query *queriesWithSpares = nullptr;
-   size_t querySparePools = 0; /* Query::spare entries across all queries */
+   QueryCounter queries[QUERY_TYPES];
    VkSampler defaultSampler = VK_NULL_HANDLE;
    uint32_t defaultSamplerHandle = 0;
    uint64_t writeSerial = 1, barrierSerial = 0, bufferWriteSerial = 0;
@@ -1272,9 +1288,14 @@ void create_buffer_srv11(Device *, Resource *, void *memory, UINT first, UINT co
 
 /* tgd3d_query.cpp */
 void query_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::Runtime);
-void query_trim(Device *dev);
-void query_pass_begin(Device *dev, VkCommandBuffer cmd, bool compute = false);
-void query_pass_end(Device *dev, VkCommandBuffer cmd);
+void queries_trim(Device *dev);
+void queries_destroy(Device *dev);
+/* Has the right Vulkan queries open for a draw in the open render pass. */
+void queries_update(Device *dev);
+/* Before the render pass ends. */
+void queries_stop(Device *dev);
+/* Around a dispatch, which is outside of render passes. */
+void queries_dispatch(Device *dev, bool begin);
 bool capture_indirect_invocations(Device *, VkCommandBuffer, Resource *arguments, UINT offset, UINT groupSize);
 
 /* tgd3d_dxgi.cpp */

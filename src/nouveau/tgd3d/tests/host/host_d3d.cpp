@@ -299,6 +299,16 @@ LayoutObject D3D::layout(std::initializer_list<D3D10DDIARG_INPUT_ELEMENT_DESC> e
    return layout(elements.begin(), elements.size());
 }
 
+QueryObject D3D::query(D3D10DDI_QUERY type)
+{
+   QueryObject o;
+   const D3D10DDIARG_CREATEQUERY d = {type, 0};
+   o.reset(ddi.pfnCalcPrivateQuerySize(h, &d));
+   ddi.pfnCreateQuery(h, &d, o.handle, {o.memory.get()});
+   check("CreateQuery");
+   return o;
+}
+
 ShaderObject D3D::shader(tgd3d::Stage stage, const ShaderDesc &desc)
 {
    ShaderObject s;

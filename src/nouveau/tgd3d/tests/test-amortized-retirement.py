@@ -76,12 +76,14 @@ rt_park = slice_between(runtime_cpp, "void park_image(Device *dev, ImageStorage 
 # Uses by the recording keep storage alive and bring evicted allocations back.
 # Only these functions do both, so nothing else may record a use. image_read()
 # leaves the second part out as long as nothing was ever evicted or offered.
+# Query pools are memory of the Vulkan driver, which nothing evicts.
 uses = [(path.name, line.strip()) for path in sorted(root.glob("tgd3d*.*")) if path.suffix in (".cpp", ".h")
         for line in path.read_text().splitlines()
         if re.search(r"\b(lastUse|sliceLastUse|sliceLastWrite) = [^=].*recordingSeq\(\)", line)]
 assert uses == [("tgd3d.h", "res->sliceLastUse = dev->recordingSeq();"),
                 ("tgd3d.h", "storage.lastUse = dev->recordingSeq();"),
-                ("tgd3d_cmd.cpp", "storage.lastUse = dev->recordingSeq();")], uses
+                ("tgd3d_cmd.cpp", "storage.lastUse = dev->recordingSeq();"),
+                ("tgd3d_query.cpp", "counter.current->lastUse = dev->recordingSeq();")], uses
 
 source = r'''
 #include <algorithm>

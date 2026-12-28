@@ -230,6 +230,27 @@ void Device9::clear(UINT color, bool depth)
    check(ddi.pfnClear(handle, &d, 0, nullptr), "Clear");
 }
 
+HANDLE Device9::occlusion_query()
+{
+   D3DDDIARG_CREATEQUERY d = {D3DDDIQUERYTYPE_OCCLUSION};
+   check(ddi.pfnCreateQuery(handle, &d), "CreateQuery");
+   return d.hQuery;
+}
+void Device9::issue(HANDLE query, bool begin)
+{
+   D3DDDIARG_ISSUEQUERY d = {query};
+   d.Flags.Begin = begin;
+   d.Flags.End = !begin;
+   check(ddi.pfnIssueQuery(handle, &d), "IssueQuery");
+}
+bool Device9::result(HANDLE query, UINT *count)
+{
+   const D3DDDIARG_GETQUERYDATA d = {query, count};
+   const HRESULT hr = ddi.pfnGetQueryData(handle, &d);
+   if (hr != S_FALSE) check(hr, "GetQueryData");
+   return hr == S_OK;
+}
+
 void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind)
 {
    D3DDDIARG_LOCK d = {};

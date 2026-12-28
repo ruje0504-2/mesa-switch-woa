@@ -38,6 +38,7 @@ using DepthObject = Object<D3D10DDI_HDEPTHSTENCILSTATE>;
 using RasterObject = Object<D3D10DDI_HRASTERIZERSTATE>;
 using LayoutObject = Object<D3D10DDI_HELEMENTLAYOUT>;
 using ShaderObject = Object<D3D10DDI_HSHADER>;
+using QueryObject = Object<D3D10DDI_HQUERY>;
 
 struct TextureDesc {
    UINT width = 64, height = 64, mips = 1, layers = 1;
@@ -81,6 +82,7 @@ public:
    LayoutObject layout(std::initializer_list<D3D10DDIARG_INPUT_ELEMENT_DESC> elements);
    LayoutObject layout(const D3D10DDIARG_INPUT_ELEMENT_DESC *elements, UINT count);
    ShaderObject shader(tgd3d::Stage stage, const ShaderDesc &desc);
+   QueryObject query(D3D10DDI_QUERY type);
 
    void set_vs(const ShaderObject &s) { ddi.pfnVsSetShader(h, s.handle); }
    void set_ps(const ShaderObject &s) { ddi.pfnPsSetShader(h, s.handle); }

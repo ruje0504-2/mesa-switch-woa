@@ -158,7 +158,7 @@ HRESULT trim_memory(Device *dev)
    if (FAILED(dev->lost)) return dev->lost;
    /* Drop idle query caches before retirement, keeping each pool's last-use
     * sequence. In-flight pools stay deferred without waiting for the GPU. */
-   query_trim(dev);
+   queries_trim(dev);
    retire(dev);
    if (FAILED(dev->lost)) return dev->lost;
    upload_trim(dev);

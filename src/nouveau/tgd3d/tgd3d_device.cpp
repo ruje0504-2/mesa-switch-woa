@@ -140,6 +140,7 @@ static bool device_teardown(Device *dev)
       release_parked_images(dev);
       blit_destroy(dev);
       device_layouts_destroy(dev);
+      queries_destroy(dev);
       cmd_destroy(dev);
       upload_destroy(dev);
       sync_destroy(dev);

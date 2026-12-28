@@ -43,7 +43,7 @@ StreamCheck::set_latency(unsigned submissions)
 {
    VulkanConfig config;
    config.latency = submissions;
-   config.listings = true;
+   config.listings = config.objects = true;
    vulkan_configure(config);
 }
 
@@ -335,8 +335,10 @@ StreamCheck::slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader,
          binding = stage * 144 + 16 + slot;
       else
          set = 2, binding = stage * 128 + slot;
-      word = bindings_->set_word(shader, set, nvk_probe_binding_offset(dev->setLayouts[set], binding, 0));
+      /* The compiler may have dropped all reads. The driver then does not say
+       * where the set is. */
       read = bindings_->reads_set(shader, set);
+      word = read ? bindings_->set_word(shader, set, nvk_probe_binding_offset(dev->setLayouts[set], binding, 0)) : 0;
       gpu_.descriptors++;
    }
    return {kind == Slot::Sampler ? word >> 20 : word & 0xfffff, read};
@@ -555,21 +557,29 @@ int
 StreamCheck::main(int argc, char **argv, const Create &create)
 {
    if (argc < 3) {
-      fprintf(stderr, "usage: %s <driver> <log> [seeds] [operations] [bind:N|constant:N|state:N]\n", argv[0]);
+      fprintf(stderr, "usage: %s <driver> <log> [seeds] [operations] [without-queries] [bind:N|constant:N|state:N]\n",
+              argv[0]);
       return 2;
    }
    const unsigned seeds = argc > 3 ? atoi(argv[3]) : 10, operations = argc > 4 ? atoi(argv[4]) : 1000;
    StreamFault fault;
-   if (argc > 5 && !fault.parse(argv[5])) {
-      fprintf(stderr, "unknown fault %s\n", argv[5]);
-      return 2;
+   bool queries = true;
+   for (int i = 5; i < argc; i++) {
+      if (!strcmp(argv[i], "without-queries")) {
+         queries = false;
+      } else if (!fault.parse(argv[i])) {
+         fprintf(stderr, "unknown fault %s\n", argv[i]);
+         return 2;
+      }
    }
    setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
    VulkanConfig config;
    config.library = argv[1];
+   config.objects = true;
    vulkan_configure(config);
    Adapter adapter;
    const auto check = create(argv[2], fault);
+   check->with_queries_ = queries;
    for (unsigned seed = 1; seed <= seeds && !check->failed(); seed++)
       check->run(adapter, seed, operations);
 

@@ -199,6 +199,7 @@ private:
    void set_constants();
    void set_state();
    void set_stage();
+   void query();
    void draw();
    void series();
    void draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count);
@@ -218,7 +219,7 @@ private:
 
    struct {
       uint64_t draws, vertices, attributes, constants, promoted, unread, textures, samplers, indexed, user, moved, promises,
-         discards, instanced, fixed, refused;
+         discards, instanced, fixed, refused, queries;
    } seen = {};
 
    Device9 *d3d_ = nullptr;
@@ -232,6 +233,14 @@ private:
    std::vector<std::unique_ptr<DeclarationRef>> declarations_;
    std::vector<std::unique_ptr<TargetRef>> targets_;
    HANDLE depth_ = nullptr;
+   struct QueryRef {
+      HANDLE handle = nullptr;
+      bool active = false, ended = false;
+      uint64_t draws = 0;    /* until it ended */
+      uint64_t vertices = 0; /* drawn while it was active */
+   };
+   bool look_at(const QueryRef &q);
+   std::vector<QueryRef> queries_;
    /* Image address and level -> what uploads have left there */
    std::map<std::pair<uint64_t, uint32_t>, std::vector<uint32_t>> texels_;
 };
@@ -650,6 +659,7 @@ Check9::create()
       targets_.push_back(std::move(t));
    }
    depth_ = d3d_->surface(DEPTH_WIDTH, DEPTH_HEIGHT, D3DDDIFMT_D24S8, false);
+   for (unsigned i = 0; with_queries_ && i < 4; i++) queries_.push_back({d3d_->occlusion_query()});
 }
 
 /* Destroys an object, usually while the GPU still needs it. */
@@ -710,6 +720,7 @@ Check9::forget()
    declarations_.clear();
    targets_.clear();
    texels_.clear();
+   queries_.clear();
    expected_.clear();
 }
 
@@ -973,6 +984,52 @@ Check9::set_stage()
    d3d_->stage(pick(3), c.state, c.values[pick(c.values.size())]);
 }
 
+/* Compares the result, if there is one, which only a query that has ended can
+ * have, and not before the GPU has done all that came before its end. The model
+ * of the GPU counts a sample for each vertex. The application may ask as often
+ * as it likes. */
+bool
+Check9::look_at(const QueryRef &q)
+{
+   DWORD samples = 0xcdcdcdcd;
+   const D3DDDIARG_GETQUERYDATA args = {q.handle, &samples};
+   const HRESULT hr = d3d_->ddi.pfnGetQueryData(d3d_->handle, &args);
+   if (hr != (q.active ? D3DERR_INVALIDCALL : S_OK) && (q.active || hr != S_FALSE))
+      error("a query which %s reported 0x%08x", q.active ? "is active" : "has ended", unsigned(hr));
+   if (hr != S_OK) return false;
+   if (executed_ < q.draws)
+      error("a query was ready after %" PRIu64 " of %" PRIu64 " draws", executed_, q.draws);
+   if (samples != DWORD(q.vertices))
+      error("a query counted %u of %" PRIu64 " samples", unsigned(samples), q.vertices);
+   seen.queries++;
+   return !failed();
+}
+
+/* Queries overlap, begin again before they have ended or before anybody has
+ * looked at their result, end without having begun, or go away. */
+void
+Check9::query()
+{
+   if (queries_.empty()) return;
+   QueryRef &q = queries_[pick(queries_.size())];
+   const unsigned action = pick(100);
+   if (action < 45) {
+      look_at(q);
+   } else if (action < (q.active ? 88 : 48)) {
+      d3d_->issue(q.handle, false);
+      if (!q.active) q.vertices = 0;
+      q.active = false;
+      q.ended = true;
+      q.draws = draws_expected_;
+   } else if (action < 95) {
+      d3d_->issue(q.handle, true);
+      q = {q.handle, true};
+   } else {
+      d3d_->check(d3d_->ddi.pfnDestroyQuery(d3d_->handle, q.handle), "DestroyQuery");
+      q = {d3d_->occlusion_query()};
+   }
+}
+
 /* One change to what the next draw should see. */
 void
 Check9::step()
@@ -1125,6 +1182,8 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
    e.target = address(now_.target->handle);
    e.width = now_.target->width;
    e.height = now_.target->height;
+   for (QueryRef &q : queries_)
+      if (q.active) q.vertices += uint64_t(e.count) * e.instances;
    expected_.push_back(std::move(e));
    draws_expected_++;
 }
@@ -1413,6 +1472,7 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
          for (unsigned i = 0; i < 3; i++) bind_stream(i);
          for (unsigned i = 0; i < operations && !failed(); i++) {
             for (unsigned n = pick(4); n; n--) step();
+            if (chance(20)) query();
             draw();
             if (chance(1)) series();
          }
@@ -1421,6 +1481,8 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
          if (!failed() && seed % 2) {
             device.flush();
             complete_submissions(0);
+            for (const QueryRef &q : queries_)
+               if (q.ended && !look_at(q)) error("a query has no result, but the GPU is idle");
          }
       }
       if (!expected_.empty() && !failed())
@@ -1443,7 +1505,8 @@ Check9::report() const
    printf("textures and samplers found through handles %" PRIu64 ", through descriptor sets %" PRIu64 "\n",
           gpu_.handles, gpu_.descriptors);
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), late submissions %" PRIu64
-          ", rejected or empty draws checked %" PRIu64 "\n", s.moved, s.promises, s.discards, gpu_.late, s.refused);
+          ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises, s.discards, gpu_.late, s.refused,
+          s.queries);
 }
 
 }

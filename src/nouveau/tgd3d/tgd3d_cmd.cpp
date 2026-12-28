@@ -275,7 +275,7 @@ void end_rendering(Device *dev)
 {
    if (!dev->rendering)
       return;
-   query_pass_end(dev, dev->cmd);
+   queries_stop(dev);
    dev->vk.CmdEndRendering(dev->cmd);
    dev->workSinceBarrier = true;
    dev->rendering = dev->passReady = dev->depthSampled = false;

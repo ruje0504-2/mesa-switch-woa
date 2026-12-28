@@ -1273,18 +1273,20 @@ static void retirement_oom_contract()
       program_fail_new_after(-1);
       CHECK(!escaped && SUCCEEDED(dev.lost));
       CHECK(!viewsDestroyed && !imagesDestroyed && !memoriesDestroyed && !samplersDestroyed && !poolsDestroyed);
-      CHECK(!bufChunk->live && bufChunk->used && dev.deferred.size() == 5 && waiting_slices(dev) == 1);
+      CHECK(!bufChunk->live && bufChunk->used && dev.deferred.size() == 4 && waiting_slices(dev) == 1);
 
       retire(&dev);
-      CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 5 && waiting_slices(dev) == 1 && bufChunk->used);
+      CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 4 && waiting_slices(dev) == 1 && bufChunk->used);
 
       completedValue = 3;
       events.clear();
       retire(&dev);
       CHECK(viewsDestroyed == 1 && imagesDestroyed == 1 && memoriesDestroyed == 1 &&
-            samplersDestroyed == 1 && poolsDestroyed == 1);
+            samplersDestroyed == 1 && !poolsDestroyed);
       CHECK(dev.deferred.empty() && !waiting_slices(dev) && !bufChunk->used);
       CHECK(events == std::vector<unsigned>({4, 5, 6}));
+      queries_trim(&dev); retire(&dev);
+      CHECK(poolsDestroyed == 1 && !dev.deferredReserved);
       upload_destroy(&dev);
       cmd_destroy(&dev);
    }
@@ -4239,10 +4241,15 @@ static void query_contract()
    };
    alignas(Query) BYTE storage[sizeof(Query)]; D3D10DDIARG_CREATEQUERY desc = {};
    desc.Query = D3D10DDI_QUERY_OCCLUSION;
+   DeferredReserveScope other(&dev, 3);
+   CHECK(other.ok());
+   const size_t reserved = dev.deferredReserved;
    table.pfnCreateQuery({&dev}, &desc, {storage}, {});
    table.pfnQueryBegin({&dev}, {storage});
    VkCommandBuffer cmd = cmd_draw(&dev);
-   for (unsigned i = 0; i < 129; i++) { query_pass_begin(&dev, cmd); query_pass_end(&dev, cmd); }
+   constexpr unsigned passes = query_pool_size[QUERY_OCCLUSION] + 1;
+   CHECK(cmd);
+   for (unsigned i = 0; i < passes; i++) { queries_update(&dev); queries_stop(&dev); }
    table.pfnQueryEnd({&dev}, {storage});
    uint64_t value = 0;
    table.pfnQueryGetData({&dev}, {storage}, &value, sizeof(value), D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
@@ -4252,15 +4259,17 @@ static void query_contract()
    CHECK(lastError == DXGI_DDI_ERR_WASSTILLDRAWING && submissions == 1 && !cpuWaits);
    completedValue = 1; lastError = S_OK;
    table.pfnQueryGetData({&dev}, {storage}, &value, sizeof(value), 0);
-   CHECK(lastError == S_OK && value == 129);
+   CHECK(lastError == S_OK && value == passes && dev.queries[QUERY_OCCLUSION].pools.size() == 2);
    /* A second End without Begin describes a fresh empty interval. */
    table.pfnQueryEnd({&dev}, {storage});
    value = UINT64_MAX;
    table.pfnQueryGetData({&dev}, {storage}, &value, sizeof(value), 0);
    CHECK(lastError == S_OK && value == 0);
    table.pfnDestroyQuery({&dev}, {storage}); retire(&dev);
-   CHECK(dev.deferred.empty());
-   std::puts("PASS: nonblocking query polling; all 129 render passes counted across pool rollover");
+   CHECK(dev.deferred.empty() && !dev.queries[QUERY_OCCLUSION].queries);
+   queries_destroy(&dev);
+   CHECK(dev.deferredReserved == reserved);
+   std::puts("PASS: nonblocking query polling; every render pass counted across pool rollover");
 }
 
 static unsigned queryPoolCalls, queryFailPoolCall, queryResultCalls, queryBeginCalls, timestampCalls;
@@ -4282,7 +4291,7 @@ static void query_backend(Device &dev)
       return VK_SUCCESS;
    };
    dev.vk.CmdBeginQuery = [](VkCommandBuffer, VkQueryPool pool, uint32_t slot, VkQueryControlFlags) VKAPI_CALL {
-      CHECK(pool && slot < QUERY_SLOTS); ++queryBeginCalls;
+      CHECK(pool && slot < query_pool_size[QUERY_OCCLUSION]); ++queryBeginCalls;
    };
    dev.vk.CmdWriteTimestamp = [](VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool pool, uint32_t) VKAPI_CALL {
       CHECK(pool); ++timestampCalls;
@@ -4310,7 +4319,7 @@ static void query_failure_contract()
          lastError = S_OK;
          table.pfnCreateQuery({&dev}, &desc, {storage}, {});
          CHECK(lastError == S_OK && queryPoolCalls == 2);
-         table.pfnDestroyQuery({&dev}, {storage}); retire(&dev);
+         table.pfnDestroyQuery({&dev}, {storage}); retire(&dev); queries_destroy(&dev);
       }
    }
    for (D3D10DDI_QUERY type : {D3D10DDI_QUERY_STREAMOUTPUTSTATS, D3D10DDI_QUERY_TIMESTAMP,
@@ -4320,47 +4329,49 @@ static void query_failure_contract()
       table.pfnCreateQuery({&dev}, &desc, {storage}, {});
       CHECK(lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && !queryPoolCalls);
    }
-   /* Pool replacement during Begin, timestamp End, and pass rollover must
-    * keep old GPU ownership while stopping the failed command stream. */
-   for (unsigned mode = 0; mode < 3; mode++) {
+   /* A new pool, when all queries of the first one are handed out, for passes
+    * and for timestamps: its failure must keep old GPU ownership while
+    * stopping the failed command stream. */
+   for (const QueryType kind : {QUERY_OCCLUSION, QUERY_STATISTICS, QUERY_TIMESTAMP}) {
       reset(); Adapter adapter; Device dev; init_device(dev, &adapter); query_backend(dev);
       adapter.vk.caps.timestampValidBits = 64;
-      desc.Query = mode == 1 ? D3D10DDI_QUERY_TIMESTAMP : D3D10DDI_QUERY_OCCLUSION;
+      adapter.vk.caps.pipelineStatistics = true;
+      desc.Query = kind == QUERY_TIMESTAMP ? D3D10DDI_QUERY_TIMESTAMP : kind == QUERY_STATISTICS ? D3D11DDI_QUERY_PIPELINESTATS :
+                   D3D10DDI_QUERY_OCCLUSION;
       table.pfnCreateQuery({&dev}, &desc, {storage}, {});
       CHECK(lastError == S_OK);
       dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY {
          CHECK(hr == D3DDDIERR_DEVICEREMOVED); ++setErrorCalls; lastError = hr;
       };
       queryFailPoolCall = 2;
-      if (mode == 1) {
-         table.pfnQueryEnd({&dev}, {storage});
-         table.pfnQueryEnd({&dev}, {storage});
-      } else {
+      const QueryCounter &counter = dev.queries[kind];
+      if (kind != QUERY_TIMESTAMP) {
          table.pfnQueryBegin({&dev}, {storage});
-         VkCommandBuffer cmd = cmd_draw(&dev);
-         const unsigned count = mode == 2 ? QUERY_SLOTS : 1;
-         for (unsigned i = 0; i < count; i++) { query_pass_begin(&dev, cmd); query_pass_end(&dev, cmd); }
-         if (mode == 2) query_pass_begin(&dev, cmd);
-         else {
-            table.pfnQueryEnd({&dev}, {storage});
-            table.pfnQueryBegin({&dev}, {storage});
-         }
+         CHECK(cmd_draw(&dev));
       }
-      CHECK(lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
-      Query *q = reinterpret_cast<Query *>(storage);
-      CHECK(q->pool == handle<VkQueryPool>(1) && q->fullPools.empty());
+      for (unsigned i = 0; i < query_pool_size[kind]; i++) {
+         CHECK(SUCCEEDED(dev.lost));
+         if (kind == QUERY_TIMESTAMP) table.pfnQueryEnd({&dev}, {storage});
+         else { queries_update(&dev); queries_stop(&dev); }
+      }
+      CHECK(SUCCEEDED(dev.lost) && queryPoolCalls == 1 && counter.current->used == query_pool_size[kind]);
+      if (kind == QUERY_TIMESTAMP) table.pfnQueryEnd({&dev}, {storage});
+      else queries_update(&dev);
+      CHECK(lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && !counter.counting);
       const unsigned begins = queryBeginCalls, timestamps = timestampCalls;
+      CHECK(begins + timestamps == query_pool_size[kind]);
       table.pfnQueryBegin({&dev}, {storage});
       table.pfnQueryEnd({&dev}, {storage});
-      query_pass_begin(&dev, dev.cmd);
+      queries_update(&dev);
       uint64_t value = UINT64_MAX;
       table.pfnQueryGetData({&dev}, {storage}, &value, sizeof(value), 0);
       CHECK(value == UINT64_MAX && !queryResultCalls && queryPoolCalls == 2);
       CHECK(queryBeginCalls == begins && timestampCalls == timestamps);
       CHECK(FAILED(flush(&dev, false)) && !submissions && !cpuWaits && !cpuSignals);
       table.pfnDestroyQuery({&dev}, {storage}); retire(&dev);
-      CHECK(!dev.deferred.empty()); /* failed device does not fake completion */
-      retire(&dev, true); /* fixture teardown: no GPU was ever executed */
+      /* failed device does not fake completion */
+      CHECK(counter.pools.size() == 1 && counter.pools[0]->pool == handle<VkQueryPool>(1) && dev.deferred.empty());
+      retire(&dev, true); queries_destroy(&dev); /* fixture teardown: no GPU was ever executed */
    }
    for (VkResult result : {VK_NOT_READY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST}) {
       reset(); Adapter adapter; Device dev; init_device(dev, &adapter); query_backend(dev);
@@ -4368,7 +4379,7 @@ static void query_failure_contract()
       table.pfnCreateQuery({&dev}, &desc, {storage}, {});
       table.pfnQueryBegin({&dev}, {storage});
       VkCommandBuffer cmd = cmd_draw(&dev);
-      query_pass_begin(&dev, cmd); query_pass_end(&dev, cmd);
+      CHECK(cmd); queries_update(&dev); queries_stop(&dev);
       table.pfnQueryEnd({&dev}, {storage}); CHECK(SUCCEEDED(flush(&dev, false)));
       completedValue = dev.submitted; queryReadResult = result;
       uint64_t value = UINT64_MAX;
@@ -4376,7 +4387,7 @@ static void query_failure_contract()
       CHECK(value == UINT64_MAX && queryResultCalls == 1 && !cpuWaits);
       CHECK(lastError == (result == VK_NOT_READY ? DXGI_DDI_ERR_WASSTILLDRAWING : D3DDDIERR_DEVICEREMOVED));
       CHECK(FAILED(dev.lost) == (result != VK_NOT_READY));
-      table.pfnDestroyQuery({&dev}, {storage}); retire(&dev, true);
+      table.pfnDestroyQuery({&dev}, {storage}); retire(&dev, true); queries_destroy(&dev);
    }
    /* Completion failure must not be overwritten by WASSTILLDRAWING. */
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter); query_backend(dev);
@@ -4403,8 +4414,142 @@ static void query_failure_contract()
    };
    table.pfnQueryEnd({&timestampDev}, {storage});
    CHECK(lastError == D3DDDIERR_DEVICEREMOVED && !timestampCalls && FAILED(timestampDev.lost));
-   table.pfnDestroyQuery({&timestampDev}, {storage}); retire(&timestampDev, true);
+   table.pfnDestroyQuery({&timestampDev}, {storage}); retire(&timestampDev, true); queries_destroy(&timestampDev);
    std::puts("PASS: query failures obey DDI error classes, preserve output/ownership and stop recording; End without Begin resets results");
+}
+
+/* One Vulkan query of a type counts for all active Direct3D queries. It
+ * begins with a draw and ends when others are active at a draw, or before the
+ * pass does. A repeated draw is still a single command. */
+static void query_recording_contract(bool direct = false)
+{
+   using Commands = std::vector<std::string>;
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter); query_backend(dev);
+   auto &caps = adapter.vk.caps;
+   caps.maxFramebufferWidth = caps.maxFramebufferHeight = 1024;
+   caps.pipelineStatistics = caps.compute = true;
+   for (auto &limit : caps.maxWorkgroups) limit = 65535;
+   caps.memory.memoryTypeCount = 1;
+   caps.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   if (direct) {
+      auto &binding = dev.vk.Binding; binding.owner = dev.vkdev;
+      binding.set_handles = [](VkCommandBuffer, uint32_t, uint32_t, const uint32_t *) VKAPI_CALL { };
+      binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL { };
+      binding.get_buffer_address = [](VkBuffer) VKAPI_CALL { return UINT64_C(1) << 20; };
+      binding.get_sampler_handle = [](VkSampler) VKAPI_CALL { return 1u << 20; };
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL {
+         *out = handle<VkSampler>(1); return VK_SUCCESS;
+      };
+   }
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
+   TGD3D_VK_DEVICE_FUNCS(X)
+   TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+   dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *,
+                                        const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSetLayout>(100 + layouts++); return VK_SUCCESS;
+   };
+   dev.framePools.push_back(handle<VkDescriptorPool>(200));
+   dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSet>(300 + descriptorSets++); return VK_SUCCESS;
+   };
+   CHECK(device_layouts_create(&dev) == S_OK && !dev.directSrvs == !direct);
+   D3D10DDI_DEVICEFUNCS table = {}; draw_fill_table(&table); query_fill_table(&table);
+   Shader vs, cs; Resource target; View view; draw_fixture(dev, vs, target, view);
+   cs.dev = &dev; cs.stage = STAGE_CS; cs.groupSize = 8; cs.variants.push_back({0, handle<VkShaderEXT>(602)});
+   dev.stage[STAGE_CS].shader = &cs;
+   enum { A, B, Statistics, Queries };
+   alignas(Query) BYTE storage[Queries][sizeof(Query)];
+   for (unsigned i = 0; i < Queries; ++i) {
+      D3D10DDIARG_CREATEQUERY desc = {};
+      desc.Query = i == Statistics ? D3D11DDI_QUERY_PIPELINESTATS : D3D10DDI_QUERY_OCCLUSION;
+      table.pfnCreateQuery({&dev}, &desc, {storage[i]}, {});
+   }
+   auto begin = [&](unsigned i) { commands.clear(); table.pfnQueryBegin({&dev}, {storage[i]}); CHECK(commands.empty()); };
+   auto end = [&](unsigned i) { commands.clear(); table.pfnQueryEnd({&dev}, {storage[i]}); CHECK(commands.empty()); };
+   auto draw = [&] { commands.clear(); table.pfnDraw({&dev}, 3, 0); return commands; };
+   auto end_pass = [&] { commands.clear(); end_rendering(&dev); return commands; };
+   const Commands one{"CmdDraw"}, begins{"CmdBeginQuery", "CmdDraw"}, ends{"CmdEndQuery", "CmdDraw"},
+                  others{"CmdEndQuery", "CmdBeginQuery", "CmdDraw"};
+   auto next_pass = [&](unsigned queries) {
+      Commands want{"CmdPipelineBarrier2", "CmdBeginRendering"};
+      want.insert(want.end(), queries, "CmdBeginQuery"); want.push_back("CmdDraw");
+      return draw() == want && draw() == one && !(dev.dirty & DIRTY_QUERIES);
+   };
+   CHECK(draw().back() == "CmdDraw" && draw() == one);
+   const uint32_t rest = dev.dirty; CHECK(!(rest & DIRTY_QUERIES)); // What these draws do not need.
+   begin(A); CHECK(dev.dirty == (rest | DIRTY_QUERIES) && draw() == begins && dev.dirty == rest && draw() == one);
+   begin(B); CHECK(draw() == others && dev.dirty == rest && draw() == one);
+   end(A); CHECK(draw() == others && draw() == one); end(B); CHECK(draw() == ends && draw() == one);
+   // Without a draw in between there is nothing to count.
+   begin(A); end(A); begin(B); end(B); CHECK(draw() == one && dev.dirty == rest);
+   // Begun again it counts from zero, so the draw before is not its any more.
+   begin(A); CHECK(draw() == begins); begin(A); CHECK(draw() == others && draw() == one);
+   // The types do not disturb each other.
+   begin(Statistics); CHECK(draw() == begins && draw() == one);
+   end(A); CHECK(draw() == ends); begin(A); CHECK(draw() == begins && draw() == one);
+   // Vulkan wants a query closed in the pass in which it was opened.
+   const Commands closed{"CmdEndQuery", "CmdEndQuery", "CmdEndRendering"};
+   CHECK(end_pass() == closed && next_pass(2) && end_pass() == closed && next_pass(2));
+   end(A); end(Statistics); CHECK(end_pass() == closed && next_pass(0) && end_pass() == Commands{"CmdEndRendering"} && next_pass(0));
+
+   // Compute shaders are counted one dispatch at a time.
+   D3D11_1DDI_DEVICEFUNCS table11{}; device_fill_table11(&table11);
+   auto last = [&](size_t n) { return Commands(commands.end() - std::min(n, commands.size()), commands.end()); };
+   auto dispatch = [&](UINT z) { commands.clear(); table11.pfnDispatch({&dev}, 1, 2, z); return last(3); };
+   const Commands counted{"CmdBeginQuery", "CmdDispatch", "CmdEndQuery"};
+   auto recorded = [&](const char *name) { return std::count(commands.begin(), commands.end(), name); };
+   dev.nvk = true; adapter.info.chipset = 0x12b;
+   begin(A); CHECK(dispatch(3).back() == "CmdDispatch" && !recorded("CmdBeginQuery")); end(A); // An occlusion query does not care.
+   begin(Statistics);
+   CHECK(dispatch(3) == counted && dispatch(3) == counted && recorded("CmdBeginQuery") == 1 && !dev.queries[QUERY_STATISTICS].counting);
+   const Query &statistics = *reinterpret_cast<const Query *>(storage[Statistics]);
+   CHECK(statistics.ranges.size() == 1 && statistics.ranges[0].count == 2 && !statistics.explicitInvocations);
+   CHECK(draw().back() == "CmdDraw" && recorded("CmdBeginQuery") == 1 && statistics.ranges[0].count == 3);
+   end(Statistics); CHECK(dispatch(3).back() == "CmdDispatch" && !recorded("CmdBeginQuery"));
+
+   // The driver counts them itself for this GPU, indirect ones from a copy of their arguments.
+   dev.vk.CreateBuffer = [](VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *out) VKAPI_CALL {
+      *out = handle<VkBuffer>(0x500); return VK_SUCCESS;
+   };
+   dev.vk.GetBufferMemoryRequirements = [](VkDevice, VkBuffer, VkMemoryRequirements *req) VKAPI_CALL { *req = {2 << 20, 256, 1}; };
+   dev.vk.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo *, const VkAllocationCallbacks *, VkDeviceMemory *out) VKAPI_CALL {
+      *out = handle<VkDeviceMemory>(0x200); return VK_SUCCESS;
+   };
+   static std::vector<BYTE> memory; memory.assign(2 << 20, 0xa5);
+   dev.vk.MapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void **out) VKAPI_CALL {
+      *out = memory.data(); return VK_SUCCESS;
+   };
+   Chunk chunk; chunk.buffer = handle<VkBuffer>(500);
+   Resource arguments; arguments.dev = &dev; arguments.kind = ResKind::Buffer; arguments.size = 256;
+   arguments.slice = {&chunk, 0, 256}; arguments.misc = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+   adapter.info.chipset = 0x12e;
+   begin(Statistics); CHECK(!statistics.explicitInvocations && statistics.ranges.empty());
+   CHECK(dispatch(3).back() == "CmdDispatch" && !recorded("CmdBeginQuery") && dispatch(5).back() == "CmdDispatch");
+   CHECK(statistics.explicitInvocations == 8 * (2 * 3 + 2 * 5) && statistics.ranges.empty());
+   commands.clear(); table11.pfnDispatchIndirect({&dev}, {&arguments}, 16);
+   CHECK(last(3) == Commands({"CmdCopyBuffer", "CmdPipelineBarrier2", "CmdDispatchIndirect"}) && statistics.indirectInvocations.size() == 1);
+   end(Statistics); CHECK(dispatch(7).back() == "CmdDispatch"); // Not for this one any more.
+   CHECK(SUCCEEDED(flush(&dev, false))); completedValue = dev.submitted;
+   const uint32_t groups[3] = {2, 3, 4}; // The GPU copied them.
+   memcpy(statistics.indirectInvocations[0].counts.cpu(), groups, sizeof(groups));
+   D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS data = {};
+   for (unsigned look = 0; look < 2; ++look) {
+      data.CSInvocations = 0; table.pfnQueryGetData({&dev}, {storage[Statistics]}, &data, sizeof(data), 0);
+      CHECK(!setErrorCalls && data.CSInvocations == 8 * (2 * 3 + 2 * 5 + 2 * 3 * 4) && statistics.indirectInvocations.empty());
+   }
+
+   // A draw which its query cannot count must not happen, whatever the way it takes.
+   CHECK(draw().back() == "CmdDraw" && draw() == one);
+   begin(B); QueryCounter &counter = dev.queries[QUERY_OCCLUSION];
+   counter.current->used = query_pool_size[QUERY_OCCLUSION]; counter.current->lastUse = dev.recordingSeq();
+   queryFailPoolCall = queryPoolCalls + 1;
+   CHECK(draw().empty() && setErrorCalls == 1 && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && !counter.counting);
+   CHECK(draw().empty() && !cpuWaits);
+   for (auto &bytes : storage) table.pfnDestroyQuery({&dev}, {bytes});
+   retire(&dev, true); queries_destroy(&dev); cmd_destroy(&dev); device_layouts_destroy(&dev); upload_destroy(&dev);
+   printf("PASS: queries record nothing themselves, count from draw to draw and across passes, dispatches one by one or by their "
+          "arguments, and stop a draw they cannot count; %s (CPU control)\n", direct ? "short way" : "complete way");
 }
 
 static void shader_contract(const BYTE *dxbc, bool vertex, const char *outputPath,
@@ -5333,7 +5478,7 @@ int main(int argc, char **argv)
    msaa_shader_contract();
    forced1_coverage_shader_contract();
    query_contract();
-   query_failure_contract();
+   query_failure_contract(); query_recording_contract(); query_recording_contract(true);
    stream_output_contract();
    so_producer_contract();
    compute_shader_contract();

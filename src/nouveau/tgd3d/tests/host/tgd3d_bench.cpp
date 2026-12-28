@@ -14,7 +14,7 @@ using namespace tgd3d;
 
 namespace {
 
-enum : unsigned { TARGETS = 2, TEXTURES = 32, CONSTANTS = 64, MESHES = 32, SHADERS = 8, STATES = 4 };
+enum : unsigned { TARGETS = 2, TEXTURES = 32, CONSTANTS = 64, MESHES = 32, SHADERS = 8, STATES = 4, FRAMES = 3, QUERIES = 64 };
 
 /* The objects of a small game: a few materials, meshes and shaders. */
 struct Scene : D3D {
@@ -31,6 +31,8 @@ struct Scene : D3D {
    DepthObject depths[STATES];
    RasterObject rasters[STATES];
    LayoutObject layouts[2];
+   QueryObject queries[FRAMES][QUERIES];
+   unsigned frame = 0;
    std::vector<Buffer> idle; /* resources a game keeps but does not use in this frame */
 
    explicit Scene(Device11 &device) : D3D(device)
@@ -106,6 +108,8 @@ struct Scene : D3D {
       layouts[1] = layout({{0, 0, DXGI_FORMAT_R32G32B32_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 0},
                            {0, 12, DXGI_FORMAT_R8G8B8A8_UNORM, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 1},
                            {0, 16, DXGI_FORMAT_R16G16_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 2}});
+      for (auto &row : queries)
+         for (auto &q : row) q = query(D3D10DDI_QUERY_OCCLUSION);
    }
 
    void cb(Stage stage, UINT slot, const Buffer &b, UINT first = 0, UINT count = 4096)
@@ -149,6 +153,19 @@ struct Scene : D3D {
       unmap(b);
    }
    void draw() { ddi.pfnDrawIndexed(h, 36, 0, 0); }
+   /* As games find out what is hidden: a count for each of some objects, and
+    * a look at the one of an earlier frame. The last one ends the frame. */
+   void count(unsigned i)
+   {
+      const D3D10DDI_HQUERY q = queries[frame % FRAMES][i % QUERIES].handle;
+      UINT64 samples;
+      if (frame >= FRAMES)
+         ddi.pfnQueryGetData(h, q, &samples, sizeof(samples), D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+      ddi.pfnQueryBegin(h, q);
+      draw();
+      ddi.pfnQueryEnd(h, q);
+      if (i % QUERIES == QUERIES - 1) { end(); frame++; }
+   }
 
    /* State at the start of every pass. */
    void begin()
@@ -245,6 +262,8 @@ const BenchCase<Scene> cases[] = {
    {"depth_sampled", [](Scene &s, unsigned i) {
        if (!i) s.read_depth();
        s.update(s.objectConstants, 256, i); s.draw(); }, 1000, "cb_discard while the depth buffer is a texture as well"},
+   {"query", [](Scene &s, unsigned i) { s.count(i); }, 1024,
+    "a count of the samples which pass, 64 for a submission, and a look at an earlier one"},
    {"target", [](Scene &s, unsigned i) { s.targets(i); s.draw(); }, 200, "another render target"},
    {"flush", [](Scene &s, unsigned i) { s.update(s.objectConstants, 256, i); s.draw(); s.end(); }, 100,
     "one constant buffer, one draw, one submission"},

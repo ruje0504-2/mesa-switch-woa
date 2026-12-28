@@ -104,7 +104,8 @@ static const Contract contracts[] = {
    C(presentation_rotation_contract), C(runtime_contracts), C(runtime_queue_contracts), C(resource_creation_contracts),
    C(offer_contracts), C(shader_program_contracts), C(sampled_depth_contract),
    {"sampled_depth_contract with handles", [] { sampled_depth_contract(true); }},
-   C(device_contracts),
+   C(device_contracts), C(query_recording_contract),
+   {"query_recording_contract with handles", [] { query_recording_contract(true); }},
 };
 #undef C
 
