@@ -304,23 +304,22 @@ static void WakeAllConditionVariable(CONDITION_VARIABLE *v)
 static void *NtCurrentTeb() { return &model::explorer->threads[model::explorer->running]; }
 /* Interrupts one processor after the other. A thread sees from then on what the
  * caller had stored before, and the caller sees in the end what that thread had
- * stored until then. Nothing more is promised about a third one. */
+ * stored until then; both also for plain data. Nothing more is promised about a
+ * third one. */
 static void FlushProcessWriteBuffers()
 {
    auto &e = *model::explorer;
    e.point();
-   const model::View before = e.knowledge().view;
-   model::View after = before;
-   auto join = [](model::View &to, const model::View &from) {
-      for (unsigned i = 0; i < model::LOCATIONS; i++) to[i] = std::max(to[i], from[i]);
-   };
+   const model::Knowledge before = e.knowledge();
+   model::Knowledge after = before;
+   e.tick();
    for (unsigned i = 0; i < e.count; i++) {
       if (int(i) == e.running) continue;
       e.point();
-      join(e.threads[i].knowledge.view, before);
-      join(after, e.threads[i].knowledge.view);
+      e.threads[i].knowledge.join(before);
+      after.join(e.threads[i].knowledge);
    }
-   join(e.knowledge().view, after);
+   e.knowledge().join(after);
 }
 /* A polling thread sees what others stored eventually. Once it knows all of it,
  * nothing changes for it before the next store. */
@@ -354,21 +353,31 @@ struct World {
    model::Data data;
    bool busy = false, closed = false;
 
-   void round(unsigned nested)
+   /* `more`: something comes up inside which has to be done on the way out. */
+   void round(unsigned nested, bool more = false)
    {
-      lock.enter();
-      check(lock.depth == 1);
+      auto *by = lock.enter();
+      check(lock.held() && lock.outermost(by));
       data.change();
       for (unsigned i = 0; i < nested; i++) {
-         lock.enter();
-         check(lock.depth == 2);
+         auto *inner = lock.enter();
+         check(lock.held() && !lock.outermost(inner));
          data.change();
-         lock.leave();
-         check(lock.depth == 1);
+         if (more) lock.more_to_do();
+         lock.leave(inner);
+         check(lock.held() && lock.outermost(by));
       }
-      lock.leave();
+      if (more) {
+         lock.more_to_do();
+         data.change();
+         check(!lock.leave_by_grant(by), "nobody does the rest");
+         data.change();
+         lock.leave_slow(by);
+      } else {
+         lock.leave(by);
+      }
    }
-   static void check(bool ok) { if (!ok) model::explorer->fail("wrong depth"); }
+   static void check(bool ok, const char *what = "wrong depth") { if (!ok) model::explorer->fail(what); }
 };
 static std::unique_ptr<World> world;
 
@@ -379,22 +388,24 @@ static void close_during_callback(Explorer &e, unsigned callerRounds, unsigned c
 {
    thread(e, [=] {
       for (unsigned i = 0; i < callerRounds; i++) world->round(0);
-      world->lock.enter();
-      if (world->closed) { world->lock.leave(); return; }
+      auto *by = world->lock.enter();
+      if (world->closed) { world->lock.leave(by); return; }
       world->busy = true;
-      world->lock.leave();
+      world->lock.more_to_do();
+      World::check(!world->lock.leave_by_grant(by), "nobody does the rest");
+      world->lock.leave_slow(by);
       model::explorer->point(); /* the callback */
       world->round(0);
-      world->lock.enter();
+      by = world->lock.enter();
       world->data.change();
       world->busy = false;
       WakeAllConditionVariable(&world->cv);
-      world->lock.leave();
+      world->lock.leave(by);
       world->round(0);
    });
    thread(e, [=] {
       for (unsigned i = 0; i < closerRounds; i++) world->round(0);
-      world->lock.enter_to_close();
+      auto *by = world->lock.enter_to_close();
       while (world->busy) {
          --world->lock.depth;
          SleepConditionVariableCS(&world->cv, &world->lock.section, INFINITE);
@@ -402,8 +413,8 @@ static void close_during_callback(Explorer &e, unsigned callerRounds, unsigned c
       }
       world->data.change();
       world->closed = true;
-      World::check(world->lock.depth == 1);
-      world->lock.leave();
+      World::check(world->lock.depth == 1 && world->lock.outermost(by));
+      world->lock.leave(by);
    });
 }
 
@@ -411,6 +422,10 @@ struct Scenario { const char *name; unsigned preemptions, stale; void (*setup)(E
 static const Scenario scenarios[] = {
    {"a second thread at any time", 3, 2, [](Explorer &e) {
       thread(e, [] { for (unsigned i = 0; i < 6; i++) world->round(i == 3); });
+      thread(e, [] { world->round(0); });
+   }},
+   {"a second thread while there is more to do", 3, 1, [](Explorer &e) {
+      thread(e, [] { for (unsigned i = 0; i < 4; i++) world->round(i == 3 ? 2 : 0, i == 3); });
       thread(e, [] { world->round(0); });
    }},
    {"two threads taking turns", 3, 1, [](Explorer &e) {

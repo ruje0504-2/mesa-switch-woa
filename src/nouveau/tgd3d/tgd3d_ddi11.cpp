@@ -9,18 +9,27 @@
 
 namespace tgd3d {
 
+static D3D10DDI_DEVICEFUNCS legacy_table(CommonDdi mode)
+{
+   D3D10DDI_DEVICEFUNCS t = {};
+   resource_fill_table(&t, mode);
+   state_fill_table(&t, mode);
+   shader_fill_table(&t, mode);
+   draw_fill_table(&t, mode);
+   query_fill_table(&t, mode);
+   device_fill_table(&t);
+   return t;
+}
+/* For the shims below. */
 static const D3D10DDI_DEVICEFUNCS &legacy()
 {
-   static const D3D10DDI_DEVICEFUNCS functions = [] {
-      D3D10DDI_DEVICEFUNCS t = {};
-      resource_fill_table(&t);
-      state_fill_table(&t);
-      shader_fill_table(&t);
-      draw_fill_table(&t);
-      query_fill_table(&t);
-      device_fill_table(&t);
-      return t;
-   }();
+   static const D3D10DDI_DEVICEFUNCS functions = legacy_table(CommonDdi::Locked);
+   return functions;
+}
+/* For the runtime. */
+static const D3D10DDI_DEVICEFUNCS &legacy_entries()
+{
+   static const D3D10DDI_DEVICEFUNCS functions = legacy_table(CommonDdi::Runtime);
    return functions;
 }
 
@@ -582,7 +591,7 @@ template<typename Table>
 static void common_table(Table *table)
 {
    *table = {};
-   const auto &old = legacy();
+   const auto &old = legacy_entries();
    /* Each assignment is checked against the actual WDK function type. */
 #define SAME(name) table->name = old.name
    // Identical signatures are assigned below; changed ones use typed wrappers.
@@ -741,7 +750,7 @@ static void common_table(Table *table)
 void device_fill_table11(D3D11_1DDI_DEVICEFUNCS *table)
 {
    common_table(table);
-   table->pfnCheckMultisampleQualityLevels = legacy().pfnCheckMultisampleQualityLevels;
+   table->pfnCheckMultisampleQualityLevels = legacy_entries().pfnCheckMultisampleQualityLevels;
 }
 
 void device_fill_table13(D3DWDDM1_3DDI_DEVICEFUNCS *table)

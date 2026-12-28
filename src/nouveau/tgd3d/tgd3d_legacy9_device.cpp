@@ -1304,11 +1304,11 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    runtime_copy_callbacks(&dev->kt,args->pCallbacks);
    HRESULT hr=initialize_graphics_device(dev,dev->nvk,true);
    if (FAILED(hr)) { release_device(&legacy->slot); return hr; }
-   resource_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   state_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   draw_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   shader_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   query_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
+   resource_fill_table(&legacy->graphics, CommonDdi::Locked);
+   state_fill_table(&legacy->graphics, CommonDdi::Locked);
+   draw_fill_table(&legacy->graphics, CommonDdi::Locked);
+   shader_fill_table(&legacy->graphics, CommonDdi::Locked);
+   query_fill_table(&legacy->graphics, CommonDdi::Locked);
    auto *table=args->pDeviceFuncs;
    std::memset(table, 0, offsetof(D3DDDI_DEVICEFUNCS, pfnTrimResidencySet) + sizeof(table->pfnTrimResidencySet));
    install_resource_functions(table);

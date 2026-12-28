@@ -33,47 +33,60 @@ small = replaced(mutex, "FIRST_GRANT_ENTRIES = 64, LAST_GRANT_ENTRIES = 4096", "
 small = replaced(small, "Grant grants[32];", "Grant grants[3];")
 simulated = small.replace("std::atomic<", "std_model::atomic<")
 
+interrupt = "         FlushProcessWriteBuffers();\n"
+withdraw = "         other->valid.store(false, std::memory_order_relaxed);\n"
+wait = ("         for (unsigned polls = 0; other->inside.load(std::memory_order_relaxed) != OUTSIDE; ++polls)\n"
+        "            ddi_lock_poll(polls);\n")
+forget = "         current.store(&nobody, std::memory_order_relaxed);\n"
+alone = "         std_model::fence();\n"
+taking = withdraw + interrupt + wait + interrupt + forget
+
 variants = {
     "the grant is read before the flag is raised": (
-        "         own->inside.store(true, std::memory_order_relaxed);\n"
+        "         own->inside.store(INSIDE, std::memory_order_relaxed);\n"
         "         std::atomic_signal_fence(std::memory_order_seq_cst); /* the compiler keeps the order */\n"
-        "         if (own->valid.load(std::memory_order_relaxed)) {\n",
+        "         if (__builtin_expect(own->valid.load(std::memory_order_relaxed), true))\n",
         "         const bool valid = own->valid.load(std::memory_order_relaxed);\n"
-        "         own->inside.store(true, std::memory_order_relaxed);\n"
-        "         if (valid) {\n"),
-    "nobody interrupts the thread which has the grant": ("         FlushProcessWriteBuffers();\n", ""),
-    "the interruption comes before the grant is withdrawn": (
-        "         other->valid.store(false, std::memory_order_relaxed);\n         FlushProcessWriteBuffers();\n",
-        "         FlushProcessWriteBuffers();\n         other->valid.store(false, std::memory_order_relaxed);\n"),
-    "the interruption comes after the flag was read": (
-        "         FlushProcessWriteBuffers();\n"
-        "         for (unsigned polls = 0; other->inside.load(std::memory_order_acquire); ++polls)\n"
-        "            ddi_lock_poll(polls);\n",
-        "         for (unsigned polls = 0; other->inside.load(std::memory_order_acquire); ++polls)\n"
-        "            ddi_lock_poll(polls);\n"
-        "         FlushProcessWriteBuffers();\n"),
-    "a barrier of the withdrawing thread alone": (
-        "         FlushProcessWriteBuffers();\n", "         std_model::fence();\n"),
-    "the flag is read without taking over the data": (
-        "other->inside.load(std::memory_order_acquire); ++polls)", "other->inside.load(std::memory_order_relaxed); ++polls)"),
-    "the flag falls without handing over the data": (
-        "            own->inside.store(false, std::memory_order_release);\n         }\n         return;",
-        "            own->inside.store(false, std::memory_order_relaxed);\n         }\n         return;"),
+        "         own->inside.store(INSIDE, std::memory_order_relaxed);\n"
+        "         if (valid)\n"),
+    "nobody interrupts the thread which has the grant": (taking, withdraw + wait + interrupt + forget),
+    "the interruption comes before the grant is withdrawn": (taking, interrupt + withdraw + wait + interrupt + forget),
+    "the interruption comes after the flag was read": (taking, withdraw + wait + interrupt + interrupt + forget),
+    "a barrier of the withdrawing thread alone": (taking, withdraw + alone + wait + interrupt + forget),
+    "nobody interrupts it again when the flag has fallen": (taking, withdraw + interrupt + wait + forget),
+    "the second interruption comes before the flag has fallen": (taking, withdraw + interrupt + interrupt + wait + forget),
+    "the second time a barrier of the withdrawing thread alone": (taking, withdraw + interrupt + wait + alone + forget),
+    "nobody waits for the flag": (taking, withdraw + interrupt + interrupt + forget),
+    "the grant is not withdrawn": (taking, interrupt + wait + interrupt + forget),
+    "the current grant is forgotten too early": (taking, withdraw + forget + interrupt + wait + interrupt),
+    "nobody waits for a thread with more to do": (
+        "other->inside.load(std::memory_order_relaxed) != OUTSIDE; ++polls)",
+        "other->inside.load(std::memory_order_relaxed) == INSIDE; ++polls)"),
     "a withdrawn grant is used": (
-        "if (own->valid.load(std::memory_order_relaxed)) {", "if (own->valid.load(std::memory_order_relaxed) || true) {"),
-    "nobody waits for the flag": ("other->inside.load(std::memory_order_acquire); ++polls)", "false; ++polls)"),
-    "the grant is not withdrawn": ("other->valid.store(false, std::memory_order_relaxed);", ""),
-    "a refused thread leaves its flag up": ("         own->inside.store(false, std::memory_order_release);\n      }\n      enter_section();",
-                                            "      }\n      enter_section();"),
-    "the current grant is forgotten too early": (
-        "         other->valid.store(false, std::memory_order_relaxed);\n",
-        "         other->valid.store(false, std::memory_order_relaxed);\n         current.store(nullptr, std::memory_order_seq_cst);\n"),
-    "a nested entry counts as a new one": (
-        "         if (own->inside.load(std::memory_order_relaxed)) {\n            ++depth;\n            return;\n         }\n", ""),
-    "a nested exit lets others in": ("         if (last) {\n            entered = nullptr;", "         if (true) {\n            entered = nullptr;"),
+        "if (__builtin_expect(own->valid.load(std::memory_order_relaxed), true))\n", "if (own->valid.load(std::memory_order_relaxed) || true)\n"),
+    "a refused thread leaves its flag up": (
+        "         own->inside.store(OUTSIDE, std::memory_order_relaxed);\n      }\n      return enter_slow();", "      }\n      return enter_slow();"),
+    "a nested entry counts as a new one": ("         return &nested;\n", "         return own;\n"),
+    "a nested entry waits for itself": (
+        "          own->inside.load(std::memory_order_relaxed) != OUTSIDE)\n         return &nested;",
+        "          own->inside.load(std::memory_order_relaxed) == INSIDE)\n         return &nested;"),
+    "a nested entry with more to do counts as a new one": (
+        "own->inside.load(std::memory_order_relaxed) == OUTSIDE, true)) {", "own->inside.load(std::memory_order_relaxed) != INSIDE, true)) {"),
+    "a thread with more to do leaves without doing it": (
+        "if (__builtin_expect(by->inside.load(std::memory_order_relaxed) != INSIDE, false))", "if (!by->thread.load(std::memory_order_relaxed))"),
+    "more to do is not remembered": ("own->inside.store(INSIDE_FOR_MORE, std::memory_order_relaxed);", ";"),
+    "a thread with more to do never leaves": (
+        "      if (by != &bySection) {\n         lower_flag(by);\n", "      if (by != &bySection) {\n"),
     "grants while closing": ("|| closing)", ")"),
-    "closing with a grant of its own thread": ("      enter_section();\n      closing = true;", "      enter();\n      closing = true;"),
+    "closing with a grant of its own thread": (
+        "      enter_section();\n      closing = true;\n      return &bySection;", "      Grant *by = enter();\n      closing = true;\n      return by;"),
 }
+# ThreadSanitizer does not know what FlushProcessWriteBuffers() promises. For it
+# the flag hands over the data, as it would have to without the second call.
+sanitized = replaced(small, "other->inside.load(std::memory_order_relaxed) != OUTSIDE; ++polls)",
+                     "other->inside.load(std::memory_order_acquire) != OUTSIDE; ++polls)")
+sanitized = replaced(sanitized, "own->inside.store(OUTSIDE, std::memory_order_relaxed);\n   }",
+                     "own->inside.store(OUTSIDE, std::memory_order_release);\n   }")
 
 threads = r'''
 #include <atomic>
@@ -126,27 +139,27 @@ static void TerminateProcess(void *process, unsigned code)
    assert(process == &polls && code == 0xC000004Bu && polls >= 64);
    _exit(75);
 }
-''' + poll + "\n#ifdef SMALL\n" + small + "\n#else\n" + mutex + "\n#endif\n" + r'''
+''' + poll + "\n#ifdef SANITIZED\n" + sanitized + "\n#elif defined(SMALL)\n" + small + "\n#else\n" + mutex + "\n#endif\n" + r'''
 /* A thread is ended inside, or comes out late. */
 static void blocked(bool ended)
 {
    DeviceDdiMutex lock;
    std::atomic<bool> in{false};
    std::thread owner([&] {
-      for (unsigned i = 0; i < 200; ++i) { lock.enter(); lock.leave(); }
-      lock.enter();
-      assert(lock.entered);
+      for (unsigned i = 0; i < 200; ++i) lock.leave(lock.enter());
+      auto *by = lock.enter();
+      assert(by == lock.current && by != &lock.nobody && !lock.depth);
       in = true;
       if (ended) return;
       std::this_thread::sleep_for(std::chrono::milliseconds(300));
-      lock.leave();
+      lock.leave(by);
    });
    while (!in) std::this_thread::yield();
    if (ended) owner.join();
    exiting = ended;
-   lock.enter();
-   assert(!ended && polls > 64 && lock.depth == 1 && !lock.entered);
-   lock.leave();
+   auto *by = lock.enter();
+   assert(!ended && polls > 64 && lock.depth == 1 && by == &lock.bySection && lock.current == &lock.nobody);
+   lock.leave(by);
    owner.join();
 }
 
@@ -159,7 +172,16 @@ int main(int argc, char **)
    /* One thread alone: after the first grant it never takes the section again. */
    {
       DeviceDdiMutex lock;
-      for (unsigned i = 0; i < 1000; ++i) { lock.enter(); lock.enter(); assert(lock.depth == 2); lock.leave(); lock.leave(); }
+      for (unsigned i = 0; i < 1000; ++i) {
+         auto *by = lock.enter();
+         assert(lock.held() && lock.outermost(by));
+         auto *inner = lock.enter();
+         assert(!lock.outermost(inner));
+         lock.leave(inner);
+         assert(lock.held() && lock.outermost(by));
+         lock.leave(by);
+         assert(!lock.held());
+      }
       assert(sections == DeviceDdiMutex::FIRST_GRANT_ENTRIES * 2 && !lock.depth && !interruptions);
    }
    /* Uneven use by several threads, some of which come and go. */
@@ -168,12 +190,20 @@ int main(int argc, char **)
    auto work = [&](unsigned id, unsigned count, unsigned pause) {
       uint32_t random = id * 2654435761u + 1;
       for (unsigned i = 0; i < count; ++i) {
-         w.lock.enter();
+         auto *by = w.lock.enter();
          assert(!w.inside); w.inside = 1; ++w.value;
          random = random * 1664525u + 1013904223u;
-         if (random >> 30 == 0) { w.lock.enter(); assert(w.lock.depth == 2); ++w.value; expected.fetch_add(1); w.lock.leave(); }
+         if (random >> 30 == 0) {
+            auto *inner = w.lock.enter();
+            assert(w.lock.held() && !w.lock.outermost(inner));
+            ++w.value;
+            expected.fetch_add(1);
+            if (random >> 28 == 0) w.lock.more_to_do();
+            w.lock.leave(inner);
+            assert(random >> 28 || !w.lock.leave_by_grant(by));
+         }
          w.inside = 0;
-         w.lock.leave();
+         w.lock.leave(by);
          expected.fetch_add(1);
          if (pause && !(i % pause)) std::this_thread::sleep_for(std::chrono::microseconds(50));
       }
@@ -184,7 +214,7 @@ int main(int argc, char **)
    all.emplace_back(work, 3, rounds / 4, 97);
    all.emplace_back([&] { for (unsigned i = 0; i < 60; ++i) std::thread(work, 10 + i, rounds / 400, 0).join(); });
    for (auto &t : all) t.join();
-   assert(w.value == expected && !w.lock.depth);
+   assert(w.value == expected && !w.lock.held());
    assert(interruptions);
    std::printf("%llu entries, %u interruptions, %u polls, %u entries for the next grant\n", (unsigned long long)w.value,
                interruptions.load(), polls.load(), w.lock.entriesForGrant);
@@ -216,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix="tgd3d-ddi-lock-") as temp:
         if not found:
             sys.exit(1)
     (temp / "threads.cpp").write_text(threads)
-    for name, flags, rounds in (("race", ["-fsanitize=thread", "-O1", "-g", "-DSMALL"], 40000), ("grants", ["-O2", "-DSMALL"], 4000000),
+    for name, flags, rounds in (("race", ["-fsanitize=thread", "-O1", "-g", "-DSANITIZED"], 40000), ("grants", ["-O2", "-DSMALL"], 4000000),
                                 ("shipped", ["-O2"], 4000000)):
         exe = build(temp, name, temp / "threads.cpp", f"-DROUNDS={rounds}u", *flags)
         print(name, end=": ", flush=True)

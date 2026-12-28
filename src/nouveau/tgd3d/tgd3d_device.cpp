@@ -178,14 +178,28 @@ void ddi_lock_poll(unsigned polls)
 void mark_amortized_processing(Device *dev)
 {
    if (dev && SUCCEEDED(dev->lost) && !dev->destroying &&
-       !dev->ddiMutex.inAmortized && dev->performAmortizedProcessing)
+       !dev->ddiMutex.inAmortized && dev->performAmortizedProcessing) {
       dev->ddiMutex.amortizedPending = true;
+      dev->ddiMutex.more_to_do();
+   }
 }
 
-AmortizedToken amortized_begin(Device *dev)
+/* The way out of a call unless the thread came by its grant and nothing asked
+ * for amortized processing, which only submissions do. */
+void ddi_leave_slow(Device *dev, DeviceDdiMutex::Grant *by)
+{
+   if (!dev)
+      return;
+   const AmortizedToken token = dev->ddiMutex.amortizedPending ? amortized_begin(dev, by) : AmortizedToken{};
+   dev->ddiMutex.leave_slow(by);
+   if (token.callback)
+      amortized_finish(dev, token);
+}
+
+AmortizedToken amortized_begin(Device *dev, const DeviceDdiMutex::Grant *by)
 {
    AmortizedToken token{};
-   if (dev->ddiMutex.depth != 1)
+   if (!dev->ddiMutex.outermost(by))
       return token;
    const bool run = dev->ddiMutex.amortizedPending && !dev->ddiMutex.inAmortized &&
       !dev->destroying && SUCCEEDED(dev->lost) && dev->performAmortizedProcessing;
@@ -203,13 +217,13 @@ AmortizedToken amortized_begin(Device *dev)
 void amortized_finish(Device *dev, AmortizedToken token)
 {
    token.callback(token.coreLayer);
-   dev->ddiMutex.enter();
+   auto *by = dev->ddiMutex.enter();
    dev->ddiMutex.inAmortized = false;
    dev->ddiMutex.amortizedPending = false;
    dev->ddiMutex.amortizedThread = 0;
    /* A waiting release_device() has closed the lock: this holds the section then. */
    WakeAllConditionVariable(&dev->amortizedCv);
-   dev->ddiMutex.leave();
+   dev->ddiMutex.leave(by);
    if (InterlockedDecrement(&dev->ddiRefs) == 0)
       delete dev;
 }
@@ -219,7 +233,7 @@ void release_device(DeviceSlot *slot, void (*releaseChildren)(void *), void *own
    Device *dev = slot->state;
    bool destroyed;
    {
-      DeviceDdiScope scope(dev, true);
+      DeviceDdiScope scope(dev, dev->ddiMutex.enter_to_close());
       dev->destroying = true;
       dev->ddiMutex.amortizedPending = false;
       while (dev->ddiMutex.inAmortized &&

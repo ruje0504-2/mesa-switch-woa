@@ -11,7 +11,7 @@ legacy_header = (root / "tgd3d_legacy9.h").read_text()
 legacy_resolver = legacy_header[legacy_header.index("inline Device *legacy_scope_device("):legacy_header.index("struct LegacyQuery {")]
 device_cpp = (root / "tgd3d_device.cpp").read_text()
 mutex = header[header.index("struct DeviceDdiMutex {"):header.index("struct FrameCounters {")]
-scope = header[header.index("struct DeviceDdiScope {"):header.index("static inline Resource *R(")]
+scope = header[header.index("struct AmortizedToken {"):header.index("static inline Resource *R(")]
 amortized = device_cpp[
     device_cpp.index("void mark_amortized_processing("):
     device_cpp.index("static void APIENTRY DestroyDevice(")
@@ -25,7 +25,7 @@ assert re.findall(r"table->(pfn\w+)\s*=", legacy_sources) == ["pfnDestroyDevice"
 assert "TGD3D_DEVICE_ENTRY(" not in legacy_sources
 assert "DeviceDdiScope scope(" not in legacy_sources
 for group in ("resource", "state", "draw", "shader", "query"):
-    assert group + "_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9)" in legacy_sources
+    assert group + "_fill_table(&legacy->graphics, CommonDdi::Locked)" in legacy_sources
 
 source = r'''
 #include <mutex>
@@ -117,7 +117,7 @@ constexpr bool marks_changes(UINT slot) { return slot == 1; } // Production list
 static struct { unsigned calls = 0, slot = 0; HRESULT result = S_OK; } refused;
 void report_failure(HANDLE h, UINT slot, HRESULT result, uint64_t) {
  Device *d = legacy_scope_device(h);
- assert(!d || d->ddiMutex.depth == 1);
+ assert(!d || d->ddiMutex.held());
  refused = {refused.calls + 1, slot, result};
 }
 }
@@ -173,16 +173,16 @@ int Outer(D3D10DDI_HDEVICE h, int value) {
 static int LegacyDraw(HANDLE h, int value) {
  Device *d = legacy9::legacy_scope_device(h);
  Table raw{};
- TGD3D_COMMON_ENTRY(&raw, pfnDraw, Inner, CommonDdi::InsideLegacy9);
+ TGD3D_COMMON_ENTRY(&raw, pfnDraw, Inner, CommonDdi::Locked);
  const unsigned entered = lockEntries;
  for (int i = 0; i < 20; ++i) raw.pfnDraw({d}, 1);
- assert(d->ddiMutex.depth == 1 && lockEntries == entered);
+ assert(d->ddiMutex.held() && lockEntries == entered);
  return Draw({d}, value);
 }
 static void LegacyMarked(HANDLE h) {
  Device *d = legacy9::legacy_scope_device(h);
  Table raw{};
- TGD3D_COMMON_ENTRY(&raw, pfnDraw, Inner, CommonDdi::InsideLegacy9);
+ TGD3D_COMMON_ENTRY(&raw, pfnDraw, Inner, CommonDdi::Locked);
  for (int i = 0; i < 20; ++i) raw.pfnDraw({d}, 1);
 }
 static int LegacyResult(HANDLE, int value) { return value; }
@@ -194,7 +194,7 @@ int main() {
   d.hRTCoreLayer = {&d};
   d.performAmortizedProcessing = [](D3D10DDI_HRTCORELAYER layer) {
    auto *dev = static_cast<Device *>(layer.handle);
-   assert(dev->ddiMutex.depth == 0 && dev->ddiMutex.inAmortized && dev->ddiRefs == 2);
+   assert(!dev->ddiMutex.held() && dev->ddiMutex.inAmortized && dev->ddiRefs == 2);
    assert(dev->value == 20);
    dev->value = 21;
   };
@@ -249,7 +249,7 @@ int main() {
   assert(nested.pfnDraw({&b}, 3) == 3);
   assert(table.pfnTrim(nullptr) == -1);
   release_draw=true; drawing.join(); trimming.join();
-  assert(trim_entered && a.value==0 && b.value==3 && !a.ddiMutex.current && !a.ddiMutex.depth);
+  assert(trim_entered && a.value==0 && b.value==3 && a.ddiMutex.current == &a.ddiMutex.nobody && !a.ddiMutex.held());
   for(int i=0; i<1000; ++i) assert(nested.pfnDraw({&b}, 1) == i+4);
  }
 
@@ -260,19 +260,19 @@ int main() {
  static Table *cb_table = nullptr;
  static DWORD cb_thread = 0;
  static std::atomic<int> cb_count{0};
- static bool cb_unlocked = false, cb_depth_zero = false, cb_in_amortized = false;
+ static bool cb_unlocked = false, cb_outside = false, cb_in_amortized = false;
  Device *c = new Device();
  c->adapter = &adapter;
  c->hRTCoreLayer = {c};
  Table quick{}; TGD3D_DEVICE_ENTRY(&quick, pfnDraw, Inner);
  for (unsigned i = 0; i < calls; ++i) assert(quick.pfnDraw({c}, 0) == 0);
- assert(!c->ddiMutex.current == !calls);
+ assert((c->ddiMutex.current != &c->ddiMutex.nobody) == !!calls);
  cb_count = 0;
  c->performAmortizedProcessing = [](D3D10DDI_HRTCORELAYER layer) {
   auto *d = static_cast<Device *>(layer.handle);
   cb_count++;
   cb_thread = GetCurrentThreadId();
-  cb_depth_zero = (d->ddiMutex.depth == 0 && !d->ddiMutex.entered);
+  cb_outside = !d->ddiMutex.held();
   cb_in_amortized = d->ddiMutex.inAmortized;
   cb_unlocked = d->ddiMutex.section.try_lock();
   if (cb_unlocked) d->ddiMutex.section.unlock();
@@ -286,7 +286,7 @@ int main() {
  const unsigned entered = lockEntries;
  const DWORD main_tid = GetCurrentThreadId();
  amb.pfnFlush({c});
- assert(cb_count == 1 && cb_thread == main_tid && cb_unlocked && cb_depth_zero && cb_in_amortized);
+ assert(cb_count == 1 && cb_thread == main_tid && cb_unlocked && cb_outside && cb_in_amortized);
  assert(c->value == 110 && !c->ddiMutex.inAmortized && !c->ddiMutex.amortizedPending);
  // Nested entry executes amortized callback only once at outermost exit.
  cb_count = 0;

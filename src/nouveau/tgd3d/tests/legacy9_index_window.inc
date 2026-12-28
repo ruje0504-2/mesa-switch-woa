@@ -14,7 +14,7 @@ static WindowDraw windowDraw;
 static void window_dispatch(D3D10DDI_HDEVICE h, UINT count, UINT instances, UINT start, INT base, bool indexed)
 {
    const auto *d = D(h);
-   CHECK(d->ddiMutex.depth == 1 && !start && count == windowDraw.count && instances == windowDraw.instances);
+   CHECK(d->ddiMutex.held() && !start && count == windowDraw.count && instances == windowDraw.instances);
    CHECK(indexed == windowDraw.indexed && bool(d->indexBuffer) == indexed && base == windowDraw.base);
    ++windowDraw.draws;
    const UINT size = !indexed ? 0 : d->indexFormat == DXGI_FORMAT_R32_UINT ? 4 : 2;
