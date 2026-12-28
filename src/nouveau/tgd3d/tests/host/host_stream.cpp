@@ -557,17 +557,18 @@ int
 StreamCheck::main(int argc, char **argv, const Create &create)
 {
    if (argc < 3) {
-      fprintf(stderr, "usage: %s <driver> <log> [seeds] [operations] [without-queries] [bind:N|constant:N|state:N]\n",
+      fprintf(stderr, "usage: %s <driver> <log> [seeds] [operations] [from:SEED] [without-queries] [bind:N|constant:N|state:N]\n",
               argv[0]);
       return 2;
    }
    const unsigned seeds = argc > 3 ? atoi(argv[3]) : 10, operations = argc > 4 ? atoi(argv[4]) : 1000;
+   unsigned first = 1; /* to repeat a failure without all that came before */
    StreamFault fault;
    bool queries = true;
    for (int i = 5; i < argc; i++) {
       if (!strcmp(argv[i], "without-queries")) {
          queries = false;
-      } else if (!fault.parse(argv[i])) {
+      } else if (sscanf(argv[i], "from:%u", &first) != 1 && !fault.parse(argv[i])) {
          fprintf(stderr, "unknown fault %s\n", argv[i]);
          return 2;
       }
@@ -580,7 +581,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    Adapter adapter;
    const auto check = create(argv[2], fault);
    check->with_queries_ = queries;
-   for (unsigned seed = 1; seed <= seeds && !check->failed(); seed++)
+   for (unsigned seed = first; seed <= seeds && !check->failed(); seed++)
       check->run(adapter, seed, operations);
 
    const StreamCounters &t = check->total_;
