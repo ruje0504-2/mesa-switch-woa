@@ -2,6 +2,7 @@
  * CPU controls of the production DDI code. No Vulkan driver is loaded.
  */
 #include "tgd3d.h"
+#include "util/disk_cache.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include <algorithm>
 #include <atomic>
@@ -2426,7 +2427,8 @@ static void state_rebind_contract()
       dev.dirty = 0; const D3D10DDI_HRENDERTARGETVIEW v{rtv};
       table.pfnSetRenderTargets(h, &v, 1, 7, {dsv}); return dev.dirty;
    };
-   CHECK(!target(&color, nullptr) && !target(&sameKind, nullptr) && dev.rtv[0] == &sameKind);
+   CHECK(target(&color, nullptr) == DIRTY_BLEND && !target(&sameKind, nullptr) && dev.rtv[0] == &sameKind);
+   CHECK(target(nullptr, nullptr) == DIRTY_BLEND && target(&color, nullptr) == DIRTY_BLEND);
    CHECK(target(&integer, nullptr) == DIRTY_BLEND && target(&noAlpha, nullptr) == DIRTY_BLEND && target(&color, nullptr) == DIRTY_BLEND);
    CHECK(target(&color, &depthView) == DIRTY_BLEND && target(&color, &readOnly) == DIRTY_DEPTH_STENCIL);
    CHECK(!target(&sameKind, &readOnly) && target(&sameKind, nullptr) == (DIRTY_BLEND | DIRTY_DEPTH_STENCIL) && !dev.dsv);
@@ -4217,7 +4219,7 @@ static void msaa_draw_resolve_contract()
    auto &caps = adapter.vk.caps;
    caps.sampleLocations = true; caps.tirMsrtSamples = 14; caps.typedResolve = true;
    D3D11_1DDI_DEVICEFUNCS t; device_fill_table11(&t);
-   Shader ps; ps.dev = &dev; ps.stage = STAGE_PS;
+   Shader ps; ps.dev = &dev; ps.stage = STAGE_PS; ps.sampleKey = PS_SAMPLES_BITS | PS_FORCED_SINGLE_COVERAGE_BIT;
    const uint64_t fourKey = UINT64_C(3) << 32;
    ps.variants.push_back({fourKey, handle<VkShaderEXT>(910)});
    ps.variants.push_back({fourKey | PS_FORCED_SINGLE_COVERAGE_BIT, handle<VkShaderEXT>(911)});
@@ -5113,6 +5115,213 @@ static void shader_contract(const BYTE *dxbc, bool vertex, const char *outputPat
    std::puts("PASS: shader failure preserves OOM/device-loss status and cleans before SetErrorCb");
 }
 
+/* The version of a shader which is compiled when it is created, for the types
+ * which it declares itself, is the one its draws use, and samples matter only
+ * to the pixel shaders which ask for them. Another version would cost the
+ * application a compilation at the first draw which needs it. What a draw does
+ * use must be what the complete key would have given, see shader_variant(). */
+static void created_variant_contract(bool cached = false)
+{
+   using Words = std::vector<uint32_t>;
+   static std::vector<Words> programs; // SPIR-V, that with the handle 0x1000 first
+   static unsigned translated, imported, destroyed, boundVertex, boundPixel, draws;
+   programs.clear(); translated = imported = destroyed = boundVertex = boundPixel = draws = 0;
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   adapter.vk.caps.sampleLocations = true; adapter.vk.caps.tirMsrtSamples = 14;
+   adapter.vk.shaderProgramInterning = false; adapter.vk.graphicsShaderShortcut = cached;
+   if (cached) {
+      VkPhysicalDeviceShaderObjectPropertiesEXT props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_PROPERTIES_EXT};
+      const uint64_t unique = (uint64_t(GetCurrentProcessId()) << 32) | GetTickCount();
+      memcpy(props.shaderBinaryUUID, &unique, sizeof(unique)); props.shaderBinaryVersion = 34;
+      adapter.vk.shaderCache = create_shader_cache(props); CHECK(adapter.vk.shaderCache);
+   }
+   /* The binary of a program is its SPIR-V here, so that an import shows what it is. */
+   dev.vk.CreateShadersEXT = [](VkDevice, uint32_t n, const VkShaderCreateInfoEXT *info,
+                               const VkAllocationCallbacks *, VkShaderEXT *out) VKAPI_CALL {
+      CHECK(n == 1 && info->codeSize > 20 && !(info->codeSize % 4));
+      ++(info->codeType == VK_SHADER_CODE_TYPE_BINARY_EXT ? imported : translated);
+      const auto *words = static_cast<const uint32_t *>(info->pCode);
+      CHECK(words[0] == SpvMagicNumber);
+      programs.emplace_back(words, words + info->codeSize / 4);
+      *out = handle<VkShaderEXT>(0xfff + programs.size()); return VK_SUCCESS;
+   };
+   dev.vk.GetShaderBinaryDataEXT = [](VkDevice, VkShaderEXT shader, size_t *size, void *data) VKAPI_CALL {
+      const Words &code = programs.at((uintptr_t)shader - 0x1000);
+      if (data) { CHECK(*size >= 4 * code.size()); memcpy(data, code.data(), 4 * code.size()); }
+      *size = 4 * code.size(); return VK_SUCCESS;
+   };
+   dev.vk.DestroyShaderEXT = [](VkDevice, VkShaderEXT, const VkAllocationCallbacks *) VKAPI_CALL { ++destroyed; };
+   dev.vk.CmdBindShadersEXT = [](VkCommandBuffer, uint32_t n, const VkShaderStageFlagBits *stages, const VkShaderEXT *shaders) VKAPI_CALL {
+      for (uint32_t i = 0; i < n; ++i) {
+         if (stages[i] == VK_SHADER_STAGE_VERTEX_BIT) boundVertex = (uintptr_t)shaders[i];
+         if (stages[i] == VK_SHADER_STAGE_FRAGMENT_BIT) boundPixel = (uintptr_t)shaders[i];
+      }
+   };
+   dev.vk.CmdDraw = [](VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) VKAPI_CALL { ++draws; };
+   D3D11_1DDI_DEVICEFUNCS table; device_fill_table11(&table);
+   const D3D10DDI_HDEVICE h{&dev};
+
+   /* float4 o = v0 + v1. The signature has a third register which nobody reads. */
+   const UINT vertexTokens[] = {
+      0x00010050, 20,
+      0x0300005f, 0x001010f2, 0, 0x0300005f, 0x001010f2, 1,        // dcl_input v0, v1
+      0x04000067, 0x001020f2, 0, 1,                                // dcl_output_siv o0, position
+      0x07000000, 0x001020f2, 0, 0x00101e46, 0, 0x00101e46, 1,     // add o0, v0, v1
+      0x0100003e};                                                 // ret
+   enum { AsksCount = 1, AsksCoverage = 2 };
+   std::vector<UINT> pixelTokens[4];
+   for (UINT asks = 0; asks < 4; ++asks) {
+      auto &code = pixelTokens[asks]; code = {0x00000050, 0};
+      auto op = [&](std::initializer_list<UINT> words) { code.insert(code.end(), words); };
+      op({0x04000863, 0x00101012, 0, 9});                                              // dcl_input_ps_sgv constant v0.x, is_front_face
+      if (asks & AsksCoverage) op({0x0200005f, 0x00023001});                           // dcl_input vCoverage
+      op({0x03000065, 0x001020f2, 0, 0x03000065, 0x001020f2, 1, 0x02000068, 1});       // dcl_output o0, o1; dcl_temps 1
+      op({0x08000036, 0x001000f2, 0, 0x00004002, 1, 2, 3, 4});                         // mov r0, l(1, 2, 3, 4)
+      op({0x0700003c, 0x00100042, 0, 0x0010002a, 0, 0x0010100a, 0});                   // or r0.z, r0.z, v0.x
+      if (asks & AsksCount) op({0x0400086f, 0x00100012, 0, 0x0000e00a});               // sampleinfo_uint r0.x, rasterizer.x
+      if (asks & AsksCoverage) op({0x0600003c, 0x00100022, 0, 0x0010001a, 0, 0x0002300a}); // or r0.y, r0.y, vCoverage.x
+      op({0x05000036, 0x001020f2, 0, 0x00100e46, 0, 0x05000036, 0x001020f2, 1, 0x00100e46, 0, 0x0100003e}); // mov o0, r0; mov o1, r0; ret
+      code[1] = code.size();
+   }
+   /* Component types of a signature: 0 unknown, 1 uint, 2 sint, 3 float. */
+   auto entry = [](UINT reg, UINT type, D3D10_SB_NAME name = D3D10_SB_NAME_UNDEFINED) {
+      D3D11_1DDIARG_SIGNATURE_ENTRY2 e{}; e.SystemValue = name; e.Register = reg; e.Mask = 15;
+      e.RegisterComponentType = static_cast<decltype(e.RegisterComponentType)>(type); return e;
+   };
+   constexpr UINT classOf[] = {0, 1, 2, 0};
+   struct Object {
+      alignas(Shader) BYTE memory[sizeof(Shader)];
+      UINT kind, types[2]; // of a pixel shader AsksCount and AsksCoverage, 4 for the vertex shader
+      std::vector<uint64_t> versions;
+      Shader *shader() { return reinterpret_cast<Shader *>(memory); }
+   };
+   auto create = [&](Object &o, UINT kind, UINT type0, UINT type1, UINT unread) {
+      o.kind = kind; o.types[0] = type0; o.types[1] = type1; o.versions.clear();
+      D3D11_1DDIARG_SIGNATURE_ENTRY2 values[] = {entry(0, type0), entry(1, type1), entry(2, unread)};
+      auto position = entry(0, 3, D3D10_SB_NAME_POSITION), face = entry(0, 1, D3D10_SB_NAME_IS_FRONT_FACE);
+      face.Mask = 1;
+      const bool vertex = kind == 4;
+      D3D11_1DDIARG_STAGE_IO_SIGNATURES io{};
+      if (vertex) { io.pInputSignature = values; io.NumInputSignatureEntries = 3; io.pOutputSignature = &position; io.NumOutputSignatureEntries = 1; }
+      else { io.pInputSignature = &face; io.NumInputSignatureEntries = 1; io.pOutputSignature = values; io.NumOutputSignatureEntries = 2; }
+      (vertex ? table.pfnCreateVertexShader : table.pfnCreatePixelShader)
+         (h, vertex ? vertexTokens : pixelTokens[kind].data(), {o.memory}, {}, &io);
+      CHECK(!setErrorCalls && o.shader()->variants.size() == 1);
+   };
+   /* What the complete key gives, compiled from a signature without types. */
+   std::map<std::pair<UINT, uint64_t>, Words> expected;
+   Object plain[5];
+   auto complete = [&](UINT kind, uint64_t key) -> const Words & {
+      auto &words = expected[{kind, key}];
+      if (words.empty()) {
+         const unsigned before[] = {translated, imported};
+         const VkShaderEXT shader = shader_variant(plain[kind].shader(), key); CHECK(shader);
+         words = programs.at((uintptr_t)shader - 0x1000);
+         translated = before[0]; imported = before[1];
+      }
+      return words;
+   };
+   for (UINT kind = 0; kind < 5; ++kind) create(plain[kind], kind, 0, 0, 0);
+
+   /* Targets of three numeric classes for either slot, with one, four and eight samples. */
+   constexpr UINT sampleCounts[] = {1, 4, 8};
+   Resource images[3][2][3]; View targets[3][2][3];
+   for (UINT i = 0; i < 18; ++i) {
+      Resource &r = images[i / 6][i / 3 % 2][i % 3]; View &v = targets[i / 6][i / 3 % 2][i % 3];
+      r.dev = v.dev = &dev; r.kind = ResKind::Image; r.samples = VkSampleCountFlagBits(sampleCounts[i / 6]);
+      r.storage.image = handle<VkImage>(700 + i); r.storage.layoutReady = true;
+      v.res = &r; v.type = ViewType::RTV; v.width = v.height = 32; v.formatFlags = i % 3 == 1 ? FMT_UINT : i % 3 == 2 ? FMT_SINT : 0;
+      v.cache[0] = {r.storage.image, handle<VkImageView>(800 + i), false};
+   }
+   /* A layout for each pair of classes, and for those of the register nobody reads. */
+   constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_SINT};
+   alignas(ElementLayout) BYTE layouts[27][sizeof(ElementLayout)];
+   for (UINT i = 0; i < 27; ++i) {
+      D3D10DDIARG_INPUT_ELEMENT_DESC elements[3]{};
+      for (UINT reg = 0; reg < 3; ++reg) {
+         elements[reg].Format = formats[reg == 0 ? i % 3 : reg == 1 ? i / 3 % 3 : i / 9];
+         elements[reg].AlignedByteOffset = 16 * reg; elements[reg].InputRegister = reg;
+      }
+      const D3D10DDIARG_CREATEELEMENTLAYOUT layout{elements, 3};
+      table.pfnCreateElementLayout(h, &layout, {layouts[i]}, {});
+   }
+   D3D10_DDI_VIEWPORT viewport{}; viewport.Width = viewport.Height = 32; viewport.MaxDepth = 1;
+   table.pfnSetViewports(h, 1, 15, &viewport);
+   RasterizerState rasters[2]{}; rasters[1].forceSampleCount = true;
+   table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+   uint32_t seed = 1; auto pick = [&](UINT n) { seed = seed * 1664525 + 1013904223; return (seed >> 8) % n; };
+   constexpr UINT vertexTypes = 16, pixelTypes = 16;
+   std::unique_ptr<Object[]> vertex(new Object[vertexTypes]), pixel(new Object[4 * pixelTypes]);
+   unsigned counted = 0, atDraws = 0, declared = 0;
+   for (UINT round = 0; round < (cached ? 2u : 1u); ++round) {
+      if (round) { // By now everything is in the cache.
+         for (uint64_t classes = 0; classes < 16; ++classes) {
+            if (classes % 4 == 3 || classes / 4 == 3) continue;
+            complete(4, classes);
+            for (UINT i = 0; i < 24; ++i)
+               complete(i % 4, classes | uint64_t(sampleCounts[i / 8] - 1) << 32 | (i / 4 % 2 && i / 8 ? PS_FORCED_SINGLE_COVERAGE_BIT : 0));
+         }
+         disk_cache_wait_for_idle(adapter.vk.shaderCache);
+      }
+      const unsigned before[] = {translated, imported};
+      for (UINT i = 0; i < vertexTypes; ++i) create(vertex[i], 4, i % 4, i / 4, pick(4));
+      for (UINT i = 0; i < 4 * pixelTypes; ++i) create(pixel[i], i / 16, i % 4, i / 4 % 4, 0);
+      const unsigned objects = vertexTypes + 4 * pixelTypes;
+      CHECK(translated - before[0] + imported - before[1] == objects && (!round || translated == before[0]));
+      UINT v = 0, p = 0, layout = 0, samples = 0, slots[2] = {}, forced = 0;
+      auto change = [&](UINT what) {
+         switch (what) {
+         case 0: v = pick(vertexTypes); table.pfnVsSetShader(h, {vertex[v].memory}); break;
+         case 1: p = pick(4 * pixelTypes); table.pfnPsSetShader(h, {pixel[p].memory}); break;
+         case 2: layout = pick(27); table.pfnIaSetInputLayout(h, {layouts[layout]}); break;
+         case 3: forced = pick(3) == 0; table.pfnSetRasterizerState(h, {&rasters[forced]}); break;
+         default: { // The value 3 stands for a slot without a target.
+            samples = pick(3); do { slots[0] = pick(4); slots[1] = pick(4); } while (slots[0] == 3 && slots[1] == 3);
+            D3D10DDI_HRENDERTARGETVIEW views[2];
+            for (UINT i = 0; i < 2; ++i) views[i].pDrvPrivate = slots[i] == 3 ? nullptr : &targets[samples][i][slots[i]];
+            table.pfnSetRenderTargets(h, views, 2, 6, {}, nullptr, nullptr, 0, 0, 0, 0);
+         }
+         }
+      };
+      for (UINT what = 0; what < 4; ++what) change(what);
+      for (UINT step = 0; step < 6000; ++step) {
+         change(step ? pick(5) : 4);
+         Object &vs = vertex[v], &ps = pixel[p];
+         const uint64_t vertexKey = layout % 3 | layout / 3 % 3 << 2;
+         const uint64_t all = uint64_t(sampleCounts[samples] - 1) << 32 | (forced && samples ? PS_FORCED_SINGLE_COVERAGE_BIT : 0);
+         const uint64_t asked = all & ((ps.kind & AsksCount ? PS_SAMPLES_BITS : 0) |
+                                       (ps.kind & AsksCoverage ? PS_FORCED_SINGLE_COVERAGE_BIT : 0));
+         uint64_t classes = 0; // An output without a target counts as what the shader declares.
+         for (UINT i = 0; i < 2; ++i) classes |= uint64_t(slots[i] == 3 ? classOf[ps.types[i]] : slots[i]) << (2 * i);
+         /* Only a version which nobody has needed yet is compiled, or comes from the cache. */
+         unsigned news = 0;
+         auto need = [&](Object &o, uint64_t version) {
+            if (o.versions.empty()) o.versions.push_back(classOf[o.types[0]] | classOf[o.types[1]] << 2);
+            if (std::find(o.versions.begin(), o.versions.end(), version) == o.versions.end()) { o.versions.push_back(version); ++news; }
+            else if (o.versions[0] == version && version) ++declared;
+         };
+         const unsigned known = translated + imported, spirv = translated;
+         table.pfnDraw(h, 3, 0);
+         need(vs, vertexKey); need(ps, classes | asked);
+         CHECK(!setErrorCalls && draws == ++counted && translated + imported == known + news && (!round || translated == spirv));
+         atDraws += news;
+         CHECK(programs.at(boundVertex - 0x1000) == complete(4, vertexKey));
+         CHECK(programs.at(boundPixel - 0x1000) == complete(ps.kind, classes | all));
+      }
+      for (UINT i = 0; i < vertexTypes; ++i) table.pfnDestroyShader(h, {vertex[i].memory});
+      for (UINT i = 0; i < 4 * pixelTypes; ++i) table.pfnDestroyShader(h, {pixel[i].memory});
+   }
+   for (Object &o : plain) table.pfnDestroyShader(h, {o.memory});
+   for (auto &row : images) for (auto &slot : row) for (Resource &r : slot) r.storage.image = VK_NULL_HANDLE;
+   CHECK(SUCCEEDED(flush(&dev, false))); completedValue = dev.submitted; retire(&dev, true);
+   CHECK(destroyed == programs.size() && declared > 1000 && atDraws > 100 && !setErrorCalls);
+   cmd_destroy(&dev);
+   if (cached) adapter.vk.close();
+   std::printf("PASS: %u draws use the version compiled at creation, %u of them with integers, and need %u others%s; "
+               "each is the one of the complete key (CPU control)\n", counted, declared, atDraws, cached ? ", from the cache the second time" : "");
+}
+
 #include "native/compute_sources.h"
 
 #include "native/shader_signature.h"
@@ -5320,12 +5529,16 @@ static void tess_shader_contract()
       if (hull) {
          outputs[index] = sh->tessIoMask;
          CHECK(sh->inputControlPoints > 0 && sh->inputControlPoints <= 32);
-      } else if (index == tess_test::Triangle) {
-         CHECK(outputs[tess_test::Tri] != outputs[tess_test::Wide]);
-         shaderOutput = "tgd3d-tess-ds-wide.spv";
-         CHECK(shader_variant(sh, outputs[tess_test::Wide]));
-         const UINT before = compiled;
-         CHECK(shader_variant(sh, outputs[tess_test::Wide]) && compiled == before);
+      } else {
+         UINT before = compiled; // Behind a hull shader which writes just what it reads.
+         CHECK(shader_variant(sh, sh->tessIoMask) && compiled == before);
+         if (index == tess_test::Triangle) {
+            CHECK(outputs[tess_test::Tri] != outputs[tess_test::Wide]);
+            shaderOutput = "tgd3d-tess-ds-wide.spv";
+            CHECK(shader_variant(sh, outputs[tess_test::Wide]));
+            before = compiled;
+            CHECK(shader_variant(sh, outputs[tess_test::Wide]) && compiled == before);
+         }
       }
       table.pfnDestroyShader({&dev}, h); retire(&dev, true);
    };
@@ -5942,6 +6155,7 @@ int main(int argc, char **argv)
    compute_shader_contract();
    tess_shader_contract();
    shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_contract(g_PS, false, "tgd3d-ps.spv");
+   created_variant_contract(); created_variant_contract(true);
    sampled_shader_contract(
       "Texture2D<float4> tex:register(t0); SamplerState samp:register(s0);"
       "cbuffer C:register(b13){float4 color;}"

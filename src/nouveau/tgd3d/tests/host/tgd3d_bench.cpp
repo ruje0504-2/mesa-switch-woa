@@ -28,11 +28,15 @@ struct Scene : D3D {
    SamplerState samplers[2];
    Buffer frameConstants, objectConstants, materialConstants[CONSTANTS], bigConstants, defaultConstants;
    Buffer vertices[MESHES], indices[MESHES], dynamicVertices, dynamicIndices, table, bones;
-   ShaderObject vs[SHADERS], ps[SHADERS], bufferPs;
+   ShaderObject vs[SHADERS], ps[SHADERS], bufferPs, newest[2];
    BlendObject blends[STATES];
    DepthObject depths[STATES];
    RasterObject rasters[STATES];
-   LayoutObject layouts[2];
+   LayoutObject layouts[3];
+   Texture manySamples[2];
+   RenderTargetView manySamplesView;
+   DepthStencilView manySamplesDepthView;
+   uint32_t salt = SHADERS;
    QueryObject queries[FRAMES][QUERIES];
    unsigned frame = 0;
    std::vector<Buffer> idle; /* resources a game keeps but does not use in this frame */
@@ -123,8 +127,17 @@ struct Scene : D3D {
       layouts[1] = layout({{0, 0, DXGI_FORMAT_R32G32B32_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 0},
                            {0, 12, DXGI_FORMAT_R8G8B8A8_UNORM, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 1},
                            {0, 16, DXGI_FORMAT_R16G16_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 2}});
+      layouts[2] = layout({{0, 0, DXGI_FORMAT_R32G32B32_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 0},
+                           {0, 12, DXGI_FORMAT_R8G8B8A8_UINT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 1},
+                           {0, 16, DXGI_FORMAT_R16G16_FLOAT, D3D10_DDI_INPUT_PER_VERTEX_DATA, 0, 2}});
       for (auto &row : queries)
          for (auto &q : row) q = query(D3D10DDI_QUERY_OCCLUSION);
+      TextureDesc four[2] = {colorDesc, depthDesc};
+      four[0].bind = D3D10_DDI_BIND_RENDER_TARGET;
+      four[0].samples = four[1].samples = 4;
+      for (unsigned i = 0; i < 2; i++) manySamples[i] = texture(four[i]);
+      manySamplesView = rtv(manySamples[0], four[0]);
+      manySamplesDepthView = dsv(manySamples[1], four[1]);
    }
 
    void cb(Stage stage, UINT slot, const Buffer &b, UINT first = 0, UINT count = 4096)
@@ -168,6 +181,26 @@ struct Scene : D3D {
       unmap(b);
    }
    void draw() { ddi.pfnDrawIndexed(h, 36, 0, 0); }
+   /* Two which nobody has seen before, in place of the previous ones. With
+    * bones the vertex shader has their indices for an attribute. */
+   void new_shaders(bool bones)
+   {
+      ShaderDesc v, p;
+      v.constant_buffers = p.constant_buffers = 3;
+      v.constant_rows = p.constant_rows = 16;
+      v.inputs = 3;
+      v.types = bones ? 1u << 2 : 0;
+      p.textures = 15;
+      p.samplers = 2;
+      v.salt = p.salt = salt++;
+      ShaderObject next[2] = {shader(STAGE_VS, v), shader(STAGE_PS, p)};
+      set_vs(next[0]);
+      set_ps(next[1]);
+      for (unsigned i = 0; i < 2; i++) {
+         if (newest[i]) ddi.pfnDestroyShader(h, newest[i].handle);
+         newest[i] = std::move(next[i]);
+      }
+   }
    /* A part of a buffer or texture which earlier draws read. */
    void change(const Buffer &b, UINT offset)
    {
@@ -278,6 +311,12 @@ const BenchCase<Scene> cases[] = {
        s.ddi.pfnIaSetInputLayout(s.h, s.layouts[i % 2].handle); s.draw(); }, 1000, "another input layout"},
    {"shader", [](Scene &s, unsigned i) {
        s.set_vs(s.vs[i % SHADERS]); s.set_ps(s.ps[i % SHADERS]); s.draw(); }, 1000, "another vertex and pixel shader"},
+   {"new_shaders", [](Scene &s, unsigned i) {
+       if (!i) s.ddi.pfnIaSetInputLayout(s.h, s.layouts[2].handle);
+       s.new_shaders(true); s.draw(); }, 16, "create a vertex shader for bones and a pixel shader and use them"},
+   {"new_shaders_4x", [](Scene &s, unsigned i) {
+       if (!i) s.set_target(&s.manySamplesView, &s.manySamplesDepthView);
+       s.new_shaders(false); s.draw(); }, 16, "the same without bones, for a target with four samples"},
    {"viewport", [](Scene &s, unsigned i) {
        const D3D10_DDI_VIEWPORT v = {0, 0, 1280.0f - (i & 1), 720, 0, 1};
        s.ddi.pfnSetViewports(s.h, 1, 0, &v); s.draw(); }, 1000, "another viewport"},

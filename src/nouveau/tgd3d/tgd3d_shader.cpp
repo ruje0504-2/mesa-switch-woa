@@ -386,6 +386,11 @@ void reflect(Shader *shader, const ir::Builder &builder)
          }
          break;
       }
+      case ir::OpCode::eDclInputBuiltIn:
+         if (shader->stage == STAGE_PS &&
+             ir::BuiltIn(op.getOperand(op.getFirstLiteralOperandIndex())) == ir::BuiltIn::eSampleMask)
+            shader->sampleKey |= PS_FORCED_SINGLE_COVERAGE_BIT;
+         break;
       case ir::OpCode::eDclInput:
          if (shader->stage == STAGE_VS) {
             const uint32_t location = uint32_t(op.getOperand(1u));
@@ -650,8 +655,9 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
       for (auto it = first; it != last; ++it) {
          if (it->getOpCode() == ir::OpCode::eDclSpecConstant && UINT(it->getOperand(1)) == 0) {
             const auto def = it->getDef();
-            const UINT samples = shader->stage == STAGE_PS ? UINT((key >> 32) & 15u) + 1 : 1;
+            const UINT samples = shader->stage == STAGE_PS ? UINT((key & PS_SAMPLES_BITS) >> 32) + 1 : 1;
             ir->rewriteDef(def, ir->makeConstant(samples));
+            if (shader->stage == STAGE_PS) shader->sampleKey |= PS_SAMPLES_BITS;
             break;
          }
       }
@@ -750,6 +756,23 @@ void copy_signature(std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> &dest, const Ent
    }
 }
 
+/* The numeric classes with which draws will most likely ask for the shader:
+ * those which it declares itself for the attributes it reads or the targets it
+ * writes, as signature_chunk() knows them. Older interfaces do not name the
+ * types, then it is floating-point numbers. */
+uint32_t declared_classes(const Shader &shader)
+{
+   const bool vs = shader.stage == STAGE_VS;
+   if (!vs && shader.stage != STAGE_PS) return 0;
+   uint32_t classes = 0;
+   for (const auto &e : vs ? shader.inputs : shader.outputs) {
+      if (e.SystemValue != D3D10_SB_NAME_UNDEFINED || e.Register >= (vs ? 16u : 8u)) continue;
+      if (e.RegisterComponentType == D3D10_SB_REGISTER_COMPONENT_UINT32) classes |= 1u << (2 * e.Register);
+      if (e.RegisterComponentType == D3D10_SB_REGISTER_COMPONENT_SINT32) classes |= 2u << (2 * e.Register);
+   }
+   return classes;
+}
+
 template<typename Signatures>
 void create_shader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER handle, Stage stage,
                    const Signatures *signatures, const D3D11_1DDIARG_SIGNATURE_ENTRY2 *patch = nullptr, UINT patchCount = 0,
@@ -782,6 +805,7 @@ void create_shader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER 
    /* Token 1 of a shader program is its length in 32-bit words. */
    VkShaderEXT base = VK_NULL_HANDLE;
    ShaderProgram *program = nullptr;
+   uint32_t classes = 0;
    try {
       shader->soPassthrough = passthrough;
       if (!passthrough) shader->tokens.assign(code, code + code[1]);
@@ -798,7 +822,8 @@ void create_shader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER 
       // variant. Do not insert a geometry invocation into the D3D pipeline.
       if (passthrough) return;
       shader->variants.reserve(1);
-      base = compile(shader, 0, shader->so.get(), &program);
+      classes = declared_classes(*shader);
+      base = compile(shader, classes, shader->so.get(), &program);
    } catch (const std::bad_alloc &) {
       shader_create_failed(shader, E_OUTOFMEMORY);
       return;
@@ -807,7 +832,11 @@ void create_shader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER 
       shader_create_failed(shader, FAILED(shader->error) ? shader->error : E_FAIL);
       return;
    }
-   shader->variants.push_back({stage == STAGE_DS ? shader->tessIoMask : 0, base, {}, program});
+   /* Draws only look at the registers which are in use. */
+   uint64_t key = classes & register_pairs(stage == STAGE_VS ? shader->inputRegisters : shader->outputRegisters);
+   if (stage == STAGE_PS) shader->outputClasses = key;
+   if (stage == STAGE_DS) key = shader->tessIoMask;
+   shader->variants.push_back({key, base, {}, program});
 }
 
 void APIENTRY CreateVertexShader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER handle,

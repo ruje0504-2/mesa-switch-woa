@@ -552,10 +552,11 @@ static void APIENTRY SetRenderTargets(D3D10DDI_HDEVICE hDevice, const D3D10DDI_H
    if (!memcmp(next, dev->rtv, sizeof(next)) && dsv == dev->dsv)
       return;
    end_rendering(dev);
-   /* Blending and the variant of the pixel shader depend on the formats,
-    * multisampling on having a target at all. begin_rendering() looks at the
-    * size, the samples and the number of targets. */
-   auto format = [](const View *view) { return view ? view->formatFlags & (FMT_UINT | FMT_SINT | FMT_ALPHA_ONE) : 0; };
+   /* Blending and the variant of the pixel shader depend on the formats, the
+    * variant also on whether there is a target for an output, multisampling on
+    * having any at all. begin_rendering() looks at the size, the samples and
+    * the number of targets. */
+   auto format = [](const View *view) { return view ? view->formatFlags & (FMT_UINT | FMT_SINT | FMT_ALPHA_ONE) : ~0u; };
    for (UINT i = 0; i < D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
       if (format(next[i]) != format(dev->rtv[i]))
          dev->dirty |= DIRTY_BLEND;

@@ -47,6 +47,7 @@ struct TextureDesc {
    UINT usage = D3D10_DDI_USAGE_DEFAULT;
    UINT misc = 0;
    const void *data = nullptr;
+   UINT samples = 1;
 };
 
 /* Reads of a generated shader; every one of them reaches an output. */
@@ -58,6 +59,7 @@ struct ShaderDesc {
    uint32_t texel_buffers = 0;     /* mask of Buffer<float4>, slots 0..31 */
    int high_texture = -1;          /* one more 2D texture, any slot */
    uint32_t inputs = 1;            /* vertex attributes, or targets written by a pixel shader */
+   uint32_t types = 0;             /* which the signature gives them, two bits each: float, uint, sint, unknown */
    bool array_textures = false;    /* declare the textures as arrays */
    uint32_t salt = 0;              /* makes otherwise equal shaders differ */
 };

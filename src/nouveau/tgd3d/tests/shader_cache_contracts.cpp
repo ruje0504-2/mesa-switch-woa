@@ -124,6 +124,7 @@ static void shortcut_failures(Device &dev, const VkShaderCreateInfoEXT &info)
    bad = valid; bad.inputRegisters |= 1u << 16; reject(bad);
    bad = valid; bad.uavBufferMask = 1; reject(bad);
    bad = valid; bad.bindingCount = UINT16_MAX; reject(bad);
+   bad = valid; bad.samples = PS_FORCED_SINGLE_COVERAGE_BIT >> 32; reject(bad); // only of a pixel shader
    disk_cache_remove(cache, alias.key);
    CHECK(!lookup());
    sample_reflection(shader);
@@ -169,6 +170,7 @@ static void expanded_shortcut_contracts(Device &dev, VkShaderCreateInfoEXT info)
    };
    CHECK(!lookup());
    shader.reflected = true;
+   shader.sampleKey = PS_SAMPLES_BITS | PS_FORCED_SINGLE_COVERAGE_BIT;
    shader.uavMask = shader.uavBufferMask = 1u << 3;
    shader.bindings = {{3, 3, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 0},
                       {D3D_UAV_SLOTS + 3, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0}};
@@ -180,6 +182,7 @@ static void expanded_shortcut_contracts(Device &dev, VkShaderCreateInfoEXT info)
    CHECK(lookup() && import_graphics_shader(key, info, &handle) == VK_SUCCESS);
    CHECK(shader.reflected && shader.bindings.size() == 2 && shader.uavMask == 8 && shader.uavBufferMask == 8);
    CHECK(shader.bindings[1].binding == D3D_UAV_SLOTS + 3);
+   CHECK(shader.sampleKey == (PS_SAMPLES_BITS | PS_FORCED_SINGLE_COVERAGE_BIT));
 
    auto corrupt = [&](GraphicsShaderRecord bad) {
       size_t length = 0;
@@ -193,7 +196,14 @@ static void expanded_shortcut_contracts(Device &dev, VkShaderCreateInfoEXT info)
    };
    shader = fresh_shader(dev); shader.stage = STAGE_PS;
    CHECK(lookup());
-   auto wrongUav = key.record; wrongUav.uavBufferMask = 0;
+   const auto good = key.record;
+   for (uint8_t samples : {0x07, 0x18, 0x20, 0x3f}) { // Not a set of what a shader can ask for.
+      auto wrongSamples = good; wrongSamples.samples = samples;
+      corrupt(wrongSamples);
+      CHECK(!lookup() && !shader.reflected && !shader.sampleKey);
+   }
+   corrupt(good); CHECK(lookup());
+   auto wrongUav = good; wrongUav.uavBufferMask = 0;
    corrupt(wrongUav);
    CHECK(!lookup() && !shader.reflected && shader.bindings.empty());
 

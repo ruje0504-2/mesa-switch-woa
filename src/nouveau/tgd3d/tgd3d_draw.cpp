@@ -1277,16 +1277,6 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    }
 }
 
-/* 0b101 -> 0b110011 */
-static uint32_t register_pairs(uint32_t mask)
-{
-   mask = (mask | mask << 8) & 0x00ff00ff;
-   mask = (mask | mask << 4) & 0x0f0f0f0f;
-   mask = (mask | mask << 2) & 0x33333333;
-   mask = (mask | mask << 1) & 0x55555555;
-   return mask * 3;
-}
-
 static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
 {
    Shader *vs = dev->stage[STAGE_VS].shader;
@@ -1301,18 +1291,22 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    const uint32_t classes = dev->inputLayout ? dev->inputLayout->numericClasses : 0;
    const uint32_t vs_key = classes ? classes & register_pairs(vs->inputRegisters) : 0;
    // Low16 encode output numeric classes, bit31 encodes dual-source. The
-   // previously unused high bits distinguish the actual storage sample count.
-   uint64_t ps_key = uint64_t(dev->renderSamples - 1) << 32;
-   if (dev->renderSamples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer &&
-       dev->rasterizer->forceSampleCount && dev->rasterizer->samples == VK_SAMPLE_COUNT_1_BIT)
-      ps_key |= PS_FORCED_SINGLE_COVERAGE_BIT;
+   // high bits distinguish the actual storage sample count, for the shaders
+   // which can tell.
+   uint64_t ps_key = 0;
    if (ps) {
       for (uint32_t mask = ps->outputRegisters; mask; mask &= mask - 1) {
          const uint32_t reg = __builtin_ctz(mask);
          const View *view = dev->rtv[reg];
-         if (view)
-            ps_key |= ((view->formatFlags & FMT_UINT) ? 1u : (view->formatFlags & FMT_SINT) ? 2u : 0u)
-                      << (2 * reg);
+         /* What nobody takes may as well be what the shader declares. */
+         ps_key |= view ? ((view->formatFlags & FMT_UINT) ? 1u : (view->formatFlags & FMT_SINT) ? 2u : 0u) << (2 * reg)
+                        : ps->outputClasses & (3u << (2 * reg));
+      }
+      if (ps->sampleKey && dev->renderSamples > VK_SAMPLE_COUNT_1_BIT) {
+         uint64_t samples = uint64_t(dev->renderSamples - 1) << 32;
+         if (dev->rasterizer && dev->rasterizer->forceSampleCount && dev->rasterizer->samples == VK_SAMPLE_COUNT_1_BIT)
+            samples |= PS_FORCED_SINGLE_COVERAGE_BIT;
+         ps_key |= samples & ps->sampleKey;
       }
       if (blend_uses_dual_source(dev->blend))
          ps_key |= 1u << 31;

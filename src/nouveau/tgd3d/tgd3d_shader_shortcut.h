@@ -7,14 +7,15 @@
 namespace tgd3d {
 
 /* v2 wire header. The tail contains one kind per used SRV, followed by
- * (type, slot, kind) triples in the original descriptor-layout order. */
+ * (type, slot, kind) triples in the original descriptor-layout order.
+ * `samples` has the bits of Shader::sampleKey, shifted down by 32. */
 struct GraphicsShaderRecord {
    uint64_t uavMask, uavBufferMask, tessIoMask;
    cache_key binaryKey;
    uint32_t cbMask, samplerMask, inputRegisters, outputRegisters;
    uint32_t srvMask[4], srvBufferMask[4];
    uint16_t bindingCount, groupSize;
-   uint8_t inputControlPoints, tessDomain, stage, reserved;
+   uint8_t inputControlPoints, tessDomain, stage, samples;
 };
 static_assert(sizeof(GraphicsShaderRecord) == 112);
 

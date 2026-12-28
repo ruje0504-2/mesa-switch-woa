@@ -159,7 +159,7 @@ Texture D3D::texture(const TextureDesc &t)
                 t.usage == D3D10_DDI_USAGE_STAGING ? UINT(D3D10_DDI_CPU_ACCESS_WRITE | D3D10_DDI_CPU_ACCESS_READ) : 0;
    d.MiscFlags = t.misc;
    d.Format = t.format;
-   d.SampleDesc.Count = 1;
+   d.SampleDesc.Count = t.samples;
    d.MipLevels = t.mips;
    d.ArraySize = t.layers;
    out.reset(ddi.pfnCalcPrivateResourceSize(h, &d));
@@ -314,14 +314,18 @@ ShaderObject D3D::shader(tgd3d::Stage stage, const ShaderDesc &desc)
    ShaderObject s;
    const std::vector<UINT> code = assemble(stage, desc);
    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> in, out;
+   static const UINT types[] = {D3D10_SB_REGISTER_COMPONENT_FLOAT32, D3D10_SB_REGISTER_COMPONENT_UINT32,
+                                D3D10_SB_REGISTER_COMPONENT_SINT32, D3D10_SB_REGISTER_COMPONENT_UNKNOWN};
    if (stage == tgd3d::STAGE_VS) {
-      for (UINT i = 0; i < desc.inputs; i++) in.push_back({D3D10_SB_NAME_UNDEFINED, i, 15, 0, 3, 0});
+      for (UINT i = 0; i < desc.inputs; i++)
+         in.push_back({D3D10_SB_NAME_UNDEFINED, i, 15, 0, types[desc.types >> 2 * i & 3], 0});
    } else {
       in.push_back({D3D10_SB_NAME_POSITION, 0, 15, 0, 3, 0});
       in.push_back({D3D10_SB_NAME_UNDEFINED, 1, 15, 0, 3, 0});
    }
    if (stage == tgd3d::STAGE_PS) {
-      for (UINT i = 0; i < desc.inputs; i++) out.push_back({D3D10_SB_NAME_UNDEFINED, i, 15, 0, 3, 0});
+      for (UINT i = 0; i < desc.inputs; i++)
+         out.push_back({D3D10_SB_NAME_UNDEFINED, i, 15, 0, types[desc.types >> 2 * i & 3], 0});
    } else {
       out.push_back({D3D10_SB_NAME_POSITION, 0, 15, 0, 3, 0});
       out.push_back({D3D10_SB_NAME_UNDEFINED, 1, 15, 0, 3, 0});

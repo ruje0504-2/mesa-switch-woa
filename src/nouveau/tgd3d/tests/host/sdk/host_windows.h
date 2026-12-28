@@ -142,6 +142,14 @@ BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 ULONGLONG GetTickCount64();
 DWORD GetTickCount();
 BOOL GetProcessTimes(HANDLE, FILETIME *, FILETIME *, FILETIME *, FILETIME *);
+/* Runs this program once more, to its end, with what follows the quoted path. */
+struct STARTUPINFOW { DWORD cb; };
+struct PROCESS_INFORMATION { HANDLE hProcess, hThread; };
+BOOL CreateProcessW(LPCWSTR, WCHAR *, SECURITY_ATTRIBUTES *, SECURITY_ATTRIBUTES *, BOOL, DWORD, void *, LPCWSTR,
+                    STARTUPINFOW *, PROCESS_INFORMATION *);
+BOOL GetExitCodeProcess(HANDLE, DWORD *);
+DWORD GetTempPathW(DWORD, WCHAR *); /* the current directory */
+BOOL CreateDirectoryW(LPCWSTR, SECURITY_ATTRIBUTES *);
 HANDLE CreateEventW(SECURITY_ATTRIBUTES *, BOOL, BOOL, LPCWSTR);
 HANDLE CreateWaitableTimerExW(void *, LPCWSTR, DWORD, DWORD);
 BOOL SetWaitableTimer(HANDLE, const LARGE_INTEGER *, LONG, void *, void *, BOOL);
