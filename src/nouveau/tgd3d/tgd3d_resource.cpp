@@ -1342,7 +1342,7 @@ static void buffer_renamed(Device *dev, Resource *res)
    if (res->bind & D3D10_DDI_BIND_INDEX_BUFFER)
       dev->dirty |= DIRTY_INDEX_BUFFER;
    for (unsigned s = 0; s < STAGE_COUNT; ++s)
-      constants_changed(dev, s, res->cbSlots[s]);
+      if (res->cbSlots[s]) constants_changed(dev, s, res->cbSlots[s]);
    if (res->bind & D3D10_DDI_BIND_SHADER_RESOURCE) {
       dev->dirty |= DIRTY_TEXEL_BUFFERS;
       for (auto &stage : dev->stage)
@@ -1353,12 +1353,27 @@ static void buffer_renamed(Device *dev, Resource *res)
       dev->dirty |= DIRTY_GRAPHICS_UAVS;
 }
 
+/* The last use of a buffer's storage unless that is over. */
+static inline uint64_t pending_use(Device *dev, const Resource *res)
+{
+   const uint64_t last = std::max(res->sliceLastUse, res->sliceLastWrite);
+   return last > dev->submitted || (last && !sequence_done(dev, last)) ? last : 0;
+}
+
+/* Gives a buffer in use other storage which is at hand, if there is any. */
+static bool buffer_exchange(Device *dev, Resource *res, uint64_t last)
+{
+   if (!slab_exchange(dev, &res->slice, last)) return false;
+   res->sliceLastUse = res->sliceLastWrite = 0;
+   buffer_renamed(dev, res);
+   return true;
+}
+
 /* Gives the buffer storage that no recorded or queued command references. */
 static HRESULT buffer_discard(Device *dev, Resource *res)
 {
-   const uint64_t last = res->sliceLastUse > res->sliceLastWrite ? res->sliceLastUse :
-                                                                   res->sliceLastWrite;
-   if (!last || sequence_done(dev, last))
+   const uint64_t last = pending_use(dev, res);
+   if (!last || buffer_exchange(dev, res, last))
       return S_OK;
    Slice fresh;
    HRESULT hr = resource_slice_alloc(res, &fresh);
@@ -1387,6 +1402,7 @@ static HRESULT wait_for_cpu(Device *dev, uint64_t seq, UINT flags)
    return wait_sequence(dev, seq, TGD3D_WAIT_READBACK);
 }
 
+[[gnu::noinline]]
 static void APIENTRY ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub,
                                  D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out)
 {
@@ -1472,6 +1488,7 @@ static void APIENTRY ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hR
    out->DepthPitch = slice_pitch;
 }
 
+[[gnu::noinline]]
 static void APIENTRY ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub)
 {
    Device *dev = D(hDevice);
@@ -1507,6 +1524,34 @@ static void APIENTRY ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE 
    map.upload = Slice();
 }
 
+/* Maps for new contents and unmaps of vertex, index and constant buffers come
+ * by the thousand in a frame. Storage of the pool is private to the device and
+ * always mapped, which leaves little to check. */
+static void APIENTRY BufferMapDiscard(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub,
+                                      D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out)
+{
+   Device *dev = D(hDevice);
+   Resource *res = R(hResource);
+   if (res->kind == ResKind::Buffer && type == D3D10_DDI_MAP_WRITE_DISCARD && !res->offered &&
+       res->slice && res->slice.chunk->kind == ChunkKind::Slab && SUCCEEDED(dev->lost)) {
+      const uint64_t last = pending_use(dev, res);
+      if (!last || buffer_exchange(dev, res, last)) {
+         out->pData = res->slice.cpu();
+         out->RowPitch = out->DepthPitch = (UINT)res->size;
+         res->bufferMapped = true;
+         return;
+      }
+   }
+   ResourceMap(hDevice, hResource, sub, type, flags, out);
+}
+
+static void APIENTRY BufferUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub)
+{
+   Resource *res = R(hResource);
+   if (res->kind != ResKind::Buffer) return ResourceUnmap(hDevice, hResource, sub);
+   res->bufferMapped = false;
+}
+
 static BOOL APIENTRY ResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
    Device *dev = D(hDevice);
@@ -1535,9 +1580,8 @@ static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10
          return;
       }
       const bool whole = begin == 0 && end == res->size;
-      const uint64_t last = res->sliceLastUse > res->sliceLastWrite ? res->sliceLastUse :
-                                                                      res->sliceLastWrite;
-      if (last && !sequence_done(dev, last)) {
+      const uint64_t last = pending_use(dev, res);
+      if (last && !(whole && buffer_exchange(dev, res, last))) {
          /* Recorded draws still read the old contents. Take new storage and
           * carry over the bytes this update does not replace. */
          Slice old = res->slice;
@@ -2002,10 +2046,10 @@ void resource_fill_table(D3D10DDI_DEVICEFUNCS *t, CommonDdi mode)
    TGD3D_COMMON_ENTRY(t, pfnResourceMap, ResourceMap, mode);
    TGD3D_COMMON_ENTRY(t, pfnResourceUnmap, ResourceUnmap, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferMapNoOverwrite, ResourceMap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferMapDiscard, ResourceMap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferUnmap, ResourceUnmap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicConstantBufferMapDiscard, ResourceMap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicConstantBufferUnmap, ResourceUnmap, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferMapDiscard, BufferMapDiscard, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferUnmap, BufferUnmap, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicConstantBufferMapDiscard, BufferMapDiscard, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicConstantBufferUnmap, BufferUnmap, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicResourceMapDiscard, ResourceMap, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicResourceUnmap, ResourceUnmap, mode);
    TGD3D_COMMON_ENTRY(t, pfnStagingResourceMap, ResourceMap, mode);

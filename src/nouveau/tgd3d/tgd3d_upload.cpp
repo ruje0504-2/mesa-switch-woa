@@ -222,6 +222,21 @@ static HRESULT slab_create(Device *dev, unsigned index, Chunk **out)
    return S_OK;
 }
 
+/* The offset of a free slot in a slab of the partial list. */
+static VkDeviceSize slab_take(SlabClass &slabs, Chunk *slab)
+{
+   VkDeviceSize offset = slab->used;
+   if (Retirement *slot = slab->freeSlots) {
+      slab->freeSlots = slot->next;
+      offset = VkDeviceSize(slot - slab->slots.get()) * slab->slotSize;
+   } else {
+      slab->used += slab->slotSize;
+   }
+   ++slab->live;
+   if (slab_full(slab)) slab_unlink(slabs.partial, slab);
+   return offset;
+}
+
 static HRESULT slab_alloc(Device *dev, VkDeviceSize size, Slice *out)
 {
    const unsigned index = slab_class(size);
@@ -246,15 +261,7 @@ static HRESULT slab_alloc(Device *dev, VkDeviceSize size, Slice *out)
       ++dev->renameAllocations;
       ++dev->frame.sliceAlloc;
    }
-   VkDeviceSize offset = slab->used;
-   if (Retirement *slot = slab->freeSlots) {
-      slab->freeSlots = slot->next;
-      offset = VkDeviceSize(slot - slab->slots.get()) * slab->slotSize;
-   } else {
-      slab->used += slab->slotSize;
-   }
-   ++slab->live;
-   if (slab_full(slab)) slab_unlink(slabs.partial, slab);
+   const VkDeviceSize offset = slab_take(slabs, slab);
    *out = {slab, offset, size};
    return S_OK;
 }
@@ -442,6 +449,25 @@ static void retire_after(Device *dev, uint64_t seq, Retirement *entry, Chunk *ch
    entry->chunk = chunk;
    entry->next = bucket.first;
    bucket.first = entry;
+}
+
+/* What most renames of a buffer come to: another slot of the same size, while
+ * the old one waits for its last use, which is not over yet. False if the
+ * buffer has no slot or none is at hand; nothing has changed then. */
+bool slab_exchange(Device *dev, Slice *slice, uint64_t lastUse)
+{
+   Chunk *old = slice->chunk;
+   if (old->kind != ChunkKind::Slab || FAILED(dev->lost)) return false;
+   SlabClass &slabs = dev->slabs[old->slabClass];
+   Chunk *slab = slabs.partial.first;
+   if (!slab) return false;
+   Retirement *slot = &old->slots[uint32_t(slice->offset) / old->slotSize];
+   slice->offset = slab_take(slabs, slab);
+   slice->chunk = slab;
+   retire_after(dev, lastUse, slot, old);
+   ++dev->renames;
+   ++dev->frame.sliceReuse;
+   return true;
 }
 
 /* No slice of the chunk is held any more. */
