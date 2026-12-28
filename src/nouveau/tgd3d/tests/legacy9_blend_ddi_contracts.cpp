@@ -95,16 +95,23 @@ void legacy9_blend_ddi_contracts()
    draw.PrimitiveType = D3DPT_TRIANGLELIST;
    draw.PrimitiveCount = 1;
    drawCalls = 0;
-   const auto emit = [&] { CHECK(table.pfnDrawPrimitive(&legacy, &draw, nullptr) == S_OK); };
+   UINT draws = 0;
+   const auto emit = [&] { CHECK(table.pfnDrawPrimitive(&legacy, &draw, nullptr) == S_OK && drawCalls == ++draws); };
    const auto set = [&](D3DRENDERSTATETYPE state, UINT value) {
       const D3DDDIARG_RENDERSTATE arg{static_cast<D3DDDIRENDERSTATETYPE>(state), value};
       return table.pfnSetRenderState(&legacy, &arg);
    };
+   // The next draw encodes what changed in the object which stays bound, and
+   // says so without clearing any work that is pending already.
    const auto changed = [&](D3DRENDERSTATETYPE state, UINT value) {
       device.dirty = DIRTY_TEXTURES;
-      CHECK(set(state, value) == S_OK && device.dirty == (DIRTY_TEXTURES | DIRTY_BLEND));
+      CHECK(set(state, value) == S_OK);
+      emit();
+      CHECK(device.dirty == (DIRTY_TEXTURES | DIRTY_BLEND));
       device.dirty = DIRTY_TEXTURES;
-      CHECK(set(state, value) == S_OK && device.dirty == DIRTY_TEXTURES);
+      CHECK(set(state, value) == S_OK);
+      emit();
+      CHECK(device.dirty == DIRTY_TEXTURES);
    };
    emit();
    BlendState *bound = device.blend;
@@ -114,7 +121,6 @@ void legacy9_blend_ddi_contracts()
    changed(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
    changed(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
    changed(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_ALPHA);
-   emit();
    CHECK(device.blend == bound && bound->desc.BlendEnable[0]);
    CHECK(bound->equations[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA);
    CHECK(bound->equations[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
@@ -125,7 +131,6 @@ void legacy9_blend_ddi_contracts()
    changed(D3DRS_BLENDOPALPHA, D3DBLENDOP_SUBTRACT);
    changed(D3DRS_SEPARATEALPHABLENDENABLE, 1);
    changed(D3DRS_BLENDFACTOR, 0x80402010);
-   emit();
    CHECK(device.blend == bound && bound->usesBlendFactor && !blend_uses_dual_source(bound));
    CHECK(bound->equations[0].srcAlphaBlendFactor == VK_BLEND_FACTOR_CONSTANT_ALPHA);
    CHECK(bound->equations[0].dstAlphaBlendFactor == VK_BLEND_FACTOR_ONE);
@@ -141,6 +146,7 @@ void legacy9_blend_ddi_contracts()
    CHECK(set(D3DRS_BLENDOP, 6) == E_INVALIDARG);
    CHECK(set(D3DRS_COLORWRITEENABLE, 16) == E_INVALIDARG);
    CHECK(set(D3DRS_SRCBLEND, D3DBLEND_SRCCOLOR2) == D3DERR_NOTAVAILABLE);
+   emit();
    CHECK(device.dirty == DIRTY_SHADERS && !std::memcmp(&equation, &bound->equations[0], sizeof(equation)));
    changed(D3DRS_SEPARATEALPHABLENDENABLE, 0);
    CHECK(bound->equations[0].srcAlphaBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA && !bound->usesBlendFactor);
@@ -150,10 +156,30 @@ void legacy9_blend_ddi_contracts()
    CHECK(!bound->usesBlendFactor);
    changed(D3DRS_ALPHABLENDENABLE, 1);
    CHECK(bound->usesBlendFactor);
+   // Each factor may be the only one which takes the constant.
+   const D3DRENDERSTATETYPE factors[]{D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA};
+   for (auto state : factors) {
+      for (auto other : factors) CHECK(set(other, D3DBLEND_ONE) == S_OK);
+      emit();
+      CHECK(!bound->usesBlendFactor);
+      changed(state, state == D3DRS_DESTBLEND ? D3DBLEND_INVBLENDFACTOR : D3DBLEND_BLENDFACTOR);
+      CHECK(bound->usesBlendFactor);
+   }
+   changed(D3DRS_BLENDFACTOR, 0x10204080);
+   CHECK(device.blendFactor[0] == 32 / 255.0f && device.blendFactor[1] == 64 / 255.0f &&
+         device.blendFactor[2] == 128 / 255.0f && device.blendFactor[3] == 16 / 255.0f);
    changed(D3DRS_COLORWRITEENABLE, 0);
-   emit();
    CHECK(device.blend == bound && bound->desc.RenderTargetWriteMask[0] == 0);
-   CHECK(drawCalls == 4);
+   // Any number of changes is one for the next draw, all of them.
+   device.dirty = 0;
+   CHECK(set(D3DRS_BLENDOP, D3DBLENDOP_MAX) == S_OK && set(D3DRS_SRCBLEND, D3DBLEND_ZERO) == S_OK);
+   CHECK(set(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR) == S_OK && set(D3DRS_COLORWRITEENABLE, 5) == S_OK);
+   emit();
+   CHECK(device.dirty == DIRTY_BLEND && bound->equations[0].colorBlendOp == VK_BLEND_OP_MAX &&
+         bound->equations[0].srcColorBlendFactor == VK_BLEND_FACTOR_ZERO &&
+         bound->equations[0].dstColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR && bound->desc.RenderTargetWriteMask[0] == 5);
+   changed(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+   changed(D3DRS_COLORWRITEENABLE, 0);
    changed(D3DRS_SRCBLEND, D3DBLEND_DESTALPHA);
    changed(D3DRS_DESTBLEND, D3DBLEND_INVDESTALPHA);
    CHECK(bound->equations[0].srcColorBlendFactor == VK_BLEND_FACTOR_DST_ALPHA &&
@@ -166,8 +192,8 @@ void legacy9_blend_ddi_contracts()
    legacy.targets[0] = &opaque;
    device.dirty = 0;
    draw_target_changed(&legacy);
-   CHECK(device.dirty == DIRTY_BLEND);
    emit();
+   CHECK(device.dirty & DIRTY_BLEND);
    CHECK(device.blend == bound && bound->equations[0].srcColorBlendFactor == VK_BLEND_FACTOR_ONE &&
          bound->equations[0].dstColorBlendFactor == VK_BLEND_FACTOR_ZERO);
    changed(D3DRS_SRCBLEND, D3DBLEND_SRCALPHASAT);
@@ -177,13 +203,11 @@ void legacy9_blend_ddi_contracts()
    emit();
    CHECK(bound->equations[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE &&
          bound->equations[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA);
-   CHECK(drawCalls == 6);
    legacy.targets[1] = &opaque;
    draw_target_changed(&legacy, 1);
    changed(D3DRS_COLORWRITEENABLE1, 1);
    changed(D3DRS_COLORWRITEENABLE2, 6);
    changed(D3DRS_COLORWRITEENABLE3, 8);
-   emit();
    CHECK(bound->desc.RenderTargetWriteMask[0] == 0 && bound->desc.RenderTargetWriteMask[1] == 1 &&
          bound->desc.RenderTargetWriteMask[2] == 6 && bound->desc.RenderTargetWriteMask[3] == 8);
    CHECK(bound->desc.BlendEnable[0] && bound->desc.BlendEnable[1] && bound->desc.BlendEnable[2] && bound->desc.BlendEnable[3]);
@@ -195,6 +219,7 @@ void legacy9_blend_ddi_contracts()
    }
    legacy.targets[1] = nullptr;
    draw_target_changed(&legacy, 1);
+   emit();
    CHECK(bound->desc.RenderTargetWriteMask[1] == 1); // Inactive target state survives unbinding.
    destroy_shader_state(&legacy);
    destroy_draw_state(&legacy);

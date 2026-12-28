@@ -9,6 +9,11 @@ namespace tgd3d::legacy9 {
 enum class DepthUpdate { Unhandled, Invalid, Unsupported, Unchanged, Changed };
 
 struct DepthParameters {
+   // The render states which update() handles.
+   static constexpr uint8_t states[]{
+      D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE, D3DRS_TWOSIDEDSTENCILMODE, D3DRS_STENCILREF,
+      D3DRS_STENCILMASK, D3DRS_STENCILWRITEMASK, D3DRS_STENCILFUNC, D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL,
+      D3DRS_STENCILPASS, D3DRS_CCW_STENCILFUNC, D3DRS_CCW_STENCILFAIL, D3DRS_CCW_STENCILZFAIL, D3DRS_CCW_STENCILPASS};
    UINT enabled = D3DZB_FALSE, write = TRUE, function = D3DCMP_LESSEQUAL;
    UINT stencil = FALSE, twoSided = FALSE, reference = 0;
    UINT readMask = 0xff, writeMask = 0xff;

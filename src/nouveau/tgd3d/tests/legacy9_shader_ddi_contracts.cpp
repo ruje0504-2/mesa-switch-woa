@@ -7,6 +7,7 @@
 #include "tgd3d_legacy9_shader.h"
 #include "tgd3d_legacy9_constants.h"
 #include "tgd3d_legacy9_sampler.h"
+#include "tgd3d_legacy9_blend.h"
 #include "tgd3d_legacy9_depth.h"
 #include <cstring>
 #include <cstdio>
@@ -1476,6 +1477,61 @@ std::vector<BYTE> handed_over(const NativeFixture &f)
    add(d.viewports[0]); add(d.scissors[0]);
    return out;
 }
+// Counts the calls of one function of the common device.
+template<auto member> struct Counted {
+   static inline UINT calls;
+   static inline std::decay_t<decltype(std::declval<D3D10DDI_DEVICEFUNCS &>().*member)> function;
+   template<typename... Args> static void APIENTRY call(Args... args) { ++calls; function(args...); }
+   static void install(D3D10DDI_DEVICEFUNCS &table) { calls = 0; function = table.*member; table.*member = call; }
+   static void remove(D3D10DDI_DEVICEFUNCS &table) { table.*member = function; }
+};
+
+// Each render state belongs to the parameters whose update() knows it, if to
+// any, and the call answers what that says about the value.
+void render_state_groups()
+{
+   NativeFixture f;
+   FragmentParameters fragment;
+   PointParameters points;
+   DepthParameters depth;
+   BlendParameters blend;
+   const auto listed = [](const auto &states, UINT state) { return std::count(std::begin(states), std::end(states), state) == 1; };
+   const D3DDDIARG_RENDERSTATE first{D3DDDIRENDERSTATETYPE(D3DRS_ZENABLE), depth.enabled};
+   CHECK(f.table.pfnSetRenderState(&f.legacy, &first) == S_OK && f.legacy.stale == STALE_ALL); // Creates what keeps them.
+   UINT known = 0;
+   for (UINT round = 0; round < 2; ++round) {
+      for (UINT state = 0; state < 300; ++state) {
+         for (UINT value : {0u, 1u, 2u, 3u, 4u, 7u, 8u, 9u, 13u, 15u, 16u, 0xffu, 0x3f000000u, 0x40000000u, 0xbf800000u, 0x7fc00000u, ~0u}) {
+            const auto a = fragment.update(state, value);
+            const auto b = points.update(state, value);
+            const auto c = depth.update(state, value);
+            const auto d = blend.update(state, value);
+            CHECK(listed(FragmentParameters::states, state) == (a != FragmentUpdate::Unhandled));
+            CHECK(listed(PointParameters::states, state) == (b != PointUpdate::Unhandled));
+            CHECK(listed(DepthParameters::states, state) == (c != DepthUpdate::Unhandled));
+            CHECK(listed(BlendParameters::states, state) == (d != BlendUpdate::Unhandled));
+            const UINT groups = (a != FragmentUpdate::Unhandled) + (b != PointUpdate::Unhandled) +
+               (c != DepthUpdate::Unhandled) + (d != BlendUpdate::Unhandled);
+            CHECK(groups <= 1);
+            if (!groups) continue;
+            ++known;
+            const HRESULT expected = a == FragmentUpdate::Invalid || b == PointUpdate::Invalid || c == DepthUpdate::Invalid ||
+               d == BlendUpdate::Invalid ? E_INVALIDARG : c == DepthUpdate::Unsupported || d == BlendUpdate::Unsupported ?
+               D3DERR_NOTAVAILABLE : S_OK;
+            const D3DDDIARG_RENDERSTATE args{D3DDDIRENDERSTATETYPE(state), value};
+            f.legacy.stale = 0;
+            CHECK(f.table.pfnSetRenderState(&f.legacy, &args) == expected);
+            // Changes of these say so, whatever draws next.
+            const bool changed = c == DepthUpdate::Changed || d == BlendUpdate::Changed;
+            CHECK(f.legacy.stale == (!changed ? 0 : c == DepthUpdate::Changed ? STALE_DEPTH : STALE_BLEND));
+         }
+      }
+   }
+   CHECK(f.legacy.fragment.alpha_words() == fragment.alpha_words() && f.legacy.fragment.fog_words() == fragment.fog_words());
+   for (UINT i = 0; i < 2; ++i) CHECK(f.legacy.points.words(i, 64) == points.words(i, 64));
+   std::printf("%u render states are dispatched to their parameters\n", known);
+}
+
 
 // A draw repeats only the set-up whose inputs changed since the previous one.
 // Everything else has to be in place: compare with a draw which looks at all.
@@ -1709,30 +1765,80 @@ void native_state_reuse()
    const auto render = [&](uint32_t stale, UINT dirty, D3DRENDERSTATETYPE id, UINT value) {
       step(states, stale, dirty, [&, id, value] { return state(id, value); });
    };
-   unseen(states, STALE_CONSTANTS, [&] { return state(D3DRS_ALPHAFUNC, D3DCMP_GREATER); }); // Until the test is on.
-   render(STALE_CONSTANTS, 0, D3DRS_ALPHATESTENABLE, TRUE);
-   render(STALE_CONSTANTS, 0, D3DRS_ALPHAREF, 0x40);
-   render(STALE_CONSTANTS, 0, D3DRS_CLIPPLANEENABLE, 1);
-   render(STALE_CONSTANTS, 0, D3DRS_POINTSIZE, bits(4));
-   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_ZENABLE, TRUE);
-   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_ZFUNC, D3DCMP_LESS);
-   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_ZWRITEENABLE, FALSE);
-   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_STENCILENABLE, TRUE);
-   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
-   render(STALE_OUTPUT, DIRTY_DEPTH_STENCIL, D3DRS_STENCILREF, 7);
-   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_ALPHABLENDENABLE, TRUE);
-   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
-   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_DESTBLEND, D3DBLEND_ONE);
-   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_BLENDFACTOR, 0x80402010);
-   render(STALE_OUTPUT, DIRTY_BLEND, D3DRS_COLORWRITEENABLE, 7);
-   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_CULLMODE, D3DCULL_CW);
-   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_CULLMODE, D3DCULL_NONE);
-   render(STALE_OUTPUT, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, TRUE);
-   render(STALE_OUTPUT, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, FALSE);
-   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_DEPTHBIAS, bits(.125f));
-   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_SLOPESCALEDEPTHBIAS, bits(2));
-   render(STALE_OUTPUT, DIRTY_RASTERIZER, D3DRS_MULTISAMPLEANTIALIAS, FALSE);
-   unseen(states, STALE_OUTPUT, [&] { return state(D3DRS_MULTISAMPLEMASK, 1); }); // The target has one sample.
+   // Constants of ours, for the stages which read them.
+   const auto readers = [&](ShaderBuffer bank) {
+      uint32_t stale = 0;
+      if (f.device.stage[STAGE_VS].shader->cbMask >> uint32_t(bank) & 1) stale |= STALE_VERTEX_CONSTANTS;
+      if (f.device.stage[STAGE_PS].shader->cbMask >> uint32_t(bank) & 1) stale |= STALE_PIXEL_CONSTANTS;
+      return stale;
+   };
+   CHECK(readers(ShaderBuffer::AlphaTest) == STALE_PIXEL_CONSTANTS && readers(ShaderBuffer::ClipPlanes) == STALE_VERTEX_CONSTANTS);
+   CHECK(readers(ShaderBuffer::Point) & STALE_VERTEX_CONSTANTS && !readers(ShaderBuffer::Fog));
+   unseen(states, STALE_PIXEL_CONSTANTS, [&] { return state(D3DRS_ALPHAFUNC, D3DCMP_GREATER); }); // Until the test is on.
+   render(STALE_PIXEL_CONSTANTS, 0, D3DRS_ALPHATESTENABLE, TRUE);
+   render(STALE_PIXEL_CONSTANTS, 0, D3DRS_ALPHAREF, 0x40);
+   render(STALE_VERTEX_CONSTANTS, 0, D3DRS_CLIPPLANEENABLE, 1);
+   render(readers(ShaderBuffer::Point), 0, D3DRS_POINTSIZE, bits(4));
+   unseen(states, 0, [&] { return state(D3DRS_FOGCOLOR, 0x123456); }); // Shader model 3 does its own fog.
+   CHECK(state(D3DRS_ALPHAREF, 0x41) == S_OK && uploads() == 1);
+   CHECK(state(D3DRS_ALPHAREF, 0x40) == S_OK && state(D3DRS_CLIPPLANEENABLE, 3) == S_OK && uploads() == 2);
+   CHECK(state(D3DRS_CLIPPLANEENABLE, 1) == S_OK && t.pfnSetVertexShaderConst(device, &vf, number) == S_OK && uploads() == 2);
+   CHECK(t.pfnSetVertexShaderConst(device, &vf, reversed) == S_OK && uploads() == 1);
+   render(STALE_DEPTH, DIRTY_DEPTH_STENCIL, D3DRS_ZENABLE, TRUE);
+   render(STALE_DEPTH, DIRTY_DEPTH_STENCIL, D3DRS_ZFUNC, D3DCMP_LESS);
+   render(STALE_DEPTH, DIRTY_DEPTH_STENCIL, D3DRS_ZWRITEENABLE, FALSE);
+   render(STALE_DEPTH, DIRTY_DEPTH_STENCIL, D3DRS_STENCILENABLE, TRUE);
+   render(STALE_DEPTH, DIRTY_DEPTH_STENCIL, D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+   render(STALE_DEPTH, DIRTY_DEPTH_STENCIL, D3DRS_STENCILREF, 7);
+   render(STALE_BLEND, DIRTY_BLEND, D3DRS_ALPHABLENDENABLE, TRUE);
+   render(STALE_BLEND, DIRTY_BLEND, D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+   render(STALE_BLEND, DIRTY_BLEND, D3DRS_DESTBLEND, D3DBLEND_ONE);
+   render(STALE_BLEND, DIRTY_BLEND, D3DRS_BLENDFACTOR, 0x80402010);
+   render(STALE_BLEND, DIRTY_BLEND, D3DRS_COLORWRITEENABLE, 7);
+   render(STALE_RASTERIZER, DIRTY_RASTERIZER, D3DRS_CULLMODE, D3DCULL_CW);
+   render(STALE_RASTERIZER, DIRTY_RASTERIZER, D3DRS_CULLMODE, D3DCULL_NONE);
+   render(STALE_RASTERIZER, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, TRUE);
+   render(STALE_RASTERIZER, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, FALSE);
+   render(STALE_RASTERIZER, DIRTY_RASTERIZER, D3DRS_DEPTHBIAS, bits(.125f));
+   render(STALE_RASTERIZER, DIRTY_RASTERIZER, D3DRS_SLOPESCALEDEPTHBIAS, bits(2));
+   render(STALE_RASTERIZER, DIRTY_RASTERIZER, D3DRS_MULTISAMPLEANTIALIAS, FALSE);
+   unseen(states, STALE_BLEND, [&] { return state(D3DRS_MULTISAMPLEMASK, 1); }); // The target has one sample.
+   // Any number of changes binds their part once, and nothing else.
+   using SetViewports = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetViewports>;
+   using SetRasterizer = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetRasterizerState>;
+   using SetDepth = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetDepthStencilState>;
+   using SetBlend = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetBlendState>;
+   const auto binds = [&](UINT rasterizer, UINT depthStencil, UINT blend, UINT dirty) {
+      SetViewports::install(f.legacy.graphics);
+      SetRasterizer::install(f.legacy.graphics);
+      SetDepth::install(f.legacy.graphics);
+      SetBlend::install(f.legacy.graphics);
+      for (UINT i = 0; i < 2; ++i) CHECK(draw() == S_OK);
+      CHECK(!SetViewports::calls && SetRasterizer::calls == rasterizer && SetDepth::calls == depthStencil && SetBlend::calls == blend);
+      SetViewports::remove(f.legacy.graphics);
+      SetRasterizer::remove(f.legacy.graphics);
+      SetDepth::remove(f.legacy.graphics);
+      SetBlend::remove(f.legacy.graphics);
+      CHECK(f.device.dirty == dirty && complete());
+      f.device.dirty = 0;
+   };
+   f.device.dirty = 0;
+   binds(0, 0, 0, 0);
+   CHECK(state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == S_OK && state(D3DRS_ZWRITEENABLE, TRUE) == S_OK && state(D3DRS_STENCILREF, 9) == S_OK);
+   binds(0, 1, 0, DIRTY_DEPTH_STENCIL);
+   CHECK(f.device.depthStencil->desc.DepthFunc == D3D10_DDI_COMPARISON_ALWAYS && f.device.stencilRef == 9 &&
+         f.device.depthStencil->desc.DepthWriteMask == D3D10_DDI_DEPTH_WRITE_MASK_ALL);
+   CHECK(state(D3DRS_SRCBLEND, D3DBLEND_ZERO) == S_OK && state(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR) == S_OK);
+   binds(0, 0, 1, DIRTY_BLEND);
+   CHECK(f.device.blend->equations[0].srcColorBlendFactor == VK_BLEND_FACTOR_ZERO &&
+         f.device.blend->equations[0].dstColorBlendFactor == VK_BLEND_FACTOR_SRC_COLOR);
+   CHECK(state(D3DRS_CULLMODE, D3DCULL_CCW) == S_OK && state(D3DRS_SCISSORTESTENABLE, TRUE) == S_OK);
+   binds(1, 0, 0, DIRTY_RASTERIZER | DIRTY_SCISSORS);
+   CHECK(state(D3DRS_SCISSORTESTENABLE, FALSE) == S_OK && state(D3DRS_ZFUNC, D3DCMP_LESS) == S_OK && state(D3DRS_BLENDFACTOR, 5) == S_OK);
+   binds(1, 1, 1, DIRTY_SCISSORS | DIRTY_DEPTH_STENCIL | DIRTY_BLEND);
+   // One which goes back before anything is drawn is a change like any other.
+   CHECK(state(D3DRS_ZFUNC, D3DCMP_ALWAYS) == S_OK && state(D3DRS_ZFUNC, D3DCMP_LESS) == S_OK);
+   binds(0, 1, 0, DIRTY_DEPTH_STENCIL);
    unseen(states, 0, [&] { return state(D3DRS_LASTPIXEL, FALSE); });              // For lines, see below.
    unseen(states, 0, [&] { return state(D3DRS_DITHERENABLE, TRUE); });
 
@@ -1844,9 +1950,12 @@ void native_state_reuse()
    CHECK(t.pfnSetPixelShader(device, nullptr) == S_OK && f.legacy.stale == STALE_ALL);
    CHECK(stage(0, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == S_OK && stage(0, D3DDDITSS_COLORARG1, D3DTA_TFACTOR) == S_OK);
    CHECK(stage(0, D3DDDITSS_COLORARG2, D3DTA_CONSTANT) == S_OK && draw() == S_OK && complete());
-   render(STALE_CONSTANTS, 0, D3DRS_FOGENABLE, TRUE); // Shader model 3 does its own fog.
-   render(STALE_CONSTANTS, 0, D3DRS_FOGCOLOR, 0x102030);
+   CHECK(readers(ShaderBuffer::Fog) == STALE_PIXEL_CONSTANTS); // Shader model 3 does its own fog.
+   render(STALE_PIXEL_CONSTANTS, 0, D3DRS_FOGENABLE, TRUE);
+   render(STALE_PIXEL_CONSTANTS, 0, D3DRS_FOGCOLOR, 0x102030);
    render(STALE_PIXEL_CONSTANTS, 0, D3DRS_TEXTUREFACTOR, 0x11223344);
+   CHECK(state(D3DRS_TEXTUREFACTOR, 0x44332211) == S_OK && uploads() == 1);
+   CHECK(state(D3DRS_FOGCOLOR, 0x302010) == S_OK && uploads() == 1);
    step(stages, STALE_PIXEL_CONSTANTS, 0, [&] { return stage(0, D3DDDITSS_CONSTANT, 0x55667788); });
    unseen(stages, STALE_PIXEL_CONSTANTS, [&] { return stage(0, D3DDDITSS_BUMPENVMAT00, bits(.5f)); }); // Not read here.
    step(stages, STALE_ALL, dirty_shader(STAGE_PS), [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_ADD); });
@@ -1937,14 +2046,6 @@ void native_state_reuse()
    reinterpret_cast<View *>(depth.view)->~View();
    std::printf("draws after %u single changes equal complete draws\n", steps);
 }
-
-// Counts the calls of one function of the common device.
-template<auto member> struct Counted {
-   static inline UINT calls;
-   static inline std::decay_t<decltype(std::declval<D3D10DDI_DEVICEFUNCS &>().*member)> function;
-   template<typename... Args> static void APIENTRY call(Args... args) { ++calls; function(args...); }
-   static void install(D3D10DDI_DEVICEFUNCS &table) { calls = 0; function = table.*member; table.*member = call; }
-};
 
 // Another application shader finds in place what earlier ones read as well.
 // Switches in any order, with all kinds of changes and failures in between:
@@ -5423,6 +5524,7 @@ void legacy9_shader_ddi_contracts()
    CHECK(destroys == creates);
    native_draw_controls();
    native_constant_ranges();
+   render_state_groups();
    native_state_reuse();
    for (UINT seed = 0; seed < 8; ++seed) native_shader_switches(seed);
    native_resident_buffers();
