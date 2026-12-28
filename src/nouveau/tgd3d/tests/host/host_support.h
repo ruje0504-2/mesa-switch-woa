@@ -79,14 +79,21 @@ void complete_submissions(size_t owed);
 size_t outstanding_submissions();
 extern uint64_t submissions, counter_queries, counter_waits;
 
-/* A transfer tgd3d records. NVK runs each as one compute dispatch. */
+/* A transfer tgd3d records. NVK runs those from memory to memory or to an
+ * image as one compute dispatch each. What it does for the others is up to it,
+ * so while somebody follows them they lie between two fills of `marker`, with
+ * twice their `value` and with one more. */
 struct Transfer {
-   enum Kind { CopyBuffer, FillBuffer, BufferToImage, Other } kind;
+   enum Kind { CopyBuffer, FillBuffer, BufferToImage, ImageToBuffer, ImageToImage, Blit } kind;
    VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
-   VkImage image = VK_NULL_HANDLE;
+   VkImage image = VK_NULL_HANDLE;  /* the one, or the source */
+   VkImage target = VK_NULL_HANDLE; /* the other one */
    VkBufferCopy range = {};         /* buffer copies and fills */
-   VkBufferImageCopy region = {};   /* uploads */
+   VkBufferImageCopy region = {};   /* between an image and memory */
+   VkImageCopy copy = {};
+   VkImageBlit blit = {};
    uint32_t value = 0;
+   VkBuffer marker = VK_NULL_HANDLE;
 };
 /* What a program can follow about the work given to the driver. */
 struct Hooks {

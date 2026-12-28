@@ -197,6 +197,12 @@ PFN_vkBeginCommandBuffer driver_begin;
 PFN_vkCmdCopyBuffer driver_copy_buffer;
 PFN_vkCmdFillBuffer driver_fill_buffer;
 PFN_vkCmdCopyBufferToImage driver_upload;
+PFN_vkCmdCopyImageToBuffer driver_download;
+PFN_vkCmdCopyImage driver_copy_image;
+PFN_vkCmdBlitImage driver_blit_image;
+VkBuffer marker;
+VkDeviceMemory marker_memory;
+uint32_t marks;
 VkResult VKAPI_PTR begin_command_buffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
 {
    if (hooks.begin) hooks.begin(cmd);
@@ -230,6 +236,61 @@ void VKAPI_PTR upload(VkCommandBuffer cmd, VkBuffer src, VkImage dst, VkImageLay
       hooks.transfer(cmd, t);
    }
    driver_upload(cmd, src, dst, layout, count, regions);
+}
+template<typename Record> void mark(VkCommandBuffer cmd, Transfer t, uint32_t count, const Record &record)
+{
+   if (!hooks.transfer) return record();
+   HOST_CHECK(count == 1 && marker);
+   t.marker = marker;
+   t.value = ++marks;
+   hooks.transfer(cmd, t);
+   driver_fill_buffer(cmd, marker, 0, 4, 2 * t.value);
+   record();
+   driver_fill_buffer(cmd, marker, 0, 4, 2 * t.value + 1);
+}
+void VKAPI_PTR download(VkCommandBuffer cmd, VkImage src, VkImageLayout layout, VkBuffer dst, uint32_t count,
+                        const VkBufferImageCopy *regions)
+{
+   Transfer t = {Transfer::ImageToBuffer, VK_NULL_HANDLE, dst, src};
+   t.region = regions[0];
+   mark(cmd, t, count, [&] { driver_download(cmd, src, layout, dst, count, regions); });
+}
+void VKAPI_PTR copy_image(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
+                          uint32_t count, const VkImageCopy *regions)
+{
+   Transfer t = {Transfer::ImageToImage, VK_NULL_HANDLE, VK_NULL_HANDLE, src, dst};
+   t.copy = regions[0];
+   mark(cmd, t, count, [&] { driver_copy_image(cmd, src, src_layout, dst, dst_layout, count, regions); });
+}
+void VKAPI_PTR blit_image(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
+                          uint32_t count, const VkImageBlit *regions, VkFilter filter)
+{
+   Transfer t = {Transfer::Blit, VK_NULL_HANDLE, VK_NULL_HANDLE, src, dst};
+   t.blit = regions[0];
+   mark(cmd, t, count, [&] { driver_blit_image(cmd, src, src_layout, dst, dst_layout, count, regions, filter); });
+}
+void create_marker(VkPhysicalDevice physical, VkDevice device)
+{
+#define CALL(n) reinterpret_cast<PFN_vk##n>(driver_gdpa(device, "vk" #n))
+   VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+   info.size = 16;
+   info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   HOST_CHECK(CALL(CreateBuffer)(device, &info, nullptr, &marker) == VK_SUCCESS);
+   VkMemoryRequirements needs;
+   CALL(GetBufferMemoryRequirements)(device, marker, &needs);
+   VkMemoryAllocateInfo memory = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+   memory.allocationSize = needs.size;
+   memory.memoryTypeIndex = __builtin_ctz(needs.memoryTypeBits);
+   HOST_CHECK(CALL(AllocateMemory)(device, &memory, nullptr, &marker_memory) == VK_SUCCESS);
+   HOST_CHECK(CALL(BindBufferMemory)(device, marker, marker_memory, 0) == VK_SUCCESS);
+#undef CALL
+}
+void destroy_marker(VkDevice device)
+{
+   if (!marker) return;
+   reinterpret_cast<PFN_vkDestroyBuffer>(driver_gdpa(device, "vkDestroyBuffer"))(device, marker, nullptr);
+   reinterpret_cast<PFN_vkFreeMemory>(driver_gdpa(device, "vkFreeMemory"))(device, marker_memory, nullptr);
+   marker = VK_NULL_HANDLE;
 }
 
 /* The work of the driver is the same as for results which are there. */
@@ -306,6 +367,7 @@ void VKAPI_PTR destroy_device(VkDevice device, const VkAllocationCallbacks *a)
       abort();
    }
    HOST_CHECK(!config.objects || !living_memory);
+   destroy_marker(device);
    driver_destroy_device(device, a);
 }
 
@@ -374,6 +436,9 @@ PFN_vkVoidFunction VKAPI_PTR get_device_proc_addr(VkDevice device, const char *n
    FOLLOW(CmdCopyBuffer, copy_buffer, driver_copy_buffer);
    FOLLOW(CmdFillBuffer, fill_buffer, driver_fill_buffer);
    FOLLOW(CmdCopyBufferToImage, upload, driver_upload);
+   FOLLOW(CmdCopyImageToBuffer, download, driver_download);
+   FOLLOW(CmdCopyImage, copy_image, driver_copy_image);
+   FOLLOW(CmdBlitImage, blit_image, driver_blit_image);
    FOLLOW(CreateShadersEXT, create_shaders, driver_create_shaders);
    FOLLOW(DestroyShaderEXT, destroy_shader, driver_destroy_shader);
    FOLLOW(DestroyDevice, destroy_device, driver_destroy_device);
@@ -439,6 +504,7 @@ VkResult VKAPI_PTR create_device(VkPhysicalDevice physical, const VkDeviceCreate
    if (result == VK_SUCCESS) {
       driver_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(driver_gipa(instance, "vkGetDeviceProcAddr"));
       driver_submit = reinterpret_cast<PFN_vkQueueSubmit2>(driver_gdpa(*out, "vkQueueSubmit2"));
+      if (hooks.transfer) create_marker(physical, *out);
    }
    return result;
 }

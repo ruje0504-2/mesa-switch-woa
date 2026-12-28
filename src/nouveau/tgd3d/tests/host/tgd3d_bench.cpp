@@ -22,10 +22,12 @@ struct Scene : D3D {
    Texture color[TARGETS], depth, sampledDepth, textures[TEXTURES];
    RenderTargetView colorView[TARGETS];
    DepthStencilView depthView, readOnlyDepthView;
-   ShaderResourceView textureView[TEXTURES], tableView, depthTextureView;
+   ShaderResourceView textureView[TEXTURES], tableView, depthTextureView, bonesView, streamedView, mippedView;
+   Texture streamed, mipped;
+   TextureDesc mippedDesc;
    SamplerState samplers[2];
    Buffer frameConstants, objectConstants, materialConstants[CONSTANTS], bigConstants, defaultConstants;
-   Buffer vertices[MESHES], indices[MESHES], dynamicVertices, dynamicIndices, table;
+   Buffer vertices[MESHES], indices[MESHES], dynamicVertices, dynamicIndices, table, bones;
    ShaderObject vs[SHADERS], ps[SHADERS], bufferPs;
    BlendObject blends[STATES];
    DepthObject depths[STATES];
@@ -73,6 +75,17 @@ struct Scene : D3D {
       dynamicIndices = buffer(1 << 18, D3D10_DDI_BIND_INDEX_BUFFER);
       table = buffer(65536, D3D10_DDI_BIND_SHADER_RESOURCE);
       tableView = buffer_srv(table, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 4096);
+      bones = buffer(4096, D3D10_DDI_BIND_SHADER_RESOURCE);
+      bonesView = buffer_srv(bones, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 256);
+      TextureDesc dynamic = {64, 64, 1, 1};
+      dynamic.usage = D3D10_DDI_USAGE_DYNAMIC;
+      streamed = texture(dynamic);
+      streamedView = srv(streamed, dynamic);
+      mippedDesc = textureDesc;
+      mippedDesc.bind |= D3D10_DDI_BIND_RENDER_TARGET;
+      mippedDesc.misc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
+      mipped = texture(mippedDesc);
+      mippedView = srv(mipped, mippedDesc);
 
       ShaderDesc v, p;
       v.constant_buffers = 3;
@@ -153,6 +166,19 @@ struct Scene : D3D {
       unmap(b);
    }
    void draw() { ddi.pfnDrawIndexed(h, 36, 0, 0); }
+   /* A part of a buffer or texture which earlier draws read. */
+   void change(const Buffer &b, UINT offset)
+   {
+      const uint32_t data[64] = {offset};
+      const D3D10_DDI_BOX box = {LONG(offset), 0, 0, LONG(offset + 256), 1, 1};
+      ddi.pfnResourceUpdateSubresourceUP(h, b.handle, 0, &box, data, 256, 256, 0);
+   }
+   void change(const Texture &t, UINT x, UINT y)
+   {
+      const uint32_t data[256] = {x};
+      const D3D10_DDI_BOX box = {LONG(x), LONG(y), 0, LONG(x + 16), LONG(y + 16), 1};
+      ddi.pfnResourceUpdateSubresourceUP(h, t.handle, 0, &box, data, 64, 1024, 0);
+   }
    /* As games find out what is hidden: a count for each of some objects, and
     * a look at the one of an earlier frame. The last one ends the frame. */
    void count(unsigned i)
@@ -259,6 +285,58 @@ const BenchCase<Scene> cases[] = {
        if (i % 16 == 0) { s.set_vs(s.vs[(i / 16) % SHADERS]); s.set_ps(s.ps[(i / 16) % SHADERS]); }
        if (i % 32 == 0) s.states((i / 32) % 2, (i / 32) % 2, (i / 64) % 2);
        s.draw(); }, 1000, "a typical mixture"},
+   {"vb_part", [](Scene &s, unsigned i) { s.change(s.vertices[0], i % 32 * 256); s.draw(); }, 200,
+    "change 256 bytes of a 32 KB vertex buffer"},
+   {"vb_parts", [](Scene &s, unsigned i) {
+       for (unsigned n = 0; n < 8; n++) s.change(s.vertices[n % 2], (i + n) % 32 * 256);
+       s.draw(); }, 100, "the same for eight parts of two buffers"},
+   {"typed_discard", [](Scene &s, unsigned i) {
+       if (!i) { s.set_ps(s.bufferPs); s.ddi.pfnPsSetShaderResources(s.h, 4, 1, &s.bonesView.handle); }
+       D3D10DDI_MAPPED_SUBRESOURCE m = {};
+       s.ddi.pfnDynamicResourceMapDiscard(s.h, s.bones.handle, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &m);
+       static_cast<uint32_t *>(m.pData)[i % 1024] = i;
+       s.ddi.pfnDynamicResourceUnmap(s.h, s.bones.handle, 0);
+       s.draw(); }, 1000, "map-discard a typed buffer which the shader reads"},
+   {"texture_part", [](Scene &s, unsigned i) { s.change(s.textures[0], i % 4 * 16, i / 4 % 4 * 16); s.draw(); }, 200,
+    "change 16 x 16 texels of a texture"},
+   {"texture_parts", [](Scene &s, unsigned i) {
+       for (unsigned n = 0; n < 8; n++) s.change(s.textures[0], (i + n) % 4 * 16, (i + n) / 4 % 4 * 16);
+       s.draw(); }, 100, "the same for eight parts, like a glyph cache"},
+   {"texture_discard", [](Scene &s, unsigned i) {
+       if (!i) s.ddi.pfnPsSetShaderResources(s.h, 0, 1, &s.streamedView.handle);
+       D3D10DDI_MAPPED_SUBRESOURCE m = {};
+       s.ddi.pfnDynamicResourceMapDiscard(s.h, s.streamed.handle, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &m);
+       static_cast<uint32_t *>(m.pData)[i % 4096] = i;
+       s.ddi.pfnDynamicResourceUnmap(s.h, s.streamed.handle, 0);
+       s.draw(); }, 200, "map-discard a texture"},
+   {"copy_texture", [](Scene &s, unsigned i) {
+       s.ddi.pfnResourceCopy(s.h, s.textures[8 + i % 8].handle, s.textures[i % 8].handle); s.draw(); }, 200,
+    "copy a texture with seven levels"},
+   {"mips", [](Scene &s, unsigned) { s.ddi.pfnGenMips(s.h, s.mippedView.handle); s.draw(); }, 100,
+    "make six levels of a texture"},
+   {"clear", [](Scene &s, unsigned) { s.clear(); s.draw(); }, 200, "clear color and depth"},
+   {"new_buffer", [](Scene &s, unsigned i) {
+       const uint32_t data[256] = {i};
+       const Buffer b = s.buffer(1024, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_IMMUTABLE, data);
+       const UINT stride = 32, offset = 0;
+       s.ddi.pfnIaSetVertexBuffers(s.h, 0, 1, &b.handle, &stride, &offset);
+       s.draw();
+       s.ddi.pfnDestroyResource(s.h, b.handle); }, 100, "create, use and destroy a vertex buffer"},
+   {"new_view", [](Scene &s, unsigned i) {
+       const ShaderResourceView v = s.srv(s.textures[i % TEXTURES], s.textureDesc);
+       s.ddi.pfnPsSetShaderResources(s.h, 0, 1, &v.handle);
+       s.draw();
+       s.ddi.pfnDestroyShaderResourceView(s.h, v.handle); }, 100, "create, use and destroy a view of a texture"},
+   {"new_texture", [](Scene &s, unsigned i) {
+       const std::vector<uint32_t> data(4096, i);
+       TextureDesc d = {64, 64, 1, 1};
+       d.data = data.data();
+       const Texture t = s.texture(d);
+       const ShaderResourceView v = s.srv(t, d);
+       s.ddi.pfnPsSetShaderResources(s.h, 0, 1, &v.handle);
+       s.draw();
+       s.ddi.pfnDestroyShaderResourceView(s.h, v.handle);
+       s.ddi.pfnDestroyResource(s.h, t.handle); }, 100, "create, use and destroy a texture"},
    {"depth_sampled", [](Scene &s, unsigned i) {
        if (!i) s.read_depth();
        s.update(s.objectConstants, 256, i); s.draw(); }, 1000, "cb_discard while the depth buffer is a texture as well"},

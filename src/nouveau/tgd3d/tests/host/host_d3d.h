@@ -71,7 +71,7 @@ public:
    Buffer buffer(UINT bytes, UINT bind, UINT usage = D3D10_DDI_USAGE_DYNAMIC, const void *data = nullptr, UINT misc = 0,
                  UINT stride = 0);
    Texture texture(const TextureDesc &desc);
-   ShaderResourceView srv(const Texture &texture, const TextureDesc &desc);
+   ShaderResourceView srv(const Texture &texture, const TextureDesc &desc, UINT mip = 0, UINT layer = 0);
    ShaderResourceView buffer_srv(const Buffer &buffer, DXGI_FORMAT format, UINT first, UINT count);
    RenderTargetView rtv(const Texture &texture, const TextureDesc &desc);
    DepthStencilView dsv(const Texture &texture, const TextureDesc &desc, UINT flags = 0);

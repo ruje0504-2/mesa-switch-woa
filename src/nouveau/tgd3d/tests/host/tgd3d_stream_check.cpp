@@ -57,16 +57,21 @@ struct BufferRef {
    UINT used = 0;       /* append-style: bytes written since the last discard */
    bool append = false, offered = false;
 };
+/* By subresource. Null where nothing is known; a level never changes once made. */
+using Contents = std::vector<std::shared_ptr<const Level>>;
 struct TextureRef {
    TextureDesc desc;
    Texture object;
-   ShaderResourceView view;
+   ShaderResourceView view, part; /* the second one leaves out what comes before a level and a layer */
+   UINT part_mip = 0, part_layer = 0;
    RenderTargetView target;
    DepthStencilView zeta[4]; /* by D3D11_DDI_CREATE_DSV_READ_ONLY_* */
-   uint32_t serial = 0; /* contents of the first subresource, if known */
+   Contents contents;
    unsigned group = 0;  /* targets of one group fit together */
    bool cleared = false, offered = false;
    uint32_t clear[4] = {};
+   UINT width(UINT sub) const { return std::max(1u, desc.width >> sub % desc.mips); }
+   UINT height(UINT sub) const { return std::max(1u, desc.height >> sub % desc.mips); }
 };
 struct BufferViewRef {
    ShaderResourceView object;
@@ -99,7 +104,7 @@ struct State {
 /* ------------------------------------------------------------------ */
 /* What one draw should read                                            */
 
-struct ExpectTexture { unsigned slot; bool present, array; TextureDesc desc; uint32_t serial; uint64_t address; };
+struct ExpectTexture { unsigned slot; bool present, array; TextureDesc desc; Contents contents; uint64_t address; };
 struct ExpectTexels { unsigned slot; Bytes range; UINT elements; };
 struct ExpectStage {
    bool present = false;
@@ -152,7 +157,8 @@ private:
 
    Words contents(UINT bytes);
    std::unique_ptr<BufferRef> new_buffer(UINT bytes, UINT bind, UINT usage, bool initial, UINT misc = 0);
-   std::unique_ptr<TextureRef> new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group = -1);
+   std::unique_ptr<TextureRef> new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group = -1,
+                                           UINT misc = 0);
    std::unique_ptr<BufferViewRef> new_view(BufferRef *buffer);
    std::unique_ptr<ShaderRef> new_shader(Stage stage);
    std::unique_ptr<LayoutRef> new_layout();
@@ -176,8 +182,16 @@ private:
    void discard(BufferRef &b);
    void append(BufferRef &b);
    void update(BufferRef &b);
-   void copy_buffer();
+   void copy_buffer(BufferRef &dst, BufferRef &src);
+   Level &change(TextureRef &t, UINT sub);
+   Words write_texture(TextureRef &t, UINT sub, UINT x, UINT y, UINT width, UINT height, const uint32_t *data);
+   void write_staging(TextureRef &t, UINT sub);
+   void read_staging(TextureRef &t, UINT sub);
    void update_texture(TextureRef &t);
+   void copy_texture(TextureRef &dst, TextureRef &src);
+   void generate_mips(TextureRef &t);
+   TextureRef *image(bool written);
+   void copies();
    void clear();
    void event();
    void query();
@@ -198,7 +212,7 @@ private:
 
    struct {
       uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
-         readbacks, offers, dropped, sampled_depths;
+         readbacks, offers, dropped, sampled_depths, copies, rows;
    } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
 
@@ -213,7 +227,7 @@ private:
    std::vector<BufferRef *> offered_buffers_;
    std::vector<TextureRef *> offered_textures_;
    std::vector<std::unique_ptr<BufferViewRef>> views_;
-   std::vector<std::unique_ptr<TextureRef>> textures_, colors_, zetas_;
+   std::vector<std::unique_ptr<TextureRef>> textures_, colors_, zetas_, stagings_;
    std::vector<std::unique_ptr<SamplerRef>> samplers_;
    std::vector<std::unique_ptr<ShaderRef>> shaders_[STAGES];
    std::vector<std::unique_ptr<LayoutRef>> layouts_;
@@ -377,12 +391,12 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       if (address != t.address)
          error("%s: at %" PRIx64 ", the image is at %" PRIx64, what, address, t.address);
       read_surface(address, what);
-      if (t.serial) {
-         const auto contents = surface_serial_.find(address);
+      for (UINT sub = 0; sub < t.contents.size(); sub++) {
+         if (!t.contents[sub])
+            continue;
          seen.surfaces++;
-         if (contents == surface_serial_.end() || contents->second != t.serial)
-            error("%s: holds update %u, Direct3D wrote update %u", what,
-                  contents == surface_serial_.end() ? 0 : contents->second, t.serial);
+         if (!same(address, sub % t.desc.mips, sub / t.desc.mips, *t.contents[sub], what))
+            break;
       }
    }
 
@@ -594,11 +608,12 @@ Check::new_buffer(UINT bytes, UINT bind, UINT usage, bool initial, UINT misc)
 }
 
 std::unique_ptr<TextureRef>
-Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group)
+Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group, UINT misc)
 {
    auto t = std::make_unique<TextureRef>();
    const uint32_t n = extents_++;
-   t->desc = {40 + n % 64, 40 + n / 64, mips, layers, format, bind, usage};
+   t->desc = {40 + n % 64, 40 + n / 64, mips, layers, format, bind, usage, misc};
+   t->contents.resize(mips * layers);
    if (group >= 0) {
       /* The hardware is given a multiple of the tile width for targets, and
        * the runtime takes only targets of the same size together. */
@@ -618,23 +633,17 @@ Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT la
          t->zeta[flags] = d3d_->dsv(t->object, t->desc, flags);
       return t;
    }
-   std::vector<uint32_t> data;
+   t->object = d3d_->texture(t->desc);
    if (group < 0 && usage == D3D10_DDI_USAGE_DEFAULT) {
-      /* Every subresource starts with the same texels; only the first is
-       * looked at, and each level is tightly packed for its own width. */
-      Words w = contents(t->desc.width * t->desc.height * 4);
-      t->desc.data = nullptr;
-      t->object = d3d_->texture(t->desc);
-      for (UINT sub = 0; sub < mips * layers; sub++) {
-         const UINT mip = sub % mips, width = std::max(1u, t->desc.width >> mip);
-         d3d_->ddi.pfnResourceUpdateSubresourceUP(d3d_->h, t->object.handle, sub, nullptr, w->data(), width * 4, 0, 0);
-      }
-      t->serial = serial_;
-   } else {
-      t->object = d3d_->texture(t->desc);
+      for (UINT sub = 0; sub < mips * layers; sub++) write_texture(*t, sub, 0, 0, t->width(sub), t->height(sub), nullptr);
    }
    if (bind & D3D10_DDI_BIND_SHADER_RESOURCE)
       t->view = d3d_->srv(t->object, t->desc);
+   if (misc & D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP) {
+      t->part_mip = mips > 2;
+      t->part_layer = layers / 2;
+      t->part = d3d_->srv(t->object, t->desc, t->part_mip, t->part_layer);
+   }
    if (bind & D3D10_DDI_BIND_RENDER_TARGET)
       t->target = d3d_->rtv(t->object, t->desc);
    return t;
@@ -721,6 +730,7 @@ Check::create()
    vertices_.push_back(new_buffer(8192, D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER |
                                   D3D10_DDI_BIND_SHADER_RESOURCE, D3D10_DDI_USAGE_DEFAULT, true));
    vertices_[0]->append = vertices_[1]->append = indices_[0]->append = true;
+   vertices_[3]->append = vertices_[4]->append = indices_[2]->append = true;
    for (UINT i = 0; i < 4; i++)
       tables_.push_back(new_buffer(4096 << pick(3), D3D10_DDI_BIND_SHADER_RESOURCE,
                                    i < 2 ? D3D10_DDI_USAGE_DYNAMIC : D3D10_DDI_USAGE_DEFAULT, i >= 2));
@@ -729,10 +739,16 @@ Check::create()
          views_.push_back(new_view(t.get()));
    views_.push_back(new_view(vertices_.back().get()));
    for (UINT i = 0; i < 12; i++) {
-      const bool dynamic = i < 3;
-      textures_.push_back(new_texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D10_DDI_BIND_SHADER_RESOURCE,
+      const bool dynamic = i < 3, generated = i >= 10;
+      textures_.push_back(new_texture(DXGI_FORMAT_R8G8B8A8_UNORM,
+                                      D3D10_DDI_BIND_SHADER_RESOURCE | (generated ? D3D10_DDI_BIND_RENDER_TARGET : 0),
                                       dynamic ? D3D10_DDI_USAGE_DYNAMIC : D3D10_DDI_USAGE_DEFAULT,
-                                      dynamic ? 1 : 1 + pick(4), dynamic || chance(70) ? 1 : 2 + pick(3)));
+                                      dynamic ? 1 : (generated ? 2 : 1) + pick(4), dynamic || chance(70) ? 1 : 2 + pick(3), -1,
+                                      generated ? D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP : 0));
+   }
+   for (UINT i = 0; i < 2; i++) {
+      stagings_.push_back(new_texture(DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D10_DDI_USAGE_STAGING, 1 + i, 1));
+      for (UINT sub = 0; sub <= i; sub++) write_staging(*stagings_[i], sub);
    }
    static const struct { DXGI_FORMAT color[3], zeta; } groups[TARGET_GROUPS] = {
       {{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT}, DXGI_FORMAT_D24_UNORM_S8_UINT},
@@ -791,9 +807,10 @@ Check::destroy()
    ddi.pfnDestroyQuery(h, event_->object.handle);
    for (auto &q : queries_) ddi.pfnDestroyQuery(h, q->object.handle);
    for (auto &v : views_) ddi.pfnDestroyShaderResourceView(h, v->object.handle);
-   for (auto *list : {&textures_, &colors_, &zetas_}) {
+   for (auto *list : {&textures_, &colors_, &zetas_, &stagings_}) {
       for (auto &t : *list) {
          if (t->view) ddi.pfnDestroyShaderResourceView(h, t->view.handle);
+         if (t->part) ddi.pfnDestroyShaderResourceView(h, t->part.handle);
          if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
          for (auto &v : t->zeta)
             if (v) ddi.pfnDestroyDepthStencilView(h, v.handle);
@@ -818,7 +835,7 @@ Check::forget()
 {
    now_ = {};
    views_.clear();
-   for (auto *list : {&textures_, &colors_, &zetas_}) list->clear();
+   for (auto *list : {&textures_, &colors_, &zetas_, &stagings_}) list->clear();
    for (auto *list : {&constants_, &vertices_, &indices_, &tables_}) list->clear();
    for (auto &list : shaders_) list.clear();
    samplers_.clear();
@@ -1012,12 +1029,25 @@ Check::set_viewports()
    now_.viewports = count;
 }
 
-/* Contents a discard leaves behind are undefined, so all of them are written. */
+/* Contents a discard leaves behind are undefined, so all of them are written,
+ * or nothing looks at the rest. */
 void
 Check::discard(BufferRef &b)
 {
    const bool constant = b.bind & D3D10_DDI_BIND_CONSTANT_BUFFER, table = b.bind & D3D10_DDI_BIND_SHADER_RESOURCE;
    auto &ddi = d3d_->ddi;
+   if (b.usage == D3D10_DDI_USAGE_DEFAULT) {
+      const UINT bytes = std::min(b.bytes, 64 * (1 + pick(8)));
+      auto words = std::make_shared<std::vector<uint32_t>>(b.bytes / 4);
+      serial_++;
+      for (uint32_t i = 0; i < bytes / 4; i++)
+         (*words)[i] = pattern(serial_, i);
+      const D3D10_DDI_BOX box = {0, 0, 0, LONG(bytes), 1, 1};
+      ddi.pfnResourceUpdateSubresourceUP(d3d_->h, b.object.handle, 0, &box, words->data(), bytes, 0, D3D11_1DDI_COPY_DISCARD);
+      b.data = words;
+      b.used = bytes;
+      return;
+   }
    D3D10DDI_MAPPED_SUBRESOURCE m = {};
    (constant ? ddi.pfnDynamicConstantBufferMapDiscard : table ? ddi.pfnDynamicResourceMapDiscard :
     ddi.pfnDynamicIABufferMapDiscard)(d3d_->h, b.object.handle, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &m);
@@ -1052,16 +1082,24 @@ Check::append(BufferRef &b)
       discard(b);
       return;
    }
+   auto words = std::make_shared<std::vector<uint32_t>>(*b.data);
+   serial_++;
+   for (uint32_t i = b.used / 4; i < (b.used + bytes) / 4; i++)
+      (*words)[i] = pattern(serial_, i);
+   if (b.usage == D3D10_DDI_USAGE_DEFAULT) {
+      const D3D10_DDI_BOX box = {LONG(b.used), 0, 0, LONG(b.used + bytes), 1, 1};
+      d3d_->ddi.pfnResourceUpdateSubresourceUP(d3d_->h, b.object.handle, 0, &box, words->data() + b.used / 4, bytes, 0,
+                                               D3D11_1DDI_COPY_NO_OVERWRITE);
+      b.data = words;
+      b.used += bytes;
+      return;
+   }
    D3D10DDI_MAPPED_SUBRESOURCE m = {};
    d3d_->ddi.pfnDynamicIABufferMapNoOverwrite(d3d_->h, b.object.handle, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &m);
    if (device_->errors || !m.pData) {
       error("append failed: 0x%08x", (unsigned)device_->error);
       return;
    }
-   auto words = std::make_shared<std::vector<uint32_t>>(*b.data);
-   serial_++;
-   for (uint32_t i = b.used / 4; i < (b.used + bytes) / 4; i++)
-      (*words)[i] = pattern(serial_, i);
    memcpy(static_cast<uint8_t *>(m.pData) + b.used, words->data() + b.used / 4, bytes);
    b.data = words;
    b.used += bytes;
@@ -1073,11 +1111,14 @@ Check::update(BufferRef &b)
 {
    const bool constant = b.bind & D3D10_DDI_BIND_CONSTANT_BUFFER;
    const auto call = constant ? d3d_->ddi.pfnDefaultConstantBufferUpdateSubresourceUP : d3d_->ddi.pfnResourceUpdateSubresourceUP;
-   if (constant || chance(50)) {
+   const UINT unit = constant ? 16 : 4;
+   if (chance(constant ? 70 : 40)) {
       b.data = contents(b.bytes);
+      b.used = b.bytes;
       call(d3d_->h, b.object.handle, 0, nullptr, b.data->data(), b.bytes, 0, 0);
    } else {
-      const UINT begin = 4 * pick(b.bytes / 4), bytes = 4 * (1 + pick((b.bytes - begin) / 4));
+      const UINT begin = unit * pick(b.bytes / unit);
+      const UINT most = chance(50) ? b.bytes - begin : std::min(b.bytes - begin, 256u), bytes = unit * (1 + pick(most / unit));
       auto words = std::make_shared<std::vector<uint32_t>>(*b.data);
       serial_++;
       for (uint32_t i = begin / 4; i < (begin + bytes) / 4; i++)
@@ -1090,11 +1131,9 @@ Check::update(BufferRef &b)
 
 /* A dynamic buffer can be a source, a default one also a destination. */
 void
-Check::copy_buffer()
+Check::copy_buffer(BufferRef &dst, BufferRef &src)
 {
-   auto &list = chance(50) ? vertices_ : tables_;
-   BufferRef &dst = *any(list), &src = *any(chance(50) ? vertices_ : tables_);
-   if (dst.usage != D3D10_DDI_USAGE_DEFAULT || &src == &dst || dst.offered || src.offered)
+   if (dst.usage != D3D10_DDI_USAGE_DEFAULT || dst.offered || src.offered)
       return;
    const UINT limit = std::min(src.used, dst.bytes);
    if (!limit)
@@ -1103,41 +1142,204 @@ Check::copy_buffer()
    const D3D10_DDI_BOX box = {LONG(from), 0, 0, LONG(from + bytes), 1, 1};
    d3d_->ddi.pfnResourceCopyRegion(d3d_->h, dst.object.handle, 0, to, 0, 0, src.object.handle, 0, &box, 0);
    auto words = std::make_shared<std::vector<uint32_t>>(*dst.data);
-   memcpy(words->data() + to / 4, src.data->data() + from / 4, bytes);
+   memmove(words->data() + to / 4, src.data->data() + from / 4, bytes);
    dst.data = words;
+   if (&src == &dst && from == to)
+      return; /* nothing to do */
    use(&src, "a copy source");
    use(&dst, "a copy destination");
+}
+
+/* The texels of a subresource, to be changed. */
+Level &
+Check::change(TextureRef &t, UINT sub)
+{
+   auto level = t.contents[sub] ? std::make_shared<Level>(*t.contents[sub]) : std::make_shared<Level>();
+   if (!t.contents[sub]) {
+      level->width = t.width(sub);
+      level->height = t.height(sub);
+      level->texels.assign(level->width * level->height, UNKNOWN);
+   }
+   t.contents[sub] = level;
+   return *level;
+}
+
+/* Gives a part of a texture new contents, or the ones of another update. */
+Words
+Check::write_texture(TextureRef &t, UINT sub, UINT x, UINT y, UINT width, UINT height, const uint32_t *data)
+{
+   const Words made = data ? nullptr : contents(width * height * 4);
+   const uint32_t *source = data ? data : made->data();
+   const D3D10_DDI_BOX box = {LONG(x), LONG(y), 0, LONG(x + width), LONG(y + height), 1};
+   const bool whole = width == t.width(sub) && height == t.height(sub);
+   d3d_->ddi.pfnResourceUpdateSubresourceUP(d3d_->h, t.object.handle, sub, whole && chance(50) ? nullptr : &box, source,
+                                            width * 4, 0, 0);
+   Level &level = change(t, sub);
+   for (UINT row = 0; row < height; row++)
+      memcpy(&level.texels[(y + row) * level.width + x], source + row * width, width * 4);
+   use(&t, "an updated texture");
+   return made;
 }
 
 void
 Check::update_texture(TextureRef &t)
 {
-   const UINT width = t.desc.width, height = t.desc.height;
    if (t.desc.usage == D3D10_DDI_USAGE_DYNAMIC) {
+      const UINT width = t.desc.width, height = t.desc.height;
       D3D10DDI_MAPPED_SUBRESOURCE m = {};
       d3d_->ddi.pfnDynamicResourceMapDiscard(d3d_->h, t.object.handle, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &m);
       if (device_->errors || !m.pData) {
          error("texture discard failed: 0x%08x", (unsigned)device_->error);
          return;
       }
-      const Words w = contents(width * height * 4);
+      Level &level = change(t, 0);
+      level.texels = *contents(width * height * 4);
       for (UINT y = 0; y < height; y++)
-         memcpy(static_cast<uint8_t *>(m.pData) + y * m.RowPitch, w->data() + y * width, width * 4);
+         memcpy(static_cast<uint8_t *>(m.pData) + y * m.RowPitch, &level.texels[y * width], width * 4);
       d3d_->ddi.pfnDynamicResourceUnmap(d3d_->h, t.object.handle, 0);
-      t.serial = serial_;
-   } else if (chance(50)) {
-      const Words w = contents(width * height * 4);
-      d3d_->ddi.pfnResourceUpdateSubresourceUP(d3d_->h, t.object.handle, 0, nullptr, w->data(), width * 4, 0, 0);
-      t.serial = serial_;
-   } else {
-      /* Part of the first level: its contents are then a mixture. */
-      const UINT x = pick(width / 2), y = pick(height / 2), w = 1 + pick(width / 2), h = 1 + pick(height / 2);
-      const Words data = contents(w * h * 4);
-      const D3D10_DDI_BOX box = {LONG(x), LONG(y), 0, LONG(x + w), LONG(y + h), 1};
-      d3d_->ddi.pfnResourceUpdateSubresourceUP(d3d_->h, t.object.handle, 0, &box, data->data(), w * 4, 0, 0);
-      t.serial = 0;
+      use(&t, "an updated texture");
+      return;
    }
-   use(&t, "an updated texture");
+   const UINT sub = chance(60) ? 0 : pick(t.contents.size()), width = t.width(sub), height = t.height(sub);
+   if (chance(30)) {
+      write_texture(t, sub, 0, 0, width, height, nullptr);
+      return;
+   }
+   const UINT x = pick(width), y = pick(height), limit = chance(70) ? 12 : 128;
+   write_texture(t, sub, x, y, 1 + pick(std::min(limit, width - x)), 1 + pick(std::min(limit, height - y)), nullptr);
+}
+
+/* The CPU has to wait until the GPU has done all copies which use it. */
+void
+Check::write_staging(TextureRef &t, UINT sub)
+{
+   D3D10DDI_MAPPED_SUBRESOURCE m = {};
+   d3d_->ddi.pfnStagingResourceMap(d3d_->h, t.object.handle, sub, D3D10_DDI_MAP_WRITE, 0, &m);
+   if (device_->errors || !m.pData) {
+      error("mapping a staging texture failed: 0x%08x", (unsigned)device_->error);
+      return;
+   }
+   const UINT y = pick(t.height(sub)), rows = t.contents[sub] ? 1 + pick(t.height(sub) - y) : t.height(sub), width = t.width(sub);
+   const UINT first = t.contents[sub] ? y : 0;
+   Level &level = change(t, sub);
+   const Words made = contents(width * rows * 4);
+   for (UINT row = 0; row < rows; row++) {
+      memcpy(&level.texels[(first + row) * width], made->data() + row * width, width * 4);
+      memcpy(static_cast<uint8_t *>(m.pData) + (first + row) * m.RowPitch, made->data() + row * width, width * 4);
+   }
+   d3d_->ddi.pfnStagingResourceUnmap(d3d_->h, t.object.handle, sub);
+}
+
+void
+Check::read_staging(TextureRef &t, UINT sub)
+{
+   D3D10DDI_MAPPED_SUBRESOURCE m = {};
+   d3d_->ddi.pfnStagingResourceMap(d3d_->h, t.object.handle, sub, D3D10_DDI_MAP_READ, 0, &m);
+   if (device_->errors || !m.pData) {
+      error("reading a staging texture failed: 0x%08x", (unsigned)device_->error);
+      return;
+   }
+   const Level &want = *t.contents[sub];
+   for (UINT i = 0; i < want.width * want.height; i++) {
+      const uint32_t wanted = want.texels[i], x = i % want.width, y = i / want.width;
+      const uint32_t have = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(m.pData) + y * m.RowPitch)[x];
+      if (wanted == UNKNOWN || wanted == have)
+         continue;
+      error("a staging texture has %x at %u, %u, should have %x", have, x, y, wanted);
+      break;
+   }
+   d3d_->ddi.pfnStagingResourceUnmap(d3d_->h, t.object.handle, sub);
+   seen.readbacks++;
+}
+
+/* Between textures and staging textures, also inside of one. */
+void
+Check::copy_texture(TextureRef &dst, TextureRef &src)
+{
+   const UINT to = pick(dst.contents.size()), from = &dst == &src && chance(50) ? to : pick(src.contents.size());
+   const UINT limit = chance(70) ? 16 : 128;
+   const UINT width = 1 + pick(std::min({limit, src.width(from), dst.width(to)}));
+   const UINT height = 1 + pick(std::min({limit, src.height(from), dst.height(to)}));
+   const UINT sx = pick(src.width(from) - width + 1), sy = pick(src.height(from) - height + 1);
+   const UINT dx = pick(dst.width(to) - width + 1), dy = pick(dst.height(to) - height + 1);
+   const D3D10_DDI_BOX box = {LONG(sx), LONG(sy), 0, LONG(sx + width), LONG(sy + height), 1};
+   d3d_->ddi.pfnResourceCopyRegion(d3d_->h, dst.object.handle, to, dx, dy, 0, src.object.handle, from, &box, 0);
+   const auto source = src.contents[from];
+   Level &level = change(dst, to);
+   for (UINT row = 0; row < height; row++) {
+      uint32_t *out = &level.texels[(dy + row) * level.width + dx];
+      if (source) memcpy(out, &source->texels[(sy + row) * source->width + sx], width * 4);
+      else std::fill_n(out, width, UNKNOWN);
+   }
+   seen.copies++;
+   /* The GPU has nothing to do with these. */
+   if ((&dst == &src && from == to && sx == dx && sy == dy) ||
+       (dst.desc.usage == D3D10_DDI_USAGE_STAGING && src.desc.usage == D3D10_DDI_USAGE_STAGING))
+      return;
+   use(&src, "a copied texture");
+   use(&dst, "a texture to which something is copied");
+}
+
+/* The model of the GPU takes one of four texels. */
+void
+Check::generate_mips(TextureRef &t)
+{
+   const bool part = chance(40);
+   d3d_->ddi.pfnGenMips(d3d_->h, (part ? t.part : t.view).handle);
+   for (UINT sub = 0; sub < t.contents.size(); sub++) {
+      if (sub % t.desc.mips <= (part ? t.part_mip : 0) || (part && sub / t.desc.mips < t.part_layer))
+         continue;
+      const auto source = t.contents[sub - 1];
+      Level &level = change(t, sub);
+      for (UINT y = 0; y < level.height; y++)
+         for (UINT x = 0; x < level.width; x++)
+            level.texels[y * level.width + x] = source->texels[y * source->height / level.height * source->width +
+                                                              x * source->width / level.width];
+   }
+   use(&t, "a texture whose levels are generated");
+}
+
+/* One which can be copied, if a random choice finds it. */
+TextureRef *
+Check::image(bool written)
+{
+   if (chance(15))
+      return any(stagings_);
+   TextureRef *t = nullptr;
+   if (chance(20)) t = chance(50) && now_.color[0] ? now_.color[0] : any(colors_);
+   else if (chance(50)) t = now_.stage[STAGE_PS].srv[pick(8)].texture;
+   if (!t) t = any(textures_);
+   return t->offered || t->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM || (written && t->desc.usage == D3D10_DDI_USAGE_DYNAMIC) ?
+             nullptr : t;
+}
+
+/* Many copies in a row, as when a window is put together from tiles or a text
+ * from its glyphs. They mostly have nothing in common except for the resources. */
+void
+Check::copies()
+{
+   TextureRef *const a = image(true), *const b = image(false);
+   const auto buffer = [this]() -> BufferRef * {
+      BufferRef *b = chance(50) ? now_.vb[pick(4)].buffer : nullptr;
+      if (!b) b = chance(40) ? any(vertices_) : chance(50) ? any(tables_) : any(indices_);
+      return b->offered ? nullptr : b;
+   };
+   BufferRef *const c = buffer(), *const d = buffer();
+   for (unsigned n = 2 + pick(chance(80) ? 8 : 40); n && !failed(); n--) {
+      switch (pick(10)) {
+      case 0: case 1: case 2:
+         if (a && a->desc.usage == D3D10_DDI_USAGE_DEFAULT) update_texture(*a);
+         break;
+      case 3: if (a && b) copy_texture(*a, *b); break;
+      case 4: if (a) copy_texture(*a, *(chance(50) ? a : any(stagings_))); break;
+      case 5: case 6: case 7:
+         if (c && c->usage == D3D10_DDI_USAGE_DEFAULT) c->append && chance(60) ? append(*c) : update(*c);
+         break;
+      case 8: if (c && d) copy_buffer(*c, *d); break;
+      default: if (c) copy_buffer(*c, *c); break;
+      }
+   }
+   seen.rows++;
 }
 
 void
@@ -1154,6 +1356,7 @@ Check::clear()
       d3d_->ddi.pfnClearRenderTargetView(d3d_->h, t.target.handle, color);
       memcpy(t.clear, color, sizeof(color));
       t.cleared = true;
+      t.contents[0] = nullptr;
       use(&t, "a cleared target");
    } else {
       TextureRef &t = now_.zeta ? *now_.zeta : *any(zetas_);
@@ -1458,8 +1661,10 @@ Check::recreate()
       unbind(t.get());
       const TextureDesc d = t->desc;
       ddi.pfnDestroyShaderResourceView(h, t->view.handle);
+      if (t->part) ddi.pfnDestroyShaderResourceView(h, t->part.handle);
+      if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
       ddi.pfnDestroyResource(h, t->object.handle);
-      t = new_texture(d.format, d.bind, d.usage, d.mips, d.layers);
+      t = new_texture(d.format, d.bind, d.usage, d.mips, d.layers, -1, d.misc);
       break;
    }
    case 3: {
@@ -1563,7 +1768,7 @@ Check::expect(ExpectDraw &e, bool indexed)
       }
       const auto texture = [&](unsigned slot) {
          const TextureRef *t = now.srv[slot].texture;
-         out.textures.push_back({slot, t != nullptr, d.array_textures, t ? t->desc : TextureDesc{}, t ? t->serial : 0,
+         out.textures.push_back({slot, t != nullptr, d.array_textures, t ? t->desc : TextureDesc{}, t ? t->contents : Contents{},
                                  t ? address(t) : 0});
          use(t, "a texture");
       };
@@ -1667,6 +1872,8 @@ Check::draw()
       return;
    }
    expect(e, indexed);
+   for (TextureRef *t : now_.color)
+      if (t) t->contents[0] = nullptr;
    for (auto &q : queries_)
       if (q->active)
          q->vertices += uint64_t(e.call.count) * e.call.instances;
@@ -1682,7 +1889,7 @@ Check::step()
    const D3D10DDI_HDEVICE h = d3d_->h;
    const unsigned stage = chance(60) ? STAGE_PS : chance(85) ? STAGE_VS : STAGE_GS;
    const char *what = "a state change";
-   switch (pick(40)) {
+   switch (pick(44)) {
    case 0: case 1: case 2: case 3: set_constants(stage); break;
    case 4: case 5: case 6: set_resources(stage); break;
    case 7: set_samplers(stage); break;
@@ -1730,12 +1937,12 @@ Check::step()
       else b = now_.ib;
       if (!b) b = chance(60) ? any(constants_) : chance(50) ? any(vertices_) : any(tables_);
       if (b->offered) break;
-      if (b->usage == D3D10_DDI_USAGE_DEFAULT) update(*b);
-      else if (b->append) append(*b);
+      if (b->append && chance(b->usage == D3D10_DDI_USAGE_DEFAULT ? 70 : 100)) append(*b);
+      else if (b->usage == D3D10_DDI_USAGE_DEFAULT) update(*b);
       else discard(*b);
       break;
    }
-   case 26: what = "a buffer copy"; copy_buffer(); break;
+   case 26: what = "a buffer copy"; copy_buffer(*any(chance(50) ? vertices_ : tables_), *any(chance(50) ? vertices_ : tables_)); break;
    case 27: case 28: {
       what = "a texture update";
       TextureRef *t = any(textures_);
@@ -1745,6 +1952,24 @@ Check::step()
    case 29: case 30: what = "a clear"; clear(); break;
    case 31: event(); break;
    case 32: if (chance(20)) { what = "reading back"; read_back(); } break;
+   case 40: what = "a row of copies"; copies(); break;
+   case 41: {
+      what = "a texture copy";
+      TextureRef *dst = image(true), *src = image(false);
+      if (dst && src) copy_texture(*dst, *src);
+      break;
+   }
+   case 42:
+      what = "a staging texture";
+      if (TextureRef *t = any(stagings_); chance(70)) write_staging(*t, pick(t->contents.size()));
+      else read_staging(*t, pick(t->contents.size()));
+      break;
+   case 43: {
+      what = "making levels";
+      TextureRef *t = textures_[10 + pick(2)].get();
+      if (!t->offered && chance(50)) generate_mips(*t);
+      break;
+   }
    case 33: if (chance(30)) { what = "an offer"; offer(); } break;
    case 34: if (chance(50)) { what = "a reclaim"; reclaim(); } break;
    case 35: what = "a replacement"; if (chance(30)) recreate(); break;
@@ -1839,6 +2064,7 @@ Check::report() const
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
           ", events %" PRIu64 ", query results %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
+   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 "\n", s.copies, s.rows);
    printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
 }
 
