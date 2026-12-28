@@ -4,8 +4,9 @@
 
 find_linked() must return exactly what the former list walk returned for every
 handle: registered, unregistered, interior, null and foreign. Indexing is best
-effort, so a failed allocation must leave lookups correct. The timing lines are
-host CPU controls for the list walk the index replaces, not device evidence.
+effort, so a failed allocation must leave lookups correct, down to a table with
+a single free place. The timing lines are host CPU controls for the list walk
+the index replaces, not device evidence.
 """
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ program = r'''
 #include <memory>
 #include <new>
 #include <random>
+#include <set>
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
@@ -33,8 +35,12 @@ void *operator new(std::size_t size) {
    if (void *p = std::malloc(size ? size : 1)) return p;
    throw std::bad_alloc();
 }
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept {
+   return g_fail_allocations ? nullptr : std::malloc(size ? size : 1);
+}
 void operator delete(void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void *p) noexcept { std::free(p); }
 
 using tgd3d::legacy9::HandleIndex;
 using tgd3d::legacy9::find_linked;
@@ -158,14 +164,14 @@ int main() {
 
    /* 5. Device teardown (destroy_device) destroys the list head until empty.
     *    It clears the index first: each lookup still finds the head on the
-    *    first node, and no erase shifts the sorted vector. */
+    *    first node, and no erase has anything to move. */
    {
       constexpr int count = 4096;
       std::vector<std::unique_ptr<Node>> surfaces;
       for (int i = 0; i < count; ++i) surfaces.emplace_back(new Node{});
       Registry indexed, cleared;
       for (auto &n : surfaces) indexed.add(n.get());
-      uint64_t shifted = 0; /* index entries present at each erase: the bound on moved pointers */
+      uint64_t shifted = 0; /* index entries present at each erase */
       auto t0 = std::chrono::steady_clock::now();
       while (indexed.head) {
          shifted += indexed.index.size();
@@ -193,7 +199,64 @@ int main() {
                   std::chrono::duration<double, std::micro>(t1 - t0).count(), (unsigned long long)clearedShifted,
                   std::chrono::duration<double, std::micro>(t3 - t2).count());
    }
-   std::puts("PASS legacy9 handle index: lookups match the list walk for registered, removed, interior, null and foreign handles; allocation failure stays correct; teardown stays linear");
+
+   /* 6. Tables of every size and of every fill, up to one free place: when an
+    *    allocation fails the table which is there takes as many as it can.
+    *    Long runs of neighbours, over the end of the table as well, and the
+    *    gaps which removals leave in them must not hide anything. Handles are
+    *    values only here; nothing may look behind them. */
+   {
+      struct Opaque;
+      unsigned fullest = 0, checks = 0, moved = 0;
+      for (unsigned round = 0; round < 300; ++round) {
+         std::vector<Opaque *> handles;
+         std::set<uintptr_t> values;
+         const unsigned count = 40u << rng() % 4;
+         const uintptr_t step = uintptr_t(16) << rng() % 8, base = uintptr_t(rng()) << 4;
+         while (values.size() < count)
+            values.insert(rng() % 2 ? base + step * (rng() % (4 * count)) : uintptr_t(rng()) << 4 | 0x10);
+         for (uintptr_t v : values) handles.push_back(reinterpret_cast<Opaque *>(v));
+         HandleIndex<Opaque> index;
+         std::set<const Opaque *> in;
+         const unsigned fail_from = rng() % (2 * count), wanted = 1 + rng() % 8;
+         for (unsigned n = 0; n < 1500; ++n) {
+            g_fail_allocations = false;
+            Opaque *h = handles[rng() % handles.size()];
+            if (in.count(h) && rng() % 8 >= wanted) {
+               in.erase(h);
+               index.erase(h);
+               ++moved;
+            } else if (!in.count(h)) {
+               const bool fails = n >= fail_from;
+               const size_t before = index.size();
+               if (rng() % 16 == 0) index.erase(h); /* Not there: changes nothing. */
+               CHECK(index.size() == before);
+               g_fail_allocations = fails;
+               index.insert(h);
+               g_fail_allocations = false;
+               CHECK(fails || index.size() == before + 1);
+               if (index.size() != before) in.insert(h);
+            }
+            CHECK(index.size() == in.size() && !index.find(nullptr));
+            if (in.size() > fullest) fullest = unsigned(in.size());
+            if (n % 8 && n >= 200) continue;
+            for (Opaque *other : handles) CHECK(index.find(other) == (in.count(other) ? other : nullptr));
+            checks += count;
+         }
+         if (round % 2) {
+            index.clear();
+            CHECK(!index.size());
+            for (Opaque *other : handles) CHECK(!index.find(other));
+            index.erase(handles[0]);
+            index.insert(handles[0]);
+            CHECK(index.size() == 1);
+            for (Opaque *other : handles) CHECK(index.find(other) == (other == handles[0] ? other : nullptr));
+         }
+      }
+      CHECK(fullest > 128 && moved > 50000);
+      std::printf("CONTROL crowded tables: %u lookups after %u removals, at most %u of them at a time\n", checks, moved, fullest);
+   }
+   std::puts("PASS legacy9 handle index: lookups match the list walk for registered, removed, interior, null and foreign handles; allocation failure and full tables stay correct; teardown stays linear");
    return 0;
 }
 '''
