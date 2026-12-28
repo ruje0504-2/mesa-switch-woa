@@ -35,6 +35,10 @@ struct Surface;
 struct LegacyQuery;
 struct LegacyDevice;
 void draw_texture_changed(LegacyDevice *dev, UINT index);
+// The values of a buffer are others now, if they do not come from registers.
+// Those of a generated shader's Float buffer do not either.
+void buffer_changed(LegacyDevice *dev, ShaderStage stage, ShaderBuffer bank);
+void generated_floats_changed(LegacyDevice *dev, ShaderStage stage);
 
 inline constexpr D3DDDIQUERYTYPE query_types[] = {
    D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION,
@@ -48,21 +52,26 @@ inline UINT query_count(const VulkanCaps &caps) { return caps.timestampValidBits
 enum : uint32_t {
    STALE_TEXTURE = 1u, // Shifted by the sampler: a texture of the same kind, or its sampler or view.
    STALE_TEXTURES = (STALE_TEXTURE << legacy_sampler_count) - 1,
-   STALE_VERTEX_CONSTANTS = 1u << legacy_sampler_count, // The values in any buffer of the stage.
+   STALE_VERTEX_CONSTANTS = 1u << legacy_sampler_count, // A buffer which the stage reads, see buffer_changed().
    STALE_PIXEL_CONSTANTS = STALE_VERTEX_CONSTANTS << 1,
    STALE_CONSTANTS = STALE_VERTEX_CONSTANTS | STALE_PIXEL_CONSTANTS,
    STALE_VERTEX_REGISTERS = STALE_PIXEL_CONSTANTS << 1, // Only what ShaderConstants::changed() tells.
    STALE_PIXEL_REGISTERS = STALE_VERTEX_REGISTERS << 1,
    STALE_REGISTERS = STALE_VERTEX_REGISTERS | STALE_PIXEL_REGISTERS,
-   STALE_OUTPUT = STALE_PIXEL_REGISTERS << 1, // Rasterizer, depth, stencil and blend state.
+   STALE_RASTERIZER = STALE_PIXEL_REGISTERS << 1, // With the scissor, which the viewport limits.
+   STALE_DEPTH = STALE_RASTERIZER << 1,           // Depth and stencil.
+   STALE_BLEND = STALE_DEPTH << 1,                // With the sample mask.
+   STALE_VIEWPORT = STALE_BLEND << 1,             // With the depth range.
+   STALE_OUTPUT = STALE_RASTERIZER | STALE_DEPTH | STALE_BLEND | STALE_VIEWPORT,
    STALE_STATE = STALE_TEXTURES | STALE_CONSTANTS | STALE_REGISTERS | STALE_OUTPUT,
-   STALE_STREAMS = STALE_OUTPUT << 1,  // The vertex buffers: what they hold for the GPU and how they are bound.
+   STALE_STREAMS = STALE_VIEWPORT << 1, // The vertex buffers: what they hold for the GPU and how they are bound.
    STALE_INDICES = STALE_STREAMS << 1, // The index buffer, for indexed draws.
    STALE_BUFFERS = STALE_STREAMS | STALE_INDICES,
    STALE_PARTS = STALE_STATE | STALE_BUFFERS,
-   STALE_SHADERS = STALE_INDICES << 1, // Which application shaders are bound, see switch_shaders().
-   STALE_ALL = UINT32_MAX, // Also what has no part of its own: targets, generated shaders, layouts.
+   STALE_SHADERS = STALE_INDICES << 1, // Which shaders the draw has and what feeds them, see switch_state().
+   STALE_ALL = UINT32_MAX, // Also what has no part of its own, like targets and what check_state() looks at.
 };
+static_assert(STALE_SHADERS != 0 && (STALE_ALL & ~(STALE_PARTS | STALE_SHADERS)) != 0, "STALE_ALL has to be more than all parts");
 
 // The calls between the draws of a frame. Each adds to `stale` what it changes
 // for a draw, and nothing if it sets what is set already.
@@ -72,14 +81,16 @@ constexpr bool marks_changes(UINT slot)
    constexpr size_t known[] = {
       TGD3D_SLOT(pfnDrawPrimitive), TGD3D_SLOT(pfnDrawIndexedPrimitive),
       TGD3D_SLOT(pfnDrawPrimitive2), TGD3D_SLOT(pfnDrawIndexedPrimitive2),
-      TGD3D_SLOT(pfnSetStreamSource), TGD3D_SLOT(pfnSetStreamSourceUm),
+      TGD3D_SLOT(pfnSetStreamSource), TGD3D_SLOT(pfnSetStreamSourceUm), TGD3D_SLOT(pfnSetStreamSourceFreq),
       TGD3D_SLOT(pfnSetIndices), TGD3D_SLOT(pfnSetIndicesUm),
-      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock), // of buffers
+      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock),
       TGD3D_SLOT(pfnSetVertexShaderConst), TGD3D_SLOT(pfnSetVertexShaderConstI), TGD3D_SLOT(pfnSetVertexShaderConstB),
       TGD3D_SLOT(pfnSetPixelShaderConst), TGD3D_SLOT(pfnSetPixelShaderConstI), TGD3D_SLOT(pfnSetPixelShaderConstB),
       TGD3D_SLOT(pfnSetVertexShaderFunc), TGD3D_SLOT(pfnSetPixelShader), TGD3D_SLOT(pfnSetVertexShaderDecl),
       TGD3D_SLOT(pfnSetTexture), TGD3D_SLOT(pfnSetTextureStageState), TGD3D_SLOT(pfnSetRenderState),
-      TGD3D_SLOT(pfnUpdateWInfo),
+      TGD3D_SLOT(pfnSetViewport), TGD3D_SLOT(pfnSetZRange), TGD3D_SLOT(pfnSetScissorRect), TGD3D_SLOT(pfnSetClipPlane),
+      TGD3D_SLOT(pfnSetRenderTarget), TGD3D_SLOT(pfnSetDepthStencil), TGD3D_SLOT(pfnUpdateWInfo),
+      TGD3D_SLOT(pfnIssueQuery), TGD3D_SLOT(pfnGetQueryData),
    };
 #undef TGD3D_SLOT
    for (size_t call : known)
@@ -90,6 +101,7 @@ constexpr bool marks_changes(UINT slot)
 struct LegacyDevice {
    DeviceSlot slot{};
    D3D10DDI_DEVICEFUNCS graphics{};
+   decltype(&constants_replace) replaceConstants = nullptr; // For shader registers, otherwise mapped like the rest.
    HRESULT error = S_OK;
    uint32_t stale = STALE_ALL;
    PFND3DDDI_PRESENTCB present = nullptr;
@@ -256,10 +268,13 @@ inline void LegacyDevice::bind_texture(UINT index, Surface *texture) {
    const auto *previous = sampled[index];
    if (bool(previous) != bool(texture) ||
        (previous && texture && previous->textureDimension() != texture->textureDimension())) {
+      // Sampler constants and generated shaders depend on the kind, and what
+      // the device has of the texture suits no shader for another one.
       const auto stage = index < pixel_sampler_count ? ShaderStage::Pixel : ShaderStage::Vertex;
       samplerBindingDirty[uint32_t(stage)] |= 1u << (index - shader_sampler_base(stage));
+      buffer_changed(this, stage, ShaderBuffer::Sampler);
       draw_texture_changed(this, index);
-      stale = STALE_ALL; // Fixed-function shaders and the sampler constants depend on the kind.
+      stale |= STALE_SHADERS;
    }
    stale |= STALE_TEXTURE << index;
    sampled[index] = texture;
@@ -303,11 +318,17 @@ struct LayoutChoice {
    NativeLayout *layout = nullptr;
    uint64_t declaration = 0, rates = 0; // Declaration::id and DrawState::rateVersion; zero for none.
 };
-struct FixedShader {
+struct ShaderObject;
+// A shader generated from draw state, kept together with that.
+struct GeneratedShader {
    std::shared_ptr<const ShaderSource> source;
+   ShaderObject *object = nullptr; // What the first draw with it made of it.
+};
+struct FixedShader {
+   GeneratedShader *shader = nullptr;
    const float *constants = nullptr;
    UINT constantBytes = 0;
-   uint64_t constantVersion = 0;
+   uint64_t constantVersion = 1;
 };
 // transformed: this draw's declaration carries POSITIONT, so the generated
 // vertex stage replaces an application shader that stays bound.
@@ -317,9 +338,10 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
 // Other values for the shaders which the call above prepared, in the stages of
 // the given STALE_CONSTANTS and STALE_REGISTERS.
 HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
-// The same with STALE_SHADERS, after a draw which had no generated ones and
-// while an application shader is bound to each stage.
-HRESULT switch_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, uint32_t stale);
+// Both with STALE_SHADERS: other shaders than those of the previous draw and
+// whatever their buffers lack.
+HRESULT switch_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, const FixedShader *fixed, bool transformed,
+                       uint32_t stale);
 // Of the vertex shader which one of these calls prepared last.
 LayoutChoice &layout_choice(LegacyDevice *dev);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,

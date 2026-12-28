@@ -424,6 +424,7 @@ HRESULT APIENTRY set_target(HANDLE h, const D3DDDIARG_SETRENDERTARGET *args)
    auto targets = dev->targets;
    targets[index] = res;
    auto subs = dev->targetSubresources; subs[index] = sub;
+   dev->stale = STALE_ALL;
    if (SUCCEEDED(bind_color_targets(dev, targets, subs))) {
       dev->targets = targets; dev->targetSubresources = subs;
       draw_target_changed(dev, index);
@@ -611,9 +612,14 @@ HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *args)
 }
 
 // What the next draw has to look at again after a Lock or an Unlock.
-uint32_t lock_changes(const Surface *res)
+uint32_t lock_changes(const LegacyDevice *dev, const Surface *res)
 {
-   return !res->isBuffer() ? STALE_ALL : res->indexSize ? STALE_INDICES : STALE_STREAMS;
+   if (res->isBuffer()) return res->indexSize ? STALE_INDICES : STALE_STREAMS;
+   if (!res->texture || res->target) return STALE_ALL; // Whether targets are locked is for check_state().
+   uint32_t stale = 0;
+   for (UINT i = 0; i < legacy_sampler_count; ++i)
+      if (dev->sampled[i] == res) stale |= STALE_TEXTURE << i;
+   return stale;
 }
 
 HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
@@ -622,7 +628,7 @@ HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
    auto *dev = static_cast<LegacyDevice *>(h);
    auto *res = find_surface(dev, args->hResource);
    if (!res) return E_INVALIDARG;
-   dev->stale |= lock_changes(res);
+   dev->stale |= lock_changes(dev, res);
    if (res->texture) return lock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner != dev || res->locked) return E_INVALIDARG;
@@ -693,7 +699,7 @@ HRESULT APIENTRY unlock_surface(HANDLE h, const D3DDDIARG_UNLOCK *args)
    auto *dev=static_cast<LegacyDevice *>(h);
    auto *res=find_surface(dev, args->hResource);
    if (!res) return E_INVALIDARG;
-   dev->stale |= lock_changes(res);
+   dev->stale |= lock_changes(dev, res);
    if (res->texture) return unlock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner!=dev || !res->locked) return E_INVALIDARG;
@@ -1304,11 +1310,12 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    runtime_copy_callbacks(&dev->kt,args->pCallbacks);
    HRESULT hr=initialize_graphics_device(dev,dev->nvk,true);
    if (FAILED(hr)) { release_device(&legacy->slot); return hr; }
-   resource_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   state_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   draw_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   shader_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
-   query_fill_table(&legacy->graphics, CommonDdi::InsideLegacy9);
+   resource_fill_table(&legacy->graphics, CommonDdi::Locked);
+   state_fill_table(&legacy->graphics, CommonDdi::Locked);
+   draw_fill_table(&legacy->graphics, CommonDdi::Locked);
+   shader_fill_table(&legacy->graphics, CommonDdi::Locked);
+   query_fill_table(&legacy->graphics, CommonDdi::Locked);
+   legacy->replaceConstants = constants_replace;
    auto *table=args->pDeviceFuncs;
    std::memset(table, 0, offsetof(D3DDDI_DEVICEFUNCS, pfnTrimResidencySet) + sizeof(table->pfnTrimResidencySet));
    install_resource_functions(table);

@@ -139,6 +139,7 @@ private:
    void call_macro(uint32_t slot, const uint32_t *params, uint32_t count);
    void copy(uint32_t launch);
    void report(uint32_t operation);
+   void semaphore(uint64_t address, uint64_t value, bool one_word);
    void inline_data(unsigned subc, uint32_t method, uint32_t value);
    void store(uint64_t address, const void *data, uint32_t bytes);
    void dispatch();
@@ -162,7 +163,7 @@ private:
    bool cbuf_owned_[5][18] = {};  /* set by command buffers */
    StreamCbuf selector_;
    uint32_t load_offset_ = 0;
-   uint64_t samples_ = 0; /* see report() */
+   uint64_t samples_ = 0, vertices_ = 0, time_ = 0; /* see report() */
    std::vector<uint32_t> zcull_shown_ = std::vector<uint32_t>(256);
    std::vector<uint32_t> qmd_;
    std::map<uint64_t, uint32_t> qmd_patches_; /* which a macro makes before it arrives */

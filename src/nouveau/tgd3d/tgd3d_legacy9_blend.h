@@ -13,6 +13,11 @@ namespace tgd3d::legacy9 {
 enum class BlendUpdate { Unhandled, Invalid, Unsupported, Unchanged, Changed };
 
 struct BlendParameters {
+   // The render states which update() handles.
+   static constexpr uint8_t states[]{
+      D3DRS_ALPHABLENDENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1,
+      D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3, D3DRS_BLENDFACTOR, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
+      D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDOP, D3DRS_BLENDOPALPHA};
    uint32_t enabled = 0, separateAlpha = 0;
    uint32_t source = D3DBLEND_ONE, destination = D3DBLEND_ZERO;
    uint32_t sourceAlpha = D3DBLEND_ONE, destinationAlpha = D3DBLEND_ZERO;
@@ -67,28 +72,31 @@ struct BlendParameters {
          src = D3DBLEND_INVSRCALPHA;
          dst = D3DBLEND_SRCALPHA;
       }
-      VkColorBlendEquationEXT eq = {factor(src, false), factor(dst, false), op(operation),
+      const VkColorBlendEquationEXT eq = {factor(src, false), factor(dst, false), op(operation),
          factor(separateAlpha ? sourceAlpha : src, true),
          factor(separateAlpha ? destinationAlpha : dst, true),
          op(separateAlpha ? operationAlpha : operation)};
-      if (opaqueDestination) {
-         // X8 is backed by a Vulkan A8 image. Its unused storage byte can be
-         // arbitrary after Lock/Copy/shared imports; masking alpha writes is
-         // not enough to make destination-alpha factors observe one.
-         eq.srcColorBlendFactor = opaque_factor(eq.srcColorBlendFactor);
-         eq.dstColorBlendFactor = opaque_factor(eq.dstColorBlendFactor);
-         eq.srcAlphaBlendFactor = opaque_factor(eq.srcAlphaBlendFactor);
-         eq.dstAlphaBlendFactor = opaque_factor(eq.dstAlphaBlendFactor);
-      }
+      return opaqueDestination ? opaque(eq) : eq;
+   }
+
+   static VkColorBlendEquationEXT opaque(VkColorBlendEquationEXT eq)
+   {
+      // X8 is backed by a Vulkan A8 image. Its unused storage byte can be
+      // arbitrary after Lock/Copy/shared imports; masking alpha writes is
+      // not enough to make destination-alpha factors observe one.
+      eq.srcColorBlendFactor = opaque_factor(eq.srcColorBlendFactor);
+      eq.dstColorBlendFactor = opaque_factor(eq.dstColorBlendFactor);
+      eq.srcAlphaBlendFactor = opaque_factor(eq.srcAlphaBlendFactor);
+      eq.dstAlphaBlendFactor = opaque_factor(eq.dstAlphaBlendFactor);
       return eq;
    }
 
-   bool uses_constant() const
+   bool uses_constant() const { return uses_constant(equation()); }
+   // The same for the result of equation(), which may be that of opaque().
+   bool uses_constant(const VkColorBlendEquationEXT &eq) const
    {
-      if (!enabled) return false;
-      const auto eq = equation();
-      return is_constant(eq.srcColorBlendFactor) || is_constant(eq.dstColorBlendFactor) ||
-             is_constant(eq.srcAlphaBlendFactor) || is_constant(eq.dstAlphaBlendFactor);
+      return enabled && (is_constant(eq.srcColorBlendFactor) || is_constant(eq.dstColorBlendFactor) ||
+                         is_constant(eq.srcAlphaBlendFactor) || is_constant(eq.dstAlphaBlendFactor));
    }
 
    void constants(float out[4]) const
@@ -117,24 +125,33 @@ private:
              f == VK_BLEND_FACTOR_CONSTANT_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
    }
 
+   // What an alpha equation makes of a color factor is its alpha.
+   struct Factor { uint8_t color, alpha; };
+   static constexpr Factor factors[]{
+      {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE}, // Unreachable for state accepted by update().
+      {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO},
+      {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE},
+      {VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA},
+      {VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
+      {VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA},
+      {VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA},
+      {VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_DST_ALPHA},
+      {VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA},
+      {VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA},
+      {VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA},
+      {VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_ONE},
+      {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE}, // For D3DBLEND_BOTH(INV)SRCALPHA see equation().
+      {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE},
+      {VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA},
+      {VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA},
+   };
+   static_assert(D3DBLEND_ZERO == 1 && D3DBLEND_SRCALPHASAT == 11 && D3DBLEND_BOTHINVSRCALPHA == 13 &&
+                 D3DBLEND_INVBLENDFACTOR == 15 && sizeof(factors) / sizeof(factors[0]) == 16);
+
    static VkBlendFactor factor(uint32_t value, bool alpha)
    {
-      switch (value) {
-      case D3DBLEND_ZERO: return VK_BLEND_FACTOR_ZERO;
-      case D3DBLEND_ONE: return VK_BLEND_FACTOR_ONE;
-      case D3DBLEND_SRCCOLOR: return alpha ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC_COLOR;
-      case D3DBLEND_INVSRCCOLOR: return alpha ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-      case D3DBLEND_SRCALPHA: return VK_BLEND_FACTOR_SRC_ALPHA;
-      case D3DBLEND_INVSRCALPHA: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-      case D3DBLEND_DESTALPHA: return VK_BLEND_FACTOR_DST_ALPHA;
-      case D3DBLEND_INVDESTALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-      case D3DBLEND_DESTCOLOR: return alpha ? VK_BLEND_FACTOR_DST_ALPHA : VK_BLEND_FACTOR_DST_COLOR;
-      case D3DBLEND_INVDESTCOLOR: return alpha ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-      case D3DBLEND_SRCALPHASAT: return alpha ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
-      case D3DBLEND_BLENDFACTOR: return alpha ? VK_BLEND_FACTOR_CONSTANT_ALPHA : VK_BLEND_FACTOR_CONSTANT_COLOR;
-      case D3DBLEND_INVBLENDFACTOR: return alpha ? VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-      default: return VK_BLEND_FACTOR_ONE; // Unreachable for state accepted by update().
-      }
+      const Factor &known = factors[value & 15];
+      return VkBlendFactor(alpha ? known.alpha : known.color);
    }
 
    static VkBlendOp op(uint32_t value)

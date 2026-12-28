@@ -29,7 +29,7 @@ def slice_between(text: str, start: str, end: str, include_end: bool = False) ->
 
 h_chunk_slice = slice_between(tgd3d_h, "struct Retirement {", "enum class ResKind : uint8_t {")
 h_mutex_slice = slice_between(tgd3d_h, "struct DeviceDdiMutex {", "struct FrameStats {")
-h_scope_slice = slice_between(tgd3d_h, "struct DeviceDdiScope {", "static inline Resource *R(")
+h_scope_slice = slice_between(tgd3d_h, "struct AmortizedToken {", "static inline Resource *R(")
 h_deferred_slice = slice_between(tgd3d_h, "enum class DeferredType : uint8_t {", "/* Trim notifications can enter from a runtime worker")
 h_reserve_scope = slice_between(tgd3d_h, "struct DeferredReserveScope {", "void defer(")
 h_textures_changed = slice_between(tgd3d_h, "static inline void textures_changed(", "\n}\n", include_end=True)
@@ -104,6 +104,7 @@ source = r'''
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "host_process_barrier.h"
 
 static int g_fail_new_after = -1;
 static void program_fail_new_after(int count) { g_fail_new_after = count; }
@@ -1662,6 +1663,7 @@ with tempfile.TemporaryDirectory(prefix="tgd3d-amortized-retirement-") as temp:
             "-fsanitize=address,undefined",
             "-pthread",
             "-O1",
+            "-I" + str(root / "tests"),
             str(cpp),
             "-o",
             str(exe),

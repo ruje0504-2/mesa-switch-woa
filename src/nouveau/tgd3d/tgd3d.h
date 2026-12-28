@@ -599,25 +599,38 @@ void ddi_lock_poll(unsigned polls);
  * the same thread. After some entries in a row the section therefore grants
  * that thread a cheaper way in: it raises a flag, `inside`, which nobody else
  * writes. Another thread takes the section, makes the grant invalid and waits
- * for the flag to fall. The one writes `inside` and then reads `valid`, the
- * other writes `valid` and then reads `inside`, all sequentially consistent:
- * they cannot miss each other. A grant belongs to one thread for good, and only
- * that thread makes it valid again, while it holds the section. (A new thread
- * may get the TEB of one which has ended; the system orders the two.) */
+ * for the flag to fall. A grant belongs to one thread for good, and only that
+ * thread makes it valid again, while it holds the section. (A new thread may
+ * get the TEB of one which has ended; the system orders the two.)
+ *
+ * The one writes `inside` and then reads `valid`, the other writes `valid` and
+ * then reads `inside`, and they must not miss each other. Only the other one
+ * pays for that, with FlushProcessWriteBuffers() between the two. It interrupts
+ * all processors which run this process. Whoever has not read `valid` when that
+ * happens will see that the grant is gone, and what is written until then can
+ * be seen by all when the function returns. The same once more after the flag
+ * has fallen shows what that thread wrote while it was inside. So its own way
+ * in and out needs nothing but plain loads and stores. The .NET runtime
+ * suspends its threads in the same way. */
 struct DeviceDdiMutex {
    CRITICAL_SECTION section;
-   unsigned depth = 0; /* entries of the thread inside */
+   unsigned depth = 0; /* entries of the thread which holds the section */
    unsigned amortizedThread = 0;
    bool amortizedPending = false;
    bool inAmortized = false;
 
+   /* With INSIDE_FOR_MORE there is more to do on the way out, see leave_slow(). */
+   enum : uint8_t { OUTSIDE, INSIDE, INSIDE_FOR_MORE };
    struct Grant {
       std::atomic<void *> thread{nullptr};
-      std::atomic<bool> valid{false}, inside{false};
+      std::atomic<bool> valid{false};
+      std::atomic<uint8_t> inside{OUTSIDE};
    };
    enum : unsigned { FIRST_GRANT_ENTRIES = 64, LAST_GRANT_ENTRIES = 4096 };
-   std::atomic<Grant *> current{nullptr}; /* the valid one, if any */
-   Grant *entered = nullptr;              /* by which the thread inside came in, not by the section */
+   Grant nobody;                          /* never lets anyone in */
+   std::atomic<Grant *> current{&nobody}; /* the valid one, if any */
+   /* What enter() returns if no grant let the thread in. */
+   Grant nested{{nullptr}, {false}, {INSIDE_FOR_MORE}}, bySection{{nullptr}, {false}, {INSIDE_FOR_MORE}};
    /* Entries in a row by the last thread which took the section, and how many
     * it takes for a grant: twice as many after each one withdrawn. */
    void *lastThread = nullptr;
@@ -630,58 +643,104 @@ struct DeviceDdiMutex {
    DeviceDdiMutex(const DeviceDdiMutex &) = delete;
    DeviceDdiMutex &operator=(const DeviceDdiMutex &) = delete;
 
-   void enter()
+   /* Returns what leave() needs to know. */
+   Grant *enter()
    {
       Grant *own = current.load(std::memory_order_relaxed);
-      if (own && own->thread.load(std::memory_order_relaxed) == NtCurrentTeb()) {
-         if (own->inside.load(std::memory_order_relaxed)) {
-            ++depth;
-            return;
-         }
-         own->inside.store(true, std::memory_order_seq_cst);
-         if (own->valid.load(std::memory_order_seq_cst)) {
-            entered = own;
-            depth = 1;
-            return;
-         }
-         own->inside.store(false, std::memory_order_release);
+      if (__builtin_expect(own->thread.load(std::memory_order_relaxed) == NtCurrentTeb() &&
+                           own->inside.load(std::memory_order_relaxed) == OUTSIDE, true)) {
+         own->inside.store(INSIDE, std::memory_order_relaxed);
+         std::atomic_signal_fence(std::memory_order_seq_cst); /* the compiler keeps the order */
+         if (__builtin_expect(own->valid.load(std::memory_order_relaxed), true))
+            return own;
+         own->inside.store(OUTSIDE, std::memory_order_relaxed);
       }
-      enter_section();
+      return enter_slow();
    }
 
-   void leave()
+   void leave(Grant *by)
    {
-      const bool last = --depth == 0;
-      if (Grant *own = entered) {
-         if (last) {
-            entered = nullptr;
-            own->inside.store(false, std::memory_order_release);
-         }
+      if (!leave_by_grant(by))
+         leave_slow(by);
+   }
+
+   /* The usual way out. False for any other, which is leave_slow(). */
+   static bool leave_by_grant(Grant *by)
+   {
+      if (__builtin_expect(by->inside.load(std::memory_order_relaxed) != INSIDE, false))
+         return false;
+      lower_flag(by);
+      return true;
+   }
+
+   __attribute__((noinline)) void leave_slow(Grant *by)
+   {
+      if (by == &nested)
+         return;
+      if (by != &bySection) {
+         lower_flag(by);
          return;
       }
-      if (last)
+      if (--depth == 0)
          count_entry();
       LeaveCriticalSection(&section);
    }
 
+   /* Whether a thread is inside; what tests ask in a call into the driver. */
+   bool held() const
+   {
+      return depth || current.load(std::memory_order_relaxed)->inside.load(std::memory_order_relaxed) != OUTSIDE;
+   }
+
+   /* Of the entries of the thread inside, whether this is the first one. */
+   bool outermost(const Grant *by) const { return by == &bySection ? depth == 1 : by != &nested; }
+
+   /* For the thread inside: it leaves by leave_slow(). */
+   void more_to_do()
+   {
+      Grant *own = current.load(std::memory_order_relaxed);
+      if (own->inside.load(std::memory_order_relaxed) == INSIDE)
+         own->inside.store(INSIDE_FOR_MORE, std::memory_order_relaxed);
+   }
+
    /* Holds the section itself, which waiting on a condition variable needs,
     * and has everyone else take it too from now on. */
-   void enter_to_close()
+   Grant *enter_to_close()
    {
       enter_section();
       closing = true;
+      return &bySection;
    }
 
 private:
+   static void lower_flag(Grant *own)
+   {
+      std::atomic_signal_fence(std::memory_order_seq_cst); /* the compiler keeps the order */
+      own->inside.store(OUTSIDE, std::memory_order_relaxed);
+   }
+
+   __attribute__((noinline)) Grant *enter_slow()
+   {
+      Grant *own = current.load(std::memory_order_relaxed);
+      if (own->thread.load(std::memory_order_relaxed) == NtCurrentTeb() &&
+          own->inside.load(std::memory_order_relaxed) != OUTSIDE)
+         return &nested;
+      enter_section();
+      return &bySection;
+   }
+
    void enter_section()
    {
       EnterCriticalSection(&section);
-      /* Null for a nested entry: only withdrawn ones get here. */
-      if (Grant *other = current.load(std::memory_order_relaxed)) {
-         other->valid.store(false, std::memory_order_seq_cst);
-         for (unsigned polls = 0; other->inside.load(std::memory_order_seq_cst); ++polls)
+      /* Nobody for a nested entry: only withdrawn ones get here. */
+      Grant *other = current.load(std::memory_order_relaxed);
+      if (other != &nobody) {
+         other->valid.store(false, std::memory_order_relaxed);
+         FlushProcessWriteBuffers();
+         for (unsigned polls = 0; other->inside.load(std::memory_order_relaxed) != OUTSIDE; ++polls)
             ddi_lock_poll(polls);
-         current.store(nullptr, std::memory_order_relaxed);
+         FlushProcessWriteBuffers();
+         current.store(&nobody, std::memory_order_relaxed);
          lastThread = nullptr;
          if (entriesForGrant < LAST_GRANT_ENTRIES)
             entriesForGrant *= 2;
@@ -933,32 +992,30 @@ struct RemovalOnlyErrorScope {
 static inline Device *D(D3D10DDI_HDEVICE h) { return static_cast<DeviceSlot *>(h.pDrvPrivate)->state; }
 static inline Device *DD(DXGI_DDI_HDEVICE h) { return reinterpret_cast<DeviceSlot *>(h)->state; }
 
-struct DeviceDdiScope {
-   Device *dev;
-   explicit DeviceDdiScope(Device *value, bool closing = false) : dev(value) {
-      if (!dev) return;
-      if (closing) dev->ddiMutex.enter_to_close();
-      else dev->ddiMutex.enter();
-   }
-   ~DeviceDdiScope() {
-      if (dev) dev->ddiMutex.leave();
-   }
-   DeviceDdiScope(const DeviceDdiScope &) = delete;
-   DeviceDdiScope &operator=(const DeviceDdiScope &) = delete;
-};
-
 struct AmortizedToken {
    PFND3D11DDI_PERFORM_AMORTIZED_PROCESSING_CB callback = nullptr;
    D3D10DDI_HRTCORELAYER coreLayer = {};
 };
 
-AmortizedToken amortized_begin(Device *dev);
+AmortizedToken amortized_begin(Device *dev, const DeviceDdiMutex::Grant *by);
 void amortized_finish(Device *dev, AmortizedToken token);
-/* For the end of each call into the driver; only submissions ask for it. */
-inline AmortizedToken amortized_prepare(Device *dev)
-{
-   return __builtin_expect(dev && dev->ddiMutex.amortizedPending, 0) ? amortized_begin(dev) : AmortizedToken{};
-}
+
+/* Holds the lock of the device during a call into the driver, if there is one. */
+inline DeviceDdiMutex::Grant no_device_grant{{nullptr}, {false}, {DeviceDdiMutex::INSIDE_FOR_MORE}};
+void ddi_leave_slow(Device *dev, DeviceDdiMutex::Grant *by);
+struct DeviceDdiScope {
+   Device *dev;
+   DeviceDdiMutex::Grant *by;
+   explicit DeviceDdiScope(Device *value) : dev(value), by(value ? value->ddiMutex.enter() : &no_device_grant) {}
+   DeviceDdiScope(Device *value, DeviceDdiMutex::Grant *entered) : dev(value), by(entered) {}
+   ~DeviceDdiScope()
+   {
+      if (!DeviceDdiMutex::leave_by_grant(by))
+         ddi_leave_slow(dev, by);
+   }
+   DeviceDdiScope(const DeviceDdiScope &) = delete;
+   DeviceDdiScope &operator=(const DeviceDdiScope &) = delete;
+};
 
 inline Device *ddi_scope_device(D3D10DDI_HDEVICE h)
 {
@@ -975,27 +1032,8 @@ template<typename Result, typename First, typename... Rest,
          Result (APIENTRY *function)(First, Rest...)>
 struct DeviceDdiEntry<Result (APIENTRY *)(First, Rest...), function> {
    template<Device *(*resolve)(First)> static Result APIENTRY call(First first, Rest... rest) {
-      Device *dev = resolve(first);
-      AmortizedToken token{};
-      if constexpr (std::is_void_v<Result>) {
-         {
-            DeviceDdiScope scope(dev);
-            function(first, rest...);
-            token = amortized_prepare(dev);
-         }
-         if (token.callback)
-            amortized_finish(dev, token);
-      } else {
-         Result result;
-         {
-            DeviceDdiScope scope(dev);
-            result = function(first, rest...);
-            token = amortized_prepare(dev);
-         }
-         if (token.callback)
-            amortized_finish(dev, token);
-         return result;
-      }
+      DeviceDdiScope scope(resolve(first));
+      return function(first, rest...);
    }
 };
 
@@ -1006,9 +1044,11 @@ struct DeviceDdiEntry<Result (APIENTRY *)(First, Rest...), function> {
 #define TGD3D_DEVICE_ENTRY(table, member, function) \
    (table)->member = TGD3D_WRAPPED_FN(table, member, function, ddi_scope_device)
 
-enum class CommonDdi { Runtime, InsideLegacy9 };
+/* Who calls the functions of a table: the runtime, or the Direct3D 9 layer and
+ * the DDI11 shims, which hold the lock already. */
+enum class CommonDdi { Runtime, Locked };
 #define TGD3D_COMMON_ENTRY(table, member, function, mode) \
-   (table)->member = (mode) == CommonDdi::InsideLegacy9 ? (function) : TGD3D_WRAPPED_FN(table, member, function, ddi_scope_device)
+   (table)->member = (mode) == CommonDdi::Locked ? (function) : TGD3D_WRAPPED_FN(table, member, function, ddi_scope_device)
 static inline Resource *R(D3D10DDI_HRESOURCE h) { return static_cast<Resource *>(h.pDrvPrivate); }
 static inline bool runtime_private_allocations(const Device *dev)
 {
@@ -1202,6 +1242,7 @@ void destroy_shader_programs(Device *dev); /* only after the existing idle proof
 
 /* tgd3d_draw.cpp */
 void draw_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::Runtime);
+HRESULT constants_replace(Device *dev, uint32_t stage, uint32_t slot, Resource *res, const void *data, uint32_t bytes);
 void APIENTRY DrawIndirect11(D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE args, UINT offset);
 void APIENTRY DrawIndexedIndirect11(D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE args, UINT offset);
 HRESULT device_layouts_create(Device *dev);

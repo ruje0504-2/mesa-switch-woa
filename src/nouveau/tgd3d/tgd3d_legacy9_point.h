@@ -9,6 +9,7 @@
 namespace tgd3d::legacy9 {
 enum class PointUpdate { Unhandled, Invalid, Unchanged, Changed };
 struct PointParameters {
+   static constexpr uint8_t states[]{154, 155, 156, 166}; // Those which update() handles.
    float size = 1, minimum = 1, maximum = 64;
    bool sprite = false, pointList = false;
    uint64_t version = 1;

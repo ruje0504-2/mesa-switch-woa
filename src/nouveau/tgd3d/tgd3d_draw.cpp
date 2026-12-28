@@ -568,6 +568,56 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
       dev->vk.Binding.set_constant_buffers(cmd, SET_CB, count, buffers);
 }
 
+/* The contents from now on of a constant buffer of ours which no other slot
+ * may have, and which is no longer than them. They go where the transient
+ * uploads go, one behind the other: the registers of a Direct3D 9 shader
+ * change with nearly every draw, often just a few of them, so that a slot of
+ * a slab for all of them each time costs much more memory than is written.
+ * An open command buffer takes them at once, since they are for its next
+ * draw. Without memory for them nothing changes. */
+HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res, const void *data, uint32_t bytes)
+{
+   const uint32_t room = (bytes + 255) & ~255u, bit = 1u << slot;
+   Chunk *chunk = dev->currentChunk;
+   VkDeviceSize offset = chunk ? (chunk->used + 255) & ~VkDeviceSize(255) : 0;
+   if (chunk && offset + room <= chunk->size && SUCCEEDED(dev->lost)) {
+      chunk->used = offset + room;
+      ++chunk->live;
+      ++dev->frame.sliceAlloc;
+   } else {
+      Slice fresh;
+      const HRESULT hr = slice_alloc(dev, room, 256, &fresh);
+      if (FAILED(hr)) { TG_ERROR(dev, hr); return hr; }
+      chunk = fresh.chunk;
+      offset = fresh.offset;
+   }
+   std::memcpy(chunk->cpu + offset, data, bytes);
+
+   Chunk *old = res->slice.chunk;
+   if (old && old->kind == ChunkKind::Linear && old->live > 1) {
+      old->lastUse = std::max(old->lastUse, res->sliceLastUse);
+      --old->live;
+   } else {
+      slice_release(dev, res->slice, res->sliceLastUse);
+   }
+   res->slice = {chunk, offset, room};
+   res->size = room;
+   res->sliceLastUse = 0;
+   ++dev->renames;
+
+   StageBindings &stage = dev->stage[s];
+   if (!(res->cbSlots[s] & bit)) return S_OK; /* It has yet to be bound. */
+   if (!stage.shader || !(stage.shader->cbMask & bit) || !dev->cmd || !dev->vk.Binding.owner) {
+      constants_changed(dev, s, bit);
+      return S_OK;
+   }
+   stage.cbDirty &= ~bit;
+   buffer_use(dev, res);
+   const nvk_tgd3d_constant_buffer buffer = {res->slice.address(), room, s * dev->caps->cbSlots + slot};
+   dev->vk.Binding.set_constant_buffers(dev->cmd, SET_CB, 1, &buffer);
+   return S_OK;
+}
+
 static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
 {
    if (dev->vk.Binding.owner) {

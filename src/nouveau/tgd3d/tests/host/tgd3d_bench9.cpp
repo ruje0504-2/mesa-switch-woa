@@ -112,6 +112,7 @@ struct Scene : Device9 {
       state(D3DRS_ALPHATESTENABLE, FALSE);
       state(D3DRS_ZWRITEENABLE, TRUE);
       state(D3DRS_CULLMODE, D3DCULL_CCW);
+      state(D3DRS_SCISSORTESTENABLE, FALSE);
       const float ones[64] = {1, 1, 1, 1, 1, 1, 1, 1};
       vs_constants(0, 16, ones);
       ps_constants(0, 4, ones);
@@ -149,6 +150,9 @@ const BenchCase<Scene> cases[] = {
        s.state(D3DRS_ZENABLE, TRUE); s.state(D3DRS_ALPHATESTENABLE, FALSE); s.state(D3DRS_SCISSORTESTENABLE, FALSE);
        s.stage(0, D3DDDITSS_ADDRESSU, D3DTADDRESS_WRAP); s.bind_texture(0, s.textures[0]);
        s.draw_mesh(); }, 1000, "eight states set to what they are"},
+   {"9_viewport", [](Scene &s, unsigned i) { s.viewport(1280, 720 - i % 2 * 100); s.draw_mesh(); }, 1000, "another viewport"},
+   {"9_scissor", [](Scene &s, unsigned i) {
+       s.state(D3DRS_SCISSORTESTENABLE, TRUE); s.scissor(i % 64, 0, 640, 480); s.draw_mesh(); }, 1000, "another scissor rectangle"},
    {"9_mesh", [](Scene &s, unsigned i) { s.mesh(i); s.draw_mesh(); }, 1000, "another vertex and index buffer"},
    {"9_mesh_part", [](Scene &s, unsigned i) { s.draw_indexed(i % 32 * 24, 0, 24, i % 32 * 36, 12); }, 1000,
     "another part of the same buffers"},

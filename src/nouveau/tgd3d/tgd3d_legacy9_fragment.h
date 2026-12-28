@@ -12,6 +12,7 @@ enum class FragmentUpdate { Unhandled, Invalid, Unchanged, Changed };
 // D3D9 render-state numbers and the pinned compiler's existing private CBV ABI.
 // Stored values survive disable/enable; only effective GPU state is uploaded.
 struct FragmentParameters {
+   static constexpr uint8_t states[]{15, 24, 25, 28, 34, 35, 36, 37, 38}; // Those which update() handles.
    bool alphaEnabled = false, fogEnabled = false;
    uint32_t alphaFunction = 8, alphaReference = 0, fogMode = 0, fogColor = 0;
    float fogStart = 0, fogEnd = 1, fogDensity = 1;
@@ -20,6 +21,8 @@ struct FragmentParameters {
    static uint32_t bits(float value) {
       uint32_t result; std::memcpy(&result, &value, sizeof(result)); return result;
    }
+
+   static constexpr bool is_alpha(uint32_t state) { return state <= 25; } // Else fog.
 
    FragmentUpdate update(uint32_t state, uint32_t value) {
       bool *boolean = nullptr;

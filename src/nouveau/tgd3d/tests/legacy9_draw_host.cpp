@@ -112,8 +112,7 @@ Device::Device() : DeviceSlot{this} {}
 void Device::setError(HRESULT, const char *, int) {}
 uint64_t Device::completed() { return 0; }
 void ddi_lock_poll(unsigned) { std::abort(); } /* one thread only */
-AmortizedToken amortized_begin(Device *) { return {}; }
-void amortized_finish(Device *, AmortizedToken) {}
+void ddi_leave_slow(Device *dev, DeviceDdiMutex::Grant *by) { if (dev) dev->ddiMutex.leave_slow(by); }
 void end_rendering(Device *) {}
 VkFormat vertex_vk_format(DXGI_FORMAT) { return VK_FORMAT_R32G32B32A32_SFLOAT; }
 const FormatInfo *format_info(DXGI_FORMAT)

@@ -72,7 +72,7 @@ stream_is_state(uint32_t m)
    case NVB197_BEGIN: case NVB197_END:
    case NVB197_SET_VERTEX_ARRAY_START: case NVB197_DRAW_VERTEX_ARRAY:
    case NVB197_SET_INDEX_BUFFER_F: case NVB197_DRAW_INDEX_BUFFER:
-   case NVB197_CLEAR_SURFACE: case NVB197_PIPE_NOP:
+   case NVB197_CLEAR_SURFACE: case NVB197_CLEAR_REPORT_VALUE: case NVB197_PIPE_NOP:
       return false;
    default:
       return true;
@@ -521,6 +521,8 @@ StreamModel::method3d(uint32_t m, uint32_t v)
       pending_.count = v;
       if (reg3d(NVB197_SET_ZPASS_PIXEL_COUNT))
          samples_ += v;
+      if (NVVAL_GET(reg3d(NVB197_SET_STATISTICS_COUNTER), NVB197, SET_STATISTICS_COUNTER, DA_VERTICES_GENERATED_ENABLE))
+         vertices_ += v;
       break;
    }
    case NVB197_SET_ZCULL_SUBREGION_ALLOCATION:
@@ -529,6 +531,8 @@ StreamModel::method3d(uint32_t m, uint32_t v)
    case NVB197_CLEAR_REPORT_VALUE:
       if (v == NVB197_CLEAR_REPORT_VALUE_TYPE_ZPASS_PIXEL_CNT)
          samples_ = 0;
+      if (v == NVB197_CLEAR_REPORT_VALUE_TYPE_DA_VERTICES_GENERATED)
+         vertices_ = 0;
       break;
    case NVB197_CLEAR_SURFACE:
       counters.clears++;
@@ -568,8 +572,9 @@ StreamModel::zcull_changes()
    return text;
 }
 
-/* Writes a semaphore or a counter. Nothing is rasterized here, so the only
- * counter with a meaning is the number of samples, one for each vertex. */
+/* Writes a semaphore or a counter, and the time, which goes on by one with
+ * each. Nothing is rasterized here: samples are counted as one for each
+ * vertex, vertices are counted as such, and all other counters stay zero. */
 void
 StreamModel::report(uint32_t operation)
 {
@@ -578,19 +583,28 @@ StreamModel::report(uint32_t operation)
    if (!release && NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, OPERATION) !=
                    NVB197_SET_REPORT_SEMAPHORE_D_OPERATION_REPORT_ONLY)
       return;
-   const bool samples = NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, REPORT) ==
-                        NVB197_SET_REPORT_SEMAPHORE_D_REPORT_ZPASS_PIXEL_CNT64;
+   const uint32_t counter = NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, REPORT);
    const bool one = NVVAL_GET(operation, NVB197, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE) ==
                     NVB197_SET_REPORT_SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD;
-   const uint64_t value = release ? reg3d(NVB197_SET_REPORT_SEMAPHORE_C) : samples ? samples_ : 0;
-   const uint32_t words[4] = {uint32_t(value), uint32_t(value >> 32)};
+   const uint64_t value = release ? reg3d(NVB197_SET_REPORT_SEMAPHORE_C) :
+                          counter == NVB197_SET_REPORT_SEMAPHORE_D_REPORT_ZPASS_PIXEL_CNT64 ? samples_ :
+                          counter == NVB197_SET_REPORT_SEMAPHORE_D_REPORT_DA_VERTICES_GENERATED ? vertices_ : 0;
    const uint64_t address = address3d(NVB197_SET_REPORT_SEMAPHORE_A);
    /* On Windows the description of an indirect dispatch follows in the
     * stream; the KMD puts the address of its copy here. */
    if (one && address < TG_GPU_QMD_WORDS * 4)
-      qmd_patches_[address / 4] = words[0];
+      qmd_patches_[address / 4] = uint32_t(value);
    else
-      store(address, words, one ? 4 : 16);
+      semaphore(address, value, one);
+}
+
+/* What all classes write: one word, or four with the time. */
+void
+StreamModel::semaphore(uint64_t address, uint64_t value, bool one)
+{
+   ++time_;
+   const uint32_t words[4] = {uint32_t(value), uint32_t(value >> 32), uint32_t(time_), uint32_t(time_ >> 32)};
+   store(address, words, one ? 4 : 16);
 }
 
 void
@@ -648,7 +662,14 @@ StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
    state_[subc][m / 4] = v;
    if (subc == 4 && m == NVB0B5_LAUNCH_DMA) {
       finish_draw();
-      copy(v);
+      if (NVVAL_GET(v, NVB0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE) != NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE)
+         copy(v);
+      const uint32_t type = NVVAL_GET(v, NVB0B5, LAUNCH_DMA, SEMAPHORE_TYPE);
+      const auto reg = [this](uint32_t method) { return state_[4][method / 4]; };
+      if (type != NVB0B5_LAUNCH_DMA_SEMAPHORE_TYPE_NONE)
+         semaphore((uint64_t)(reg(NVB0B5_SET_SEMAPHORE_A) & 0xff) << 32 | reg(NVB0B5_SET_SEMAPHORE_B),
+                   reg(NVB0B5_SET_SEMAPHORE_PAYLOAD),
+                   type == NVB0B5_LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD_SEMAPHORE);
    }
    if (subc == 1) {
       /* The names do not tell which class it was: both have the same caches
@@ -672,6 +693,16 @@ StreamModel::method(unsigned subc, uint32_t m, uint32_t v)
       }
       if (m == NVB1C0_LAUNCH_DMA || m == NVB1C0_LOAD_INLINE_DATA)
          inline_data(1, m, v);
+      if (m == NVB1C0_SET_REPORT_SEMAPHORE_D &&
+          NVVAL_GET(v, NVB1C0, SET_REPORT_SEMAPHORE_D, OPERATION) ==
+             NVB1C0_SET_REPORT_SEMAPHORE_D_OPERATION_RELEASE) {
+         finish_draw();
+         semaphore((uint64_t)(regcs(NVB1C0_SET_REPORT_SEMAPHORE_A) & 0xff) << 32 |
+                      regcs(NVB1C0_SET_REPORT_SEMAPHORE_B),
+                   regcs(NVB1C0_SET_REPORT_SEMAPHORE_C),
+                   NVVAL_GET(v, NVB1C0, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE) ==
+                      NVB1C0_SET_REPORT_SEMAPHORE_D_STRUCTURE_SIZE_ONE_WORD);
+      }
       if (m == NVB1C0_SEND_SIGNALING_PCAS_B) {
          finish_draw();
          counters.dispatches++;

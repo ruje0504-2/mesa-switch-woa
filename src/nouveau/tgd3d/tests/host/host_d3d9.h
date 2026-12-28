@@ -60,6 +60,7 @@ public:
    void ps_constants(UINT first, UINT count, const void *data);
    void target(HANDLE color, HANDLE depth);
    void viewport(UINT width, UINT height, UINT x = 0, UINT y = 0);
+   void scissor(LONG left, LONG top, LONG right, LONG bottom);
    void clear(UINT color, bool depth);
    enum Lock { Plain, NoOverwrite, Discard, ReadOnly };
    void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind);

@@ -83,12 +83,22 @@ struct VertexStream {
    UINT capacity = 0;
 };
 
+// Generated shaders by the state they are for. Titles go through the same few
+// combinations many times per frame, so each is generated once, and those used
+// last are found without going through the hash of a whole key.
+template<typename Key> struct GeneratedShaders {
+   std::unordered_map<Key, GeneratedShader, FixedKeyHash> all;
+   std::array<typename decltype(all)::value_type *, 4> recent{};
+   uint32_t oldest = 0;
+};
+
 constexpr UINT vertex_ring_bytes = 2 * 1024 * 1024;
 // Larger windows of a buffer in use get new storage instead of a private copy.
 constexpr UINT buffer_copy_limit = vertex_ring_bytes / 8;
 
 struct DrawState {
    Declaration *declarations = nullptr;
+   HandleIndex<Declaration> declarationIndex; // The same, for lookup.
    Declaration *decl = nullptr;
    uint64_t declarationIds = 0;
    std::array<VertexStream, max_vertex_streams> streams{};
@@ -112,19 +122,19 @@ struct DrawState {
    float depthBias = 0.0f, slopeDepthBias = 0.0f;
    BlendParameters blendParameters{};
    BlendState blend{};
-   float blendConstant[4]{1, 1, 1, 1};
+   uint32_t blendColor = 0xffffffff;  // BlendParameters::constant, of which this
+   float blendConstant[4]{1, 1, 1, 1}; // is what the common device takes.
    UINT sampleMask = UINT_MAX;
+   bool depthEncoded = false, blendEncoded = false; // Else `depth` and `blend` are out of date.
    std::array<SamplingState, legacy_sampler_count> samplers{};
    std::array<uint64_t, 2> handedTextures{}; // By stage, see texture_bits().
    std::unordered_map<SamplerDescription, Sampler, SamplerHash> samplerCache;
-   FixedPixelKey fixedPixel;
-   // Titles go through the same few combinations of stage state many times per
-   // frame, so the shader source for each is generated once.
-   std::unordered_map<FixedTransformedKey, std::shared_ptr<const ShaderSource>, FixedKeyHash> vertexSources;
-   std::unordered_map<FixedPixelKey, std::shared_ptr<const ShaderSource>, FixedKeyHash> pixelSources;
-   FixedShader fixedShaders[2];
+   FixedPixelKey fixedPixel;          // Apart from what complete_stages() adds.
+   GeneratedShaders<FixedTransformedKey> vertexShaders;
+   GeneratedShaders<FixedPixelKey> pixelShaders;
    std::array<std::array<float, 256 * 4>, 2> fixedConstants{};
-   uint64_t fixedVersions[2]{1, 1};
+   FixedShader fixedShaders[2]{{nullptr, fixedConstants[0].data(), sizeof(fixedConstants[0])},
+                               {nullptr, fixedConstants[1].data(), sizeof(fixedConstants[1])}};
    bool fixedPixelDirty = true, fixedVertexDirty = true;
    std::array<UINT, fixed_texture_stages> coordinateIndex{0,1,2,3,4,5,6,7};
    std::array<UINT, fixed_texture_stages> textureTransforms{};
@@ -140,7 +150,6 @@ struct DrawState {
    UINT indices = 0;
 };
 
-static void encode_blend(const LegacyDevice *dev, DrawState &s);
 static UINT active_shader_mask(const LegacyDevice *dev, const DrawState &s);
 
 void draw_texture_changed(LegacyDevice *dev, UINT index)
@@ -149,15 +158,16 @@ void draw_texture_changed(LegacyDevice *dev, UINT index)
 }
 
 // For state which only selects a generated pixel shader. It means nothing to
-// application shaders, and changing to or from one leaves everything stale.
+// the application's.
 static void fixed_pixel_changed(LegacyDevice *dev)
 {
    dev->draw->fixedPixelDirty = true;
-   if (!(programmable_shader_mask(dev) & 2)) dev->stale = STALE_ALL;
+   if (!(programmable_shader_mask(dev) & 2)) dev->stale |= STALE_SHADERS;
 }
 
-static void fixed_viewport_constants(DrawState &s)
+static void fixed_viewport_constants(LegacyDevice *dev)
 {
+   auto &s = *dev->draw;
    const auto &v = s.viewport;
    if (!v.Width || !v.Height) return;
    const float interval = s.depthRange.MaxZ - s.depthRange.MinZ;
@@ -166,7 +176,8 @@ static void fixed_viewport_constants(DrawState &s)
                       interval > 0 ? -s.depthRange.MinZ / interval : 0.0f, 0};
    if (std::memcmp(data, s.fixedConstants[0].data(), sizeof(data))) {
       std::memcpy(s.fixedConstants[0].data(), data, sizeof(data));
-      ++s.fixedVersions[0];
+      ++s.fixedShaders[0].constantVersion;
+      generated_floats_changed(dev, ShaderStage::Vertex);
    }
 }
 
@@ -178,8 +189,8 @@ static void fixed_color_constant(LegacyDevice *dev, UINT index, UINT argb)
    auto *stored = s.fixedConstants[1].data() + index * 4;
    if (std::memcmp(color, stored, sizeof(color))) {
       std::memcpy(stored, color, sizeof(color));
-      ++s.fixedVersions[1];
-      dev->stale |= STALE_PIXEL_CONSTANTS;
+      ++s.fixedShaders[1].constantVersion;
+      generated_floats_changed(dev, ShaderStage::Pixel);
    }
 }
 
@@ -200,23 +211,20 @@ static void encode_depth_bias(LegacyDevice *dev, DrawState &s)
 void draw_depth_changed(LegacyDevice *dev)
 {
    if (!dev->draw) return;
-   auto &s = *dev->draw;
-   s.depth.desc = s.depthParameters.description(dev->depthTarget != nullptr, dev->depthTarget && dev->depthTarget->stencil);
-   dev->slot.state->dirty |= DIRTY_DEPTH_STENCIL;
-   encode_depth_bias(dev, s);
+   dev->stale = STALE_ALL;
+   dev->draw->depthEncoded = false;
+   encode_depth_bias(dev, *dev->draw);
 }
 
 void draw_target_changed(LegacyDevice *dev, UINT index)
 {
-   if (dev->draw) {
-      encode_blend(dev, *dev->draw);
-      dev->slot.state->dirty |= DIRTY_BLEND;
-   }
+   dev->stale = STALE_ALL;
+   if (dev->draw) dev->draw->blendEncoded = false;
    if (!index && dev->draw && dev->targets[0]) {
       dev->draw->viewport = {0, 0, dev->targets[0]->subWidth(dev->targetSubresources[0]), dev->targets[0]->subHeight(dev->targetSubresources[0])};
       dev->draw->scissor = dev->targets[0]->bounds(dev->targetSubresources[0]);
       dev->draw->depthRange = {0, 1};
-      fixed_viewport_constants(*dev->draw);
+      fixed_viewport_constants(dev);
    }
 }
 
@@ -233,20 +241,6 @@ RECT clear_bounds(const LegacyDevice *dev)
       return clipped;
    }
    return bounds;
-}
-
-static void encode_blend(const LegacyDevice *dev, DrawState &s)
-{
-   for (UINT i = 0; i < max_render_targets; ++i) {
-      const bool opaque = dev->targets[i] && dev->targets[i]->alphaOne();
-      s.blend.desc.BlendEnable[i] = s.blendParameters.enabled;
-      s.blend.desc.RenderTargetWriteMask[i] = s.blendParameters.writeMask[i];
-      s.blend.equations[i] = s.blendParameters.equation(opaque);
-   }
-   s.blend.usesBlendFactor = s.blendParameters.uses_constant();
-   s.blend.dualSource = false;
-   s.blend.dualSourceEncoded = true;
-   s.blendParameters.constants(s.blendConstant);
 }
 
 static DrawState *draw_state(LegacyDevice *dev)
@@ -466,6 +460,7 @@ static HRESULT APIENTRY create_decl(HANDLE handle, D3DDDIARG_CREATEVERTEXSHADERD
    if (!decl)
       return E_OUTOFMEMORY;
    s->declarations = decl;
+   s->declarationIndex.insert(decl);
    args->ShaderHandle = decl;
    return S_OK;
 }
@@ -477,13 +472,15 @@ static HRESULT APIENTRY bind_decl(HANDLE handle, HANDLE object)
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
    if (dev->draw && dev->draw->decl == object) return S_OK;
-   Declaration *decl = dev->draw ? dev->draw->declarations : nullptr;
-   while (decl && decl != object) decl = decl->next;
+   Declaration *decl = dev->draw ? find_linked(dev->draw->declarationIndex, dev->draw->declarations, object) : nullptr;
    if (object && !decl) return E_INVALIDARG;
    if (dev->draw) {
-      dev->draw->decl = decl;
-      dev->draw->fixedVertexDirty = true;
-      dev->stale = STALE_ALL;
+      auto &s = *dev->draw;
+      // Whether there is one and a vertex shader for it is for check_state().
+      const bool refusable = !decl || !s.decl || s.decl->positionT != decl->positionT;
+      s.decl = decl;
+      s.fixedVertexDirty = true;
+      dev->stale |= refusable ? STALE_ALL : STALE_SHADERS;
    }
    return S_OK;
 }
@@ -502,6 +499,7 @@ static HRESULT APIENTRY delete_decl(HANDLE handle, HANDLE object)
    for (const auto &layout : decl->layouts)
       if (dev->slot.state->inputLayout == &layout->layout) dev->graphics.pfnIaSetInputLayout(dev->handle(), {});
    *prev = decl->next;
+   s.declarationIndex.erase(decl);
    delete decl;
    return S_OK;
 }
@@ -577,8 +575,13 @@ static HRESULT APIENTRY set_stream_frequency(HANDLE handle, const D3DDDIARG_SETS
    if (!s) return E_OUTOFMEMORY;
    if (!args->Stream) {
       // Instance count changes do not change vertex fetch or shader identity.
-      s->indexedInstances = flags == D3DSTREAMSOURCE_INDEXEDDATA;
-      s->instances = s->indexedInstances ? value : 1;
+      const bool indexed = flags == D3DSTREAMSOURCE_INDEXEDDATA;
+      s->instances = indexed ? value : 1;
+      if (s->indexedInstances != indexed) {
+         s->indexedInstances = indexed;
+         // check_state() has to refuse instances without a vertex shader.
+         dev->stale |= active_shader_mask(dev, *s) & 1 ? STALE_SHADERS | STALE_STREAMS : STALE_ALL;
+      }
    } else {
       const UINT divisor = flags == D3DSTREAMSOURCE_INSTANCEDATA ? value : 0;
       if (s->divisors[args->Stream] != divisor) {
@@ -586,6 +589,7 @@ static HRESULT APIENTRY set_stream_frequency(HANDLE handle, const D3DDDIARG_SETS
          const uint32_t bit = 1u << args->Stream;
          if (divisor) s->instanceMask |= bit; else s->instanceMask &= ~bit;
          ++s->rateVersion;
+         dev->stale |= STALE_SHADERS | STALE_STREAMS;
       }
    }
    return S_OK;
@@ -652,8 +656,10 @@ static HRESULT APIENTRY set_viewport(HANDLE handle, const D3DDDIARG_VIEWPORTINFO
    auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
+   if (!std::memcmp(&s->viewport, viewport, sizeof(*viewport))) return S_OK;
    s->viewport = *viewport;
-   fixed_viewport_constants(*s);
+   dev->stale |= STALE_VIEWPORT | STALE_RASTERIZER;
+   fixed_viewport_constants(dev);
    return S_OK;
 }
 
@@ -670,7 +676,9 @@ static HRESULT APIENTRY set_scissor(HANDLE handle, const RECT *rect)
    auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
+   if (!std::memcmp(&s->scissor, rect, sizeof(*rect))) return S_OK;
    s->scissor = *rect;
+   if (s->raster.desc.ScissorEnable) dev->stale |= STALE_RASTERIZER;
    return S_OK;
 }
 
@@ -678,11 +686,14 @@ static HRESULT APIENTRY set_depth_range(HANDLE handle, const D3DDDIARG_ZRANGE *r
 {
    if (!handle || !range || !(range->MinZ >= 0 && range->MaxZ <= 1 && range->MinZ <= range->MaxZ))
       return E_INVALIDARG;
-   auto *s = draw_state(static_cast<LegacyDevice *>(handle));
+   auto *dev = static_cast<LegacyDevice *>(handle);
+   auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
+   if (s->depthRange.MinZ == range->MinZ && s->depthRange.MaxZ == range->MaxZ) return S_OK;
    s->depthRange = *range;
-   fixed_viewport_constants(*s);
+   dev->stale |= STALE_VIEWPORT;
+   fixed_viewport_constants(dev);
    return S_OK;
 }
 
@@ -738,13 +749,21 @@ static HRESULT fixed_state(D3DDDIRENDERSTATETYPE state, DWORD value)
    }
 }
 
+static void parameters_changed(LegacyDevice *dev, ShaderBuffer bank)
+{
+   buffer_changed(dev, ShaderStage::Vertex, bank);
+   buffer_changed(dev, ShaderStage::Pixel, bank);
+}
+
 static HRESULT APIENTRY set_clip_plane(HANDLE handle, const D3DDDIARG_SETCLIPPLANE *args)
 {
    if (!handle || !args) return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
-   return dev->clip.set(args->Index, args->Plane) == ClipUpdate::Invalid ? E_INVALIDARG : S_OK;
+   const ClipUpdate update = dev->clip.set(args->Index, args->Plane);
+   if (update == ClipUpdate::Changed) parameters_changed(dev, ShaderBuffer::ClipPlanes);
+   return update == ClipUpdate::Invalid ? E_INVALIDARG : S_OK;
 }
 
 // Dithering is unadvertised. Accept the runtime's enable hint on RGB8
@@ -763,6 +782,21 @@ static bool rgb8_dither_targets(const LegacyDevice *dev)
    return true;
 }
 
+// Which of the parameters a render state belongs to.
+enum class StateGroup : uint8_t { Other, Fragment, Point, Depth, Blend };
+static constexpr auto state_groups = [] {
+   std::array<StateGroup, 256> groups{};
+   for (const uint8_t state : FragmentParameters::states) groups[state] = StateGroup::Fragment;
+   for (const uint8_t state : PointParameters::states) groups[state] = StateGroup::Point;
+   for (const uint8_t state : DepthParameters::states) groups[state] = StateGroup::Depth;
+   for (const uint8_t state : BlendParameters::states) groups[state] = StateGroup::Blend;
+   return groups;
+}();
+static StateGroup state_group(UINT state)
+{
+   return state < state_groups.size() ? state_groups[state] : StateGroup::Other;
+}
+
 static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERSTATE *args)
 {
    if (!handle || !args)
@@ -779,47 +813,51 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
    auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
-   switch (dev->fragment.update(UINT(args->State), args->Value)) {
-   case FragmentUpdate::Invalid: return E_INVALIDARG;
-   case FragmentUpdate::Changed: dev->stale |= STALE_CONSTANTS; return S_OK;
-   case FragmentUpdate::Unchanged: return S_OK;
-   case FragmentUpdate::Unhandled: break;
-   }
-   switch (dev->points.update(UINT(args->State), args->Value)) {
-   case PointUpdate::Invalid: return E_INVALIDARG;
-   case PointUpdate::Changed: dev->stale |= STALE_CONSTANTS; return S_OK;
-   case PointUpdate::Unchanged: return S_OK;
-   case PointUpdate::Unhandled: break;
-   }
-   switch (s->depthParameters.update(UINT(args->State), args->Value)) {
-   case DepthUpdate::Invalid: return E_INVALIDARG;
-   case DepthUpdate::Unsupported: return D3DERR_NOTAVAILABLE;
-   case DepthUpdate::Unchanged: return S_OK;
-   case DepthUpdate::Changed:
-      draw_depth_changed(dev);
-      dev->stale |= STALE_OUTPUT;
-      return S_OK;
-   case DepthUpdate::Unhandled: break;
-   }
-   switch (s->blendParameters.update(UINT(args->State), args->Value)) {
-   case BlendUpdate::Invalid: return E_INVALIDARG;
-   case BlendUpdate::Unsupported: return D3DERR_NOTAVAILABLE;
-   case BlendUpdate::Unchanged: return S_OK;
-   case BlendUpdate::Changed:
-      encode_blend(dev, *s);
-      // The object is mutable. Rebinding the same pointer must not hide a
-      // changed equation or mask, and must not clear any already pending work.
-      dev->slot.state->dirty |= DIRTY_BLEND;
-      dev->stale |= STALE_OUTPUT;
-      return S_OK;
-   case BlendUpdate::Unhandled: break;
+   switch (state_group(UINT(args->State))) {
+   case StateGroup::Fragment:
+      switch (dev->fragment.update(UINT(args->State), args->Value)) {
+      case FragmentUpdate::Changed:
+         parameters_changed(dev, FragmentParameters::is_alpha(UINT(args->State)) ? ShaderBuffer::AlphaTest : ShaderBuffer::Fog);
+         return S_OK;
+      case FragmentUpdate::Unchanged: return S_OK;
+      default: return E_INVALIDARG;
+      }
+   case StateGroup::Point:
+      switch (dev->points.update(UINT(args->State), args->Value)) {
+      case PointUpdate::Changed: parameters_changed(dev, ShaderBuffer::Point); return S_OK;
+      case PointUpdate::Unchanged: return S_OK;
+      default: return E_INVALIDARG;
+      }
+   // The objects of the next two are encoded and bound by the next draw: most
+   // often several states of a group change at a time.
+   case StateGroup::Depth:
+      switch (s->depthParameters.update(UINT(args->State), args->Value)) {
+      case DepthUpdate::Changed:
+         s->depthEncoded = false;
+         dev->stale |= STALE_DEPTH;
+         return S_OK;
+      case DepthUpdate::Unchanged: return S_OK;
+      case DepthUpdate::Unsupported: return D3DERR_NOTAVAILABLE;
+      default: return E_INVALIDARG;
+      }
+   case StateGroup::Blend:
+      switch (s->blendParameters.update(UINT(args->State), args->Value)) {
+      case BlendUpdate::Changed:
+         s->blendEncoded = false;
+         dev->stale |= STALE_BLEND;
+         return S_OK;
+      case BlendUpdate::Unchanged: return S_OK;
+      case BlendUpdate::Unsupported: return D3DERR_NOTAVAILABLE;
+      default: return E_INVALIDARG;
+      }
+   case StateGroup::Other: break;
    }
    switch (static_cast<D3DRENDERSTATETYPE>(args->State)) {
    case D3DRS_DITHERENABLE:
       return !args->Value || (args->Value == 1 && rgb8_dither_targets(dev)) ? S_OK : D3DERR_NOTAVAILABLE;
    case D3DRS_CLIPPLANEENABLE: {
       const ClipUpdate update = dev->clip.enable(args->Value);
-      if (update == ClipUpdate::Changed) dev->stale |= STALE_CONSTANTS;
+      if (update == ClipUpdate::Changed) parameters_changed(dev, ShaderBuffer::ClipPlanes);
       return update == ClipUpdate::Invalid ? E_INVALIDARG : S_OK;
    }
    case D3DRS_TEXTUREFACTOR:
@@ -834,8 +872,7 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
    case D3DRS_MULTISAMPLEMASK:
       if (s->sampleMask != args->Value) {
          s->sampleMask = args->Value;
-         dev->slot.state->dirty |= DIRTY_BLEND;
-         dev->stale |= STALE_OUTPUT;
+         dev->stale |= STALE_BLEND;
       }
       return S_OK;
    case D3DRS_LASTPIXEL: // Lines never rely on the previous draw.
@@ -850,7 +887,7 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
          if (dev->slot.state->renderSamples > VK_SAMPLE_COUNT_1_BIT) end_rendering(dev->slot.state);
          s->raster.legacyCenterSamples = centered;
          dev->slot.state->dirty |= DIRTY_RASTERIZER;
-         dev->stale |= STALE_OUTPUT;
+         dev->stale |= STALE_RASTERIZER;
       }
       return S_OK;
    }
@@ -866,7 +903,7 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
       if (stored == value) return S_OK;
       stored = value;
       encode_depth_bias(dev, *s);
-      dev->stale |= STALE_OUTPUT;
+      dev->stale |= STALE_RASTERIZER;
       return S_OK;
    }
    case D3DRS_CULLMODE: {
@@ -882,15 +919,15 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
       // D3D9 mutates these objects in place. D3D10 state rebinding can
       // otherwise reuse an unchanged object pointer without emitting state.
       dev->slot.state->dirty |= DIRTY_RASTERIZER;
-      dev->stale |= STALE_OUTPUT;
+      dev->stale |= STALE_RASTERIZER;
       return S_OK;
    }
    case D3DRS_FILLMODE: return args->Value == D3DFILL_SOLID ? S_OK : D3DERR_NOTAVAILABLE;
    case D3DRS_SHADEMODE: return args->Value == D3DSHADE_GOURAUD ? S_OK : D3DERR_NOTAVAILABLE;
-   case D3DRS_SCISSORTESTENABLE: // The rectangle always reaches the hardware, see set_output_state().
+   case D3DRS_SCISSORTESTENABLE: // The rectangle always reaches the hardware, see bind_rasterizer().
       if (bool(s->raster.desc.ScissorEnable) == bool(args->Value)) return S_OK;
       s->raster.desc.ScissorEnable = args->Value != FALSE;
-      dev->stale |= STALE_OUTPUT;
+      dev->stale |= STALE_RASTERIZER;
       return S_OK;
    default: return fixed_state(args->State, args->Value);
    }
@@ -976,8 +1013,8 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
          UINT(args->State - (matrix ? D3DDDITSS_BUMPENVMAT00 : D3DDDITSS_BUMPENVLSCALE));
       if (s->fixedConstants[1][slot] != number) {
          s->fixedConstants[1][slot] = number;
-         ++s->fixedVersions[1];
-         dev->stale |= STALE_PIXEL_CONSTANTS;
+         ++s->fixedShaders[1].constantVersion;
+         generated_floats_changed(dev, ShaderStage::Pixel);
       }
       return S_OK;
    }
@@ -1014,7 +1051,7 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       if (s->coordinateIndex[index] != coordinate) {
          s->coordinateIndex[index] = coordinate;
          s->fixedVertexDirty = true;
-         if (!(active_shader_mask(dev, *s) & 1)) dev->stale = STALE_ALL;
+         if (!(active_shader_mask(dev, *s) & 1)) dev->stale |= STALE_SHADERS;
       }
       return S_OK;
    }
@@ -1026,12 +1063,13 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
          s->textureTransforms[index] = value;
          s->fixedPixelDirty = true;
          s->fixedVertexDirty = true;
-         dev->stale = STALE_ALL;
+         if (active_shader_mask(dev, *s) != 3) dev->stale |= STALE_SHADERS;
          const uint32_t mask = 1u << index;
          const uint32_t projected = (value & D3DTTFF_PROJECTED) ? mask : 0u;
          if ((dev->projectedSamplers & mask) != projected) {
             dev->projectedSamplers = (dev->projectedSamplers & ~mask) | projected;
             dev->samplerBindingDirty[uint32_t(ShaderStage::Pixel)] |= mask;
+            buffer_changed(dev, ShaderStage::Pixel, ShaderBuffer::Sampler);
          }
       }
       return S_OK;
@@ -1337,17 +1375,18 @@ static UINT active_shader_mask(const LegacyDevice *dev, const DrawState &s)
    return s.decl && s.decl->positionT ? bound & ~1u : bound;
 }
 
-static FixedPixelKey fixed_pixel_key(LegacyDevice *dev, const DrawState &s, UINT shaderMask)
+// The rest of the key of a generated pixel shader. What it says about stages
+// behind the last active one means nothing.
+static void complete_stages(const LegacyDevice *dev, const DrawState &s, UINT shaderMask, FixedPixelKey &key)
 {
-   auto key = s.fixedPixel;
    for (UINT i = 0; i < fixed_texture_stages; ++i) {
       const auto *texture = dev->sampled[i];
       key.stages[i].dimension = texture ? texture->textureDimension() + 2 : 0;
       const UINT count = s.textureTransforms[i] & 7u;
       key.stages[i].projected = (s.textureTransforms[i] & D3DTTFF_PROJECTED) ?
          ((shaderMask & 1) || !count ? 4u : count) : 0;
+      if (!key.active(i)) break;
    }
-   return key;
 }
 
 static HRESULT APIENTRY validate_device(HANDLE handle, D3DDDIARG_VALIDATETEXTURESTAGESTATE *result)
@@ -1363,44 +1402,42 @@ static HRESULT APIENTRY validate_device(HANDLE handle, D3DDDIARG_VALIDATETEXTURE
       // Every accepted combiner is lowered to one pixel shader by the same
       // generator used for drawing. Validate without requiring a vertex buffer,
       // compiling a GPU shader, changing bindings or submitting work.
-      if (!(mask & 2) && fixed_pixel_code(fixed_pixel_key(dev, *s, mask)).empty())
-         return D3DERR_NOTAVAILABLE;
+      if (!(mask & 2)) {
+         auto key = s->fixedPixel;
+         complete_stages(dev, *s, mask, key);
+         if (fixed_pixel_code(key).empty()) return D3DERR_NOTAVAILABLE;
+      }
       result->NumPasses = 1;
       return S_OK;
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
 
-static void prepare_fixed_constants(DrawState &s)
+template<typename Key>
+static HRESULT choose_generated(GeneratedShaders<Key> &shaders, const Key &key, std::vector<uint32_t> (*generate)(const Key &),
+                                ShaderStage stage, FixedShader &fixed)
 {
-   for (UINT stage = 0; stage < 2; ++stage) {
-      s.fixedShaders[stage].constants = s.fixedConstants[stage].data();
-      s.fixedShaders[stage].constantBytes = sizeof(s.fixedConstants[stage]);
-      s.fixedShaders[stage].constantVersion = s.fixedVersions[stage];
-   }
-}
-
-template<typename Sources, typename Key>
-static HRESULT fixed_source(Sources &sources, const Key &key, std::vector<uint32_t> (*generate)(const Key &),
-                            ShaderStage stage, FixedShader &fixed)
-{
-   auto found = sources.find(key);
-   if (found == sources.end()) {
+   for (auto *known : shaders.recent)
+      if (known && known->first == key) { fixed.shader = &known->second; return S_OK; }
+   auto found = shaders.all.find(key);
+   if (found == shaders.all.end()) {
       const std::vector<uint32_t> code = generate(key);
-      std::shared_ptr<const ShaderSource> source;
-      for (const auto &known : sources) // Another combination may come to the same program: share its shader.
-         if (known.second->code() == code) { source = known.second; break; }
-      if (!source) {
+      GeneratedShader shader;
+      for (const auto &known : shaders.all) // Another combination may come to the same program: share it.
+         if (known.second.source->code() == code) { shader = known.second; break; }
+      if (!shader.source) {
          ShaderError error;
-         source = ShaderSource::snapshot(code.data(), code.size() * sizeof(uint32_t), stage, error);
-         if (!source) return D3DERR_NOTAVAILABLE;
+         shader.source = ShaderSource::snapshot(code.data(), code.size() * sizeof(uint32_t), stage, error);
+         if (!shader.source) return D3DERR_NOTAVAILABLE;
       }
-      found = sources.emplace(key, std::move(source)).first;
+      found = shaders.all.emplace(key, std::move(shader)).first;
    }
-   if (fixed.source != found->second) fixed.source = found->second;
+   shaders.recent[shaders.oldest++ % shaders.recent.size()] = &*found;
+   fixed.shader = &found->second;
    return S_OK;
 }
 
-static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shaderMask)
+// Chooses the shaders for the stages where a draw has none of the application's.
+static HRESULT prepare_generated(LegacyDevice *dev, DrawState &s, UINT shaderMask)
 {
    try {
       s.fixedPixelDirty |= ((s.previousFixedMask ^ shaderMask) & 1u) != 0;
@@ -1415,17 +1452,16 @@ static HRESULT prepare_fixed_sources(LegacyDevice *dev, DrawState &s, UINT shade
             for (UINT i = 0; i < fixed_texture_stages; ++i)
                if (s.textureTransforms[i] & D3DTTFF_PROJECTED)
                   key.projected[i] = (s.textureTransforms[i] & 7u) ? s.textureTransforms[i] & 7u : 4u;
-         const HRESULT hr = fixed_source(s.vertexSources, key, fixed_transformed_vertex_code, ShaderStage::Vertex, s.fixedShaders[0]);
+         const HRESULT hr = choose_generated(s.vertexShaders, key, fixed_transformed_vertex_code, ShaderStage::Vertex, s.fixedShaders[0]);
          if (FAILED(hr)) return hr;
          s.fixedVertexDirty = false;
       }
       if (!(shaderMask & 2) && s.fixedPixelDirty) {
-         const HRESULT hr = fixed_source(s.pixelSources, fixed_pixel_key(dev, s, shaderMask), fixed_pixel_code,
-                                         ShaderStage::Pixel, s.fixedShaders[1]);
+         complete_stages(dev, s, shaderMask, s.fixedPixel);
+         const HRESULT hr = choose_generated(s.pixelShaders, s.fixedPixel, fixed_pixel_code, ShaderStage::Pixel, s.fixedShaders[1]);
          if (FAILED(hr)) return hr;
          s.fixedPixelDirty = false;
       }
-      prepare_fixed_constants(s);
       return S_OK;
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
@@ -1483,9 +1519,59 @@ static DrawResult check_state(const LegacyDevice *dev, const DrawState *s, D3DPR
    return S_OK;
 }
 
-static void set_output_state(LegacyDevice *dev, DrawState &s, bool inclusiveLine)
+// These objects change in place. Binding the same one again tells the common
+// device nothing, so who changes one also marks what depends on it as dirty.
+static void bind_rasterizer(LegacyDevice *dev, DrawState &s)
 {
-   auto &table = dev->graphics; const auto h = dev->handle();
+   const auto h = dev->handle();
+   const auto &v = s.viewport;
+   // Preserve integer viewport bounds even when API scissoring is disabled;
+   // the shifted Vulkan viewport must not cover an extra edge pixel.
+   RECT area = {LONG(v.X), LONG(v.Y), LONG(v.X + v.Width), LONG(v.Y + v.Height)};
+   if (s.raster.desc.ScissorEnable) { RECT clipped{}; IntersectRect(&clipped, &area, &s.scissor); area = clipped; }
+   s.nativeRaster = s.raster;
+   s.nativeRaster.desc.ScissorEnable = TRUE;
+   const D3D10_DDI_RECT scissor{area.left, area.top, area.right, area.bottom};
+   dev->graphics.pfnSetScissorRects(h, 1, 0, &scissor);
+   dev->graphics.pfnSetRasterizerState(h, {&s.nativeRaster});
+}
+
+static void bind_depth(LegacyDevice *dev, DrawState &s)
+{
+   if (!s.depthEncoded) {
+      s.depth.desc = s.depthParameters.description(dev->depthTarget != nullptr, dev->depthTarget && dev->depthTarget->stencil);
+      dev->slot.state->dirty |= DIRTY_DEPTH_STENCIL;
+      s.depthEncoded = true;
+   }
+   dev->graphics.pfnSetDepthStencilState(dev->handle(), {&s.depth}, s.depthParameters.reference);
+}
+
+static void bind_blend(LegacyDevice *dev, DrawState &s)
+{
+   if (!s.blendEncoded) {
+      const auto &p = s.blendParameters;
+      const VkColorBlendEquationEXT equation = p.equation();
+      for (UINT i = 0; i < max_render_targets; ++i) {
+         s.blend.desc.BlendEnable[i] = p.enabled;
+         s.blend.desc.RenderTargetWriteMask[i] = p.writeMask[i];
+         s.blend.equations[i] = dev->targets[i] && dev->targets[i]->alphaOne() ? p.opaque(equation) : equation;
+      }
+      s.blend.usesBlendFactor = p.uses_constant(equation);
+      s.blend.dualSource = false;
+      s.blend.dualSourceEncoded = true;
+      if (s.blendColor != p.constant) {
+         s.blendColor = p.constant;
+         p.constants(s.blendConstant);
+      }
+      dev->slot.state->dirty |= DIRTY_BLEND;
+      s.blendEncoded = true;
+   }
+   dev->graphics.pfnSetBlendState(dev->handle(), {&s.blend}, s.blendConstant,
+                                  dev->targets[0]->samples > 1 ? s.sampleMask : UINT_MAX);
+}
+
+static void bind_viewport(LegacyDevice *dev, DrawState &s, bool inclusiveLine)
+{
    const auto &v = s.viewport;
    // D3D9 pixel centers differ by half a pixel. Shift the viewport, not every
    // vertex shader: no correction instructions, private CBV, or VS recompile.
@@ -1497,19 +1583,16 @@ static void set_output_state(LegacyDevice *dev, DrawState &s, bool inclusiveLine
       viewport.TopLeftX -= 1.f;viewport.TopLeftY -= 1.f;
       viewport.Width += 2.f;viewport.Height += 2.f;
    }
-   table.pfnSetViewports(h, 1, 0, &viewport);
-   // Preserve integer viewport bounds even when API scissoring is disabled;
-   // the shifted Vulkan viewport must not cover an extra edge pixel.
-   RECT area = {LONG(v.X), LONG(v.Y), LONG(v.X + v.Width), LONG(v.Y + v.Height)};
-   if (s.raster.desc.ScissorEnable) { RECT clipped{}; IntersectRect(&clipped, &area, &s.scissor); area = clipped; }
-   s.nativeRaster = s.raster;
-   s.nativeRaster.desc.ScissorEnable = TRUE;
-   const D3D10_DDI_RECT scissor{area.left, area.top, area.right, area.bottom};
-   table.pfnSetScissorRects(h, 1, 0, &scissor);
-   table.pfnSetRasterizerState(h, {&s.nativeRaster});
-   table.pfnSetDepthStencilState(h, {&s.depth}, s.depthParameters.reference);
-   table.pfnSetBlendState(h, {&s.blend}, s.blendConstant,
-      dev->targets[0]->samples > 1 ? s.sampleMask : UINT_MAX);
+   dev->graphics.pfnSetViewports(dev->handle(), 1, 0, &viewport);
+}
+
+// The given ones of STALE_OUTPUT.
+static void update_output_state(LegacyDevice *dev, DrawState &s, uint32_t stale, bool inclusiveLine = false)
+{
+   if (stale & STALE_VIEWPORT) bind_viewport(dev, s, inclusiveLine);
+   if (stale & STALE_RASTERIZER) bind_rasterizer(dev, s);
+   if (stale & STALE_DEPTH) bind_depth(dev, s);
+   if (stale & STALE_BLEND) bind_blend(dev, s);
 }
 
 // Hands everything but vertices and indices to the common device.
@@ -1527,12 +1610,12 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
       dev->slot.state->dirty |= DIRTY_RASTERIZER;
    }
    if (shaderMask != 3) {
-      const HRESULT hr = prepare_fixed_sources(dev, s, shaderMask);
+      const HRESULT hr = prepare_generated(dev, s, shaderMask);
       if (FAILED(hr)) return hr;
    }
    HRESULT hr = prepare_programmable_shaders(dev, &s.vertex, &s.pixel, shaderMask == 3 ? nullptr : s.fixedShaders, style.inclusive,
                                              s.decl->positionT);
-   if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, s.vertex, s.viewport, s.fixedVersions[0], style.inclusive,
+   if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, s.vertex, s.viewport, s.fixedShaders[0].constantVersion, style.inclusive,
       primitive == D3DPT_LINESTRIP ? primitives - 1 : ~0u);
    if (FAILED(hr)) return hr;
    const DrawResult chosen = choose_layout(dev, s);
@@ -1540,7 +1623,7 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
    s.handedTextures = {};
    hr = programmable_textures(dev, s, STALE_TEXTURES | STALE_SHADERS);
    if (FAILED(hr)) return hr;
-   set_output_state(dev, s, style.inclusive);
+   update_output_state(dev, s, STALE_OUTPUT, style.inclusive);
    for (auto *target : dev->targets)
       if (target) target->shadowCurrent = false;
    if (dev->depthTarget) dev->depthTarget->shadowCurrent = false;
@@ -1551,7 +1634,6 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
 static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
    if (stale & (STALE_CONSTANTS | STALE_REGISTERS)) {
-      if (stale & STALE_CONSTANTS) prepare_fixed_constants(s);
       const HRESULT hr = update_shader_constants(dev, s.fixedShaders, stale);
       if (FAILED(hr)) return hr;
    }
@@ -1559,26 +1641,27 @@ static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
       const HRESULT hr = programmable_textures(dev, s, stale);
       if (FAILED(hr)) return hr;
    }
-   if (stale & STALE_OUTPUT) set_output_state(dev, s, false);
+   if (stale & STALE_OUTPUT) update_output_state(dev, s, stale);
    return dev->error;
 }
 
-// The same with STALE_SHADERS. A failure leaves everything stale, success no
-// more than STALE_BUFFERS, if they are or the vertex shader needs others.
+// The same with STALE_SHADERS: other shaders of the application or other state
+// for generated ones, another vertex declaration, a texture of another kind.
+// A failure leaves everything stale, success no more than STALE_BUFFERS, if
+// they are or the vertices come in another way.
 static DrawResult switch_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
-   const Shader *vertex = s.vertex;
-   HRESULT hr = switch_shaders(dev, &s.vertex, &s.pixel, stale);
+   const UINT shaderMask = active_shader_mask(dev, s);
+   HRESULT hr = shaderMask != 3 ? prepare_generated(dev, s, shaderMask) : S_OK;
+   if (SUCCEEDED(hr)) hr = switch_shaders(dev, &s.vertex, &s.pixel, shaderMask != 3 ? s.fixedShaders : nullptr, s.decl->positionT, stale);
    if (FAILED(hr)) return hr;
-   if (s.vertex != vertex) {
-      const NativeLayout *native = s.native;
-      const DrawResult chosen = choose_layout(dev, s);
-      if (FAILED(chosen.value)) return chosen;
-      if (s.native != native) stale |= STALE_STREAMS;
-   }
+   const NativeLayout *native = s.native;
+   const DrawResult chosen = choose_layout(dev, s);
+   if (FAILED(chosen.value)) return chosen;
+   if (s.native != native) stale |= STALE_STREAMS;
    hr = programmable_textures(dev, s, stale);
    if (FAILED(hr)) return hr;
-   if (stale & STALE_OUTPUT) set_output_state(dev, s, false);
+   if (stale & STALE_OUTPUT) update_output_state(dev, s, stale);
    if (SUCCEEDED(dev->error)) dev->stale = stale & STALE_BUFFERS;
    return dev->error;
 }
@@ -2150,6 +2233,7 @@ static HRESULT APIENTRY set_depth_surface(HANDLE handle, const D3DDDIARG_SETDEPT
    if (args->hZBuffer == dev->depthTarget) return S_OK;
    auto *res = find_surface(dev, args->hZBuffer);
    if (args->hZBuffer && (!res || !res->depthTarget || res->locked)) return D3DERR_INVALIDCALL;
+   dev->stale = STALE_ALL;
    dev->graphics.pfnSetRenderTargets(dev->handle(), nullptr, 0, 0, res ? res->dsv() : D3D10DDI_HDEPTHSTENCILVIEW{});
    if (SUCCEEDED(dev->error)) {
       dev->depthTarget = res;

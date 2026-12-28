@@ -6,6 +6,7 @@
 #include "nouveau/vulkan/nvkmd/windows/allocation_abi.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include "vulkan/util/vk_wsi_win32_memory.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -905,6 +906,154 @@ static void budget_failure_contracts()
 }
 }
 
+/* The registers of Direct3D 9 shaders go one behind the other into the chunk
+ * of transient uploads, and at once into the open command buffer. */
+static void constants_replace_contract()
+{
+   Adapter adapter; Device dev; init(&dev, &adapter);
+   static std::vector<nvk_tgd3d_constant_buffer> bound; bound.clear();
+   auto &binding = dev.vk.Binding;
+   binding.owner = dev.vkdev;
+   binding.get_buffer_address = [](VkBuffer buffer) VKAPI_CALL { return uint64_t(uintptr_t(buffer)) << 32; };
+   binding.set_constant_buffers = [](VkCommandBuffer cmd, uint32_t set, uint32_t count, const nvk_tgd3d_constant_buffer *buffers) VKAPI_CALL {
+      CHECK(cmd == h<VkCommandBuffer>(0x77) && set == SET_CB && count == 1);
+      bound.push_back(*buffers);
+   };
+   D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+   constexpr UINT bank = 4096;
+   alignas(Resource) BYTE storage[3][sizeof(Resource)];
+   Resource *res[3];
+   D3D11DDIARG_CREATERESOURCE desc = {};
+   D3D10DDI_MIPINFO mip = {bank, 1, 1, bank, 1, 1};
+   desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER; desc.pMipInfoList = &mip;
+   desc.Usage = D3D10_DDI_USAGE_DYNAMIC; desc.BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+   desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+   for (UINT i = 0; i < 3; ++i) {
+      res[i] = reinterpret_cast<Resource *>(storage[i]);
+      table.pfnCreateResource({&dev}, &desc, {res[i]}, {h<HANDLE>(1)});
+   }
+   CHECK(!s.errors && s.allocations.size() == 3 && !dev.currentChunk);
+   Shader vs; vs.dev = &dev; vs.stage = STAGE_VS; vs.cbMask = 1 << 0 | 1 << 2;
+   auto &stage = dev.stage[STAGE_VS]; stage.shader = &vs;
+   dev.dirty = stage.cbDirty = 0;
+   const auto bytes = [](UINT count, BYTE value) { return std::vector<BYTE>(count, value); };
+   const auto replace = [&](Resource *r, UINT slot, UINT count, BYTE value) {
+      return constants_replace(&dev, STAGE_VS, slot, r, bytes(count, value).data(), count);
+   };
+   const auto holds = [](const Slice &slice, UINT count, BYTE value) {
+      for (UINT i = 0; i < count; ++i) if (slice.cpu()[i] != value) return false;
+      return true;
+   };
+   const auto bind = [&](UINT slot, Resource *r) {
+      const D3D10DDI_HRESOURCE buffer = {r};
+      table.pfnVsSetConstantBuffers({&dev}, slot, 1, &buffer, nullptr, nullptr);
+      dev.dirty = stage.cbDirty = 0;
+   };
+   auto *a = res[0], *b = res[1], *c = res[2];
+   // Nothing is bound and nothing used the storage of the runtime.
+   CHECK(replace(a, 0, 64, 1) == S_OK && holds(a->slice, 64, 1) && a->size == 256 && !a->slice.offset);
+   CHECK(a->slice.chunk == dev.currentChunk && !resource_runtime(a) && s.allocations.size() == 2);
+   CHECK(!dev.dirty && !stage.cbDirty && bound.empty() && !a->sliceLastUse && dev.currentChunk->live == 1);
+   // Without an open command buffer or direct bindings the next draw binds it, if its shader reads the slot.
+   bind(0, a); bind(1, b);
+   CHECK(replace(a, 0, 272, 2) == S_OK && a->slice.offset == 256 && a->size == 512 && holds(a->slice, 272, 2));
+   CHECK(dev.dirty == dirty_constants(STAGE_VS) && stage.cbDirty == 1 << 0 && bound.empty() && !a->sliceLastUse);
+   dev.cmd = h<VkCommandBuffer>(0x77); dev.dirty = stage.cbDirty = 0;
+   binding.owner = VK_NULL_HANDLE;
+   CHECK(replace(a, 0, 16, 3) == S_OK && dev.dirty == dirty_constants(STAGE_VS) && stage.cbDirty == 1 << 0 && bound.empty());
+   binding.owner = dev.vkdev; dev.dirty = 0;
+   CHECK(replace(b, 1, 16, 4) == S_OK && !dev.dirty && stage.cbDirty == (1 << 0 | 1 << 1) && bound.empty());
+   // The command buffer has it, and only its slot is no longer to be bound.
+   stage.cbDirty |= 1 << 2; dev.submitted = 4;
+   CHECK(replace(a, 0, 4096, 5) == S_OK && !dev.dirty && stage.cbDirty == (1 << 1 | 1 << 2) && a->sliceLastUse == 5);
+   CHECK(bound.size() == 1 && bound[0].address == a->slice.address() && bound[0].size == 4096 && bound[0].slot == STAGE_VS * dev.caps->cbSlots);
+   CHECK(a->slice.address() == (uint64_t(uintptr_t(a->slice.buffer())) << 32) + a->slice.offset && !(a->slice.offset & 255));
+   stage.shader = nullptr; stage.cbDirty = 0;
+   CHECK(replace(a, 0, 32, 6) == S_OK && !dev.dirty && stage.cbDirty == 1 << 0 && bound.size() == 1 && !a->sliceLastUse);
+   stage.shader = &vs;
+   // A failure leaves the old contents, storage and bindings alone.
+   bind(2, c);
+   CHECK(replace(c, 2, 48, 7) == S_OK && bound.size() == 2 && bound[1].slot == STAGE_VS * dev.caps->cbSlots + 2);
+   const auto fill = [&] { // With storage which the GPU never uses.
+      while (dev.currentChunk->used + bank <= dev.currentChunk->size) CHECK(replace(b, 1, bank, 8) == S_OK);
+   };
+   fill();
+   CHECK(dev.currentChunk->used + 256 <= dev.currentChunk->size); // There would be room, but the device is lost.
+   for (const bool lost : {true, false}) {
+      const Slice old = c->slice; const Chunk *chunk = dev.currentChunk;
+      const uint32_t live = chunk ? chunk->live : 0;
+      dev.dirty = stage.cbDirty = 0;
+      s.failPooled = !lost; if (lost) dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+      CHECK(FAILED(replace(c, 2, lost ? 16 : bank, 9)) && s.errors == 1 && !dev.dirty && !stage.cbDirty && bound.size() == 2);
+      CHECK(c->slice.chunk == old.chunk && c->slice.offset == old.offset && c->size == 256 && c->sliceLastUse == 5 && holds(old, 48, 7));
+      CHECK(!lost || !chunk || chunk->live == live);
+      s.failPooled = false; dev.lost = S_OK; s.errors = 0;
+   }
+   // A chunk waits for the last use of any part of it, however the last part leaves it.
+   const auto complete = [&] { s.render = ++dev.submitted; retire(&dev); };
+   for (const bool late : {false, true}) {
+      CHECK(replace(b, 1, bank, 8) == S_OK);
+      fill();
+      complete();
+      for (UINT i = 0; i < 3; ++i) CHECK(replace(res[i], i, bank, 10) == S_OK);
+      Chunk *const chunk = dev.currentChunk;
+      CHECK(chunk->live == 3 && a->slice.chunk == chunk && b->slice.chunk == chunk && c->slice.chunk == chunk);
+      CHECK(a->sliceLastUse == dev.recordingSeq() && !b->sliceLastUse && c->sliceLastUse == dev.recordingSeq());
+      if (late) { complete(); a->sliceLastUse = dev.recordingSeq(); } // A draw found it bound.
+      fill();
+      for (const UINT i : late ? std::array<UINT, 3>{2, 1, 0} : std::array<UINT, 3>{0, 2, 1}) {
+         CHECK(chunk->live && dev.currentChunk->live);
+         CHECK(replace(res[i], i, bank, 11) == S_OK && res[i]->slice.chunk != chunk);
+      }
+      CHECK(!chunk->live);
+      fill();
+      CHECK(replace(b, 1, bank, 8) == S_OK && dev.currentChunk != chunk); // The GPU may still read it.
+      complete();
+      fill();
+      CHECK(replace(b, 1, bank, 8) == S_OK && dev.currentChunk == chunk);
+   }
+   // Everything stays as long as the GPU may read it, and goes round then.
+   struct Generation { Slice slice; UINT bytes; BYTE value; uint64_t seq; };
+   std::vector<Generation> pending;
+   Generation now[3];
+   std::mt19937 random(9);
+   const auto pick = [&](UINT n) { return UINT(random() % n); };
+   for (UINT i = 0; i < 3; ++i) { now[i] = {{}, 16, BYTE(20 + i), 0}; CHECK(replace(res[i], i, 16, now[i].value) == S_OK); }
+   for (UINT step = 0; step < 20000; ++step) {
+      const UINT i = pick(3), count = 16 * (1 + pick(pick(4) ? 16 : 256));
+      auto *r = res[i];
+      now[i].slice = r->slice; now[i].seq = std::max(now[i].seq, r->sliceLastUse);
+      if (now[i].seq) pending.push_back(now[i]);
+      const size_t calls = bound.size();
+      if (pick(9)) dev.cmd = h<VkCommandBuffer>(0x77); else dev.cmd = VK_NULL_HANDLE;
+      CHECK(replace(r, i, count, BYTE(step)) == S_OK && !(r->slice.offset & 255) && r->size == ((count + 255) & ~255u));
+      CHECK(bound.size() == calls + (dev.cmd && i != 1));
+      now[i] = {r->slice, count, BYTE(step), 0};
+      if (!pick(3)) r->sliceLastUse = dev.recordingSeq(); // A draw found it bound.
+      for (const auto &old : pending) {
+         if (old.seq <= s.render) continue;
+         CHECK(old.slice.chunk != r->slice.chunk || old.slice.offset >= r->slice.offset + r->size || r->slice.offset >= old.slice.offset + old.bytes);
+         CHECK(old.slice.cpu()[0] == old.value && old.slice.cpu()[old.bytes - 1] == old.value);
+      }
+      for (UINT j = 0; j < 3; ++j) CHECK(holds(res[j]->slice, now[j].bytes, now[j].value));
+      if (!pick(20)) {
+         ++dev.submitted;
+         s.render = std::max<uint64_t>(s.render, dev.submitted - 1 - pick(3));
+         retire(&dev);
+         pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const Generation &g) { return g.seq <= s.render; }), pending.end());
+      }
+   }
+   CHECK(!s.errors && s.pooledAllocations < 12 && dev.chunks.size() < 12);
+   for (auto *r : res) table.pfnDestroyResource({&dev}, {r});
+   dev.cmd = VK_NULL_HANDLE; s.render = ++dev.submitted; retire(&dev);
+   for (const auto *chunk : dev.chunks) CHECK(!chunk->live && !chunk->retiring);
+   CHECK(s.allocations.empty() && s.memory.empty() && !s.errors && !s.renderWaits);
+   stage.shader = nullptr;
+   upload_destroy(&dev); CHECK(s.pooled.empty() && s.buffers.empty());
+   cmd_destroy(&dev); runtime_device_destroy(&dev);
+   std::puts("PASS: replaced constants lie apart one behind the other, stay until the last use of their storage is over and reach the open command buffer; a failure changes nothing (CPU control)");
+}
+
 void offer_contracts()
 {
 #ifdef TGD3D_CPU_SYNC_CONTROL
@@ -1000,5 +1149,6 @@ void offer_contracts()
    buffer_rename_contracts();
    for (UINT inFlight : {8u, 200u}) buffer_pool_contents_contract(inFlight);
    buffer_pool_limits_contracts();
+   constants_replace_contract();
 #endif
 }

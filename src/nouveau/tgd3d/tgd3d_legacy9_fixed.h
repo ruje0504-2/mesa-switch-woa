@@ -30,17 +30,24 @@ struct FixedPixelKey {
    bool specular = false;
    // A stage that is off, or whose color starts from a texture that is not
    // there, ends the chain. Its other state and the stages behind it are inert.
+   bool active(uint32_t stage) const {
+      const auto &s = stages[stage];
+      return s.color[0] != 1 && (s.dimension || (s.color[1] & 15) != 2);
+   }
    uint32_t active() const {
       uint32_t count = 0;
-      while (count < fixed_texture_stages && stages[count].color[0] != 1 &&
-             (stages[count].dimension || (stages[count].color[1] & 15) != 2)) ++count;
+      while (count < fixed_texture_stages && active(count)) ++count;
       return count;
    }
    // Equal keys generate the same program.
    bool operator==(const FixedPixelKey &key) const {
-      const uint32_t count = active();
-      return specular == key.specular && count == key.active() &&
-             std::equal(stages.begin(), stages.begin() + count, key.stages.begin());
+      if (specular != key.specular) return false;
+      for (uint32_t i = 0; i < fixed_texture_stages; ++i) {
+         const bool on = active(i);
+         if (on != key.active(i) || (on && !(stages[i] == key.stages[i]))) return false;
+         if (!on) break;
+      }
+      return true;
    }
 };
 
