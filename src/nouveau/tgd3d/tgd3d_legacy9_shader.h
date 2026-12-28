@@ -89,9 +89,11 @@ public:
    uint32_t major() const { return (code()[0] >> 8) & 0xff; }
    uint32_t minor() const { return code()[0] & 0xff; }
    const std::vector<uint32_t> &code() const { return m_original ? m_original->code() : m_code; }
-   // Derived immutable I/O metadata is retained after conversion, or generated
-   // lazily if creation took the existing persistent binary shortcut.
+   // Derived immutable I/O metadata is retained after conversion. The persistent
+   // binary shortcut keeps it as well; without it a conversion finds it out.
    std::shared_ptr<const ShaderInterface> reflection() const;
+   std::shared_ptr<const ShaderInterface> known_reflection() const { return std::atomic_load(&m_reflection); }
+   void remember(const std::shared_ptr<const ShaderInterface> &reflection) const;
 
    // Includes the adapter ABI and exact bytecode. Not a DXBC/SM4 container.
    std::vector<uint8_t> identity() const;
@@ -115,6 +117,11 @@ private:
 // Full semantic/location/component identity, not an owning shader pointer or a
 // truncated hash. Used for linked shader reuse and appended to the cache source.
 std::vector<uint8_t> shader_link_identity(const dxbc_spv::ir::IoMap &outputs);
+
+// A ShaderInterface for the persistent cache and back again. There are no bytes
+// if they would not say everything, and nothing comes back from invalid ones.
+std::vector<uint8_t> reflection_bytes(const ShaderInterface &reflection);
+std::shared_ptr<const ShaderInterface> reflection_from_bytes(ShaderStage stage, const uint8_t *data, size_t size);
 
 // Whether the vertex shader writes everything the pixel shader reads, and at
 // the same places. Then link_pixel() would give a source of the same meaning.

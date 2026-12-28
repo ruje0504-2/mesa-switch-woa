@@ -4,6 +4,7 @@
  * a handle within one device; the last owner retains the normal fence lifetime.
  */
 #include "tgd3d_shader_shortcut.h"
+#include "tgd3d_legacy9_shader.h"
 #include "ir/ir.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
@@ -324,6 +325,7 @@ using ResourceKind = dxbc_spv::ir::ResourceKind;
 using PrimitiveType = dxbc_spv::ir::PrimitiveType;
 static constexpr unsigned maxBindings = D3D_CB_SLOTS + D3D_SAMPLER_SLOTS + D3D_SRV_SLOTS + 2 * D3D_UAV_SLOTS;
 static constexpr size_t maxRecordBytes = sizeof(GraphicsShaderRecord) + D3D_SRV_SLOTS + 3 * maxBindings;
+static constexpr size_t maxLegacyBytes = 16384;
 
 VkResult create_compute_shader_layout(Device *dev, const std::vector<ShaderBinding> &bindings,
                                       VkDescriptorSetLayout &outSet, VkPipelineLayout &outLayout)
@@ -464,12 +466,14 @@ static bool valid_record(const GraphicsShaderRecord &r, const uint8_t *kinds,
 
 static bool decode_record(GraphicsShaderShortcut &s, const uint8_t *bytes, size_t size)
 {
-   if (size < sizeof(s.record) || size > maxRecordBytes) return false;
+   s.legacy.reset();
+   if (size < sizeof(s.record) || size > maxRecordBytes + maxLegacyBytes) return false;
    memcpy(&s.record, bytes, sizeof(s.record));
    const auto &r = s.record;
    unsigned kindCount = 0;
    for (uint32_t mask : r.srvMask) kindCount += __builtin_popcount(mask);
-   if (r.bindingCount > maxBindings || size != sizeof(r) + kindCount + 3u * r.bindingCount)
+   const size_t tail = kindCount + 3u * r.bindingCount;
+   if (r.bindingCount > maxBindings || (s.source->legacy ? size < sizeof(r) + tail : size != sizeof(r) + tail))
       return false;
    const uint8_t *p = bytes + sizeof(r);
    memset(s.srvKind, 0, sizeof(s.srvKind));
@@ -481,6 +485,10 @@ static bool decode_record(GraphicsShaderShortcut &s, const uint8_t *bytes, size_
    for (unsigned i = 0; i < r.bindingCount; i++, p += 3) {
       const auto type = static_cast<VkDescriptorType>(p[0]);
       s.bindings.push_back({binding_number(s.source->stage, type, p[1]), p[1], type, p[2]});
+   }
+   if (const size_t rest = bytes + size - p) {
+      s.legacy = legacy9::reflection_from_bytes(s.source->legacy->stage(), p, rest);
+      if (!s.legacy) return false;
    }
    return valid_record(r, s.srvKind, s.bindings, *s.source);
 }
@@ -600,6 +608,7 @@ VkResult import_graphics_shader(GraphicsShaderShortcut &s, const VkShaderCreateI
       shader.computeSet = set;
       shader.computeLayout = pipeline;
       shader.reflected = true;
+      if (s.legacy) shader.legacy->remember(s.legacy);
    }
    if (shader.stage == STAGE_HS || shader.stage == STAGE_DS) shader.tessIoMask = r.tessIoMask;
    trace(TGD3D_TRACE_GRAPHICS_SHADER_SHORTCUT, S_OK, shader.stage, 0);
@@ -631,19 +640,24 @@ static void remember_graphics_shader(const GraphicsShaderShortcut *s, const cach
    r.bindingCount = shader.bindings.size();
    if (!valid_record(r, shader.srvKind, shader.bindings, shader)) return;
 
-   uint8_t bytes[maxRecordBytes];
-   memcpy(bytes, &r, sizeof(r));
-   uint8_t *p = bytes + sizeof(r);
-   for (unsigned word = 0; word < 4; word++)
-      for (uint32_t bits = r.srvMask[word]; bits; bits &= bits - 1)
-         *p++ = shader.srvKind[word * 32 + __builtin_ctz(bits)];
-   for (const auto &b : shader.bindings) {
-      *p++ = uint8_t(b.type);
-      *p++ = uint8_t(b.slot);
-      *p++ = uint8_t(b.kind);
+   std::vector<uint8_t> bytes;
+   try {
+      bytes.resize(sizeof(r));
+      memcpy(bytes.data(), &r, sizeof(r));
+      for (unsigned word = 0; word < 4; word++)
+         for (uint32_t bits = r.srvMask[word]; bits; bits &= bits - 1)
+            bytes.push_back(shader.srvKind[word * 32 + __builtin_ctz(bits)]);
+      for (const auto &b : shader.bindings)
+         bytes.insert(bytes.end(), {uint8_t(b.type), uint8_t(b.slot), uint8_t(b.kind)});
+      // With it the first draw of a Direct3D 9 shader need not convert it again.
+      const auto reflection = shader.legacy ? shader.legacy->known_reflection() : nullptr;
+      const auto legacy = reflection ? legacy9::reflection_bytes(*reflection) : std::vector<uint8_t>();
+      if (legacy.size() <= maxLegacyBytes) bytes.insert(bytes.end(), legacy.begin(), legacy.end());
+   } catch (const std::bad_alloc &) {
+      return; // The record is optional.
    }
    auto *cache = shader.dev->adapter->vk.shaderCache;
-   disk_cache_put(cache, s->key, bytes, size_t(p - bytes), nullptr);
+   disk_cache_put(cache, s->key, bytes.data(), bytes.size(), nullptr);
    disk_cache_put_key(cache, s->key);
 }
 

@@ -32,7 +32,7 @@
 
 namespace tgd3d {
 
-namespace legacy9 { class ShaderSource; }
+namespace legacy9 { class ShaderSource; struct ShaderInterface; }
 
 struct Device;
 struct Resource;
