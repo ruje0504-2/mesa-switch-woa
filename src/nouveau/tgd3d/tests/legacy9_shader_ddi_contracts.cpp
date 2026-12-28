@@ -193,13 +193,14 @@ void APIENTRY cpu_map(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE handle, UINT subresou
    }
    if (r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER) {
       ++nativeIo->cbMapAttempts;
+      // A discard can replace the storage before mapping it fails.
+      auto &bytes = nativeIo->memory.at(r);
+      std::fill(bytes.begin(), bytes.end(), 0xcd);
       if (nativeIo->failConstantMap) {
          nativeIo->failConstantMap = false;
          nativeIo->owner->error = E_OUTOFMEMORY;
          return;
       }
-      auto &bytes = nativeIo->memory.at(r);
-      std::fill(bytes.begin(), bytes.end(), 0xcd); // New storage: only what is written now is there.
       if (nativeIo->emptyConstantMap) {
          nativeIo->emptyConstantMap = false;
          out->pData = nullptr;
@@ -1407,6 +1408,15 @@ void native_constant_ranges()
    // there is a buffer without any memory.
    const D3DDDIARG_DRAWPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 1};
    UINT draws = f.io.draws;
+   // Retry the same wide shader after a discard failed with new storage.
+   f.legacy.replaceConstants = nullptr;
+   set(9, 1);
+   f.io.failConstantMap = true;
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws && !f.io.failConstantMap);
+   CHECK(draw(wide, 10) == 10);
+   draws = f.io.draws;
+
+   // A narrower shader must restore even the unchanged prefix on retry.
    for (UINT i = 0; i < 3; ++i) {
       set(9, 1);
       f.legacy.replaceConstants = i ? nullptr : cpu_replace;
@@ -2029,13 +2039,13 @@ void native_state_reuse()
    const UINT drawn = f.io.draws;
    for (UINT i = 0; i < 2; ++i) CHECK(t.pfnDrawIndexedPrimitive(device, &many) == E_INVALIDARG && f.io.draws == drawn);
    // What lies too far into a vertex for the GPU is copied to other offsets.
-   BYTE far[2056]{};
-   std::memcpy(far + 2044, vertices[0], 12);
+   BYTE farData[2056]{};
+   std::memcpy(farData + 2044, vertices[0], 12);
    const D3DDDIVERTEXELEMENT farElement{0, 2044, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
    D3DDDIARG_CREATEVERTEXSHADERDECL farLayout{};
    farLayout.NumVertexElements = 1;
    CHECK(t.pfnCreateVertexShaderDecl(device, &farLayout, &farElement) == S_OK);
-   Surface *farStream = native_buffer(f, far, sizeof(far));
+   Surface *farStream = native_buffer(f, farData, sizeof(farData));
    const D3DDDIARG_SETSTREAMSOURCE farSource{0, farStream, 0, 0};
    CHECK(t.pfnSetVertexShaderDecl(device, farLayout.ShaderHandle) == S_OK && t.pfnSetStreamSource(device, &farSource) == S_OK);
    for (UINT i = 0; i < 2; ++i) {

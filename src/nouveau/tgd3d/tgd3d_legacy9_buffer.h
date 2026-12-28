@@ -98,6 +98,7 @@ private:
       ++m_count;
    }
    void erase(uint32_t at, uint32_t next) {
+      if (at == next) return;
       std::copy(m_ranges + next, m_ranges + m_count, m_ranges + at);
       m_count -= next - at;
    }

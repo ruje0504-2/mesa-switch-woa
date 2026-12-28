@@ -202,8 +202,9 @@ inline HRESULT upload_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage 
          p.first = p.needed = used;
       }
       const uint32_t copied = std::min(std::max(used, p.kept), bytes);
-      p.current = 0; // Whatever a failure leaves behind.
-      // Everything but these changes rarely, and may stay the same for very long.
+      // Discard can replace storage before Map fails. Even a shader that
+      // reads only the unchanged prefix must upload it again on retry.
+      p.current = 0;
       hr = slot != uint32_t(ShaderBuffer::Float) || !dev->replaceConstants ? write_buffer(dev, gpu, data, bytes, copied) :
          dev->replaceConstants(dev->slot.state, stage == ShaderStage::Vertex ? STAGE_VS : STAGE_PS, slot,
                                reinterpret_cast<Resource *>(gpu.storage), data, copied);

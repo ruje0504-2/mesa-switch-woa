@@ -35,7 +35,6 @@
 #include "tgd3d_legacy9.h"
 
 #include <array>
-#include <functional>
 
 using namespace host;
 using namespace tgd3d;
@@ -1236,7 +1235,8 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
    std::vector<uint32_t> vertices(count);
    int64_t base = 0;
    uint32_t low = 0, high = count - 1;
-   std::function<void()> again;
+   D3DDDIARG_DRAWINDEXEDPRIMITIVE indexed_draw = {};
+   D3DDDIARG_DRAWPRIMITIVE plain_draw = {};
    if (indexed) {
       const BufferRef &b = *now_.indices;
       const UINT size = b.index_size;
@@ -1260,7 +1260,7 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
       if (chance(10)) refused(d, low, high, count, beyond());
       d3d_->check(ddi.pfnDrawIndexedPrimitive(d3d_->handle, &d), "DrawIndexedPrimitive");
       now_.indices->referred.push_back({start * size, (start + count) * size});
-      again = [=, this] { refused(d, low, high, count, readable()); };
+      indexed_draw = d;
    } else {
       if (count > have) return;
       base = pick(have - count + 1);
@@ -1268,7 +1268,7 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
       if (chance(10)) refused(d, beyond());
       d3d_->check(ddi.pfnDrawPrimitive(d3d_->handle, &d, nullptr), "DrawPrimitive");
       for (UINT k = 0; k < count; k++) vertices[k] = k;
-      again = [=, this] { refused(d, readable()); };
+      plain_draw = d;
    }
    for (auto &v : vertices) v = uint32_t(v + base);
    Source streams = {};
@@ -1284,7 +1284,12 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
       s.buffer->referred.push_back({s.offset + from * s.stride, s.offset + to * s.stride + extent});
    }
    expect(count, vertices, streams, strides);
-   if (chance(10)) again();
+   if (chance(10)) {
+      if (indexed)
+         refused(indexed_draw, low, high, count, readable());
+      else
+         refused(plain_draw, readable());
+   }
 }
 
 /* DrawPrimitiveUP and DrawIndexedPrimitiveUP: the memory belongs to the
@@ -1341,13 +1346,16 @@ Check9::draw()
    const bool instanced = now_.declaration->instanced >= 0;
    now_.instances = instanced ? 1 + pick(4) : 1;
    now_.divisor = instanced ? 1 + pick(2) : 0;
-   /* Only a change: after any call the driver knows nothing about, it goes
-    * through the whole state of a draw. */
-   const UINT rates[2] = {instanced ? UINT(D3DSTREAMSOURCE_INDEXEDDATA) | now_.instances : 1,
-                          instanced ? UINT(D3DSTREAMSOURCE_INSTANCEDATA) | now_.divisor : 1};
+   /* Repeating the frequency calls on every draw can hide stale state.
+    * A new device starts with both stream frequencies set to one. */
+   const UINT rates[2] = {
+      instanced ? UINT(D3DSTREAMSOURCE_INDEXEDDATA) | now_.instances : 1,
+      instanced ? UINT(D3DSTREAMSOURCE_INSTANCEDATA) | now_.divisor : 1,
+   };
    for (unsigned i = 0; i < 2; i++) {
       if (now_.rates[i] == rates[i]) continue;
-      d3d_->frequency(i, now_.rates[i] = rates[i]);
+      d3d_->frequency(i, rates[i]);
+      now_.rates[i] = rates[i];
    }
    if (flushing_) d3d_->flush();
    static const D3DPRIMITIVETYPE types[] = {D3DPT_TRIANGLELIST, D3DPT_TRIANGLELIST, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP,
@@ -1435,7 +1443,7 @@ Check9::report() const
    printf("textures and samplers found through handles %" PRIu64 ", through descriptor sets %" PRIu64 "\n",
           gpu_.handles, gpu_.descriptors);
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), late submissions %" PRIu64
-          ", refused draws %" PRIu64 "\n", s.moved, s.promises, s.discards, gpu_.late, s.refused);
+          ", rejected or empty draws checked %" PRIu64 "\n", s.moved, s.promises, s.discards, gpu_.late, s.refused);
 }
 
 }

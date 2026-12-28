@@ -16,6 +16,11 @@
  * exhaustive up to a number of preemptions and of loads which return an old
  * value.
  */
+/* The macOS SDK exposes ucontext only when X/Open is requested. */
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
