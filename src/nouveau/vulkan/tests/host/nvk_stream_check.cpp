@@ -355,7 +355,9 @@ private:
    void draw_views();
    void draw_nothing();
    VkDescriptorBufferInfo random_buffer(UboState &want);
+   void next_direct_buffer(unsigned slot);
    unsigned push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip);
+   void lose_pushed_ubos();
    void write_set(unsigned set, bool all);
    void change_sets();
 
@@ -376,7 +378,6 @@ private:
    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
    Expected now_;
    bool private_ = false;            /* may use the interface for tgd3d */
-   bool fresh_ = true;               /* nothing was pushed to set 0 yet */
    bool handles_known_ = false;      /* set_handles() was used for all */
    bool extra_known_ = false;        /* everything was pushed to EXTRA_SET */
    uint32_t direct_handles_[SCENE_HANDLES] = {};
@@ -384,6 +385,12 @@ private:
    bool bound_[SCENE_SETS] = {};     /* by what gets submitted next */
    UboState many_set_[SCENE_MANY_UBOS];
    bool many_set_bound_ = false;
+   UboState direct_before_[SCENE_MANY_UBOS]; /* before the last change of a slot */
+   struct {
+      bool ever = false;             /* since the start of the command buffer */
+      bool valid = false;            /* and nothing else was bound since then */
+      UboState buffer;
+   } pushed_[SCENE_MANY_UBOS];       /* to set 0 */
    VkDescriptorPool extra_pool_ = VK_NULL_HANDLE;
    VkDescriptorSet extra_sets_[SCENE_UBO_MODES][EXTRA_SETS] = {}; /* where they are not pushed */
    bool in_secondary_ = false;       /* the primary one waits for this */
@@ -906,6 +913,27 @@ Check::random_buffer(UboState &want)
    }
 }
 
+/* Applications of Direct3D often go back to the buffer a slot had before, or
+ * have another part of the same one there. */
+void
+Check::next_direct_buffer(unsigned slot)
+{
+   UboState &now = now_.ubo[slot], next;
+   switch (pick(6)) {
+   case 0:
+      next = direct_before_[slot];
+      break;
+   case 1:
+      next = {now.address, now.size ? 256 * (1 + pick(now.size / 256)) : 0};
+      break;
+   default:
+      random_buffer(next);
+      break;
+   }
+   direct_before_[slot] = now;
+   now = next;
+}
+
 /* All ways to change the uniform buffers of a set. */
 void
 Check::write_set(unsigned set, bool all)
@@ -992,19 +1020,50 @@ Check::change_sets()
    }
 }
 
+/* Something else takes the place of the pushed set or has another layout. */
+void
+Check::lose_pushed_ubos()
+{
+   for (auto &slot : pushed_)
+      slot.valid = false;
+}
+
+/* Pushes all buffers, or about one in "skip", or only those which a command
+ * of the private interface has to set again.
+ */
+static constexpr unsigned PUSH_LOST = ~0u;
+
 unsigned
 Check::push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip)
 {
    VkDescriptorBufferInfo infos[SCENE_MANY_UBOS];
    VkWriteDescriptorSet writes[SCENE_MANY_UBOS];
 #ifdef NVK_TGD3D_BINDING_VERSION
-   nvk_tgd3d_constant_buffer buffers[SCENE_MANY_UBOS];
+   nvk_tgd3d_constant_buffer buffers[NVK_TGD3D_MAX_CONSTANT_BUFFERS];
 #endif
+   if (now_.mode != SCENE_UBO_DIRECT && !skip)
+      lose_pushed_ubos();
    unsigned n = 0;
    for (unsigned b = 0; b < bindings; b++) {
-      if (skip && pick(skip))
+      if (skip == PUSH_LOST) {
+         if (pushed_[b].valid || !pushed_[b].ever) {
+            now_.ubo[b] = pushed_[b].buffer;
+            continue;
+         }
+      } else if (skip && pick(skip)) {
          continue;
-      infos[n] = random_buffer(now_.ubo[b]);
+      }
+      if (now_.mode != SCENE_UBO_DIRECT) {
+         infos[n] = random_buffer(now_.ubo[b]);
+      } else if (!skip && !pushed_[b].ever && pick(2)) {
+         /* tgd3d relies on constant buffers it never set to read as zeros */
+         now_.ubo[b] = {};
+         continue;
+      } else {
+         next_direct_buffer(b);
+      }
+      pushed_[b].ever = pushed_[b].valid = true;
+      pushed_[b].buffer = now_.ubo[b];
       writes[n] = {};
       writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       writes[n].dstBinding = b;
@@ -1020,10 +1079,22 @@ Check::push_ubos(VkPipelineLayout layout, unsigned bindings, unsigned skip)
       return 0;
    if (now_.mode == SCENE_UBO_DIRECT) {
 #ifdef NVK_TGD3D_BINDING_VERSION
-      /* They come in any order. */
+      if (!pick(16)) { /* the slots which no shader reads as well */
+         for (unsigned b = bindings; b < NVK_TGD3D_MAX_CONSTANT_BUFFERS; b++) {
+            buffers[n++] = {constant(pick(SCENE_SETS) * SCENE_STEP), SCENE_STEP, b};
+            if (b < SCENE_MANY_UBOS) {
+               pushed_[b].ever = pushed_[b].valid = true;
+               pushed_[b].buffer = {buffers[n - 1].address, SCENE_STEP};
+            }
+         }
+      }
+      /* They come in any order and in one call or two. */
       for (unsigned i = n - 1; i > 0; i--)
          std::swap(buffers[i], buffers[pick(i + 1)]);
-      vk_.binding.set_constant_buffers(cmd_, 0, n, buffers);
+      const unsigned first = n > 1 && pick(2) ? 1 + pick(n - 1) : n;
+      vk_.binding.set_constant_buffers(cmd_, 0, first, buffers);
+      if (first < n)
+         vk_.binding.set_constant_buffers(cmd_, 0, n - first, buffers + first);
 #endif
    } else {
       vk_.CmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, n, writes);
@@ -1035,6 +1106,8 @@ void
 Check::bind_ubos()
 {
    const VkPipelineLayout layout = programs_->layout(now_.mode).pipeline;
+   if (now_.mode == SCENE_UBO_SET || now_.mode == SCENE_UBO_DYNAMIC)
+      lose_pushed_ubos();
    switch (now_.mode) {
    case SCENE_UBO_SET: {
       const unsigned i = pick(SCENE_SETS);
@@ -1302,17 +1375,29 @@ Check::bind_many()
          many_set_bound_ = true;
       }
       vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, many.pipeline, 0, 1, &s_.many_set, 0, nullptr);
+      lose_pushed_ubos();
       memcpy(now_.ubo, many_set_, sizeof(now_.ubo));
       if (last)
          bind_stages(all);
       draw();
    } else {
-      push_ubos(many.pipeline, SCENE_MANY_UBOS, 0);
+      /* Slots of the private interface keep their buffers when shaders which
+       * read others get bound. */
+      const bool keep = now_.mode == SCENE_UBO_DIRECT && !pick(3) &&
+                        std::any_of(std::begin(pushed_), std::end(pushed_), [](auto &slot) { return slot.ever; });
+      push_ubos(many.pipeline, SCENE_MANY_UBOS, keep ? PUSH_LOST : 0);
       if (last)
          bind_stages(all);
       draw();
       for (unsigned n = pick(4); n; n--) {
-         if (pass_fixed_ || pick(2)) {
+         if (private_ && !pick(4)) { /* another set takes the place in between */
+            const unsigned i = pick(SCENE_SETS);
+            vk_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, programs_->layout(SCENE_UBO_SET).pipeline,
+                                      0, 1, &s_.ubo_sets[i], 0, nullptr);
+            bound_[i] = true;
+            lose_pushed_ubos();
+            push_ubos(many.pipeline, SCENE_MANY_UBOS, now_.mode == SCENE_UBO_DIRECT && pick(2) ? PUSH_LOST : 0);
+         } else if (pass_fixed_ || pick(2)) {
             push_ubos(many.pipeline, SCENE_MANY_UBOS, 8);
          } else { /* the driver pushes descriptors for its own work as well */
             const RenderPass pass = *pass_;
@@ -1322,7 +1407,6 @@ Check::bind_many()
          }
          draw();
       }
-      fresh_ = false;
    }
    now_.many = false;
    bind_all();
@@ -1353,9 +1437,7 @@ Check::bind_all(const Expected *before)
    if (!last)
       bind_shaders();
    if (now_.mode == SCENE_UBO_PUSH || now_.mode == SCENE_UBO_DIRECT) {
-      /* tgd3d relies on constant buffers it never set to read as zeros */
-      push_ubos(layout, SCENE_UBOS, now_.mode == SCENE_UBO_DIRECT && fresh_ ? 2 : 0);
-      fresh_ = false;
+      push_ubos(layout, SCENE_UBOS, 0);
    } else {
       bind_ubos();
    }
@@ -1435,7 +1517,8 @@ void
 Check::start_state(const Expected *before)
 {
    now_ = {};
-   fresh_ = true;
+   for (auto &slot : pushed_)
+      slot = {};
    handles_known_ = false;
    bind_all(before && pick(2) ? before : nullptr);
    state_.vertex_buffer(0, 65536);

@@ -280,7 +280,8 @@ struct nvk_tgd3d_additional_state_query {
  * index "set" which only holds uniform buffers with one descriptor each, so
  * that binding n is slot n.  It may hold NVK_TGD3D_MAX_CONSTANT_BUFFERS, more
  * than maxPushDescriptors.  Setting a slot has the semantics of pushing its
- * descriptor.  Slots which were never set in a command buffer read as zero.
+ * descriptor.  As soon as any slot was set in a command buffer, those which
+ * never were read as zero.
  *
  * Handles: a set layout created with nvk_tgd3d_handle_set_info describes up
  * to NVK_TGD3D_MAX_HANDLES samplers and sampled images or uniform texel

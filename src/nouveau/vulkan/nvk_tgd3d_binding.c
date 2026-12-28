@@ -15,6 +15,8 @@
 
 #include "nv_push_cl9097.h"
 
+#include "nvk_cmd_cbuf.h"
+
 static_assert(NVK_TGD3D_MAX_CONSTANT_BUFFERS *
               sizeof(union nvk_buffer_descriptor) <=
               NVK_PUSH_DESCRIPTOR_SET_SIZE,
@@ -22,6 +24,23 @@ static_assert(NVK_TGD3D_MAX_CONSTANT_BUFFERS *
 static_assert(NVK_TGD3D_MAX_HANDLES * sizeof(uint32_t) ==
               sizeof(((struct nvk_root_descriptor_table *)0)->dynamic_buffers),
               "Handles take the place of dynamic buffers");
+
+/* Room for one buffer in the slots of all groups, and how many buffers can be
+ * bound with one reservation
+ */
+#define NVK_TGD3D_BIND_DW \
+   (NVK_BIND_CBUF_DW * ARRAY_SIZE(((struct nvk_graphics_state *)0)->cbuf_groups))
+#define NVK_TGD3D_MAX_BINDS (NVK_CMD_BUFFER_MAX_PUSH / NVK_TGD3D_BIND_DW)
+
+static inline union nvk_buffer_descriptor
+nvk_tgd3d_buffer_descriptor(const struct nvk_physical_device *pdev,
+                            const struct nvk_tgd3d_constant_buffer *buffer)
+{
+   return nvk_ubo_descriptor(pdev, (VkDeviceAddressRangeKHR) {
+      .address = buffer->address,
+      .size = buffer->size,
+   });
+}
 
 static void VKAPI_CALL
 nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
@@ -46,42 +65,26 @@ nvk_tgd3d_begin_constant_buffers(VkCommandBuffer command, uint32_t set,
    nvk_tgd3d_set_constant_buffers(command, set, count, buffers);
 }
 
-static void VKAPI_CALL
-nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
-                               uint32_t count,
-                               const struct nvk_tgd3d_constant_buffer *buffers)
+/* Leaves the binding to the next draw, which will have other shaders. */
+static ATTRIBUTE_NOINLINE void
+nvk_tgd3d_mark_constant_buffers(struct nvk_cmd_buffer *cmd, uint32_t count,
+                                const struct nvk_tgd3d_constant_buffer *buffers)
 {
-   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
    struct nvk_graphics_state *gfx = &cmd->state.gfx;
    struct nvk_descriptor_state *desc = &gfx->descriptors;
    const struct nvk_physical_device *pdev =
       nvk_device_physical(nvk_cmd_buffer_device(cmd));
-
-   /* See nvk_shader::ubo_cbuf_slot */
-   assert(set == 0);
-
-   /* Nothing below calls another function, which keeps this one short. */
-   if (unlikely(desc->sets[0].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)) {
-      nvk_tgd3d_begin_constant_buffers(command, set, count, buffers);
-      return;
-   }
    struct nvk_push_descriptor_set *push_set =
       nvk_cmd_push_descriptors(cmd, desc, 0);
 
-   uint32_t end = 0, any_dirty = 0;
+   uint32_t any_dirty = 0;
    for (uint32_t i = 0; i < count; i++) {
       const uint32_t slot = buffers[i].slot;
       assert(slot < NVK_TGD3D_MAX_CONSTANT_BUFFERS);
-      push_set->buffers[slot] =
-         nvk_ubo_descriptor(pdev, (VkDeviceAddressRangeKHR) {
-            .address = buffers[i].address,
-            .size = buffers[i].size,
-         });
-      end = MAX2(end, slot + 1);
+      push_set->buffers[slot] = nvk_tgd3d_buffer_descriptor(pdev, &buffers[i]);
 
-      /* Other shaders may be bound already but not flushed yet.  They take
-       * over the marks of slots which have the same buffer, and look at all
-       * others anyway.
+      /* The shaders to come take over the marks of slots which have the same
+       * buffer, and look at all others anyway.
        */
       u_foreach_bit(g, gfx->cbuf_groups_used) {
          struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
@@ -96,11 +99,65 @@ nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
    if (any_dirty)
       desc->flush |= NVK_DESCRIPTOR_FLUSH_CBUFS;
 
-   /* This is all a shader can see if it has to read the descriptors from
-    * memory because it uses more buffers than there are cbufs.
+   push_set->size_B = sizeof(push_set->buffers);
+}
+
+static void VKAPI_CALL
+nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
+                               uint32_t count,
+                               const struct nvk_tgd3d_constant_buffer *buffers)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
+   struct nvk_graphics_state *gfx = &cmd->state.gfx;
+   struct nvk_descriptor_state *desc = &gfx->descriptors;
+   const struct nvk_physical_device *pdev =
+      nvk_device_physical(nvk_cmd_buffer_device(cmd));
+
+   /* See nvk_shader::ubo_cbuf_slot */
+   assert(set == 0);
+
+   if (unlikely(desc->sets[0].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)) {
+      nvk_tgd3d_begin_constant_buffers(command, set, count, buffers);
+      return;
+   }
+   if (gfx->shaders_dirty || unlikely(count > NVK_TGD3D_MAX_BINDS)) {
+      nvk_tgd3d_mark_constant_buffers(cmd, count, buffers);
+      return;
+   }
+
+   /* The shaders of the next draw are those of the previous one, so what they
+    * find in their slots only depends on the buffers.  Most often nothing else
+    * changes between the two and the draw has nothing left to look at.
     */
-   push_set->size_B = MAX2(push_set->size_B,
-                           end * sizeof(push_set->buffers[0]));
+   struct nvk_push_descriptor_set *push_set =
+      nvk_cmd_push_descriptors(cmd, desc, 0);
+   struct nv_push push =
+      nvk_cmd_buffer_push_begin(cmd, count * NVK_TGD3D_BIND_DW);
+   struct nv_push *p = &push;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t slot = buffers[i].slot;
+      assert(slot < NVK_TGD3D_MAX_CONSTANT_BUFFERS);
+      const union nvk_buffer_descriptor buffer =
+         nvk_tgd3d_buffer_descriptor(pdev, &buffers[i]);
+      push_set->buffers[slot] = buffer;
+
+      u_foreach_bit(g, gfx->cbuf_groups_used) {
+         struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
+
+         /* 0 stands for none.  The root table is there. */
+         const uint32_t c = group->shader->ubo_cbuf_slot[slot];
+         if (c != 0 && nvk_push_bind_cbuf(p, g, group, c,
+                                          nvk_ubo_descriptor_addr(pdev, buffer)))
+            nvk_push_select_cb0(p);
+      }
+   }
+   nvk_cmd_buffer_push_commit(cmd, p);
+
+   /* A shader which uses more buffers than there are cbufs has to read the
+    * descriptors from memory.  Slots nobody has set are zero there as well.
+    */
+   push_set->size_B = sizeof(push_set->buffers);
 }
 
 static void VKAPI_CALL
