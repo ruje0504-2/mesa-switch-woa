@@ -236,6 +236,22 @@ void APIENTRY cpu_map(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE handle, UINT subresou
    out->pData = nativeIo->memory.at(r).data();
 }
 
+// constants_replace(): other storage with these bytes and nothing else, or none.
+HRESULT cpu_replace(Device *dev, uint32_t stage, uint32_t slot, Resource *r, const void *data, uint32_t count)
+{
+   CHECK(dev == nativeIo->owner->slot.state && (stage == STAGE_VS || stage == STAGE_PS) && slot == UINT(ShaderBuffer::Float));
+   auto &bytes = nativeIo->memory.at(r);
+   CHECK(r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER && count && !(count & 15) && count <= bytes.size());
+   ++nativeIo->cbMapAttempts;
+   if (nativeIo->failConstantMap) {
+      nativeIo->failConstantMap = false;
+      return nativeIo->owner->error = E_OUTOFMEMORY;
+   }
+   std::fill(bytes.begin(), bytes.end(), 0xcd);
+   std::memcpy(bytes.data(), data, count);
+   return S_OK;
+}
+
 // Where the GPU finds the first vertex. A draw may reach it through the binding
 // or through its own first (or base) vertex; `first` is what the draw adds.
 bool stream_offset(const VertexBinding &vb, UINT expected, int64_t first)
@@ -508,6 +524,7 @@ struct NativeFixture : Fixture {
       legacy.graphics.pfnResourceUnmap = [](D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE res, UINT sub) APIENTRY {
          CHECK(nativeIo->images.count(R(res)) && sub < R(res)->subresources());
       };
+      legacy.replaceConstants = cpu_replace;
       legacy.graphics.pfnDynamicConstantBufferMapDiscard = cpu_map;
       legacy.graphics.pfnDynamicIABufferMapDiscard = cpu_map;
       legacy.graphics.pfnDynamicIABufferMapNoOverwrite = cpu_map;
@@ -1383,19 +1400,21 @@ void native_constant_ranges()
    values[4 * 9 + 3] = next++;
    CHECK(t.pfnSetVertexShaderConst(device, &all, values.data()) == S_OK && draw(wide, 10) == 10);
 
-   // A failure leaves everything pending: the old copy may be gone.
-   set(9, 1);
+   // A failure leaves everything pending, also what comes before the change:
+   // the old copy may be gone. Mapped as the other banks it is for sure if
+   // there is a buffer without any memory.
    const D3DDDIARG_DRAWPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 1};
    UINT draws = f.io.draws;
-   f.io.failConstantMap = true;
-   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws);
-   CHECK(draw(wide, 10) == 10);
-   // It is gone here, even what comes before the change.
-   set(9, 1);
-   draws = f.io.draws;
-   f.io.emptyConstantMap = true;
-   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws);
-   CHECK(draw(narrow, 1) && draw(wide, 10) <= 10);
+   for (UINT i = 0; i < 3; ++i) {
+      set(9, 1);
+      f.legacy.replaceConstants = i ? nullptr : cpu_replace;
+      bool &fault = i < 2 ? f.io.failConstantMap : f.io.emptyConstantMap;
+      fault = true;
+      CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws && !fault);
+      CHECK(draw(narrow, 1) && draw(wide, 10) <= 10);
+      draws = f.io.draws;
+   }
+   f.legacy.replaceConstants = cpu_replace;
 
    // A bank which no shader has read so far has no buffer.
    const D3DDDIARG_SETVERTEXSHADERCONSTB b0{0, 1};

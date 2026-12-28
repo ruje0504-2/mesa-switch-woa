@@ -136,27 +136,65 @@ uint32_t float_bits(float value)
    return result;
 }
 
-// Has the GPU see the first `used` bytes in a buffer of the stage.
-HRESULT upload_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage stage, uint32_t slot, Parameters &p,
-                      const void *data, UINT bytes, uint32_t used)
+[[gnu::noinline]]
+HRESULT create_buffer(LegacyDevice *dev, Parameters &p, UINT bytes)
 {
-   if (!p.gpu || p.gpu->capacity < bytes) {
-      auto next = std::unique_ptr<UniformBuffer>(new UniformBuffer{dev});
-      next->capacity = (bytes + 15) & ~15u;
-      D3D10DDI_MIPINFO mip{next->capacity, 1, 1, next->capacity, 1, 1};
-      D3D10DDIARG_CREATERESOURCE desc{};
-      desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
-      desc.Usage = D3D10_DDI_USAGE_DYNAMIC;
-      desc.BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
-      desc.MapFlags = D3D10_DDI_CPU_ACCESS_WRITE;
-      desc.pMipInfoList = &mip;
-      desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
-      dev->graphics.pfnCreateResource(dev->handle(), &desc, {next->storage}, {});
-      if (FAILED(dev->error)) return dev->error;
-      next->ready = true;
-      p.gpu.swap(next); // Failure before this point preserves the old allocation.
-      p.current = 0;
+   auto next = std::unique_ptr<UniformBuffer>(new UniformBuffer{dev});
+   next->capacity = (bytes + 15) & ~15u;
+   D3D10DDI_MIPINFO mip{next->capacity, 1, 1, next->capacity, 1, 1};
+   D3D10DDIARG_CREATERESOURCE desc{};
+   desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+   desc.Usage = D3D10_DDI_USAGE_DYNAMIC;
+   desc.BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+   desc.MapFlags = D3D10_DDI_CPU_ACCESS_WRITE;
+   desc.pMipInfoList = &mip;
+   desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
+   dev->graphics.pfnCreateResource(dev->handle(), &desc, {next->storage}, {});
+   if (FAILED(dev->error)) return dev->error;
+   next->ready = true;
+   p.gpu.swap(next); // Failure before this point preserves the old allocation.
+   p.current = 0;
+   return S_OK;
+}
+
+// New contents of a buffer: the first `copied` of its bytes. Nothing survives
+// of the old ones if it has any new storage.
+[[gnu::noinline]]
+HRESULT write_buffer(LegacyDevice *dev, UniformBuffer &gpu, const void *data, UINT bytes, uint32_t copied)
+{
+   D3D10DDI_MAPPED_SUBRESOURCE mapped{};
+   dev->graphics.pfnDynamicConstantBufferMapDiscard(dev->handle(), {gpu.storage}, 0,
+      D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+   if (FAILED(dev->error)) return dev->error;
+   if (mapped.pData) {
+      std::memcpy(mapped.pData, data, copied);
+      if (gpu.capacity > bytes) std::memset(static_cast<BYTE *>(mapped.pData) + bytes, 0, gpu.capacity - bytes);
    }
+   dev->graphics.pfnDynamicConstantBufferUnmap(dev->handle(), {gpu.storage}, 0);
+   return mapped.pData ? dev->error : E_OUTOFMEMORY;
+}
+
+// What another shader leaves in a slot this one does not read may stay.
+[[gnu::noinline]]
+HRESULT bind_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage stage, uint32_t slot, UniformBuffer &gpu)
+{
+   const D3D10DDI_HRESOURCE buffer{gpu.storage};
+   const auto bind = stage == ShaderStage::Vertex ? dev->graphics.pfnVsSetConstantBuffers : dev->graphics.pfnPsSetConstantBuffers;
+   bind(dev->handle(), slot, 1, &buffer);
+   if (FAILED(dev->error)) return dev->error;
+   if (slot == uint32_t(ShaderBuffer::Float)) // The one of generated or the one of application shaders.
+      for (auto *owner : {&state.fixedFloats[uint32_t(stage)], &state.parameters[uint32_t(stage)][slot]})
+         if (owner->gpu) owner->gpu->bound = false;
+   gpu.bound = true;
+   return S_OK;
+}
+
+// Has the GPU see the first `used` bytes in a buffer of the stage.
+inline HRESULT upload_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage stage, uint32_t slot, Parameters &p,
+                             const void *data, UINT bytes, uint32_t used)
+{
+   HRESULT hr;
+   if ((!p.gpu || p.gpu->capacity < bytes) && FAILED(hr = create_buffer(dev, p, bytes))) return hr;
    auto &gpu = *p.gpu;
    if (p.current < used) {
       // Upload what the shader can read. Replacing the buffer once more for
@@ -167,35 +205,17 @@ HRESULT upload_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage stage, 
          p.first = p.needed = used;
       }
       const uint32_t copied = std::min(std::max(used, p.kept), bytes);
-      D3D10DDI_MAPPED_SUBRESOURCE mapped{};
-      dev->graphics.pfnDynamicConstantBufferMapDiscard(dev->handle(), {gpu.storage}, 0,
-         D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-      if (FAILED(dev->error)) return dev->error;
-      p.current = 0; // Nothing survives in the new storage, even if this upload fails.
-      if (!mapped.pData) {
-         dev->graphics.pfnDynamicConstantBufferUnmap(dev->handle(), {gpu.storage}, 0);
-         return E_OUTOFMEMORY;
-      }
-      std::memcpy(mapped.pData, data, copied);
-      if (gpu.capacity > bytes) std::memset(static_cast<BYTE *>(mapped.pData) + bytes, 0, gpu.capacity - bytes);
-      dev->graphics.pfnDynamicConstantBufferUnmap(dev->handle(), {gpu.storage}, 0);
-      if (FAILED(dev->error)) return dev->error;
+      p.current = 0; // Whatever a failure leaves behind.
+      // Everything but these changes rarely, and may stay the same for very long.
+      hr = slot != uint32_t(ShaderBuffer::Float) || !dev->replaceConstants ? write_buffer(dev, gpu, data, bytes, copied) :
+         dev->replaceConstants(dev->slot.state, stage == ShaderStage::Vertex ? STAGE_VS : STAGE_PS, slot,
+                               reinterpret_cast<Resource *>(gpu.storage), data, copied);
+      if (FAILED(hr)) return hr;
       p.current = copied;
       p.changed = false;
    }
    p.needed = std::max(p.needed, used);
-   if (!gpu.bound) {
-      // What another shader leaves in a slot this one does not read may stay.
-      const D3D10DDI_HRESOURCE buffer{gpu.storage};
-      const auto bind = stage == ShaderStage::Vertex ? dev->graphics.pfnVsSetConstantBuffers : dev->graphics.pfnPsSetConstantBuffers;
-      bind(dev->handle(), slot, 1, &buffer);
-      if (FAILED(dev->error)) return dev->error;
-      if (slot == uint32_t(ShaderBuffer::Float)) // The one of generated or the one of application shaders.
-         for (auto *owner : {&state.fixedFloats[uint32_t(stage)], &state.parameters[uint32_t(stage)][slot]})
-            if (owner->gpu) owner->gpu->bound = false;
-      gpu.bound = true;
-   }
-   return S_OK;
+   return gpu.bound ? S_OK : bind_buffer(dev, state, stage, slot, gpu);
 }
 
 // Finds out how much of a register bank changed since the last time.
@@ -326,19 +346,28 @@ HRESULT upload_missing(LegacyDevice *dev, ShaderState &state, ShaderStage stage,
    return missing ? upload_slots(dev, state, stage, object, nullptr, missing) : S_OK;
 }
 
-// The same after a complete upload for this shader if only registers changed.
-HRESULT upload_registers(LegacyDevice *dev, ShaderState &state, ShaderStage stage)
+template<ShaderStage stage>
+inline HRESULT upload_bank(LegacyDevice *dev, ShaderState &state, uint32_t bank)
 {
-   ShaderObject &object = *state.drawn[uint32_t(stage)];
-   const auto *reflection = object.reflection();
+   const auto *reflection = state.drawn[uint32_t(stage)]->reflection();
+   auto &p = state.parameters[uint32_t(stage)][bank];
+   collect_registers(state, stage, bank, p);
+   return upload_buffer(dev, state, stage, bank, p, state.constants.data(stage, ShaderBuffer(bank)),
+                        reflection->bufferBytes[bank], reflection->usedBytes[bank]);
+}
+
+// The same after a complete upload for this shader if only registers changed.
+template<ShaderStage stage>
+[[gnu::noinline]] HRESULT upload_registers(LegacyDevice *dev, ShaderState &state)
+{
+   constexpr uint32_t floats = 1u << uint32_t(ShaderBuffer::Float);
    uint32_t banks = state.constants.changed(stage) & state.reads[uint32_t(stage)];
-   if (state.drawnFixed[uint32_t(stage)]) banks &= ~(1u << uint32_t(ShaderBuffer::Float)); // Not from registers.
-   for (; banks; banks &= banks - 1) {
-      const uint32_t bank = __builtin_ctz(banks);
-      auto &p = state.parameters[uint32_t(stage)][bank];
-      collect_registers(state, stage, bank, p);
-      const HRESULT hr = upload_buffer(dev, state, stage, bank, p, state.constants.data(stage, ShaderBuffer(bank)),
-                                       reflection->bufferBytes[bank], reflection->usedBytes[bank]);
+   if ((banks & floats) && !state.drawnFixed[uint32_t(stage)]) { // Those of a generated one are no registers.
+      const HRESULT hr = upload_bank<stage>(dev, state, uint32_t(ShaderBuffer::Float));
+      if (FAILED(hr)) return hr;
+   }
+   for (banks &= ~floats; banks; banks &= banks - 1) {
+      const HRESULT hr = upload_bank<stage>(dev, state, __builtin_ctz(banks));
       if (FAILED(hr)) return hr;
    }
    return S_OK;
@@ -545,17 +574,23 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
 
-// Other values for the shader which a stage had in the previous draw.
-static HRESULT update_stage(LegacyDevice *dev, ShaderState &state, uint32_t stage, const FixedShader *fixed, uint32_t stale)
+[[gnu::noinline]]
+static HRESULT update_buffers(LegacyDevice *dev, ShaderState &state, uint32_t stage, const FixedShader *fixed)
 {
-   if (!(stale & (STALE_VERTEX_CONSTANTS << stage)))
-      return stale & (STALE_VERTEX_REGISTERS << stage) ? upload_registers(dev, state, ShaderStage(stage)) : S_OK;
    ShaderObject &object = *state.drawn[stage];
    const bool generated = state.drawnFixed[stage];
    uint32_t changed = state.constants.changed(ShaderStage(stage));
    if (generated) changed &= ~(1u << uint32_t(ShaderBuffer::Float)); // Not from registers.
    const uint32_t missing = state.reads[stage] & ~(state.inPlace[stage] & ~changed);
    return missing ? upload_slots(dev, state, ShaderStage(stage), object, generated ? &fixed[stage] : nullptr, missing) : S_OK;
+}
+
+// Other values for the shader which a stage had in the previous draw.
+static inline HRESULT update_stage(LegacyDevice *dev, ShaderState &state, uint32_t stage, const FixedShader *fixed, uint32_t stale)
+{
+   if (stale & (STALE_VERTEX_CONSTANTS << stage)) return update_buffers(dev, state, stage, fixed);
+   if (!(stale & (STALE_VERTEX_REGISTERS << stage))) return S_OK;
+   return stage ? upload_registers<ShaderStage::Pixel>(dev, state) : upload_registers<ShaderStage::Vertex>(dev, state);
 }
 
 void buffer_changed(LegacyDevice *dev, ShaderBuffer bank)

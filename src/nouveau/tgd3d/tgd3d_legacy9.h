@@ -94,6 +94,7 @@ constexpr bool marks_changes(UINT slot)
 struct LegacyDevice {
    DeviceSlot slot{};
    D3D10DDI_DEVICEFUNCS graphics{};
+   decltype(&constants_replace) replaceConstants = nullptr; // For shader registers, otherwise mapped like the rest.
    HRESULT error = S_OK;
    uint32_t stale = STALE_ALL;
    PFND3DDDI_PRESENTCB present = nullptr;
