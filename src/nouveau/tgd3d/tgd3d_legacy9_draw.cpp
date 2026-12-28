@@ -45,6 +45,7 @@ struct NativeLayout {
 struct Declaration {
    LegacyDevice *owner = nullptr;
    Declaration *next = nullptr;
+   uint64_t id = 0; // No other one ever gets the same, unlike the address.
    std::array<UINT, max_vertex_streams> extent{};
    UINT elementCount = 0;
    bool positionT = false;
@@ -89,6 +90,7 @@ constexpr UINT buffer_copy_limit = vertex_ring_bytes / 8;
 struct DrawState {
    Declaration *declarations = nullptr;
    Declaration *decl = nullptr;
+   uint64_t declarationIds = 0;
    std::array<VertexStream, max_vertex_streams> streams{};
    VertexStream whiteDiffuse{}, vertexRing{}, indexRing{}, largeIndices{};
    UINT ringCursor = 0, indexCursor = 0;
@@ -113,6 +115,7 @@ struct DrawState {
    float blendConstant[4]{1, 1, 1, 1};
    UINT sampleMask = UINT_MAX;
    std::array<SamplingState, legacy_sampler_count> samplers{};
+   std::array<uint64_t, 2> handedTextures{}; // By stage, see texture_bits().
    std::unordered_map<SamplerDescription, Sampler, SamplerHash> samplerCache;
    FixedPixelKey fixedPixel;
    // Titles go through the same few combinations of stage state many times per
@@ -299,6 +302,13 @@ static DeclarationFormat declaration_format(UINT type)
    }
 }
 
+// The line of the return statement, because few codes cover many refusals.
+struct DrawResult {
+   HRESULT value;
+   UINT line;
+   DrawResult(HRESULT value, UINT line = __builtin_LINE()) : value(value), line(line) {}
+};
+
 static HRESULT programmable_layout(Declaration &decl, Shader *vertex, const DrawState &state, NativeLayout **out)
 {
    try {
@@ -402,6 +412,21 @@ static HRESULT programmable_layout(Declaration &decl, Shader *vertex, const Draw
    } catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 }
 
+// How the streams feed the vertex shader which was just prepared.
+static DrawResult choose_layout(LegacyDevice *dev, DrawState &s)
+{
+   auto &choice = layout_choice(dev);
+   if (choice.declaration != s.decl->id || choice.rates != s.rateVersion) {
+      NativeLayout *layout;
+      const HRESULT hr = programmable_layout(*s.decl, s.vertex, s, &layout);
+      if (FAILED(hr)) return hr;
+      choice = {layout, s.decl->id, s.rateVersion};
+   }
+   s.native = choice.layout;
+   if ((s.native->streamMask & s.instanceMask) && !s.indexedInstances) return D3DERR_INVALIDCALL;
+   return S_OK;
+}
+
 static HRESULT APIENTRY create_decl(HANDLE handle, D3DDDIARG_CREATEVERTEXSHADERDECL *args,
                                     const D3DDDIVERTEXELEMENT *elems)
 {
@@ -436,6 +461,7 @@ static HRESULT APIENTRY create_decl(HANDLE handle, D3DDDIARG_CREATEVERTEXSHADERD
       return E_OUTOFMEMORY;
    input.owner = dev;
    input.next = s->declarations;
+   input.id = ++s->declarationIds;
    auto *decl = new (std::nothrow) Declaration(std::move(input));
    if (!decl)
       return E_OUTOFMEMORY;
@@ -1114,16 +1140,49 @@ static HRESULT texture_sampler(LegacyDevice *dev, SamplingState &s, Surface *tex
    return dev->error;
 }
 
-// Those of the given STALE_TEXTURES which the shaders read.
+// What the common device has of the textures of a stage, for shaders bound
+// later: a bit for each shader_texture_slot() which is as a shader needs it
+// that declares this dimension, and one for each sampler of a pixel shader
+// whose three slots are as one needs them that declares none.
+constexpr uint64_t dynamic_texture_bit(UINT index) { return uint64_t(1) << (3 * pixel_sampler_count + index); }
+constexpr uint64_t texture_bits(UINT index)
+{
+   return uint64_t(7) << shader_texture_slot(index, 0) | dynamic_texture_bit(index);
+}
+
+// The samplers whose textures the device lacks for this shader.
+static uint32_t missing_textures(const Shader &shader, uint64_t handed)
+{
+   uint32_t samplers = 0;
+   for (uint64_t slots = (uint64_t(shader.srvMask[1]) << 32 | shader.srvMask[0]) & ~handed; slots;) {
+      const UINT index = UINT(__builtin_ctzll(slots)) / 3;
+      slots &= ~texture_bits(index);
+      const bool dynamic = shader_texture_dimension(index, shader.srvMask) == dynamic_texture_dimension;
+      if (!dynamic || !(handed & dynamic_texture_bit(index))) samplers |= 1u << index;
+   }
+   return samplers;
+}
+
+// Those of the given STALE_TEXTURES which the shaders read, and with
+// STALE_SHADERS all others which the device lacks for them. Without it they
+// are the shaders of the previous draw: it left the same bits for textures of
+// the same kinds.
 static HRESULT programmable_textures(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
    const Shader *shaders[]{s.vertex, s.pixel};
    for (UINT stage = 0; stage < 2; ++stage) {
       const auto legacyStage = ShaderStage(stage);
       const UINT base = shader_sampler_base(legacyStage);
-      for (UINT mask = shaders[stage]->samplerMask & (stale >> base); mask; mask &= mask - 1) {
+      const Shader &shader = *shaders[stage];
+      auto &handed = s.handedTextures[stage];
+      const uint32_t changed = stale >> base & shader_sampler_mask(legacyStage);
+      for (uint32_t unread = changed & ~shader.samplerMask; unread; unread &= unread - 1)
+         handed &= ~texture_bits(__builtin_ctz(unread));
+      uint32_t mask = changed & shader.samplerMask;
+      if ((stale & STALE_SHADERS) && (shader.samplerMask & ~changed)) mask |= missing_textures(shader, handed);
+      for (; mask; mask &= mask - 1) {
          const UINT index = __builtin_ctz(mask);
-         UINT dimension = shader_texture_dimension(index, shaders[stage]->srvMask);
+         UINT dimension = shader_texture_dimension(index, shader.srvMask);
          if (dimension == 3) continue;
          const UINT slot = base + index;
          auto *texture = dev->sampled[slot];
@@ -1132,6 +1191,10 @@ static HRESULT programmable_textures(LegacyDevice *dev, DrawState &s, uint32_t s
          const HRESULT hr = texture_sampler(dev, s.samplers[slot], texture,
             stage == UINT(ShaderStage::Vertex) ? STAGE_VS : STAGE_PS, index, dimension, dynamic);
          if (FAILED(hr)) return hr;
+         if (!(stale & STALE_SHADERS)) continue;
+         handed &= ~texture_bits(index);
+         handed |= uint64_t(1) << shader_texture_slot(index, dimension);
+         if (dynamic) handed |= texture ? dynamic_texture_bit(index) : texture_bits(index);
       }
    }
    return S_OK;
@@ -1375,13 +1438,6 @@ static bool valid_span(const BYTE *data, uint64_t bytes, uint64_t start, uint64_
    return start <= addressRoom && length - 1 <= addressRoom - start;
 }
 
-// The line of the return statement, because few codes cover many refusals.
-struct DrawResult {
-   HRESULT value;
-   UINT line;
-   DrawResult(HRESULT value, UINT line = __builtin_LINE()) : value(value), line(line) {}
-};
-
 struct LineStyle { bool smooth = false, inclusive = false; };
 
 static LineStyle line_style(const LegacyDevice *dev, const DrawState &s, D3DPRIMITIVETYPE primitive)
@@ -1478,10 +1534,11 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
                                              s.decl->positionT);
    if (SUCCEEDED(hr)) hr = prepare_line_shader(dev, s.vertex, s.viewport, s.fixedVersions[0], style.inclusive,
       primitive == D3DPT_LINESTRIP ? primitives - 1 : ~0u);
-   if (SUCCEEDED(hr)) hr = programmable_layout(*s.decl, s.vertex, s, &s.native);
    if (FAILED(hr)) return hr;
-   if ((s.native->streamMask & s.instanceMask) && !s.indexedInstances) return D3DERR_INVALIDCALL;
-   hr = programmable_textures(dev, s, STALE_TEXTURES);
+   const DrawResult chosen = choose_layout(dev, s);
+   if (FAILED(chosen.value)) return chosen;
+   s.handedTextures = {};
+   hr = programmable_textures(dev, s, STALE_TEXTURES | STALE_SHADERS);
    if (FAILED(hr)) return hr;
    set_output_state(dev, s, style.inclusive);
    for (auto *target : dev->targets)
@@ -1503,6 +1560,26 @@ static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
       if (FAILED(hr)) return hr;
    }
    if (stale & STALE_OUTPUT) set_output_state(dev, s, false);
+   return dev->error;
+}
+
+// The same with STALE_SHADERS. A failure leaves everything stale, success no
+// more than STALE_BUFFERS, if they are or the vertex shader needs others.
+static DrawResult switch_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
+{
+   const Shader *vertex = s.vertex;
+   HRESULT hr = switch_shaders(dev, &s.vertex, &s.pixel, stale);
+   if (FAILED(hr)) return hr;
+   if (s.vertex != vertex) {
+      const NativeLayout *native = s.native;
+      const DrawResult chosen = choose_layout(dev, s);
+      if (FAILED(chosen.value)) return chosen;
+      if (s.native != native) stale |= STALE_STREAMS;
+   }
+   hr = programmable_textures(dev, s, stale);
+   if (FAILED(hr)) return hr;
+   if (stale & STALE_OUTPUT) set_output_state(dev, s, false);
+   if (SUCCEEDED(dev->error)) dev->stale = stale & STALE_BUFFERS;
    return dev->error;
 }
 
@@ -1536,27 +1613,38 @@ static void look_at_indices(const LegacyDevice *dev, DrawState &s)
 }
 
 // The usual draw of a game: triangles which the GPU fetches from buffers of
-// ours as the application bound them, after no more than STALE_PARTS changed.
-// False if the draw is another one or may have to be refused; it has changed
-// nothing then which submit_draw() would not do as well.
+// ours as the application bound them, after no more than STALE_PARTS and
+// STALE_SHADERS changed. False if the draw is another one or may have to be
+// refused; it has changed nothing then which submit_draw() would not do as well.
 template<bool indexed>
 static bool draw_in_place(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
                           UINT start, UINT minimum, UINT range, DrawResult *result)
 {
    uint32_t stale = dev->stale;
-   if ((stale & ~STALE_PARTS) || UINT(primitive) - D3DPT_TRIANGLELIST > UINT(D3DPT_TRIANGLEFAN - D3DPT_TRIANGLELIST) ||
+   if ((stale & ~(STALE_PARTS | STALE_SHADERS)) || UINT(primitive) - D3DPT_TRIANGLELIST > UINT(D3DPT_TRIANGLEFAN - D3DPT_TRIANGLELIST) ||
        primitives - 1 >= max_primitives) return false;
    DrawState &s = *dev->draw;
    const UINT count = primitive == D3DPT_TRIANGLELIST ? primitives * 3 : primitives + 2;
    if (!indexed) { minimum = 0; range = count; }
-   if (stale & STALE_STREAMS) look_at_streams(dev, s);
-   // As in submit_draw() the whole range has to exist, not just what is read.
-   if (vertexBase + minimum < 0 || vertexBase + minimum + range > s.vertices) return false;
    Surface *buffer = dev->indexStream;
-   IndexBounds bounds{0, count - 1};
    if (indexed) {
       if (stale & STALE_INDICES) look_at_indices(dev, s);
       if (uint64_t(start) + count > s.indices || uint64_t(minimum) + range > uint64_t(max_vertex_index) + 1) return false;
+   }
+   if (stale & STALE_SHADERS) { // They decide about the streams.
+      if (indexed ? !range : s.indexedInstances != 0) return false; // Refused whatever they are.
+      dev->begin();
+      if (FAILED(dev->error)) { *result = dev->error; return true; }
+      dev->stale = STALE_ALL; // Whatever a failure leaves behind.
+      *result = switch_state(dev, s, stale);
+      if (FAILED(result->value)) return true;
+      stale = dev->stale;
+   }
+   if (stale & STALE_STREAMS) look_at_streams(dev, s);
+   // As in submit_draw() the whole range has to exist, not just what is read.
+   if (vertexBase + minimum < 0 || vertexBase + minimum + range > s.vertices) return false;
+   IndexBounds bounds{0, count - 1};
+   if (indexed) {
       bounds = buffer_index_bounds(buffer, start * buffer->indexSize, count);
       if (bounds.low < minimum || bounds.high - minimum >= range || // Never within an empty range.
           (primitive == D3DPT_TRIANGLESTRIP && index_strip_cut(bounds.high, buffer->indexSize))) return false;
@@ -1626,7 +1714,8 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    // an earlier draw left nor leave anything for the next one.
    const bool triangles = primitive == D3DPT_TRIANGLELIST || primitive == D3DPT_TRIANGLESTRIP || primitive == D3DPT_TRIANGLEFAN;
    const uint32_t stale = triangles ? dev->stale : STALE_ALL;
-   if (stale & ~STALE_PARTS) {
+   const bool complete = stale & ~(STALE_PARTS | STALE_SHADERS);
+   if (complete) {
       const DrawResult allowed = check_state(dev, s, primitive, indices != nullptr);
       if (FAILED(allowed.value)) return allowed;
    } else if (s->indexedInstances && !indices) {
@@ -1650,8 +1739,8 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    HRESULT hr = S_OK;
    if (stale & ~STALE_BUFFERS) {
       dev->stale = STALE_ALL; // Whatever a failure leaves behind.
-      const DrawResult prepared = stale & ~STALE_PARTS ? prepare_state(dev, *s, primitive, primitives) :
-                                                         DrawResult(update_state(dev, *s, stale));
+      const DrawResult prepared = complete ? prepare_state(dev, *s, primitive, primitives) :
+         stale & STALE_SHADERS ? switch_state(dev, *s, stale) : DrawResult(update_state(dev, *s, stale));
       if (FAILED(prepared.value)) return prepared;
       if (triangles) {
          dev->stale = STALE_BUFFERS;
