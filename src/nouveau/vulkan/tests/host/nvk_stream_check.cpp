@@ -2049,7 +2049,7 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
 int
 main(int argc, char **argv)
 {
-   if (argc < 4) {
+   if (argc < 4 || argc > 7) {
       fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n", argv[0]);
       return 2;
    }
@@ -2062,8 +2062,8 @@ main(int argc, char **argv)
    }
    auto owner = std::make_unique<Check>(argv[1], argv[2], argv[3], fault);
    Check &check = *owner;
-   for (unsigned seed = 1; seed <= seeds && !check.failed(); seed++)
-      check.run(seed, draws, false);
+   for (unsigned seed = 0; seed < seeds && !check.failed(); seed++)
+      check.run(seed + 1, draws, false);
    const auto report = [&](const char *what) {
       const StreamCounters &c = check.counters();
       printf("%s: draws %" PRIu64 ", dispatches %" PRIu64 ", clears %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
@@ -2073,7 +2073,7 @@ main(int argc, char **argv)
    report("Vulkan");
    if (check.has_private() && !check.failed()) {
       check.open_log(std::string(argv[3]) + ".private");
-      for (unsigned seed = 1; seed <= (seeds + 1) / 2 && !check.failed(); seed++)
+      for (unsigned seed = 1; seed <= seeds - seeds / 2 && !check.failed(); seed++)
          check.run(1000 + seed, draws, true);
       report("with the private interface");
    }

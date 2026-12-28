@@ -2,6 +2,7 @@
 #include "stream_model.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -362,9 +363,13 @@ StreamFault::parse(const char *text)
       if (!strncmp(text, names[k], length)) {
          const char *number = text + length;
          char *end;
+         errno = 0;
+         const auto value = strtoull(number, &end, 10);
+         if (*number < '0' || *number > '9' || *end || errno == ERANGE)
+            return false;
          kind = Kind(k);
-         index = strtoull(number, &end, 10);
-         return *number >= '0' && *number <= '9' && !*end;
+         index = value;
+         return true;
       }
    }
    return false;

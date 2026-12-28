@@ -149,6 +149,7 @@ static struct {
    uint32_t generation;
    uint32_t late; /* compositions which came too late */
    HRESULT result; /* of DwmFlush() */
+   bool stop;
    bool idle;      /* nothing to compose: DwmFlush() returns at once */
    struct {
       uint32_t generation, frame;
@@ -181,11 +182,23 @@ unlock_display(void)
    LeaveCriticalSection(&display.lock);
 }
 
+static uint32_t
+late_compositions(void)
+{
+   lock_display();
+   const uint32_t count = display.late;
+   unlock_display();
+   return count;
+}
+
 static void
 look_at(uint32_t w)
 {
    struct target *t = &targets[w];
-   HDC dc = t->window ? GetDC(t->window) : NULL;
+   /* The observer also runs outside the application thread. Never borrow
+    * a window's private DC while the application may still be using it.
+    */
+   HDC dc = t->window ? GetDCEx(t->window, NULL, DCX_CACHE) : NULL;
    if (!dc)
       return;
    const uint32_t frame = color_frame(GetPixel(dc, t->width / 2, t->height / 2));
@@ -212,6 +225,10 @@ display_main(void *unused)
       for (LONGLONG left; (left = next - ticks()) > 0;)
          Sleep(to_ms(left) > 2 ? (DWORD)to_ms(left) - 1 : to_ms(left) > 1);
       lock_display();
+      if (display.stop) {
+         unlock_display();
+         break;
+      }
       const LONGLONG late = ticks() - next;
       display.late += late > display.period / 8;
       if (late > display.period)
@@ -497,7 +514,9 @@ static struct target *
 create_target(uint32_t w, VkFormat format, uint32_t width, uint32_t height, uint32_t images)
 {
    struct target *t = &targets[w];
+   lock_display();
    memset(t, 0, sizeof(*t));
+   unlock_display();
    t->format = format;
    t->width = width;
    t->height = height;
@@ -741,9 +760,9 @@ case_loads(void)
       const struct load *l = &loads[i];
       struct target *t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 3);
       memset(&presents, 0, sizeof(presents));
-      const uint32_t late = display.late;
+      const uint32_t late = late_compositions();
       draw_frames(t, FRAMES, l);
-      const bool on_time = display.late == late;
+      const bool on_time = late_compositions() == late;
       destroy_target(t, true);
 
       const double periods = frame_periods(1 + SKIPPED, FRAMES);
@@ -781,10 +800,10 @@ case_changes(void)
       draw_frames(t, 30, &light);
       const uint32_t late = presents.overlapped;
       memset(&presents, 0, sizeof(presents));
-      const uint32_t missed = display.late;
+      const uint32_t missed = late_compositions();
       draw_frames(t, 8, &light);
       printf("%u of 30 light frames after heavy ones overlap, %u of the next 8\n", late, presents.overlapped);
-      CHECK(presents.overlapped == 0 || display.late != missed, "light frames still overlap");
+      CHECK(presents.overlapped == 0 || late_compositions() != missed, "light frames still overlap");
    }
    destroy_target(t, true);
 }
@@ -839,24 +858,24 @@ case_swapchains(void)
    for (uint32_t i = 0; i < 2; i++) {
       uint32_t image, first;
       NVK_HOST_VK(acquire(t, 0, 0, &image));
-      const struct target before = *t;
+      const VkSwapchainKHR before = t->chain;
       t->chain = VK_NULL_HANDLE;
-      create_chain_after(t, before.chain, 2);
+      create_chain_after(t, before, 2);
       const VkSwapchainKHR next = t->chain;
       NVK_HOST_VK(acquire(t, 1, 0, &first));
 
-      t->chain = before.chain;
+      t->chain = before;
       NVK_HOST_VK(draw_images(&t, &image, 1, &heavy));
       lock_display();
       CHECK(display.shown[0] == t->presented, "the last frame of a swapchain comes after the next one");
       unlock_display();
       t->chain = next;
       if (!i)
-         vk.DestroySwapchainKHR(host.device, before.chain, NULL);
+         vk.DestroySwapchainKHR(host.device, before, NULL);
       NVK_HOST_VK(draw_images(&t, &first, 1, &heavy));
       draw_frames(t, 4, &heavy);
       if (i)
-         vk.DestroySwapchainKHR(host.device, before.chain, NULL);
+         vk.DestroySwapchainKHR(host.device, before, NULL);
    }
    destroy_target(t, true);
 
@@ -1006,9 +1025,9 @@ case_no_thread(void)
    memset(&presents, 0, sizeof(presents));
    draw_frames(t, 10, &(struct load) {0, 50, 0});
    CHECK(presents.overlapped == 0, "frames overlap without a thread");
+   lock_display();
    CHECK(never_overlaps || display.threads == threads + 1, "%u threads instead of one attempt",
          display.threads - threads);
-   lock_display();
    display.no_threads = false;
    unlock_display();
    draw_frames(t, 5, &(struct load) {0, 50, 0});
@@ -1087,12 +1106,14 @@ main(int argc, char **argv)
    int arg = 1;
    never_overlaps = arg < argc && !strcmp(argv[arg], "sync");
    arg += never_overlaps;
-   bool known = arg >= argc;
-   for (uint32_t i = 0; i < ARRAYSIZE(cases); i++)
-      known |= arg < argc && !strcmp(argv[arg], cases[i].name);
-   if (!known) {
-      fprintf(stderr, "there is no case \"%s\"\n", argv[arg]);
-      return 2;
+   if (arg < argc) {
+      uint32_t i = 0;
+      while (i < ARRAYSIZE(cases) && strcmp(argv[arg], cases[i].name))
+         i++;
+      if (i == ARRAYSIZE(cases) || arg + 1 != argc) {
+         fprintf(stderr, "usage: %s [sync] [case]\n", argv[0]);
+         return 2;
+      }
    }
    /* The driver only looks once. */
    if (never_overlaps)
@@ -1105,7 +1126,7 @@ main(int argc, char **argv)
    InitializeConditionVariable(&display.composed);
    display.period = frequency * PERIOD_MS / 1000;
    display.start = ticks();
-   timeBeginPeriod(1);
+   const MMRESULT timer = timeBeginPeriod(1);
 
    NVK_HOST_CHECK(RegisterClassW(&(WNDCLASSW) {
       .lpfnWndProc = window_main, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"nvk-present-check",
@@ -1153,7 +1174,16 @@ main(int argc, char **argv)
       CHECK(!left, "%u kernel objects are left", left);
       CHECK(!nvk_host_allocations(), "%lld blocks of host memory are left", (long long)nvk_host_allocations());
    }
+   lock_display();
+   display.stop = true;
+   unlock_display();
+   NVK_HOST_CHECK(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+   CloseHandle(thread);
+   nvk_stream_set_exec(NULL, NULL);
    nvk_host_close_instance(&host);
+   DeleteCriticalSection(&display.lock);
+   if (timer == TIMERR_NOERROR)
+      timeEndPeriod(1);
    CHECK(!nvk_stream_failures(), "%u errors in the kernel model", nvk_stream_failures());
 
    printf(failures ? "FAIL\n" : "PASS\n");

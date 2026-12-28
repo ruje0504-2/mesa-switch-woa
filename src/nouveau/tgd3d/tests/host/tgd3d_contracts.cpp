@@ -116,10 +116,11 @@ int main(int argc, char **argv)
    const auto number = [&](int i) {
       size_t value = count;
       const char *end = argv[i] + std::strlen(argv[i]);
-      return std::from_chars(argv[i], end, value).ptr == end ? value : count;
+      const auto parsed = std::from_chars(argv[i], end, value);
+      return parsed.ec == std::errc{} && parsed.ptr == end ? value : count;
    };
    const size_t first = argc > 1 ? number(1) : 0, last = argc > 2 ? number(2) : argc > 1 ? first : count - 1;
-   if (first > last || last >= count) {
+   if (argc > 3 || first > last || last >= count) {
       std::fprintf(stderr, "usage: %s [first [last]], the numbers of contracts from 0 to %zu\n", argv[0], count - 1);
       return 2;
    }
