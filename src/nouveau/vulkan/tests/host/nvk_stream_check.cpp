@@ -1264,20 +1264,43 @@ Check::bind_extra()
    extra_known_ = true;
 }
 
-/* Shader objects, NULL for stages which are not used */
+/* Shader objects, NULL for stages which are not used.  In any order, not always
+ * in a single call, and the compute shader may have to go along with them.
+ */
 void
 Check::bind_stages(unsigned mask)
 {
-   VkShaderStageFlagBits stages[STAGES];
-   VkShaderEXT objects[STAGES];
-   unsigned n = 0;
+   constexpr unsigned COMPUTE = STAGES;
+   unsigned order[STAGES + 1], n = 0;
    for (unsigned i = 0; i < STAGES; i++) {
-      if (!(mask >> i & 1))
-         continue;
-      stages[n] = stage_bits[i];
-      objects[n++] = now_.stages[i] ? now_.stages[i]->object : VK_NULL_HANDLE;
+      if (mask >> i & 1)
+         order[n++] = i;
    }
-   vk_.CmdBindShadersEXT(cmd_, n, stages, objects);
+   if (!pick(8)) {
+      order[n++] = COMPUTE;
+      dispatches_->unbind();
+   }
+   for (unsigned i = n; i > 1; i--) {
+      const unsigned other = pick(i);
+      std::swap(order[i - 1], order[other]);
+   }
+
+   for (unsigned first = 0; first < n;) {
+      const unsigned count = pick(3) ? n - first : 1 + pick(n - first);
+      VkShaderStageFlagBits stages[STAGES + 1];
+      VkShaderEXT objects[STAGES + 1];
+      bool any = false;
+      for (unsigned i = 0; i < count; i++) {
+         const unsigned stage = order[first + i];
+         const StageShader *shader = stage == COMPUTE ? nullptr : now_.stages[stage];
+         stages[i] = stage == COMPUTE ? VK_SHADER_STAGE_COMPUTE_BIT : stage_bits[stage];
+         objects[i] = shader ? shader->object : VK_NULL_HANDLE;
+         any |= shader != nullptr;
+      }
+      /* Leaving out the list means the same as nothing but NULL in it. */
+      vk_.CmdBindShadersEXT(cmd_, count, stages, any || pick(2) ? objects : nullptr);
+      first += count;
+   }
    state_.bound(nullptr, now_.stages);
    state_.object_stages |= mask;
 }

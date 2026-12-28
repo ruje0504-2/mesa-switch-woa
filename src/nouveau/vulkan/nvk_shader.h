@@ -45,9 +45,12 @@ struct vk_shader_module;
 static inline mesa_shader_stage
 nvk_last_vtgm_shader_stage(VkShaderStageFlags stages)
 {
-   stages &= ~VK_SHADER_STAGE_FRAGMENT_BIT;
-   stages = 1 << (util_last_bit(stages) - 1);
-   return vk_to_mesa_shader_stage(stages);
+   /* The stages have the order of their bits */
+   STATIC_ASSERT(VK_SHADER_STAGE_VERTEX_BIT == 1 << MESA_SHADER_VERTEX);
+   STATIC_ASSERT(VK_SHADER_STAGE_GEOMETRY_BIT == 1 << MESA_SHADER_GEOMETRY);
+   STATIC_ASSERT(VK_SHADER_STAGE_MESH_BIT_EXT == 1 << MESA_SHADER_MESH);
+   return (mesa_shader_stage)
+      (util_last_bit(stages & NVK_SHADER_STAGE_VTGM_BITS) - 1);
 }
 
 static inline uint32_t
