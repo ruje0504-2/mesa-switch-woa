@@ -453,15 +453,38 @@ void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
    }
 }
 
+/* Makes room for views behind `srvEnd`. The slots there are empty, so setting
+ * them to nothing is left out: returns how many of the slots remain. */
+UINT srvs_extend(Device *dev, Stage stage, UINT start, UINT count, const D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+   if (start > D3D_SRV_SLOTS || count > D3D_SRV_SLOTS - start) { TG_ERROR(dev, E_INVALIDARG); return 0; }
+   uint32_t &end = dev->stage[stage].srvEnd;
+   while (count && start + count > end && !views[count - 1].pDrvPrivate)
+      --count;
+   if (count)
+      end = std::max(end, start + count);
+   return count;
+}
+
+[[gnu::noinline]]
+static void set_further_resources(Device *dev, Stage stage, UINT start, UINT count,
+                                  const D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+   if ((count = srvs_extend(dev, stage, start, count, views)))
+      set_shader_resources(dev, stage, start, count, views);
+}
+
 void set_shader_resources(Device *dev, Stage stage, UINT start, UINT count,
                           const D3D10DDI_HSHADERRESOURCEVIEW *views)
 {
-   if (start > D3D_SRV_SLOTS || count > D3D_SRV_SLOTS - start || (count && !views)) { TG_ERROR(dev, E_INVALIDARG); return; }
+   if (count && !views) { TG_ERROR(dev, E_INVALIDARG); return; }
+   StageBindings &s = dev->stage[stage];
+   if (start > s.srvEnd || count > s.srvEnd - start)
+      return set_further_resources(dev, stage, start, count, views);
    for (UINT i = 0; i < count; ++i) {
       const auto *v = static_cast<const View *>(views[i].pDrvPrivate);
       if (v && (v->dev != dev || v->type != ViewType::SRV)) { TG_ERROR(dev, E_INVALIDARG); return; }
    }
-   StageBindings &s = dev->stage[stage];
    for (UINT i = 0; i < count; i++) {
       View *view = static_cast<View *>(views[i].pDrvPrivate);
       if (s.srv[start + i] != view) {

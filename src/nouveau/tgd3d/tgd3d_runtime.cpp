@@ -408,6 +408,7 @@ void release_parked_images(Device *dev)
       ImageStorage storage;
       storage.image = p->parked_image;
       storage.memory = p->parked_memory;
+      storage.cachedViews = 1; /* There may be some, nobody counted them. */
       for (unsigned i = 0; i < ARRAYSIZE(storage.blitViews); ++i)
          storage.blitViews[i].handle = p->parked_blit_views[i];
       /* image_create also reserved a retirement record for this owner.

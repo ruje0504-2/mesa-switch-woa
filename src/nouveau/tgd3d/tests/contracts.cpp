@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1402,6 +1403,7 @@ static void retirement_oom_contract()
          buf[i]->dev = &dev; buf[i]->kind = ResKind::Buffer; buf[i]->size = 64;
          buf[i]->slice = {chunk, i * 256, 64}; buf[i]->sliceLastUse = 5 - i;
          buf[i]->next = dev.resources; dev.resources = buf[i];
+         if (i) buf[0]->previous = buf[1];
       }
       bool escaped = false;
       program_fail_new_after(0);
@@ -1935,6 +1937,7 @@ static void rotated_views()
    View va, vb; va.res = &a; vb.res = &b;
    va.cache[0] = {a.storage.image, handle<VkImageView>(30), false};
    vb.cache[0] = {a.storage.image, handle<VkImageView>(31), false};
+   a.storage.cachedViews = 3; // With one that `vb` gave up since.
    va.handle = 7; va.handleImage = vb.handleImage = a.storage.image; vb.handle = 8;
    dev.views = {&va, &vb};
    defer(&dev, DeferredType::ImageView, 32, 0, a.storage.image);
@@ -1950,13 +1953,301 @@ static void rotated_views()
    CHECK(!va.handle && !vb.handle); // The next image may have the same address.
    events.clear();
    a.storage.lastUse = 2;
-   va.cache[0] = {a.storage.image, handle<VkImageView>(33), false};
+   va.cache[0] = {a.storage.image, handle<VkImageView>(33), false}; a.storage.cachedViews = 1;
    storage_destroy(&dev, a.storage, false);
    CHECK(events.empty() && dev.deferred.size() == 3);
    completedValue = 1; retire(&dev); CHECK(events.empty());
    completedValue = 2; retire(&dev);
    CHECK(events == std::vector<unsigned>({4,5,6}) && dev.deferred.empty());
    std::puts("PASS: rotated cached/deferred views die before their image and memory");
+}
+
+/* Textures and views come and go while a game draws. In whatever order that
+ * happens, a Vulkan view has to outlive the commands which use it and to go
+ * before its image. The end of something must not disturb the open render pass
+ * or a clear which waits, unless that is about the same. */
+static struct Lifetimes {
+   struct Used { uint64_t image, until; }; // The last submission with a command which uses it.
+   Device *dev; uint64_t created; unsigned draws; bool pass;
+   std::map<uint64_t, uint64_t> images;
+   std::map<uint64_t, Used> views;
+   uint32_t handles[NVK_TGD3D_MAX_HANDLES];
+   void use(uint64_t view)
+   {
+      CHECK(views.count(view) && images.count(views[view].image));
+      views[view].until = images[views[view].image] = dev->recordingSeq();
+   }
+} lifetimes;
+
+static void view_lifetime_contract()
+{
+   unsigned passes = 0, clears = 0, atOnce = 0, later = 0, foreign = 0;
+   for (uint32_t run = 1; run <= 24; ++run) {
+      reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+      lifetimes = {}; lifetimes.dev = &dev;
+      adapter.vk.caps.memory.memoryTypeCount = 1;
+      adapter.vk.vk.GetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties *out) VKAPI_CALL { *out = {~0u, ~0u, ~0u}; };
+      dev.interfaceVersion = D3D11_1_DDI_INTERFACE_VERSION;
+      auto &binding = dev.vk.Binding; binding.owner = dev.vkdev;
+      binding.set_handles = [](VkCommandBuffer, uint32_t first, uint32_t count, const uint32_t *handles) VKAPI_CALL { std::copy_n(handles, count, lifetimes.handles + first); };
+      binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL {};
+      binding.get_sampler_handle = [](VkSampler) VKAPI_CALL { return 1u << 20; };
+      binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+      binding.get_texel_buffer_handle = [](VkBufferView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL { *out = handle<VkSampler>(5); return VK_SUCCESS; };
+      dev.vk.CreateImage = [](VkDevice, const VkImageCreateInfo *, const VkAllocationCallbacks *, VkImage *out) VKAPI_CALL {
+         *out = handle<VkImage>(++lifetimes.created); lifetimes.images[lifetimes.created] = 0; return VK_SUCCESS;
+      };
+      dev.vk.GetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements *out) VKAPI_CALL { *out = {16384, 4096, 1}; };
+      dev.vk.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo *, const VkAllocationCallbacks *, VkDeviceMemory *out) VKAPI_CALL { *out = handle<VkDeviceMemory>(6); return VK_SUCCESS; };
+      dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *, VkImageView *out) VKAPI_CALL {
+         CHECK(lifetimes.images.count((uint64_t)info->image));
+         *out = handle<VkImageView>(++lifetimes.created); lifetimes.views[lifetimes.created] = {(uint64_t)info->image, 0}; return VK_SUCCESS;
+      };
+      dev.vk.DestroyImageView = [](VkDevice, VkImageView view, const VkAllocationCallbacks *) VKAPI_CALL {
+         const auto found = lifetimes.views.find((uint64_t)view);
+         CHECK(found != lifetimes.views.end() && found->second.until <= completedValue && lifetimes.images.count(found->second.image));
+         lifetimes.views.erase(found);
+      };
+      dev.vk.DestroyImage = [](VkDevice, VkImage image, const VkAllocationCallbacks *) VKAPI_CALL {
+         CHECK(lifetimes.images.count((uint64_t)image) && lifetimes.images[(uint64_t)image] <= completedValue);
+         for (const auto &view : lifetimes.views) CHECK(view.second.image != (uint64_t)image);
+         lifetimes.images.erase((uint64_t)image);
+      };
+      dev.vk.BeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo *) VKAPI_CALL { std::fill_n(lifetimes.handles, NVK_TGD3D_MAX_HANDLES, 0xbad); return VK_SUCCESS; };
+      dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
+         CHECK(!lifetimes.pass); lifetimes.pass = true;
+         for (uint32_t i = 0; i < info->colorAttachmentCount; ++i)
+            if (info->pColorAttachments[i].imageView) lifetimes.use((uint64_t)info->pColorAttachments[i].imageView);
+         if (info->pDepthAttachment) lifetimes.use((uint64_t)info->pDepthAttachment->imageView);
+      };
+      dev.vk.CmdEndRendering = [](VkCommandBuffer) VKAPI_CALL { CHECK(lifetimes.pass); lifetimes.pass = false; };
+      dev.vk.CmdDraw = [](VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) VKAPI_CALL {
+         CHECK(lifetimes.pass); ++lifetimes.draws;
+         for (uint32_t slot = 0; slot < 4; ++slot)
+            if (const uint32_t view = lifetimes.handles[STAGE_PS * 48 + 16 + slot]) lifetimes.use(view);
+      };
+      dev.framePools.push_back(handle<VkDescriptorPool>(200));
+      CHECK(device_layouts_create(&dev) == S_OK && dev.directSrvs == 32);
+      D3D10DDI_DEVICEFUNCS table = {}; draw_fill_table(&table); state_fill_table(&table); shader_fill_table(&table); resource_fill_table(&table);
+      DXGI1_1_DDI_BASE_FUNCTIONS dxgi = {}; dxgi_fill_table(&dxgi, true);
+      Shader vs, ps; vs.dev = ps.dev = &dev; vs.stage = STAGE_VS; ps.stage = STAGE_PS;
+      vs.variants.push_back({0, handle<VkShaderEXT>(600)}); ps.variants.push_back({0, handle<VkShaderEXT>(601)});
+      ps.srvMask[0] = 15; ps.srvKind[0] = ps.srvKind[1] = 5; ps.srvKind[2] = ps.srvKind[3] = 6; // Texture2D and Texture2DArray
+      vs.srvs_known(); ps.srvs_known();
+      table.pfnVsSetShader({&dev}, {&vs}); table.pfnPsSetShader({&dev}, {&ps});
+      const D3D10_DDI_VIEWPORT viewport{0, 0, 32, 32, 0, 1}; table.pfnSetViewports({&dev}, 1, 0, &viewport);
+
+      struct AView { alignas(View) BYTE bytes[sizeof(View)]; View *get() { return reinterpret_cast<View *>(bytes); } };
+      struct Texture {
+         alignas(Resource) BYTE bytes[sizeof(Resource)];
+         bool depth; std::vector<std::unique_ptr<AView>> views;
+         Resource *get() { return reinterpret_cast<Resource *>(bytes); }
+      };
+      std::vector<std::unique_ptr<Texture>> textures;
+      uint32_t seed = run;
+      const auto pick = [&](size_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % uint32_t(n); };
+      const auto create = [&] {
+         auto t = std::make_unique<Texture>(); t->depth = !pick(4);
+         const D3D10DDI_MIPINFO mip{32, 32, 1, 32, 32, 1};
+         D3D10DDIARG_CREATERESOURCE d = {}; d.pMipInfoList = &mip; d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+         d.BindFlags = t->depth ? UINT(D3D10_DDI_BIND_DEPTH_STENCIL) : UINT(D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET);
+         d.Format = t->depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+         d.SampleDesc.Count = 1; d.MipLevels = 1; d.ArraySize = 2;
+         table.pfnCreateResource({&dev}, &d, {t->bytes}, {}); CHECK(!setErrorCalls && t->get()->storage.image);
+         textures.push_back(std::move(t));
+      };
+      const auto create_view = [&](Texture &t) {
+         auto v = std::make_unique<AView>();
+         const auto fill = [&](auto d) {
+            d.hDrvResource = {t.bytes}; d.Format = t.depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; return d;
+         };
+         if (t.depth) {
+            auto d = fill(D3D10DDIARG_CREATEDEPTHSTENCILVIEW{}); d.Tex2D = {0, pick(2), 1};
+            table.pfnCreateDepthStencilView({&dev}, &d, {v->bytes}, {});
+         } else if (pick(2)) {
+            auto d = fill(D3D10DDIARG_CREATERENDERTARGETVIEW{}); d.Tex2D = {0, pick(2), 1};
+            table.pfnCreateRenderTargetView({&dev}, &d, {v->bytes}, {});
+         } else {
+            auto d = fill(D3D10DDIARG_CREATESHADERRESOURCEVIEW{}); d.Tex2D = {0, 0, 1, 2};
+            table.pfnCreateShaderResourceView({&dev}, &d, {v->bytes}, {});
+         }
+         CHECK(!setErrorCalls && v->get()->res == t.get()); t.views.push_back(std::move(v));
+      };
+      const auto waiting = [&](const View *view) {
+         for (const PendingClear &clear : dev.pendingClears) if (clear.view == view) return true;
+         return false;
+      };
+      const auto idle = [&](const Resource &res) { return res.storage.lastUse <= completedValue; };
+      const auto destroy_view = [&](Texture &t, size_t n) {
+         View *view = t.views[n]->get(); const ViewType type = view->type;
+         const bool target = view == dev.dsv || std::count(std::begin(dev.rtv), std::end(dev.rtv), view);
+         const bool pass = lifetimes.pass, clear = waiting(view); const size_t clears = dev.pendingClears.size();
+         const std::vector<View::Entry> entries(std::begin(view->cache), std::end(view->cache));
+         const uint64_t image = (uint64_t)t.get()->storage.image;
+         if (type == ViewType::SRV) table.pfnDestroyShaderResourceView({&dev}, {view});
+         else if (type == ViewType::RTV) table.pfnDestroyRenderTargetView({&dev}, {view});
+         else table.pfnDestroyDepthStencilView({&dev}, {view});
+         CHECK(lifetimes.pass == (pass && !target) && dev.pendingClears.size() == (clear ? 0 : clears));
+         CHECK(dev.dsv != view && !std::count(std::begin(dev.rtv), std::end(dev.rtv), view));
+         for (const auto &stage : dev.stage) CHECK(!std::count(std::begin(stage.srv), std::end(stage.srv), view));
+         passes += lifetimes.pass; ::events.clear();
+         for (const auto &entry : entries) {
+            if (!entry.view) continue;
+            const bool own = (uint64_t)entry.image == image, gone = !lifetimes.views.count((uint64_t)entry.view);
+            CHECK(!own || gone == idle(*t.get()));
+            atOnce += gone; later += !gone; foreign += !own;
+         }
+         t.views.erase(t.views.begin() + n);
+      };
+      const auto destroy = [&](size_t n) {
+         Texture &t = *textures[n];
+         while (!t.views.empty()) destroy_view(t, pick(t.views.size()));
+         const bool pass = lifetimes.pass, done = idle(*t.get()); const size_t clears = dev.pendingClears.size();
+         const uint64_t image = (uint64_t)t.get()->storage.image;
+         table.pfnDestroyResource({&dev}, {t.bytes});
+         CHECK(lifetimes.pass == pass && dev.pendingClears.size() == clears && lifetimes.images.count(image) == !done);
+         textures.erase(textures.begin() + n);
+      };
+      const auto submit = [&] { if (dev.cmdHasWork || !dev.pendingClears.empty()) CHECK(flush(&dev, false) == S_OK && !lifetimes.pass); };
+      const auto complete = [&](uint64_t value) { completedValue = value; if (pick(2)) retire(&dev); };
+      for (unsigned step = 0; step < 4000; ++step) {
+         const uint32_t kind = pick(32);
+         Texture *t = textures.empty() ? nullptr : textures[pick(textures.size())].get();
+         View *view = t && !t->views.empty() ? t->views[pick(t->views.size())]->get() : nullptr;
+         if (!t || (kind < 2 && textures.size() < 12)) create();
+         else if (kind < 5) { if (t->views.size() < 5) create_view(*t); }
+         else if (kind < 9) {
+            /* Also where no shader looks, and with nothing around it. */
+            D3D10DDI_HSHADERRESOURCEVIEW slots[3]{}; const UINT count = 1 + pick(3), at = pick(count), first = pick(8) ? pick(5) : pick(D3D_SRV_SLOTS - 2);
+            slots[at] = {view};
+            const auto set = pick(8) ? table.pfnPsSetShaderResources : table.pfnVsSetShaderResources;
+            if (view && view->type == ViewType::SRV) { set({&dev}, first, count, slots); CHECK(dev.stage[set == table.pfnPsSetShaderResources ? STAGE_PS : STAGE_VS].srv[first + at] == view); }
+         } else if (kind == 9) { const D3D10DDI_HSHADERRESOURCEVIEW none[D3D_SRV_SLOTS]{}; table.pfnPsSetShaderResources({&dev}, 0, pick(2) ? 5 : D3D_SRV_SLOTS, none); }
+         else if (kind < 13) {
+            /* One of the two kinds of targets, the others stay. */
+            D3D10DDI_HRENDERTARGETVIEW rtvs[2]{{dev.rtv[0]}, {dev.rtv[1]}}; D3D10DDI_HDEPTHSTENCILVIEW dsv{dev.dsv};
+            if (view && view->type == ViewType::RTV) { rtvs[pick(2)] = {view}; if (rtvs[0].pDrvPrivate == rtvs[1].pDrvPrivate) rtvs[1] = {}; }
+            else if (view && view->type == ViewType::DSV) dsv = {view};
+            else if (pick(2)) dsv = {}; else rtvs[pick(2)] = {};
+            table.pfnSetRenderTargets({&dev}, rtvs, 2, 6, dsv);
+         } else if (kind < 22) {
+            const unsigned before = lifetimes.draws; const bool any = dev.rtv[0] || dev.rtv[1] || dev.dsv;
+            table.pfnDraw({&dev}, 3, 0); CHECK(lifetimes.draws == before + any && lifetimes.pass == any);
+         } else if (kind < 24) {
+            FLOAT color[4]{1, 1, 1, 1};
+            if (view && view->type == ViewType::RTV) table.pfnClearRenderTargetView({&dev}, {view}, color);
+            else if (view && view->type == ViewType::DSV) table.pfnClearDepthStencilView({&dev}, {view}, D3D10_DDI_CLEAR_DEPTH, 1, 0);
+            clears += !dev.pendingClears.empty();
+         } else if (kind == 24) submit();
+         else if (kind < 27) complete(completedValue + pick(size_t(dev.submitted - completedValue) + 1));
+         else if (kind == 27) {
+            std::vector<DXGI_DDI_HRESOURCE> chain; // In front, as they are and with their views.
+            for (auto &other : textures) if (!other->depth && chain.size() < 3) chain.push_back((DXGI_DDI_HRESOURCE)other->get());
+            DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {};
+            rotate.hDevice = (DXGI_DDI_HDEVICE)&dev; rotate.Resources = UINT(chain.size()); rotate.pResources = chain.data();
+            if (chain.size() > 1) CHECK(SUCCEEDED(dxgi.pfnRotateResourceIdentities(&rotate)));
+         } else if (kind < 31) { if (view) destroy_view(*t, pick(t->views.size())); }
+         else destroy(pick(textures.size()));
+         CHECK(!setErrorCalls && SUCCEEDED(dev.lost));
+         /* What the driver keeps to find things quickly has to be right. */
+         size_t count = 0; std::map<uint64_t, unsigned> cached;
+         for (const Resource *r = dev.resources; r; r = r->next) {
+            CHECK(++count <= textures.size() && (r->previous ? r->previous->next == r : dev.resources == r));
+            CHECK(std::any_of(textures.begin(), textures.end(), [&](auto &x) { return x->get() == r; }));
+         }
+         CHECK(count == textures.size()); count = 0;
+         for (auto &x : textures) for (auto &v : x->views) { CHECK(dev.views[v->get()->index] == v->get()); ++count; }
+         CHECK(count == dev.views.size());
+         for (const auto &stage : dev.stage) CHECK(std::all_of(stage.srv + stage.srvEnd, std::end(stage.srv), [](const View *v) { return !v; }));
+         for (const View *v : dev.views) for (const auto &entry : v->cache) if (entry.view) ++cached[(uint64_t)entry.image];
+         for (auto &x : textures) CHECK(cached[(uint64_t)x->get()->storage.image] <= x->get()->storage.cachedViews);
+      }
+      while (!textures.empty()) destroy(pick(textures.size()));
+      submit(); completedValue = dev.submitted; retire(&dev);
+      CHECK(lifetimes.images.empty() && lifetimes.views.empty() && dev.views.empty() && !dev.resources && dev.deferred.empty() && !dev.deferredReserved);
+      cmd_destroy(&dev);
+   }
+   CHECK(passes > 2000 && clears > 500 && atOnce > 500 && later > 2000 && foreign > 500);
+   std::puts("PASS: views outlive the commands which use them and go before their image, also after rotations, and what ends leaves the open render pass and clears of others alone (CPU control)");
+}
+
+/* Every stage has slots of its own for textures. Once a view is destroyed none
+ * of them has it any more, wherever it was, and nothing else was changed. */
+static void bound_views_contract()
+{
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+   decltype(table.pfnPsSetShaderResources) const set[] = {table.pfnVsSetShaderResources, table.pfnHsSetShaderResources, table.pfnDsSetShaderResources,
+                                                         table.pfnGsSetShaderResources, table.pfnPsSetShaderResources, table.pfnCsSetShaderResources};
+   constexpr Stage stages[] = {STAGE_VS, STAGE_HS, STAGE_DS, STAGE_GS, STAGE_PS, STAGE_CS};
+   Resource image; image.dev = &dev; image.kind = ResKind::Image;
+   alignas(View) BYTE storage[2][sizeof(View)];
+   for (unsigned i = 0; i < std::size(set); ++i) {
+      View *views[2];
+      for (unsigned v = 0; v < 2; ++v) {
+         views[v] = new (storage[v]) View; views[v]->dev = &dev; views[v]->res = &image; views[v]->type = ViewType::SRV;
+         views[v]->index = v; dev.views.push_back(views[v]);
+      }
+      auto &slots = dev.stage[stages[i]].srv;
+      std::vector<View *> expected(D3D_SRV_SLOTS);
+      const auto bind = [&](UINT start, UINT count, std::initializer_list<View *> list) {
+         std::vector<D3D10DDI_HSHADERRESOURCEVIEW> handles(D3D_SRV_SLOTS + 2);
+         std::transform(list.begin(), list.end(), handles.begin(), [](View *v) { return D3D10DDI_HSHADERRESOURCEVIEW{v}; });
+         set[i]({&dev}, start, count, handles.data());
+         return std::equal(expected.begin(), expected.end(), slots);
+      };
+      const auto failed = [&] { const bool once = setErrorCalls == 1 && lastError == E_INVALIDARG; setErrorCalls = 0; return once; };
+      CHECK(bind(0, D3D_SRV_SLOTS, {}) && bind(D3D_SRV_SLOTS, 0, {}) && !setErrorCalls); // The runtime clears all when it begins.
+      expected[3] = views[0]; CHECK(bind(3, 1, {views[0]}));
+      expected[0] = views[1]; CHECK(bind(0, 3, {views[1]}));
+      expected[9] = views[0]; CHECK(bind(9, 100, {views[0]}));
+      expected[126] = views[0]; CHECK(bind(126, 2, {views[0]}));
+      expected[127] = views[1]; CHECK(bind(127, 1, {views[1]}));
+      CHECK(bind(D3D_SRV_SLOTS, 1, {}) && failed() && bind(127, 2, {}) && failed() && bind(1, D3D_SRV_SLOTS, {}) && failed());
+      CHECK(bind(UINT_MAX, 2, {}) && failed() && bind(2, UINT_MAX, {}) && failed());
+      set[i]({&dev}, 0, 1, nullptr); CHECK(failed() && bind(0, 0, {}));
+      View other; other.dev = &dev; other.res = &image; other.type = ViewType::RTV; // No view for shaders: none of them is bound.
+      CHECK(bind(5, 2, {views[0], &other}) && failed());
+      table.pfnDestroyShaderResourceView({&dev}, {views[0]});
+      std::replace(expected.begin(), expected.end(), views[0], (View *)nullptr); CHECK(std::equal(expected.begin(), expected.end(), slots));
+      expected[127] = nullptr; CHECK(bind(100, 28, {}));
+      table.pfnDestroyShaderResourceView({&dev}, {views[1]});
+      CHECK(std::count(std::begin(slots), std::end(slots), nullptr) == D3D_SRV_SLOTS && dev.views.empty() && !setErrorCalls);
+   }
+   /* So it is with what is written. Only the end of what the open pass renders
+    * to ends it, and what comes next learns which state it has to look at. */
+   const auto create = [&](ViewType type) {
+      View *view = new (storage[0]) View; view->dev = &dev; view->res = &image; view->type = type;
+      dev.views.push_back(view); dev.dirty = 0; dev.rendering = true;
+      return view;
+   };
+   View others[4]; View *&target = dev.rtv[7], *&graphics = dev.graphicsUav[63], *&compute = dev.computeUav[63];
+   dev.rtv[0] = &others[0]; dev.dsv = &others[1]; dev.graphicsUav[0] = &others[2]; dev.computeUav[0] = &others[3];
+   Chunk chunk; chunk.live = 3; dev.cmdHasWork = true;
+   for (const bool bound : {false, true}) {
+      View *view = create(ViewType::RTV); if (bound) target = view;
+      table.pfnDestroyRenderTargetView({&dev}, {view});
+      CHECK(!target && dev.rendering == !bound && dev.dirty == (bound ? uint32_t(DIRTY_BLEND) : 0));
+      view = create(ViewType::UAV); view->counter = {&chunk, 0, 4}; if (bound) graphics = compute = view;
+      table.pfnDestroyUnorderedAccessView({&dev}, {view});
+      CHECK(!graphics && !compute && dev.rendering && dev.dirty == (bound ? uint32_t(DIRTY_GRAPHICS_UAVS) : 0));
+      CHECK(chunk.live == 2u - bound && chunk.lastUse == dev.recordingSeq());
+      view = create(ViewType::DSV); if (bound) dev.dsv = view;
+      table.pfnDestroyDepthStencilView({&dev}, {view});
+      CHECK(dev.dsv == (bound ? nullptr : &others[1]) && dev.rendering == !bound);
+      CHECK(dev.dirty == (bound ? uint32_t(DIRTY_DEPTH_STENCIL | DIRTY_BLEND) : 0));
+   }
+   CHECK(dev.rtv[0] == &others[0] && dev.graphicsUav[0] == &others[2] && dev.computeUav[0] == &others[3] && dev.views.empty());
+   /* The runtime destroys the views before their resource. Should one be left it is bound nowhere either. */
+   alignas(Resource) BYTE bytes[sizeof(Resource)]; Resource *res = new (bytes) Resource;
+   res->dev = &dev; res->kind = ResKind::Image; dev.resources = res;
+   View *left = create(ViewType::RTV); left->res = res; res->views = target = left;
+   table.pfnDestroyResource({&dev}, {res});
+   CHECK(!target && !dev.rendering && !dev.resources && dev.rtv[0] == &others[0] && !setErrorCalls);
+   dev.views.clear(); left->~View();
+   std::puts("PASS: views can be bound to every slot of each stage, invalid calls bind nothing, and a destroyed view is bound nowhere (CPU control)");
 }
 
 static void graphics_storage_layout()
@@ -5635,7 +5926,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();

@@ -44,7 +44,7 @@ HRESULT device_layouts_create(Device *dev)
     * all 16 textures of three kinds which a Direct3D 9 shader may name. The
     * application has to use more than 32 SRVs in a stage to leave this path. */
    if (dev->vk.Binding.owner)
-      dev->directSrvs = dev->interfaceVersion == D3D9_RUNTIME_INTERFACE ? 48 : 32;
+      dev->directSrvs = dev->interfaceVersion == D3D9_RUNTIME_INTERFACE ? D3D9_SRV_SLOTS : 32;
    std::vector<VkDescriptorSetLayoutBinding> bindings[SET_GRAPHICS_UAV + 1];
    try {
       bindings[SET_CB].reserve(GRAPHICS_STAGE_COUNT * caps.cbSlots);

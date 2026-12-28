@@ -36,6 +36,8 @@ struct Scene : D3D {
    QueryObject queries[FRAMES][QUERIES];
    unsigned frame = 0;
    std::vector<Buffer> idle; /* resources a game keeps but does not use in this frame */
+   std::vector<Texture> idleTextures;
+   std::vector<ShaderResourceView> idleViews;
 
    explicit Scene(Device11 &device) : D3D(device)
    {
@@ -227,6 +229,11 @@ struct Scene : D3D {
    {
       if (!strcmp(name, "flush_2000") && idle.empty())
          for (unsigned i = 0; i < 2000; i++) idle.push_back(buffer(256, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_DEFAULT));
+      if (!strcmp(name, "new_texture_2000") && idleTextures.empty())
+         for (unsigned i = 0; i < 2000; i++) {
+            idleTextures.push_back(texture({4, 4, 1, 1}));
+            idleViews.push_back(srv(idleTextures.back(), {4, 4, 1, 1}));
+         }
    }
 };
 
@@ -337,6 +344,14 @@ const BenchCase<Scene> cases[] = {
        s.draw();
        s.ddi.pfnDestroyShaderResourceView(s.h, v.handle);
        s.ddi.pfnDestroyResource(s.h, t.handle); }, 100, "create, use and destroy a texture"},
+   {"new_texture_2000", [](Scene &s, unsigned) {
+       const TextureDesc d = {64, 64, 1, 1};
+       const Texture t = s.texture(d);
+       const ShaderResourceView v = s.srv(t, d);
+       s.ddi.pfnPsSetShaderResources(s.h, 0, 1, &v.handle);
+       s.draw();
+       s.ddi.pfnDestroyShaderResourceView(s.h, v.handle);
+       s.ddi.pfnDestroyResource(s.h, t.handle); }, 100, "the same without data, with 2000 unused textures and views alive"},
    {"depth_sampled", [](Scene &s, unsigned i) {
        if (!i) s.read_depth();
        s.update(s.objectConstants, 256, i); s.draw(); }, 1000, "cb_discard while the depth buffer is a texture as well"},
@@ -361,6 +376,8 @@ int main(int argc, char **argv)
       bench_run(scene, cases, options);
       /* Objects go with the device; the runtime destroys them one by one. */
       for (auto &b : scene.idle) scene.ddi.pfnDestroyResource(scene.h, b.handle);
+      for (auto &v : scene.idleViews) scene.ddi.pfnDestroyShaderResourceView(scene.h, v.handle);
+      for (auto &t : scene.idleTextures) scene.ddi.pfnDestroyResource(scene.h, t.handle);
    }
    return 0;
 }
