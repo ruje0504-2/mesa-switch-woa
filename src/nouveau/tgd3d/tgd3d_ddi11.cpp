@@ -719,7 +719,7 @@ static void common_table(Table *table)
    TGD3D_DEVICE_ENTRY(table, pfnCheckDirectFlipSupport, CheckDirectFlip);
    TGD3D_DEVICE_ENTRY(table, pfnClearView, ClearView11);
    TGD3D_DEVICE_ENTRY(table, pfnDiscard, Discard);
-   table->pfnDynamicConstantBufferMapNoOverwrite = old.pfnResourceMap;
+   table->pfnDynamicConstantBufferMapNoOverwrite = old.pfnDynamicIABufferMapNoOverwrite;
    TGD3D_DEVICE_ENTRY(table, pfnDrawInstancedIndirect, DrawIndirect11);
    TGD3D_DEVICE_ENTRY(table, pfnDrawIndexedInstancedIndirect, DrawIndexedIndirect11);
    if constexpr (std::is_same_v<Table, D3DWDDM2_0DDI_DEVICEFUNCS>) {

@@ -1544,24 +1544,41 @@ static void APIENTRY ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE 
    map.upload = Slice();
 }
 
-/* Maps for new contents and unmaps of vertex, index and constant buffers come
- * by the thousand in a frame. Storage of the pool is private to the device and
- * always mapped, which leaves little to check. */
+/* Vertex, index and constant buffers are mapped and unmapped by the thousand
+ * in a frame. Their storage stays mapped, which leaves little to check. */
+static inline bool stays_mapped(const Device *dev, const Resource *res)
+{
+   const Chunk *chunk = res->kind == ResKind::Buffer ? res->slice.chunk : nullptr;
+   return chunk && chunk->cpu && SUCCEEDED(dev->lost) && !res->offered &&
+          !(chunk->runtime && runtime_is_offered(chunk->runtime));
+}
+
+static inline void buffer_mapped(Resource *res, D3D10DDI_MAPPED_SUBRESOURCE *out)
+{
+   out->pData = res->slice.cpu();
+   out->RowPitch = out->DepthPitch = (UINT)res->size;
+   res->bufferMapped = true;
+}
+
 static void APIENTRY BufferMapDiscard(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub,
                                       D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out)
 {
    Device *dev = D(hDevice);
    Resource *res = R(hResource);
-   if (res->kind == ResKind::Buffer && type == D3D10_DDI_MAP_WRITE_DISCARD && !res->offered &&
-       res->slice && res->slice.chunk->kind == ChunkKind::Slab && SUCCEEDED(dev->lost)) {
+   if (type == D3D10_DDI_MAP_WRITE_DISCARD && stays_mapped(dev, res)) {
       const uint64_t last = pending_use(dev, res);
-      if (!last || buffer_exchange(dev, res, last)) {
-         out->pData = res->slice.cpu();
-         out->RowPitch = out->DepthPitch = (UINT)res->size;
-         res->bufferMapped = true;
-         return;
-      }
+      if (!last || buffer_exchange(dev, res, last))
+         return buffer_mapped(res, out);
    }
+   ResourceMap(hDevice, hResource, sub, type, flags, out);
+}
+
+static void APIENTRY BufferMapNoOverwrite(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource, UINT sub,
+                                          D3D10_DDI_MAP type, UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out)
+{
+   Resource *res = R(hResource);
+   if (type == D3D10_DDI_MAP_WRITE_NOOVERWRITE && stays_mapped(D(hDevice), res))
+      return buffer_mapped(res, out);
    ResourceMap(hDevice, hResource, sub, type, flags, out);
 }
 
@@ -2065,13 +2082,13 @@ void resource_fill_table(D3D10DDI_DEVICEFUNCS *t, CommonDdi mode)
    TGD3D_COMMON_ENTRY(t, pfnDestroyDepthStencilView, DestroyDepthStencilView, mode);
    TGD3D_COMMON_ENTRY(t, pfnResourceMap, ResourceMap, mode);
    TGD3D_COMMON_ENTRY(t, pfnResourceUnmap, ResourceUnmap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferMapNoOverwrite, ResourceMap, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferMapNoOverwrite, BufferMapNoOverwrite, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferMapDiscard, BufferMapDiscard, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicIABufferUnmap, BufferUnmap, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicConstantBufferMapDiscard, BufferMapDiscard, mode);
    TGD3D_COMMON_ENTRY(t, pfnDynamicConstantBufferUnmap, BufferUnmap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicResourceMapDiscard, ResourceMap, mode);
-   TGD3D_COMMON_ENTRY(t, pfnDynamicResourceUnmap, ResourceUnmap, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicResourceMapDiscard, BufferMapDiscard, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDynamicResourceUnmap, BufferUnmap, mode);
    TGD3D_COMMON_ENTRY(t, pfnStagingResourceMap, ResourceMap, mode);
    TGD3D_COMMON_ENTRY(t, pfnStagingResourceUnmap, ResourceUnmap, mode);
    TGD3D_COMMON_ENTRY(t, pfnResourceIsStagingBusy, ResourceIsStagingBusy, mode);

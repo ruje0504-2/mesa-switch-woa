@@ -431,14 +431,32 @@ static void buffer_rename_contracts()
       table.pfnCreateResource({&dev}, &desc, {res}, {h<HANDLE>(1)});
       CHECK(!s.errors && res->slice.chunk->runtime && res->slice.chunk->kind == ChunkKind::Dedicated);
    };
+   // The runtime chooses the entry by what the buffer is for. All do the same.
+   const decltype(table.pfnResourceMap) maps[2][4] = {
+      {table.pfnDynamicIABufferMapNoOverwrite, table.pfnDynamicConstantBufferMapNoOverwrite, table.pfnResourceMap,
+       table.pfnDynamicIABufferMapNoOverwrite},
+      {table.pfnDynamicIABufferMapDiscard, table.pfnDynamicConstantBufferMapDiscard, table.pfnDynamicResourceMapDiscard,
+       table.pfnResourceMap}};
+   const decltype(table.pfnResourceUnmap) unmaps[4] = {
+      table.pfnDynamicIABufferUnmap, table.pfnDynamicConstantBufferUnmap, table.pfnDynamicResourceUnmap, table.pfnResourceUnmap};
+   UINT entry = 0;
    auto map = [&](Resource *res, bool discard) {
-      D3D10DDI_MAPPED_SUBRESOURCE result = {};
-      if (discard) table.pfnDynamicIABufferMapDiscard({&dev}, {res}, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &result);
-      else table.pfnDynamicIABufferMapNoOverwrite({&dev}, {res}, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &result);
-      if (!result.pData) return static_cast<BYTE *>(nullptr);
+      D3D10DDI_MAPPED_SUBRESOURCE result = {&entry, 77, 77};
+      const UINT way = entry++ % 4;
+      maps[discard][way]({&dev}, {res}, 0, discard ? D3D10_DDI_MAP_WRITE_DISCARD : D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &result);
+      if (!result.pData) { CHECK(!result.RowPitch && !result.DepthPitch && !res->bufferMapped); return static_cast<BYTE *>(nullptr); }
       CHECK(res->bufferMapped && result.RowPitch == res->size && result.DepthPitch == res->size);
-      table.pfnDynamicIABufferUnmap({&dev}, {res}, 0); CHECK(!res->bufferMapped);
+      unmaps[way]({&dev}, {res}, 0); CHECK(!res->bufferMapped);
       return static_cast<BYTE *>(result.pData);
+   };
+   // Neither of them maps the buffer or changes anything about it.
+   auto refused = [&](Resource *res) {
+      const Slice still = res->slice; const UINT renames = dev.renames;
+      for (UINT i = 0; i < 8; ++i) {
+         CHECK(!map(res, i / 4) && s.errors == 1); s.errors = 0;
+         CHECK(res->slice.chunk == still.chunk && res->slice.offset == still.offset && dev.renames == renames);
+      }
+      return true;
    };
    create(a, 256); create(b, 200); create(c, 256);
    CHECK(s.allocations.size() == 3 && s.pooled.empty());
@@ -454,6 +472,14 @@ static void buffer_rename_contracts()
    retire(&dev); CHECK(!s.deallocations && s.allocations.size() == 3);
    s.render = 1; retire(&dev);
    CHECK(s.deallocations == 1 && s.allocations.size() == 2 && !resource_runtime(a) && resource_runtime(b));
+   // An entry does what the mode says, whatever it is called.
+   for (UINT i = 0; i < 8; ++i) for (const bool discard : {false, true}) {
+      D3D10DDI_MAPPED_SUBRESOURCE result = {}; BYTE *before = a->slice.cpu(); a->sliceLastUse = ++dev.submitted;
+      maps[i / 4][i % 4]({&dev}, {a}, 0, discard ? D3D10_DDI_MAP_WRITE_DISCARD : D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &result);
+      CHECK(result.pData == a->slice.cpu() && (result.pData != before) == discard && a->bufferMapped && !s.errors);
+      unmaps[i % 4]({&dev}, {a}, 0); s.render = dev.submitted; retire(&dev);
+   }
+   dev.renames = 1;
    // From here on it costs no allocation. Two buffers share a slab, every
    // generation keeps its bytes while it is in use, slots are used again.
    struct Generation { BYTE *cpu; BYTE value; uint64_t seq; };
@@ -506,8 +532,7 @@ static void buffer_rename_contracts()
    // A device which is gone maps nothing and exchanges nothing.
    dev.lost = DXGI_ERROR_DEVICE_REMOVED; const Slice still = a->slice;
    for (const uint64_t use : {uint64_t(0), ++dev.submitted}) {
-      a->sliceLastUse = use;
-      CHECK(!map(a, true) && s.errors == 1 && a->slice.chunk == still.chunk && a->slice.offset == still.offset); s.errors = 0;
+      a->sliceLastUse = use; CHECK(refused(a) && refused(c));
    }
    CHECK(!slab_exchange(&dev, &a->slice, dev.submitted) && a->slice.chunk == still.chunk && a->slice.offset == still.offset);
    dev.lost = S_OK; a->sliceLastUse = 0; s.render = dev.submitted;
@@ -548,9 +573,11 @@ static void buffer_rename_contracts()
    CHECK(map(d, true) && resource_runtime(d) && d->slice.chunk->kind == ChunkKind::Dedicated && !s.errors);
    s.failPooled = false; s.render = dev.submitted; retire(&dev);
    // A mapping which the runtime took back can fail to return, and be retried.
-   slice_unmap(&dev, c->slice); CHECK(!c->slice.cpu());
-   s.failMap = true; CHECK(!map(c, false) && s.errors == 1 && SUCCEEDED(dev.lost));
-   CHECK(map(c, false) && s.errors == 1); s.errors = 0;
+   for (UINT i = 0; i < 8; ++i) {
+      slice_unmap(&dev, c->slice); CHECK(!c->slice.cpu());
+      s.failMap = true; CHECK(!map(c, i / 4) && s.errors == 1 && SUCCEEDED(dev.lost)); ++entry;
+      CHECK(map(c, i / 4) == c->slice.cpu() && c->slice.cpu() && s.errors == 1 && c->slice.chunk->runtime); s.errors = 0;
+   }
    // The slab stays mapped: other buffers live there, too.
    slice_unmap(&dev, a->slice); CHECK(a->slice.cpu());
 
@@ -566,7 +593,7 @@ static void buffer_rename_contracts()
    CHECK(dxgi.pfnOfferResources(&offer) == S_OK && s.offers == 1 && !dev.vb[0].buffer);
    CHECK(resource_is_offered(a) && resource_is_offered(c) && resource_is_offered(d) && !resource_is_offered(b));
    CHECK(!runtime_is_offered(resource_runtime(a)) && runtime_is_offered(resource_runtime(c)));
-   CHECK(!map(a, true) && s.errors == 1); s.errors = 0;
+   CHECK(refused(a) && refused(c) && refused(d));
    b->sliceLastUse = ++dev.submitted;
    CHECK(map(b, true) && !s.errors); s.render = dev.submitted;
    CHECK(dxgi.pfnOfferResources(&offer) == E_INVALIDARG && s.offers == 1);
