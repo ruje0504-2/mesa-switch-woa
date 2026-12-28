@@ -7,6 +7,7 @@
 #include "../nvdec/nvdec.h"
 #include "vulkan/util/vk_internal_exts.h"
 
+#include <algorithm>
 #include <string.h>
 #include <utility>
 
