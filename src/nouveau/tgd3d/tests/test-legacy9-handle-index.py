@@ -5,8 +5,9 @@
 find_linked() must return exactly what the former list walk returned for every
 handle: registered, unregistered, interior, null and foreign. Indexing is best
 effort, so a failed allocation must leave lookups correct, down to a table with
-a single free place. The timing lines are host CPU controls for the list walk
-the index replaces, not device evidence.
+a single free place, and wherever a heap puts the objects a lookup reads only
+a few places. The timing lines are host CPU controls for the list walk the
+index replaces, not device evidence.
 """
 import os
 from pathlib import Path
@@ -255,6 +256,35 @@ int main() {
       }
       CHECK(fullest > 128 && moved > 50000);
       std::printf("CONTROL crowded tables: %u lookups after %u removals, at most %u of them at a time\n", checks, moved, fullest);
+   }
+   /* 7. Objects which a heap puts at regular distances, with and without gaps,
+    *    must not gather in one part of the table. */
+   {
+      struct Opaque;
+      double worst = 0, sum = 0;
+      unsigned tables = 0;
+      for (unsigned count : {24u, 31u, 60u, 250u, 1000u}) {
+         for (unsigned distance = 4; distance <= 1024; ++distance) {
+            HandleIndex<Opaque> index;
+            std::vector<Opaque *> handles;
+            uintptr_t at = uintptr_t(rng()) << 4;
+            for (unsigned i = 0; i < count; ++i) {
+               at += uintptr_t(16) * distance * (distance % 2 && rng() % 4 == 0 ? 1 + rng() % 5 : 1);
+               handles.push_back(reinterpret_cast<Opaque *>(at));
+               index.insert(handles.back());
+            }
+            size_t reads = 0;
+            for (Opaque *h : handles) { CHECK(index.find(h) == h); reads += index.reads(h); }
+            const double average = double(reads) / count;
+            CHECK(average >= 1);
+            if (average > worst) worst = average;
+            sum += average;
+            ++tables;
+         }
+      }
+      CHECK(worst < 6 && sum / tables < 1.5);
+      std::printf("CONTROL regular distances: a lookup reads %.2f places on average, %.2f in the worst of %u tables\n",
+                  sum / tables, worst, tables);
    }
    std::puts("PASS legacy9 handle index: lookups match the list walk for registered, removed, interior, null and foreign handles; allocation failure and full tables stay correct; teardown stays linear");
    return 0;

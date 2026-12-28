@@ -64,11 +64,17 @@ public:
    }
    T *find(const void *handle) const noexcept { return entries[locate(handle)]; }
    size_t size() const noexcept { return count; }
+   /* How many places find() reads. */
+   size_t reads(const void *handle) const noexcept { return ((locate(handle) - place(handle)) & mask) + 1; }
 
 private:
+   /* Objects of one size mostly lie at regular distances. Some of those times
+    * the constant are almost a whole number of tables, so that without the
+    * exclusive or all objects would come to lie next to each other. */
    size_t place(const void *handle) const noexcept
    {
-      return uint32_t(reinterpret_cast<uintptr_t>(handle) >> 4) * 0x9e3779b1u >> shift;
+      const uint32_t key = uint32_t(reinterpret_cast<uintptr_t>(handle) >> 4);
+      return (key ^ key >> 5) * 0x9e3779b1u >> shift;
    }
    size_t next(size_t at) const noexcept { return (at + 1) & mask; }
    /* Where `handle` is, or the free place where it would have to be. */
