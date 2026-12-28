@@ -8,6 +8,7 @@ nvk_files = files(
   'nvk_buffer_view.h',
   'nvk_cmd_buffer.c',
   'nvk_cmd_buffer.h',
+  'nvk_cmd_cbuf.h',
   'nvk_cmd_clear.c',
   'nvk_cmd_copy.c',
   'nvk_cmd_dispatch.c',

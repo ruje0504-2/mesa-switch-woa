@@ -35,6 +35,8 @@
 #include "nv_push_clc797.h"
 #include "nv_push_clcb97.h"
 #include "nv_push_clcd97.h"
+
+#include "nvk_cmd_cbuf.h"
 #include "clc7c0.h"
 #include "clc997.h"
 #include "clcb97.h"
@@ -150,13 +152,6 @@ nvk_mme_select_cb0(struct mme_builder *b)
 }
 
 static uint32_t nvk_mme_anti_alias_init(void);
-
-static void
-nvk_push_select_cb0(struct nv_push *p)
-{
-   P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SELECT_CB0));
-   P_INLINE_DATA(p, 0);
-}
 
 static void
 nvk_push_mme_zero_addr(struct nv_push *p, uint64_t addr)
@@ -4902,7 +4897,8 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
 
       uint32_t gpu_only = 0;
       struct nv_push push =
-         nvk_cmd_buffer_push_begin(cmd, 7 * ARRAY_SIZE(group->bound));
+         nvk_cmd_buffer_push_begin(cmd, NVK_BIND_CBUF_DW *
+                                        ARRAY_SIZE(group->bound));
       struct nv_push *p = &push;
 
       u_foreach_bit(c, dirty) {
@@ -4916,38 +4912,15 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
             nvk_cmd_buffer_get_cbuf_addr(pdev, desc, shader, cbuf);
          assert(ba.base_addr % min_cbuf_alignment == 0);
          assert(ba.size % min_cbuf_alignment == 0);
-         const uint64_t addr = ba.base_addr;
-         const uint64_t size_tag = (uint64_t)ba.size + 1;
 
-         if (group->bound[c].addr == addr &&
-             group->bound[c].size_tag == size_tag)
+         if (!nvk_push_bind_cbuf(p, g, group, c, ba))
             continue;
 
-         group->bound[c].addr = addr;
-         group->bound[c].size_tag = size_tag;
-
-         const uint32_t size = MIN2(ba.size, NVK_MAX_CBUF_SIZE);
-         if (likely(size > 0)) {
-            P_MTHD(p, NV9097, SET_CONSTANT_BUFFER_SELECTOR_A);
-            P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_A(p, size);
-            P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_B(p, addr >> 32);
-            P_NV9097_SET_CONSTANT_BUFFER_SELECTOR_C(p, addr);
-            P_IMMD_WORD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
-               .valid = true,
-               .shader_slot = c,
-            });
-
-            /* On Windows, every push boundary has to find cb0 selected. */
-            if (NVK_WDDM_STREAM)
-               nvk_push_select_cb0(p);
-            else
-               restore_cb0_at_end = true;
-         } else {
-            P_IMMD_WORD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
-               .valid = false,
-               .shader_slot = c,
-            });
-         }
+         /* On Windows, every push boundary has to find cb0 selected. */
+         if (NVK_WDDM_STREAM)
+            nvk_push_select_cb0(p);
+         else
+            restore_cb0_at_end = true;
       }
       nvk_cmd_buffer_push_commit(cmd, p);
 
