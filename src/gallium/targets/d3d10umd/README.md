@@ -69,6 +69,35 @@ Stop-EtwTraceSession -Name TegraUmd
 .\d3d10-trace-export.exe C:\test\umd.etl > umd.jsonl
 ```
 
+For a live D3D10 desktop trial, add `EVENT_TRACE_REAL_TIME_MODE` (`0x100`)
+to the controller's log mode. Run `d3d10-trace-export.exe --follow SessionName`
+before enabling the native device. The exporter attaches to an existing ETW
+session and exits when the controller stops it. It emits `TraceStart`, checks
+loss counters about once a second at buffer boundaries (`TraceState`), and
+reports termination in `TraceEnd`. The offline ETL command still works.
+
+Use the D3D10 scripts in `tegra-x1-wddm/tools/` with version 1 records and
+FILETIME timestamps. The TGD3D scripts in `tools/tgd3d-trial/` use a different
+provider, event identifiers and clock. Keep their trial directories separate.
+
+- `Start-NativeUmdTrace.ps1` checks the exporter against the trial manifest
+  and records its PID, creation time and session.
+- `Assert-NativeDesktop.ps1` checks the display path and collector process.
+  `Read-NativeUmdEvidence.ps1` requires a successful hardware device creation
+  and a later successful Present from the current DWM process after the trial
+  restart. It checks the most recent device transition and uses only events
+  covered by a complete buffer. A loader log alone cannot establish success.
+- `Exercise-DesktopWindow.ps1` uses the shared WinForms window exercise in
+  `tgd3d-trial/`. Keep that subdirectory with the entry point, or copy the
+  shared script itself and pass the trial version explicitly.
+
+Run `tegra-x1-wddm/tests/test_native_umd_evidence.ps1` to check synthetic JSONL
+on the CPU. For the Windows ETW control, run `test_native_umd_trace.ps1` from
+the same folder in an elevated session with `-Directory` pointing to a fresh
+trial directory containing `trial-components.json` and the matching
+`app/d3d10-trace-export.exe`. It emits synthetic `control.exe` events.
+Neither control establishes physical scanout or pixel correctness.
+
 `Trace.h` defines the version-1, 88-byte numeric payload. `ScreenQuery` logs adapter
 flags/budget; `ZinkBegin` logs the LUID and a reserved zero field; `SupportedVersion` logs index/DDI version;
 `GetCaps` logs type/size; `CreateDeviceBegin` logs interface/flags. A failed
