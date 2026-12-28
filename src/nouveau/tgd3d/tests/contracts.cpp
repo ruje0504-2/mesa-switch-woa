@@ -4241,6 +4241,9 @@ static void query_contract()
    };
    alignas(Query) BYTE storage[sizeof(Query)]; D3D10DDIARG_CREATEQUERY desc = {};
    desc.Query = D3D10DDI_QUERY_OCCLUSION;
+   DeferredReserveScope other(&dev, 3);
+   CHECK(other.ok());
+   const size_t reserved = dev.deferredReserved;
    table.pfnCreateQuery({&dev}, &desc, {storage}, {});
    table.pfnQueryBegin({&dev}, {storage});
    VkCommandBuffer cmd = cmd_draw(&dev);
@@ -4265,6 +4268,7 @@ static void query_contract()
    table.pfnDestroyQuery({&dev}, {storage}); retire(&dev);
    CHECK(dev.deferred.empty() && !dev.queries[QUERY_OCCLUSION].queries);
    queries_destroy(&dev);
+   CHECK(dev.deferredReserved == reserved);
    std::puts("PASS: nonblocking query polling; every render pass counted across pool rollover");
 }
 

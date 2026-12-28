@@ -523,6 +523,7 @@ struct World {
       }
       retire_pools(&dev);
       queries_destroy(&dev);
+      consistent();
       CHECK(g_deferred.empty() && !pools() && !g_errors);
       for (const auto &entry : g_pools) CHECK(!entry.second.live);
       CHECK(g_pools.size() == g_destroys);
@@ -618,6 +619,7 @@ static unsigned failing_program(unsigned fail_create_at, unsigned fail_allocatio
    CHECK(g_destroys == destroys && w.pools() + g_deferred.size() == pools + deferred); /* a removed device fakes no completion */
    retire_pools(&w.dev, true); /* teardown */
    queries_destroy(&w.dev);
+   w.consistent();
    for (const auto &entry : g_pools) CHECK(!entry.second.live);
    return 0;
 }
@@ -726,6 +728,7 @@ int main() {
       CHECK(!g_destroys);
       retire_pools(&w.dev, true);
       queries_destroy(&w.dev);
+      w.consistent();
       CHECK(g_destroys == 1);
       std::puts("CONTROL completion-removal: no pool is created after the fence query removes the device");
    }

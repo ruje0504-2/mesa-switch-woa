@@ -175,6 +175,8 @@ void queries_destroy(Device *dev)
          dev->vk.DestroyQueryPool(dev->vkdev, pool->pool, nullptr);
          delete pool;
       }
+      /* Direct destruction bypasses defer(), which consumes one reservation per pool. */
+      unreserve_deferred(dev, counter.pools.size());
       counter = {};
    }
 }
