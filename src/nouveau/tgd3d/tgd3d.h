@@ -599,11 +599,17 @@ void ddi_lock_poll(unsigned polls);
  * the same thread. After some entries in a row the section therefore grants
  * that thread a cheaper way in: it raises a flag, `inside`, which nobody else
  * writes. Another thread takes the section, makes the grant invalid and waits
- * for the flag to fall. The one writes `inside` and then reads `valid`, the
- * other writes `valid` and then reads `inside`, all sequentially consistent:
- * they cannot miss each other. A grant belongs to one thread for good, and only
- * that thread makes it valid again, while it holds the section. (A new thread
- * may get the TEB of one which has ended; the system orders the two.) */
+ * for the flag to fall. A grant belongs to one thread for good, and only that
+ * thread makes it valid again, while it holds the section. (A new thread may
+ * get the TEB of one which has ended; the system orders the two.)
+ *
+ * The one writes `inside` and then reads `valid`, the other writes `valid` and
+ * then reads `inside`, and they must not miss each other. Only the other one
+ * pays for that, with FlushProcessWriteBuffers() between the two. It interrupts
+ * all processors which run this process. Whoever has not read `valid` when that
+ * happens will see that the grant is gone, and what is written until then can
+ * be seen by all when the function returns. The .NET runtime suspends its
+ * threads in the same way. */
 struct DeviceDdiMutex {
    CRITICAL_SECTION section;
    unsigned depth = 0; /* entries of the thread inside */
@@ -638,8 +644,9 @@ struct DeviceDdiMutex {
             ++depth;
             return;
          }
-         own->inside.store(true, std::memory_order_seq_cst);
-         if (own->valid.load(std::memory_order_seq_cst)) {
+         own->inside.store(true, std::memory_order_relaxed);
+         std::atomic_signal_fence(std::memory_order_seq_cst); /* the compiler keeps the order */
+         if (own->valid.load(std::memory_order_relaxed)) {
             entered = own;
             depth = 1;
             return;
@@ -678,8 +685,9 @@ private:
       EnterCriticalSection(&section);
       /* Null for a nested entry: only withdrawn ones get here. */
       if (Grant *other = current.load(std::memory_order_relaxed)) {
-         other->valid.store(false, std::memory_order_seq_cst);
-         for (unsigned polls = 0; other->inside.load(std::memory_order_seq_cst); ++polls)
+         other->valid.store(false, std::memory_order_relaxed);
+         FlushProcessWriteBuffers();
+         for (unsigned polls = 0; other->inside.load(std::memory_order_acquire); ++polls)
             ddi_lock_poll(polls);
          current.store(nullptr, std::memory_order_relaxed);
          lastThread = nullptr;

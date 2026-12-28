@@ -4,7 +4,8 @@
 1. ddi_lock_model.cpp runs it on simulated threads and explores their
    interleavings under the C++ memory model.
 2. Deliberately broken variants have to be found by the same search.
-3. Real threads run it under ThreadSanitizer, and without it for longer.
+3. Real threads run it under ThreadSanitizer, and without it for longer. For
+   FlushProcessWriteBuffers() this needs the membarrier() of Linux.
 4. A thread that ended inside while the process exits must not make others wait
    for ever: like a critical section it left behind, the lock ends the process.
 """
@@ -33,26 +34,40 @@ small = replaced(small, "Grant grants[32];", "Grant grants[3];")
 simulated = small.replace("std::atomic<", "std_model::atomic<")
 
 variants = {
-    "the flag is raised without order against the grant": (
-        "own->inside.store(true, std::memory_order_seq_cst);", "own->inside.store(true, std::memory_order_release);"),
-    "the grant is read without order against the flag": (
-        "if (own->valid.load(std::memory_order_seq_cst)) {", "if (own->valid.load(std::memory_order_acquire)) {"),
-    "the grant is withdrawn without order against the flag": (
-        "other->valid.store(false, std::memory_order_seq_cst);", "other->valid.store(false, std::memory_order_release);"),
-    "the flag is read without order against the grant": (
-        "other->inside.load(std::memory_order_seq_cst); ++polls)", "other->inside.load(std::memory_order_acquire); ++polls)"),
+    "the grant is read before the flag is raised": (
+        "         own->inside.store(true, std::memory_order_relaxed);\n"
+        "         std::atomic_signal_fence(std::memory_order_seq_cst); /* the compiler keeps the order */\n"
+        "         if (own->valid.load(std::memory_order_relaxed)) {\n",
+        "         const bool valid = own->valid.load(std::memory_order_relaxed);\n"
+        "         own->inside.store(true, std::memory_order_relaxed);\n"
+        "         if (valid) {\n"),
+    "nobody interrupts the thread which has the grant": ("         FlushProcessWriteBuffers();\n", ""),
+    "the interruption comes before the grant is withdrawn": (
+        "         other->valid.store(false, std::memory_order_relaxed);\n         FlushProcessWriteBuffers();\n",
+        "         FlushProcessWriteBuffers();\n         other->valid.store(false, std::memory_order_relaxed);\n"),
+    "the interruption comes after the flag was read": (
+        "         FlushProcessWriteBuffers();\n"
+        "         for (unsigned polls = 0; other->inside.load(std::memory_order_acquire); ++polls)\n"
+        "            ddi_lock_poll(polls);\n",
+        "         for (unsigned polls = 0; other->inside.load(std::memory_order_acquire); ++polls)\n"
+        "            ddi_lock_poll(polls);\n"
+        "         FlushProcessWriteBuffers();\n"),
+    "a barrier of the withdrawing thread alone": (
+        "         FlushProcessWriteBuffers();\n", "         std_model::fence();\n"),
+    "the flag is read without taking over the data": (
+        "other->inside.load(std::memory_order_acquire); ++polls)", "other->inside.load(std::memory_order_relaxed); ++polls)"),
     "the flag falls without handing over the data": (
         "            own->inside.store(false, std::memory_order_release);\n         }\n         return;",
         "            own->inside.store(false, std::memory_order_relaxed);\n         }\n         return;"),
     "a withdrawn grant is used": (
-        "if (own->valid.load(std::memory_order_seq_cst)) {", "if (own->valid.load(std::memory_order_seq_cst) || true) {"),
-    "nobody waits for the flag": ("other->inside.load(std::memory_order_seq_cst); ++polls)", "false; ++polls)"),
-    "the grant is not withdrawn": ("other->valid.store(false, std::memory_order_seq_cst);", ""),
+        "if (own->valid.load(std::memory_order_relaxed)) {", "if (own->valid.load(std::memory_order_relaxed) || true) {"),
+    "nobody waits for the flag": ("other->inside.load(std::memory_order_acquire); ++polls)", "false; ++polls)"),
+    "the grant is not withdrawn": ("other->valid.store(false, std::memory_order_relaxed);", ""),
     "a refused thread leaves its flag up": ("         own->inside.store(false, std::memory_order_release);\n      }\n      enter_section();",
                                             "      }\n      enter_section();"),
     "the current grant is forgotten too early": (
-        "         other->valid.store(false, std::memory_order_seq_cst);\n",
-        "         other->valid.store(false, std::memory_order_seq_cst);\n         current.store(nullptr, std::memory_order_seq_cst);\n"),
+        "         other->valid.store(false, std::memory_order_relaxed);\n",
+        "         other->valid.store(false, std::memory_order_relaxed);\n         current.store(nullptr, std::memory_order_seq_cst);\n"),
     "a nested entry counts as a new one": (
         "         if (own->inside.load(std::memory_order_relaxed)) {\n            ++depth;\n            return;\n         }\n", ""),
     "a nested exit lets others in": ("         if (last) {\n            entered = nullptr;", "         if (true) {\n            entered = nullptr;"),
@@ -67,12 +82,15 @@ threads = r'''
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <linux/membarrier.h>
+#include <sys/syscall.h>
 using CRITICAL_SECTION = std::recursive_mutex;
 using CONDITION_VARIABLE = std::condition_variable_any;
 using BOOLEAN = unsigned char;
@@ -87,6 +105,14 @@ static void LeaveCriticalSection(CRITICAL_SECTION *s) { s->unlock(); }
 static void SwitchToThread() { polls.fetch_add(1, std::memory_order_relaxed); std::this_thread::yield(); }
 static void Sleep(unsigned ms) { polls.fetch_add(1, std::memory_order_relaxed); std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 static void *NtCurrentTeb() { static thread_local char teb; return &teb; }
+static std::atomic<unsigned> interruptions{0};
+static void FlushProcessWriteBuffers()
+{
+   static const bool ready = !syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
+   interruptions.fetch_add(1, std::memory_order_relaxed);
+   if (!ready || syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0))
+      std::abort();
+}
 static void *GetModuleHandleW(const wchar_t *name) { assert(!std::wcscmp(name, L"ntdll.dll")); return &exiting; }
 static BOOLEAN exit_query() { return exiting; }
 static void *GetProcAddress(void *module, const char *name)
@@ -128,13 +154,13 @@ int main(int argc, char **)
 {
    if (argc > 1) blocked(true);
    blocked(false);
-   polls = sections = 0;
+   polls = sections = interruptions = 0;
    const unsigned rounds = ROUNDS;
    /* One thread alone: after the first grant it never takes the section again. */
    {
       DeviceDdiMutex lock;
       for (unsigned i = 0; i < 1000; ++i) { lock.enter(); lock.enter(); assert(lock.depth == 2); lock.leave(); lock.leave(); }
-      assert(sections == DeviceDdiMutex::FIRST_GRANT_ENTRIES * 2 && !lock.depth);
+      assert(sections == DeviceDdiMutex::FIRST_GRANT_ENTRIES * 2 && !lock.depth && !interruptions);
    }
    /* Uneven use by several threads, some of which come and go. */
    struct { DeviceDdiMutex lock; uint64_t value = 0; unsigned inside = 0; } w;
@@ -159,7 +185,9 @@ int main(int argc, char **)
    all.emplace_back([&] { for (unsigned i = 0; i < 60; ++i) std::thread(work, 10 + i, rounds / 400, 0).join(); });
    for (auto &t : all) t.join();
    assert(w.value == expected && !w.lock.depth);
-   std::printf("%llu entries, %u polls, %u entries for the next grant\n", (unsigned long long)w.value, polls.load(), w.lock.entriesForGrant);
+   assert(interruptions);
+   std::printf("%llu entries, %u interruptions, %u polls, %u entries for the next grant\n", (unsigned long long)w.value,
+               interruptions.load(), polls.load(), w.lock.entriesForGrant);
 }
 '''
 

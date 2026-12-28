@@ -97,6 +97,7 @@ source = r'''
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "host_process_barrier.h"
 
 static int g_fail_new_after = -1;
 static void program_fail_new_after(int count) { g_fail_new_after = count; }
@@ -1634,6 +1635,7 @@ with tempfile.TemporaryDirectory(prefix="tgd3d-amortized-retirement-") as temp:
             "-fsanitize=address,undefined",
             "-pthread",
             "-O1",
+            "-I" + str(root / "tests"),
             str(cpp),
             "-o",
             str(exe),

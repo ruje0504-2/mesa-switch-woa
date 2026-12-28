@@ -38,6 +38,7 @@ source = r'''
 #include <cassert>
 #include <cstdio>
 #include <type_traits>
+#include "host_process_barrier.h"
 #define APIENTRY
 using HANDLE = void *;
 using UINT = unsigned int;
@@ -337,5 +338,6 @@ with tempfile.TemporaryDirectory(prefix="tgd3d-ddi-serialization-") as temp:
     cpp = Path(temp) / "test.cpp"
     exe = Path(temp) / "test"
     cpp.write_text(source)
-    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-fsanitize=address,undefined", "-pthread", "-O1", str(cpp), "-o", str(exe)], check=True)
+    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-fsanitize=address,undefined", "-pthread", "-O1",
+                    "-I" + str(root / "tests"), str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=8)

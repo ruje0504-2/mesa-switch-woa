@@ -11,8 +11,10 @@
  * each keeps its history, a relaxed or acquire load may return any value which
  * is not older than what the thread has seen or was told by synchronization,
  * and sequentially consistent operations also see all earlier ones of that
- * kind. The search is exhaustive up to a number of preemptions and of loads
- * which return an old value.
+ * kind. A thread runs its operations in the order of the program: a store which
+ * others see late is one of which they load the old value. The search is
+ * exhaustive up to a number of preemptions and of loads which return an old
+ * value.
  */
 #include <algorithm>
 #include <array>
@@ -300,6 +302,26 @@ static void WakeAllConditionVariable(CONDITION_VARIABLE *v)
    v->wakes++;
 }
 static void *NtCurrentTeb() { return &model::explorer->threads[model::explorer->running]; }
+/* Interrupts one processor after the other. A thread sees from then on what the
+ * caller had stored before, and the caller sees in the end what that thread had
+ * stored until then. Nothing more is promised about a third one. */
+static void FlushProcessWriteBuffers()
+{
+   auto &e = *model::explorer;
+   e.point();
+   const model::View before = e.knowledge().view;
+   model::View after = before;
+   auto join = [](model::View &to, const model::View &from) {
+      for (unsigned i = 0; i < model::LOCATIONS; i++) to[i] = std::max(to[i], from[i]);
+   };
+   for (unsigned i = 0; i < e.count; i++) {
+      if (int(i) == e.running) continue;
+      e.point();
+      join(e.threads[i].knowledge.view, before);
+      join(after, e.threads[i].knowledge.view);
+   }
+   join(e.knowledge().view, after);
+}
 /* A polling thread sees what others stored eventually. Once it knows all of it,
  * nothing changes for it before the next store. */
 static void ddi_lock_poll(unsigned)
@@ -317,7 +339,11 @@ static void ddi_lock_poll(unsigned)
 }
 constexpr unsigned INFINITE = ~0u;
 
-namespace std_model { using model::atomic; }
+namespace std_model {
+using model::atomic;
+/* Orders what this thread does, which it does in the model anyway. */
+[[maybe_unused]] static void fence() { model::explorer->point(); }
+}
 #include "device_ddi_mutex.inc"
 
 using model::Explorer;

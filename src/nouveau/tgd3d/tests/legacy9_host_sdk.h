@@ -14,6 +14,7 @@
 #include <cstring>
 #include <mutex>
 #include <vulkan/vulkan_core.h>
+#include "host_process_barrier.h"
 
 /* Windows ---------------------------------------------------------------- */
 #define APIENTRY
