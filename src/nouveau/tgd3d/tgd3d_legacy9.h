@@ -296,10 +296,11 @@ HRESULT copy_color(Surface *dst, UINT dstSub, const RECT &dstRect, Surface *src,
 VkSampleCountFlags target_sample_counts(Adapter *adapter, DXGI_FORMAT format, UINT bind);
 /* How a draw gets a range of an owned buffer. */
 enum class BufferUse {
-   Ready,    // From the GPU buffer, which holds the range now.
-   Replaced, // The same, in new storage which holds nothing but this range.
-   Copy,     // The storage is in use: give this draw a copy from the CPU store
-             // and tell bufferUpload.copied(). Asking again changes nothing.
+   Ready, // From the GPU buffer, which holds the range now.
+   Again, // The same, but the buffer has forgotten what this draw asked for
+          // before: its storage may lack it, a write may change it. Ask again.
+   Copy,  // The storage is in use: give this draw a copy from the CPU store
+          // and tell bufferUpload.copied(). Asking again changes nothing.
 };
 // Only a caller which can make that copy passes copyable.
 HRESULT use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use);
