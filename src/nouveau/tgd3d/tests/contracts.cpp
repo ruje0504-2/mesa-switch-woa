@@ -2893,7 +2893,11 @@ static void direct_binding_contract()
          CHECK(reads > 20000 && feedback > 300 && switches > 2000 && direct > 500);
          for (UINT i = 0; i < 4; ++i) { D3D10DDI_HSAMPLER none{}; table.pfnPsSetSamplers({&dev}, i, 1, &none); }
          for (UINT i = 0; i < 10; ++i) srv(i, nullptr);
-         retarget(&rtv); shader(&ps); CHECK(draw() && draw() && wrote({}));
+         retarget(&rtv);
+         /* Clear the extra sampler and SRV in the command buffer too. The
+          * next check expects a write when 'more' reads them again. */
+         shader(&more); CHECK(draw() && dev.handles[first + 14] == (0x55u << 20) && dev.handles[first + 18] == 0);
+         shader(&ps); CHECK(draw() && draw() && wrote({}));
       }
       /* Direct3D 9 binds a texture and its sampler for a shader which is bound
        * already. In a ready pass both handles are in the command buffer at

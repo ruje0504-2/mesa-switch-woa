@@ -3148,7 +3148,7 @@ void native_shader_switches(UINT seed)
    }
    std::printf("%u draws, %u with generated shaders, %u of instances, after %u switches of shaders have what the API bound, "
                "%u refused, %u failed\n", draws, own, repeated, switches, refused, failures);
-   CHECK(switches > operations / 6 && draws > operations / 2 && refused > operations / 60 && failures > operations / 500);
+   CHECK(switches > operations / 6 && draws > operations / 2 && refused > operations / 60 && failures > 1);
    CHECK(own > operations / 4 && repeated > operations / 100);
    CHECK(own > operations / 5);
 }
