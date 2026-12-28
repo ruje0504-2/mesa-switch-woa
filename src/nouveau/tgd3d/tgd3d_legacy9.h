@@ -58,12 +58,13 @@ enum : uint32_t {
    STALE_VERTEX_REGISTERS = STALE_PIXEL_CONSTANTS << 1, // Only what ShaderConstants::changed() tells.
    STALE_PIXEL_REGISTERS = STALE_VERTEX_REGISTERS << 1,
    STALE_REGISTERS = STALE_VERTEX_REGISTERS | STALE_PIXEL_REGISTERS,
-   STALE_RASTERIZER = STALE_PIXEL_REGISTERS << 1, // With the scissor, but not the viewport.
+   STALE_RASTERIZER = STALE_PIXEL_REGISTERS << 1, // With the scissor, which the viewport limits.
    STALE_DEPTH = STALE_RASTERIZER << 1,           // Depth and stencil.
    STALE_BLEND = STALE_DEPTH << 1,                // With the sample mask.
-   STALE_OUTPUT = STALE_RASTERIZER | STALE_DEPTH | STALE_BLEND,
+   STALE_VIEWPORT = STALE_BLEND << 1,             // With the depth range.
+   STALE_OUTPUT = STALE_RASTERIZER | STALE_DEPTH | STALE_BLEND | STALE_VIEWPORT,
    STALE_STATE = STALE_TEXTURES | STALE_CONSTANTS | STALE_REGISTERS | STALE_OUTPUT,
-   STALE_STREAMS = STALE_BLEND << 1,   // The vertex buffers: what they hold for the GPU and how they are bound.
+   STALE_STREAMS = STALE_VIEWPORT << 1, // The vertex buffers: what they hold for the GPU and how they are bound.
    STALE_INDICES = STALE_STREAMS << 1, // The index buffer, for indexed draws.
    STALE_BUFFERS = STALE_STREAMS | STALE_INDICES,
    STALE_PARTS = STALE_STATE | STALE_BUFFERS,
@@ -80,14 +81,16 @@ constexpr bool marks_changes(UINT slot)
    constexpr size_t known[] = {
       TGD3D_SLOT(pfnDrawPrimitive), TGD3D_SLOT(pfnDrawIndexedPrimitive),
       TGD3D_SLOT(pfnDrawPrimitive2), TGD3D_SLOT(pfnDrawIndexedPrimitive2),
-      TGD3D_SLOT(pfnSetStreamSource), TGD3D_SLOT(pfnSetStreamSourceUm),
+      TGD3D_SLOT(pfnSetStreamSource), TGD3D_SLOT(pfnSetStreamSourceUm), TGD3D_SLOT(pfnSetStreamSourceFreq),
       TGD3D_SLOT(pfnSetIndices), TGD3D_SLOT(pfnSetIndicesUm),
-      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock), // of buffers
+      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock),
       TGD3D_SLOT(pfnSetVertexShaderConst), TGD3D_SLOT(pfnSetVertexShaderConstI), TGD3D_SLOT(pfnSetVertexShaderConstB),
       TGD3D_SLOT(pfnSetPixelShaderConst), TGD3D_SLOT(pfnSetPixelShaderConstI), TGD3D_SLOT(pfnSetPixelShaderConstB),
       TGD3D_SLOT(pfnSetVertexShaderFunc), TGD3D_SLOT(pfnSetPixelShader), TGD3D_SLOT(pfnSetVertexShaderDecl),
       TGD3D_SLOT(pfnSetTexture), TGD3D_SLOT(pfnSetTextureStageState), TGD3D_SLOT(pfnSetRenderState),
-      TGD3D_SLOT(pfnUpdateWInfo),
+      TGD3D_SLOT(pfnSetViewport), TGD3D_SLOT(pfnSetZRange), TGD3D_SLOT(pfnSetScissorRect), TGD3D_SLOT(pfnSetClipPlane),
+      TGD3D_SLOT(pfnSetRenderTarget), TGD3D_SLOT(pfnSetDepthStencil), TGD3D_SLOT(pfnUpdateWInfo),
+      TGD3D_SLOT(pfnIssueQuery), TGD3D_SLOT(pfnGetQueryData),
    };
 #undef TGD3D_SLOT
    for (size_t call : known)

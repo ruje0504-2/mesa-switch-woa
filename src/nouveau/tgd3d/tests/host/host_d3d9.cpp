@@ -219,6 +219,11 @@ void Device9::viewport(UINT width, UINT height, UINT x, UINT y)
    const D3DDDIARG_ZRANGE z = {0.0f, 1.0f};
    check(ddi.pfnSetZRange(handle, &z), "SetZRange");
 }
+void Device9::scissor(LONG left, LONG top, LONG right, LONG bottom)
+{
+   const RECT r = {left, top, right, bottom};
+   check(ddi.pfnSetScissorRect(handle, &r), "SetScissorRect");
+}
 void Device9::clear(UINT color, bool depth)
 {
    const D3DDDIARG_CLEAR d = {D3DCLEAR_TARGET | (depth ? D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL : 0u) | 8u, color, 1.0f, 0};

@@ -1562,7 +1562,7 @@ void native_state_reuse()
    auto &t = f.table;
    const HANDLE device = &f.legacy;
    auto &caps = f.adapter.vk.caps;
-   caps.bresenhamLines = caps.geometryShader = caps.depthClamp = caps.exactUnormDepthBias = true;
+   caps.bresenhamLines = caps.geometryShader = caps.depthClamp = caps.exactUnormDepthBias = caps.instanceDivisor = true;
    static UINT firstVertex;
    f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT first) APIENTRY { ++nativeIo->draws; firstVertex = first; };
    f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE, UINT, UINT, INT) APIENTRY { ++nativeIo->draws; };
@@ -1832,13 +1832,14 @@ void native_state_reuse()
    using SetRasterizer = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetRasterizerState>;
    using SetDepth = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetDepthStencilState>;
    using SetBlend = Counted<&D3D10DDI_DEVICEFUNCS::pfnSetBlendState>;
-   const auto binds = [&](UINT rasterizer, UINT depthStencil, UINT blend, UINT dirty) {
+   const auto binds = [&](UINT rasterizer, UINT depthStencil, UINT blend, UINT dirty, UINT viewport = 0) {
       SetViewports::install(f.legacy.graphics);
       SetRasterizer::install(f.legacy.graphics);
       SetDepth::install(f.legacy.graphics);
       SetBlend::install(f.legacy.graphics);
       for (UINT i = 0; i < 2; ++i) CHECK(draw() == S_OK);
-      CHECK(!SetViewports::calls && SetRasterizer::calls == rasterizer && SetDepth::calls == depthStencil && SetBlend::calls == blend);
+      CHECK(SetViewports::calls == viewport && SetRasterizer::calls == rasterizer);
+      CHECK(SetDepth::calls == depthStencil && SetBlend::calls == blend);
       SetViewports::remove(f.legacy.graphics);
       SetRasterizer::remove(f.legacy.graphics);
       SetDepth::remove(f.legacy.graphics);
@@ -1865,6 +1866,71 @@ void native_state_reuse()
    binds(0, 1, 0, DIRTY_DEPTH_STENCIL);
    unseen(states, 0, [&] { return state(D3DRS_LASTPIXEL, FALSE); });              // For lines, see below.
    unseen(states, 0, [&] { return state(D3DRS_DITHERENABLE, TRUE); });
+
+   // The viewport, which also limits the scissor, and its range of depths.
+   const auto viewport = [&t, device](DWORD x, DWORD y, DWORD width, DWORD height) {
+      return [&t, device, x, y, width, height] {
+         const D3DDDIARG_VIEWPORTINFO args{x, y, width, height};
+         return t.pfnSetViewport(device, &args);
+      };
+   };
+   const auto depths = [&t, device](float first, float last) {
+      return [&t, device, first, last] {
+         const D3DDDIARG_ZRANGE args{first, last};
+         return t.pfnSetZRange(device, &args);
+      };
+   };
+   const auto cut = [&t, device](LONG left, LONG top, LONG right, LONG bottom) {
+      return [&t, device, left, top, right, bottom] {
+         const RECT args{left, top, right, bottom};
+         return t.pfnSetScissorRect(device, &args);
+      };
+   };
+   const auto scissor_is = [&](LONG left, LONG top, LONG right, LONG bottom) {
+      const auto &now = f.device.scissors[0];
+      return now.left == left && now.top == top && now.right == right && now.bottom == bottom;
+   };
+   const UINT views = SLOT(pfnSetViewport), ranges = SLOT(pfnSetZRange), cuts = SLOT(pfnSetScissorRect);
+   step(views, STALE_VIEWPORT | STALE_RASTERIZER, DIRTY_VIEWPORTS | DIRTY_SCISSORS, viewport(4, 4, 32, 32));
+   CHECK(scissor_is(4, 4, 36, 36));
+   step(ranges, STALE_VIEWPORT, DIRTY_VIEWPORTS, depths(.25f, 1));
+   step(ranges, STALE_VIEWPORT, DIRTY_VIEWPORTS, depths(.25f, .75f));
+   unseen(cuts, 0, cut(8, 8, 48, 24)); // Until the test is on.
+   CHECK(scissor_is(4, 4, 36, 36));
+   render(STALE_RASTERIZER, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, TRUE);
+   CHECK(scissor_is(8, 8, 36, 24));
+   step(cuts, STALE_RASTERIZER, DIRTY_SCISSORS, cut(8, 8, 20, 48));
+   CHECK(scissor_is(8, 8, 20, 36));
+   step(views, STALE_VIEWPORT | STALE_RASTERIZER, DIRTY_VIEWPORTS | DIRTY_SCISSORS, viewport(0, 10, 16, 16));
+   CHECK(scissor_is(8, 10, 16, 26));
+   f.device.dirty = 0;
+   CHECK(viewport(2, 2, 40, 40)() == S_OK && depths(0, .5f)() == S_OK && cut(4, 4, 8, 8)() == S_OK && cut(4, 4, 9, 9)() == S_OK);
+   binds(1, 0, 0, DIRTY_VIEWPORTS | DIRTY_SCISSORS, 1);
+   CHECK(depths(0, 1)() == S_OK);
+   binds(0, 0, 0, DIRTY_VIEWPORTS, 1);
+   CHECK(cut(8, 8, 40, 40)() == S_OK);
+   binds(1, 0, 0, DIRTY_SCISSORS);
+   for (UINT side = 0; side < 4; ++side) { // Each of them counts.
+      LONG v[4]{2, 2, 40, 40}, r[4]{8, 8, 40, 40};
+      for (UINT i = 0; i <= side; ++i) --v[i], --r[i];
+      step(views, STALE_VIEWPORT | STALE_RASTERIZER, DIRTY_VIEWPORTS, viewport(v[0], v[1], v[2], v[3]));
+      step(cuts, STALE_RASTERIZER, DIRTY_SCISSORS, cut(r[0], r[1], r[2], r[3]));
+      CHECK(scissor_is(r[0], r[1], std::min(r[2], v[0] + v[2]), std::min(r[3], v[1] + v[3])));
+   }
+   CHECK(viewport(0, 0, 0, 0)() == E_INVALIDARG && viewport(90, 0, 32, 32)() == D3DERR_INVALIDCALL && depths(.5f, .25f)() == E_INVALIDARG && !stale_now());
+   render(STALE_RASTERIZER, DIRTY_SCISSORS, D3DRS_SCISSORTESTENABLE, FALSE);
+
+   // Clip planes, of which only those that are on count.
+   const auto plane = [&t, device](UINT i, float distance) {
+      return [&t, device, i, distance] {
+         const D3DDDIARG_SETCLIPPLANE args{i, {1, 2, 3, distance}};
+         return t.pfnSetClipPlane(device, &args);
+      };
+   };
+   CHECK(f.legacy.clip.mask == 1);
+   step(SLOT(pfnSetClipPlane), STALE_VERTEX_CONSTANTS, 0, plane(0, 4));
+   unseen(SLOT(pfnSetClipPlane), STALE_VERTEX_CONSTANTS, plane(3, 4));
+   CHECK(plane(0, 5)() == S_OK && uploads() == 1 && plane(6, 5)() == E_INVALIDARG && !stale_now());
 
    // Shaders and vertex layouts, and vertices.
    step(SLOT(pfnSetVertexShaderFunc), STALE_SHADERS, dirty_shader(STAGE_VS), [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
@@ -1895,6 +1961,36 @@ void native_state_reuse()
       const BYTE *used = f.io.memory.at(f.device.indexBuffer).data() + f.device.indexOffset;
       CHECK(f.device.indexBuffer != R(indices[1]->resource()) && !std::memcmp(used, numbers[i], 3 * sizeof(numbers[i][0])));
    }
+   // Instances take indices. Another number of them is up to the draw alone.
+   static UINT instances;
+   f.legacy.graphics.pfnDrawIndexedInstanced = [](D3D10DDI_HDEVICE, UINT, UINT count, UINT, INT, UINT) APIENTRY {
+      ++nativeIo->draws;
+      instances = count;
+   };
+   const auto frequency = [&](UINT stream, UINT value) {
+      const D3DDDIARG_SETSTREAMSOURCEFREQ args{stream, value};
+      return t.pfnSetStreamSourceFreq(device, &args);
+   };
+   const auto draw_indexed = [&] { return t.pfnDrawIndexedPrimitive(device, &indexed); };
+   constexpr uint32_t rates = STALE_SHADERS | STALE_STREAMS; // Which streams the shader may take that way.
+   CHECK(index(indices[1]) == S_OK && draw_indexed() == S_OK && !f.legacy.stale);
+   for (UINT i = 0; i < 2; ++i) {
+      CHECK(frequency(0, D3DSTREAMSOURCE_INDEXEDDATA | 3) == S_OK && stale_now() == rates && draw() == D3DERR_NOTAVAILABLE);
+      const UINT before = f.io.draws;
+      CHECK(draw_indexed() == S_OK && f.io.draws == before + 1 && instances == 3);
+      CHECK(draw() == D3DERR_NOTAVAILABLE && f.io.draws == before + 1);
+      CHECK(draw_indexed() == S_OK && !(f.legacy.stale & ~STALE_BUFFERS));
+      const uint32_t left = f.legacy.stale;
+      CHECK(frequency(0, D3DSTREAMSOURCE_INDEXEDDATA | 5) == S_OK && f.legacy.stale == left && draw_indexed() == S_OK && instances == 5);
+      // This layout has nothing in the other stream.
+      CHECK(frequency(1, D3DSTREAMSOURCE_INSTANCEDATA | 2) == S_OK && f.legacy.stale == (left | rates) && draw_indexed() == S_OK);
+      CHECK(frequency(0, 1) == S_OK && f.legacy.stale & STALE_SHADERS && draw_indexed() == S_OK && f.io.draws == before + 5);
+      CHECK(frequency(1, 1) == S_OK && f.legacy.stale & STALE_SHADERS && draw() == S_OK && !f.legacy.stale && complete());
+   }
+   unseen(SLOT(pfnSetStreamSourceFreq), 0, [&] { return frequency(0, 1); });
+   unseen(SLOT(pfnSetStreamSourceFreq), rates, [&] { return frequency(2, D3DSTREAMSOURCE_INSTANCEDATA | 1); }); // Of no use here.
+   unseen(SLOT(pfnSetStreamSourceFreq), rates, [&] { return frequency(2, 1); });
+   CHECK(frequency(0, 0) == E_INVALIDARG && frequency(0, 2) == D3DERR_NOTAVAILABLE && !stale_now());
    CHECK(index(nullptr) == S_OK && t.pfnDrawIndexedPrimitive(device, &indexed) == D3DERR_INVALIDCALL && draw() == S_OK);
    unseen(SLOT(pfnSetIndicesUm), 0, [&] { return t.pfnSetIndicesUm(device, 2, numbers[1]); });
    const D3DDDIARG_DRAWPRIMITIVE plain{D3DPT_TRIANGLELIST, 0, 1};
@@ -1949,10 +2045,12 @@ void native_state_reuse()
    }
    CHECK(t.pfnSetVertexShaderDecl(device, layouts[1]) == S_OK && stream(streams[1]) == S_OK && draw() == S_OK && complete());
 
-   // Locks of buffers matter to these only, others to the whole draw.
+   // Locks of buffers matter to these only, and of textures where they are bound.
    f.legacy.stale = 0;
-   for (Surface *surface : {streams[1], indices[1], textures[0]}) {
-      const uint32_t stale = surface == streams[1] ? STALE_STREAMS : surface == indices[1] ? STALE_INDICES : STALE_ALL;
+   for (Surface *surface : {streams[1], indices[1], textures[0], textures[1], textures[2]}) {
+      const uint32_t stale = surface == streams[1] ? STALE_STREAMS : surface == indices[1] ? STALE_INDICES :
+         surface == textures[0] ? STALE_TEXTURE | STALE_TEXTURE << 5 :
+         surface == textures[2] ? STALE_TEXTURE << 1 | vertexSampler : 0;
       D3DDDIARG_LOCK lock{surface};
       const D3DDDIARG_UNLOCK unlock{surface};
       surface->lockable = true;
@@ -1966,6 +2064,10 @@ void native_state_reuse()
       CHECK(draw() == S_OK && complete());
       f.legacy.stale = 0;
    }
+   // Whether these are locked is among the first things a draw looks at.
+   D3DDDIARG_LOCK lockDepth{&depth};
+   lockDepth.Flags.ReadOnly = 1;
+   CHECK(t.pfnLock(device, &lockDepth) == D3DERR_INVALIDCALL && f.legacy.stale == STALE_ALL);
    f.changed();
    CHECK(draw() == S_OK);
    covered[SLOT(pfnLock)] = covered[SLOT(pfnUnlock)] = true;
@@ -2010,26 +2112,76 @@ void native_state_reuse()
    CHECK(creates > known);
    known = creates;
    unseen(stages, STALE_SHADERS, [&] { return stage(0, D3DDDITSS_TEXCOORDINDEX, 2); }); // The layout has no coordinates.
+   // They undo the viewport and do not take instances.
+   step(views, STALE_VIEWPORT | STALE_RASTERIZER | STALE_VERTEX_CONSTANTS, DIRTY_VIEWPORTS | DIRTY_SCISSORS, viewport(0, 0, 64, 32));
+   step(ranges, STALE_VIEWPORT | STALE_VERTEX_CONSTANTS, DIRTY_VIEWPORTS, depths(0, .5f));
+   CHECK(viewport(0, 0, 32, 64)() == S_OK && uploads() == 1 && depths(0, 1)() == S_OK && uploads() == 1);
+   CHECK(index(indices[1]) == S_OK && frequency(0, D3DSTREAMSOURCE_INDEXEDDATA | 3) == S_OK && f.legacy.stale == STALE_ALL);
+   CHECK(draw_indexed() == D3DERR_NOTAVAILABLE && frequency(0, 1) == S_OK && draw_indexed() == S_OK && draw() == S_OK && complete());
    CHECK(creates == known && t.pfnSetVertexShaderDecl(device, layouts[0]) == S_OK && draw() == S_OK && complete());
    CHECK(t.pfnSetPixelShader(device, pixel[0]) == S_OK && draw() == S_OK && complete());
    unseen(stages, 0, [&] { return stage(0, D3DDDITSS_COLOROP, D3DTOP_MODULATE); }); // Of no use to an application's shader.
+   // Queries count what is drawn between their calls, but change nothing about it.
+   static UINT began, ended, asked;
+   f.legacy.graphics.pfnCreateQuery = [](D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEQUERY *, D3D10DDI_HQUERY query,
+                                         D3D10DDI_HRTQUERY) APIENTRY {
+      new (query.pDrvPrivate) Query{D(h)};
+   };
+   f.legacy.graphics.pfnDestroyQuery = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY {
+      static_cast<Query *>(query.pDrvPrivate)->~Query();
+   };
+   f.legacy.graphics.pfnQueryBegin = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY) APIENTRY { ++began; };
+   f.legacy.graphics.pfnQueryEnd = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY {
+      static_cast<Query *>(query.pDrvPrivate)->state = QueryState::Ended;
+      ++ended;
+   };
+   f.legacy.graphics.pfnQueryGetData = [](D3D10DDI_HDEVICE h, D3D10DDI_HQUERY, void *data, UINT bytes, UINT flags) APIENTRY {
+      CHECK(bytes == sizeof(UINT64) && flags == D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+      const UINT64 count = 77;
+      std::memcpy(data, &count, sizeof(count));
+      if (!(asked++ & 1)) nativeIo->owner->error = DXGI_DDI_ERR_WASSTILLDRAWING;
+   };
+   install_query_functions(&t);
+   D3DDDIARG_CREATEQUERY counted{D3DDDIQUERYTYPE_OCCLUSION};
+   CHECK(t.pfnCreateQuery(device, &counted) == S_OK && draw() == S_OK);
+   D3DDDIARG_ISSUEQUERY begin{counted.hQuery}, end{counted.hQuery};
+   begin.Flags.Begin = end.Flags.End = 1;
+   DWORD visible = 0;
+   const D3DDDIARG_GETQUERYDATA ask{counted.hQuery, &visible};
+   unseen(SLOT(pfnIssueQuery), 0, [&] { return t.pfnIssueQuery(device, &begin); });
+   unseen(SLOT(pfnIssueQuery), 0, [&] { return t.pfnIssueQuery(device, &end); });
+   CHECK(began == 2 && ended == 2 && t.pfnGetQueryData(device, &ask) == S_FALSE && !stale_now());
+   unseen(SLOT(pfnGetQueryData), 0, [&] { const HRESULT hr = t.pfnGetQueryData(device, &ask); ++asked; return hr; });
+   CHECK(asked == 5 && visible == 77);
+   const D3DDDIARG_ISSUEQUERY neither{counted.hQuery};
+   CHECK(t.pfnIssueQuery(device, &neither) == E_INVALIDARG && !stale_now());
+   CHECK(t.pfnDestroyQuery(device, counted.hQuery) == S_OK && draw() == S_OK);
+
+   // Other targets leave everything to the next draw, the same ones nothing.
+   const auto marks_all = [&](HRESULT hr) { CHECK(hr == S_OK && f.legacy.stale == STALE_ALL && draw() == S_OK && complete()); };
+   const D3DDDIARG_SETDEPTHSTENCIL noDepth{}, notDepth{streams[0]};
+   const D3DDDIARG_SETRENDERTARGET unused{1};
+   marks_all(t.pfnSetDepthStencil(device, &noDepth));
+   CHECK(t.pfnSetDepthStencil(device, &noDepth) == S_OK && !stale_now());
+   marks_all(t.pfnSetDepthStencil(device, &bindDepth));
+   CHECK(t.pfnSetDepthStencil(device, &bindDepth) == S_OK && t.pfnSetDepthStencil(device, &notDepth) == D3DERR_INVALIDCALL && !stale_now());
+   CHECK(t.pfnSetRenderTarget(device, &unused) == S_OK && !stale_now());
+   // The common device may have taken a part of what it refused.
+   const auto bindTargets = f.legacy.graphics.pfnSetRenderTargets;
+   for (UINT i = 0; i < 2; ++i) {
+      f.legacy.targets[1] = i ? &f.target : nullptr; // Another one to be removed.
+      f.legacy.graphics.pfnSetRenderTargets = [](D3D10DDI_HDEVICE, const D3D10DDI_HRENDERTARGETVIEW *, UINT, UINT,
+                                                 D3D10DDI_HDEPTHSTENCILVIEW) APIENTRY { nativeIo->owner->error = E_OUTOFMEMORY; };
+      CHECK((i ? t.pfnSetRenderTarget(device, &unused) : t.pfnSetDepthStencil(device, &noDepth)) == E_OUTOFMEMORY);
+      CHECK(f.legacy.stale == STALE_ALL && f.legacy.depthTarget == &depth && (!i || f.legacy.targets[1] == &f.target));
+      f.legacy.graphics.pfnSetRenderTargets = bindTargets;
+      f.legacy.targets[1] = nullptr;
+      CHECK(draw() == S_OK && complete());
+   }
+   covered[SLOT(pfnSetDepthStencil)] = covered[SLOT(pfnSetRenderTarget)] = true;
    for (UINT slot = 0; slot < covered.size(); ++slot) CHECK(!marks_changes(slot) || covered[slot]);
 
-   // Calls that say nothing about themselves leave everything to the next draw,
-   // those that do and are refused nothing.
-   const auto marks_all = [&](HRESULT hr) { CHECK(hr == S_OK && f.legacy.stale == STALE_ALL && draw() == S_OK && complete()); };
-   const D3DDDIARG_VIEWPORTINFO viewport{4, 4, 32, 32};
-   const D3DDDIARG_ZRANGE range{.25f, .75f};
-   const D3DDDIARG_SETCLIPPLANE plane{0, {1, 2, 3, 4}};
-   const D3DDDIARG_SETSTREAMSOURCEFREQ single{0, 1};
-   const D3DDDIARG_SETDEPTHSTENCIL noDepth{};
-   marks_all(t.pfnSetViewport(device, &viewport));
-   marks_all(t.pfnSetZRange(device, &range));
-   marks_all(t.pfnSetScissorRect(device, &scissor));
-   marks_all(t.pfnSetClipPlane(device, &plane));
-   marks_all(t.pfnSetStreamSourceFreq(device, &single));
-   marks_all(t.pfnSetDepthStencil(device, &noDepth));
-   marks_all(t.pfnSetDepthStencil(device, &bindDepth));
+   // What is refused changes nothing.
    const D3DDDIARG_SETVERTEXSHADERCONST beyond{256, 1};
    CHECK(t.pfnSetVertexShaderConst(device, &beyond, number) == E_INVALIDARG && state(D3DRS_CULLMODE, 9) == E_INVALIDARG);
    CHECK(t.pfnSetTexture(device, 0, &t) == D3DERR_INVALIDCALL && t.pfnSetPixelShader(device, &t) == E_INVALIDARG);
@@ -2081,8 +2233,15 @@ void native_shader_switches(UINT seed)
    auto &t = f.table;
    const HANDLE device = &f.legacy;
    auto &caps = f.adapter.vk.caps;
-   caps.bresenhamLines = caps.geometryShader = caps.depthClamp = true;
+   caps.bresenhamLines = caps.geometryShader = caps.depthClamp = caps.instanceDivisor = true;
+   static UINT drawnInstances;
+   drawnInstances = 0;
    f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY { ++nativeIo->draws; };
+   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE, UINT, UINT, INT) APIENTRY { ++nativeIo->draws; drawnInstances = 0; };
+   f.legacy.graphics.pfnDrawIndexedInstanced = [](D3D10DDI_HDEVICE, UINT, UINT count, UINT, INT, UINT) APIENTRY {
+      ++nativeIo->draws;
+      drawnInstances = count;
+   };
    std::mt19937 random(seed);
    const auto pick = [&](UINT n) { return UINT(random() % n); };
 
@@ -2188,6 +2347,10 @@ void native_shader_switches(UINT seed)
    const float vertices[16]{-1, -1, .5f, 1, 1, -1, .5f, 1, 0, 1, .5f, 1};
    Surface *buffers[3];
    for (auto *&buffer : buffers) buffer = native_buffer(f, vertices, sizeof(vertices));
+   const UINT16 numbers[4]{0, 1, 2, 0};
+   Surface *indices = native_buffer(f, numbers, sizeof(numbers), false, 2);
+   const D3DDDIARG_SETINDICES bindIndices{indices, 2};
+   CHECK(t.pfnSetIndices(device, &bindIndices) == S_OK);
    Surface *textures[6]{}; // Two flat ones, two cubes, a volume and none.
    for (UINT i = 0; i < 5; ++i) {
       const UINT dimension = i / 2;
@@ -2203,6 +2366,7 @@ void native_shader_switches(UINT seed)
       for (auto &surface : surfaces) surface = {2, 2, dimension == 2 ? 2u : 1u};
       CHECK(t.pfnCreateResource2(device, &args) == S_OK);
       textures[i] = static_cast<Surface *>(args.hResource);
+      textures[i]->lockable = true;
    }
 
    // What the API bound; stage 0 is the vertex shader.
@@ -2260,9 +2424,28 @@ void native_shader_switches(UINT seed)
       const D3DDDIARG_RENDERSTATE args{D3DDDIRENDERSTATETYPE(id), value};
       CHECK(t.pfnSetRenderState(device, &args) == S_OK);
    };
+   bool indexed = false; // Whether draws are.
    const auto draw = [&](D3DPRIMITIVETYPE type = D3DPT_TRIANGLELIST) {
+      if (indexed) {
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{type, 0, 0, 3, 0, 1};
+         return t.pfnDrawIndexedPrimitive(device, &args);
+      }
       const D3DDDIARG_DRAWPRIMITIVE args{type, 0, 1};
       return t.pfnDrawPrimitive(device, &args, nullptr);
+   };
+   // How often, and after how many instances the second stream goes on.
+   UINT instances = 0, divisor = 0;
+   const auto frequency = [&](UINT i, UINT value) {
+      const D3DDDIARG_SETSTREAMSOURCEFREQ args{i, value};
+      CHECK(t.pfnSetStreamSourceFreq(device, &args) == S_OK);
+   };
+   const auto repeat = [&](UINT count) {
+      instances = count;
+      frequency(0, count ? D3DSTREAMSOURCE_INDEXEDDATA | count : 1);
+   };
+   const auto divide = [&](UINT by) {
+      divisor = by;
+      frequency(1, by ? D3DSTREAMSOURCE_INSTANCEDATA | by : 1);
    };
 
    // What generated shaders come from, beginning with the defaults of Direct3D.
@@ -2311,7 +2494,9 @@ void native_shader_switches(UINT seed)
       const float floats[2][4]{{2.f / viewport.Width, -2.f / viewport.Height, 1 / (range.MaxZ - range.MinZ), 0},
          {-1 - 2.f * viewport.X / viewport.Width, 1 + 2.f * viewport.Y / viewport.Height, -range.MinZ / (range.MaxZ - range.MinZ), 0}};
       std::memcpy(vertexFloats, floats, sizeof(floats));
-      CHECK(t.pfnSetViewport(device, &viewport) == S_OK && t.pfnSetZRange(device, &range) == S_OK && f.legacy.stale == STALE_ALL);
+      const uint32_t before = f.legacy.stale;
+      CHECK(t.pfnSetViewport(device, &viewport) == S_OK && t.pfnSetZRange(device, &range) == S_OK);
+      CHECK(!((f.legacy.stale ^ before) & ~(STALE_VIEWPORT | STALE_RASTERIZER | STALE_VERTEX_CONSTANTS)));
    };
    view();
    const auto generated = [&](UINT stage) { return stage ? bound[1] == none : layout >= transformed; };
@@ -2350,8 +2535,11 @@ void native_shader_switches(UINT seed)
       return true;
    };
    const auto expected = [&] {
-      if (layout >= transformed) return fits(1, bound[1]) ? S_OK : D3DERR_INVALIDCALL;
-      return bound[0] == none || bound[0] == undeclared ? D3DERR_NOTAVAILABLE : fits(0, bound[0]) && fits(1, bound[1]) ? S_OK : D3DERR_INVALIDCALL;
+      const bool own = layout < transformed;
+      if ((instances && (!indexed || !own)) || (own && (bound[0] == none || bound[0] == undeclared))) return D3DERR_NOTAVAILABLE;
+      // Data of instances goes to shaders which read that stream only if there are any.
+      const bool feeds = divisor && (own ? layout == 1 && bound[0] == undeclared - 1 : layout > transformed);
+      return (!own || fits(0, bound[0])) && fits(1, bound[1]) && (instances || !feeds) ? S_OK : D3DERR_INVALIDCALL;
    };
    const auto verify = [&] {
       auto &d = f.device;
@@ -2395,6 +2583,7 @@ void native_shader_switches(UINT seed)
             CHECK(words[2] == (stage && transforms[i] & D3DTTFF_PROJECTED));
          }
       }
+      CHECK(!indexed || (d.indexBuffer == R(indices->resource()) && drawnInstances == instances));
       CHECK(d.inputLayout && d.inputLayout->registerMask == vertex->inputRegisters);
       for (UINT i = 0; i < d.inputLayout->count; ++i) {
          const auto &element = d.inputLayout->elements[i];
@@ -2409,6 +2598,9 @@ void native_shader_switches(UINT seed)
          if (wanted == elements[layout].end()) continue; // The declaration does not have it.
          const auto &vb = d.vb[element.InputSlot];
          CHECK(element.InputSlot == wanted->Stream && element.AlignedByteOffset == wanted->Offset);
+         const UINT rate = element.InputSlot ? divisor : 0;
+         CHECK(element.InputSlotClass == (rate ? D3D10_DDI_INPUT_PER_INSTANCE_DATA : D3D10_DDI_INPUT_PER_VERTEX_DATA));
+         CHECK(element.InstanceDataStepRate == rate);
          CHECK(vb.buffer == R(stream[wanted->Stream]->resource()) && vb.stride == 16 && !vb.offset);
       }
    };
@@ -2621,7 +2813,7 @@ void native_shader_switches(UINT seed)
    complete();
 
    constexpr UINT operations = 1500;
-   UINT switches = 0, draws = 0, refused = 0, failures = 0, own = 0;
+   UINT switches = 0, draws = 0, refused = 0, failures = 0, own = 0, repeated = 0;
    const D3DDDITEXTURESTAGESTATETYPE arguments[]{D3DDDITSS_COLORARG1, D3DDDITSS_COLORARG2, D3DDDITSS_COLORARG0,
       D3DDDITSS_ALPHAARG1, D3DDDITSS_ALPHAARG2};
    const UINT combinations[]{D3DTOP_DISABLE, D3DTOP_SELECTARG1, D3DTOP_MODULATE, D3DTOP_ADD, D3DTOP_BUMPENVMAP, D3DTOP_LERP};
@@ -2630,7 +2822,7 @@ void native_shader_switches(UINT seed)
    for (UINT operation = 0; operation < operations; ++operation) {
       for (UINT changes = pick(4); changes; --changes) {
          const UINT stage = pick(2), i = pick(2);
-         switch (pick(24)) {
+         switch (pick(26)) {
          default: {
             UINT next;
             do next = stage ? vertexPrograms + pick(programs - vertexPrograms) : pick(vertexPrograms);
@@ -2650,6 +2842,22 @@ void native_shader_switches(UINT seed)
             case 5: combiner(where, D3DDDITSS_TEXCOORDINDEX, pick(2) | pick(2) << 16); break;
             case 6: combiner(where, D3DDDITSS_TEXTURETRANSFORMFLAGS, projections[pick(6)]); break;
             case 7: combiner(where, D3DDDITSS_RESULTARG, pick(3) ? D3DTA_CURRENT : D3DTA_TEMP); break;
+            }
+            break;
+         }
+         case 18: if (pick(2)) repeat(pick(3) ? 0 : 1 + pick(3)); else divide(pick(4) ? 0 : 1 + pick(2)); break;
+         case 19: {
+            const RECT cut{LONG(4 * pick(3)), 2, LONG(20 + 4 * pick(3)), 20};
+            const D3DDDIARG_SETCLIPPLANE plane{pick(3), {1, 0, 0, float(pick(3))}};
+            Surface *texture = textures[pick(2)];
+            D3DDDIARG_LOCK lock{texture};
+            const D3DDDIARG_UNLOCK unlock{texture};
+            lock.Flags.WriteOnly = 1;
+            switch (pick(4)) {
+            case 0: CHECK(t.pfnSetScissorRect(device, &cut) == S_OK); break;
+            case 1: state(D3DRS_SCISSORTESTENABLE, pick(2)); break;
+            case 2: CHECK(t.pfnSetClipPlane(device, &plane) == S_OK); break;
+            case 3: CHECK(t.pfnLock(device, &lock) == S_OK && t.pfnUnlock(device, &unlock) == S_OK); break;
             }
             break;
          }
@@ -2716,8 +2924,10 @@ void native_shader_switches(UINT seed)
          }
          }
       }
+      indexed = pick(4) ? instances != 0 : pick(2);
       const HRESULT result = expected();
-      if (!pick(20)) CHECK(draw(D3DPT_LINELIST) == result && f.legacy.stale == STALE_ALL); // With shaders of its own.
+      const bool ignored = instances && !indexed; // Refused before anything is touched.
+      if (!pick(20)) CHECK(draw(D3DPT_LINELIST) == result && (ignored || f.legacy.stale == STALE_ALL)); // With shaders of its own.
       bool *const faults[]{&f.io.failConstantMap, &f.io.failSamplerCreate, &f.io.failViewCreate};
       bool *const fault = pick(5) ? nullptr : faults[pick(3)];
       if (fault) *fault = true;
@@ -2738,18 +2948,20 @@ void native_shader_switches(UINT seed)
       CHECK(hr == result && f.io.draws == before + (hr == S_OK));
       if (hr != S_OK) {
          ++refused;
-         CHECK(f.legacy.stale == STALE_ALL);
+         CHECK(ignored || f.legacy.stale == STALE_ALL);
          continue;
       }
       ++draws;
       own += generated(0) || generated(1);
-      CHECK(!(f.legacy.stale & ~STALE_INDICES));
+      repeated += instances != 0;
+      CHECK(!(f.legacy.stale & ~(instances ? STALE_BUFFERS : STALE_INDICES))); // Each draw of instances binds its streams.
       verify();
       if (!pick(3)) complete();
    }
-   std::printf("%u draws, %u with generated shaders, after %u switches of shaders have what the API bound, %u refused, %u failed\n",
-               draws, own, switches, refused, failures);
-   CHECK(switches > operations / 6 && draws > operations * 3 / 4 && refused > operations / 60 && failures > operations / 300);
+   std::printf("%u draws, %u with generated shaders, %u of instances, after %u switches of shaders have what the API bound, "
+               "%u refused, %u failed\n", draws, own, repeated, switches, refused, failures);
+   CHECK(switches > operations / 6 && draws > operations / 2 && refused > operations / 60 && failures > operations / 500);
+   CHECK(own > operations / 4 && repeated > operations / 100);
    CHECK(own > operations / 5);
 }
 
@@ -5046,10 +5258,11 @@ void native_render_target_textures()
       auto *sampled = make();
       D3DDDIARG_SETRENDERTARGET bind{0, target, 0};
       f.io.failViewCreate = true;
+      f.legacy.stale = 0;
       CHECK(t.pfnSetRenderTarget(device, &bind) == E_OUTOFMEMORY && !target->texture[0].colorView && f.legacy.targets[0] == &f.target);
       for (UINT sub = 0; sub < target->subresources(); ++sub) {
          bind.SubResourceIndex = sub;
-         CHECK(t.pfnSetRenderTarget(device, &bind) == S_OK);
+         CHECK(!f.legacy.stale && t.pfnSetRenderTarget(device, &bind) == S_OK && f.legacy.stale == STALE_ALL);
          CHECK(f.legacy.targets[0] == target && f.legacy.targetSubresources[0] == sub);
          const auto *v = f.device.rtv[0];
          CHECK(v && v->type == ViewType::RTV && v != reinterpret_cast<View *>(target->view));
@@ -5057,7 +5270,8 @@ void native_render_target_textures()
          const UINT views = f.io.targetViews;
          CHECK(t.pfnSetRenderTarget(device, &bind) == S_OK && views == f.io.targetViews);
          D3DDDIARG_LOCK locked{}; locked.hResource = target; locked.SubResourceIndex = sub;
-         CHECK(t.pfnLock(device, &locked) == D3DERR_INVALIDCALL && !locked.pSurfData);
+         f.legacy.stale = 0;
+         CHECK(t.pfnLock(device, &locked) == D3DERR_INVALIDCALL && !locked.pSurfData && f.legacy.stale == STALE_ALL);
          D3DDDIARG_CLEAR clear{}; clear.Flags = D3DCLEAR_TARGET | 8; clear.FillColor = 0xff123400u + sub;
          CHECK(t.pfnClear(device, &clear, 0, nullptr) == S_OK);
          const auto &bytes = f.io.images.at(R(target->resource()))[sub];
@@ -5079,11 +5293,12 @@ void native_render_target_textures()
          D3DDDIARG_UNLOCK unlock{}; unlock.hResource = sampled; unlock.SubResourceIndex = sub;
          CHECK(t.pfnUnlock(device, &unlock) == S_OK);
          const UINT maps = f.io.readMaps;
+         f.legacy.stale = 0; // No draw samples this texture.
          CHECK(t.pfnLock(device, &locked) == S_OK && f.io.readMaps == maps);
-         CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+         CHECK(t.pfnUnlock(device, &unlock) == S_OK && !f.legacy.stale);
       }
       bind.SubResourceIndex = target->subresources();
-      CHECK(t.pfnSetRenderTarget(device, &bind) == E_INVALIDARG);
+      CHECK(t.pfnSetRenderTarget(device, &bind) == E_INVALIDARG && !f.legacy.stale);
       bind.SubResourceIndex = 2; CHECK(t.pfnSetRenderTarget(device, &bind) == S_OK);
       D3DDDIARG_VIEWPORTINFO viewport{0, 0, 3, 2};
       CHECK(t.pfnSetViewport(device, &viewport) == D3DERR_INVALIDCALL);
