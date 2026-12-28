@@ -1,8 +1,18 @@
 # GM20B 图形与 H.264 硬解基线
 
-## Switch Lite 当前日用基线（2026-12-27）
+## Switch Lite 当前日用基线（2026-12-29）
 
-[当前桌面基线](graphics-baseline.json)使用 `bec0efe0` 的 tgd3d 和 NVK，保留 `375d0837` 的签名内核驱动 `0.1.0.165`、原固件和 Vulkan 转发器。本地整合提交为 `ca2cc51f`。
+[当前桌面基线](graphics-baseline.json)使用 `cfdde169` 的 tgd3d 和 NVK，保留 `375d0837` 的签名内核驱动 `0.1.0.165`、原固件和 Vulkan 转发器。
+
+机主在启动 `162118` 确认升级永久许可。[授权前快照](owner-baseline-165-cfdde169-20261229/activation.json)显示 11 个设备均为 Code 0。[永久许可回读](owner-baseline-165-cfdde169-20261229/permanent-readback.json)确认 10 项组件哈希一致，GPU Code 0，DWM 和资源管理器的进程号分别保持为 1296 和 5552，各自加载的 3 个图形模块均匹配。一次性凭证已消耗，无待处理授权。
+
+机主反馈《仙剑奇侠传四》室内 **60 FPS 以上**，战斗 **100 FPS 以上**。另据机主反馈，FP32 算力约为 NVIDIA 闭源驱动的 **一半**。本次未采集帧时间曲线或复测 FP32，未确认音频问题已修复。
+
+[旧版 bec0efe0](owner-baseline-165-cfdde169-20261229/previous-device-baseline.json)可供恢复。[恢复检查](owner-baseline-165-cfdde169-20261229/permanent-grant.json)只核对文件和记录。此次授权未重启，未执行回退，永久许可下的下一次开机仍待验证。全部 [82 条未结故障](owner-baseline-165-cfdde169-20261229/selection-faults.json)保留。
+
+## 历史记录 · bec0efe0（2026-12-27）
+
+[当时的桌面基线](owner-baseline-165-bec0efe0-20261227/qualification.json)使用 `bec0efe0` 的 tgd3d 和 NVK，保留 `375d0837` 的签名内核驱动 `0.1.0.165`、原固件和 Vulkan 转发器。本地整合提交为 `ca2cc51f`。
 
 机主在启动 `161930` 指定这套桌面为日用基线，并要求不重启。[授权前快照](owner-baseline-165-bec0efe0-20261227/activation.json)中的 11 个设备均已启动且错误码为 0。[永久许可回读](owner-baseline-165-bec0efe0-20261227/permanent-readback.json)确认 10 项组件哈希一致，GPU Code 0，DWM 和资源管理器的进程号保持为 1300 和 5764，各自加载的 3 个图形模块均匹配。没有一次性许可、试用令牌或待处理的授权。
 

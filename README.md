@@ -8,27 +8,31 @@ This repository contains the GM20B WDDM kernel driver, the `tgd3d` Direct3D user
 
 Switch Chromium can use NVDEC for clear H.264 web video while keeping WebGL and page compositing on software. [On-device results](tegra-x1-wddm/tools/switch-chromium/tests/acceptance.json) cover Bilibili playback on driver .164 and a synthetic 720p test. This optional browser does not install a driver or change the selected baseline.
 
-## Earlier game tests
+## Switch Lite performance
 
-**PAL4 (Chinese Paladin 4 / 仙剑奇侠传四)** started and reached a game scene
-on the tested Switch Lite. **Warcraft III** reached a map through Mesa NVK on
-GM20B. **Frame rates still need optimization**: CPU/D3D translation overhead
-and NVK/KMD driver performance remain to be distinguished. PAL4 game audio
-also remains unresolved. [Game results and remaining work](tegra-x1-wddm/docs/game-runs-20261127/README.md).
+The owner reported the following results on the [current desktop baseline](tegra-x1-wddm/docs/graphics-baseline.json) with `cfdde169` and KMD `0.1.0.165`.
+
+| Workload | Owner-reported result |
+| --- | --- |
+| Chinese Paladin 4 (PAL4 / 仙剑奇侠传四), indoors | **60+ FPS** |
+| Chinese Paladin 4, combat | **100+ FPS** |
+| FP32 compute throughput | **About 50%** of the throughput measured with NVIDIA’s proprietary driver |
+
+These frame rates apply to the two reported scenes. Frame-time traces and the FP32 benchmark configuration are unavailable.
 
 ## Hardware status
 
 ### Switch Lite (HDH-001): selected daily GPU baseline
 
-The [selected desktop profile](tegra-x1-wddm/docs/graphics-baseline.json) uses tgd3d and NVK from `bec0efe0` with the signed 0.1.0.165 kernel driver from `375d0837`. Integration commit `ca2cc51f` retains the previous kernel, firmware and Vulkan forwarder.
+The [selected desktop profile](tegra-x1-wddm/docs/graphics-baseline.json) uses tgd3d and NVK from [`cfdde169`](https://github.com/ruje0504-2/mesa-switch-woa/commit/cfdde169e218ecb36965ac6b4365b2f432c40a68). It retains the signed KMD `0.1.0.165` from `375d0837`, the firmware and the Vulkan forwarder.
 
-The owner approved the running desktop on boot 161930. [Readback after permanent approval](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/permanent-readback.json) matched all ten component hashes. The GPU reported Code 0. DWM and Explorer kept their process IDs and loaded the expected modules. No one-use permit or pending approval remained. The [6d35815e recovery profile](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/previous-device-baseline.json) passed a read-only rollback check.
+The owner approved this profile on boot **162118**. [Permanent boot readback](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/permanent-readback.json) confirmed all ten component hashes, GPU Code 0 and the expected modules in DWM and Explorer. Both processes kept their IDs. Approval required no restart and left no one-use permit or pending approval.
 
-Approval did not restart Windows. A subsequent boot, physical display, game performance and new client draw tests remain unverified. All 82 open faults remain tracked.
+The [previous `bec0efe0` profile](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/previous-device-baseline.json) passed the read-only recovery check. A restart under the new permanent approval and an actual rollback remain untested. [All 82 open faults](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/selection-faults.json) remain tracked.
 
-### Previous .165 desktop with tgd3d 6d35815e
+### Earlier .165 desktop with tgd3d 6d35815e
 
-The [previous profile](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/qualification.json) combined the .165 KMD from 375d0837, tgd3d from 6d35815e and NVK from cb4221dc. Commit 418afb73 records their local integration. The owner selected the exact desktop package on boot 161645. [Permanent approval](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-readback.json) covers all ten component hashes. The previous .165 package remains available for recovery. On the [planned restart](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-restart.json), boot 161746, the GPU returned Code 0 and both desktop processes loaded the selected components. No one-use or pending grant remained.
+The [earlier profile](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/qualification.json) combined the .165 KMD from 375d0837, tgd3d from 6d35815e and NVK from cb4221dc. Commit 418afb73 records their local integration. The owner selected the exact desktop package on boot 161645. [Permanent approval](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-readback.json) covers all ten component hashes. The previous .165 package remains available for recovery. On the [planned restart](tegra-x1-wddm/docs/owner-baseline-165-6d35815e-20261227/permanent-restart.json), boot 161746, the GPU returned Code 0 and both desktop processes loaded the selected components. No one-use or pending grant remained.
 
 ARM64, ARM64EC and x64 clients completed FL11_0 pixel readback. The x86 private DLL exports and ICD handshake succeeded. System D3D11 creation returned 0x887a0004 for x86 FL11_0 and ARM64 FL11_1. The owner stopped further workload testing. Desktop selection leaves the DWM PID change, lost EMC telemetry, PAL4 audio and all 82 tracked faults open. Use software rendering for WebGL.
 
@@ -59,18 +63,19 @@ Video decoding has a separate acceleration path.
 
 ### Current desktop components
 
-[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/permanent-grant.json)
+[Desktop qualification](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/permanent-grant.json)
 
 | Component | Implementation | SHA-256 prefix |
 | --- | --- | --- |
-| WDDM kernel driver | 0.1.0.165 | `fde144735fb9` |
-| tgd3d | ARM64X with ARM64 and ARM64EC implementations | `1d4a63e54ac5` |
-| NVK native ARM64 | `tg_nvk_arm64.dll` | `af29d317392f` |
-| NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` | `5efea98b4b26` |
-| NVK system entry | `libvulkan_nouveau.dll` | `3ca2d9eb0fdf` |
-| Private x86 tgd3d and NVK | Private D3D and Vulkan drivers | `17b48c31b1ee` / `7dd9c40d30bf` |
+| WDDM kernel driver | 0.1.0.165 (`375d0837`) | `fde144735fb9` |
+| tgd3d | ARM64X for ARM64 and ARM64EC (`cfdde169`) | `6dea6f8b5af3` |
+| NVK native ARM64 | `tg_nvk_arm64.dll` (`cfdde169`) | `1cc551282924` |
+| NVK x64 and ARM64EC clients | `tg_nvk_x64.dll` (`cfdde169`) | `da8cc0e972e7` |
+| NVK system entry | `libvulkan_nouveau.dll`, retained forwarder | `3ca2d9eb0fdf` |
+| Private x86 tgd3d | `TegraGpuD3DVk.dll` (`cfdde169`) | `07a76968c7d5` |
+| Private x86 NVK | `libvulkan_nouveau.dll` (`cfdde169`) | `3e8d0a606161` |
 
-The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/selection-faults.json) retains 93 records, 82 open.
+The [selection snapshot](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/selection-faults.json) retains 93 records, 82 open.
 The [live replacement timeout](tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json)
 occurred while .163 was active. Close the boot grant and restart first.
 Verify the service has stopped before changing packages. Keep the latest
@@ -140,7 +145,7 @@ retained in the port records.
 | Desktop and internal panel | The fixed 90° desktop uses GPU prerotation and row scan, with a 1280×720 desktop on the native 720×1280 panel. The mode persisted across restart. An ordinary DWM window passed move, resize, minimize, restore and close checks. DC column scan and reliable switching between all four orientations remain open. [Display baseline](tegra-x1-wddm/docs/ROW_SCAN_BASELINE_20261116.md) · [Window checks](tegra-x1-wddm/docs/VKCUBE_ACCEPTANCE_20261116.md) |
 | Native Win32 Vulkan | On the earlier fixed-landscape build, ARM64 `vkcube` rendered through NVK on GM20B in a GDI/DWM window. The timed run lasted 300.289 seconds and exited normally. Resize and recovery after occlusion were observed on the panel. [Components, timing and observations](tegra-x1-wddm/docs/VKCUBE_ACCEPTANCE_20261116.md) |
 | H.264 hardware decoding | D3D11VA drove NVDEC in separate 720p and 1080p runs. Each decoded six frames that matched an independent NV12 reference. The 1080p test presented all six in a 640×360 window, showed the color pattern on the panel and closed to the desktop. Sustained playback and load-related restarts remain under investigation. 2K and 4K device tests are deferred. [720p run](tegra-x1-wddm/docs/NVDEC_720_COMPOSITOR_OPEN_20261117.json) · [1080p run](tegra-x1-wddm/docs/NVDEC_1080_D3D11VA_20261117.json) · [Restart observations](tegra-x1-wddm/docs/LOAD_STABILITY_FOLLOWUP_20261116.json) |
-| Direct3D 9/10/11 games | FTEQW loaded a LibreQuake map through x86, x64 and ARM64EC DXVK on the tested Lite. Each run handled input and returned to the desktop with exit code zero. [Game measurements](tegra-x1-wddm/docs/DXVK_ZINK_GAME_MATRIX_20261118.json) PAL4 now reaches a scene after the paging fix; Warcraft III reaches a map through NVK at roughly 12 FPS in the owner's photo. Both need performance investigation; PAL4 audio remains unresolved. [November 27 game runs and photo](tegra-x1-wddm/docs/game-runs-20261127/README.md) |
+| Direct3D 9/10/11 games | FTEQW loaded a LibreQuake map through x86, x64 and ARM64EC DXVK on the tested Lite. Each run handled input and returned to the desktop with exit code zero. [Game measurements](tegra-x1-wddm/docs/DXVK_ZINK_GAME_MATRIX_20261118.json) See [current PAL4 frame rates](#switch-lite-performance). PAL4 audio remains unresolved. An earlier Warcraft III run reached a map through NVK at roughly 12 FPS in the owner’s photo. [November 27 game runs and photo](tegra-x1-wddm/docs/game-runs-20261127/README.md) |
 | Earlier driver milestones | The `.87` KMD passed native Vulkan triangle readback. The `.130` display driver showed verified RGB bars. The `.144` driver passed Win32 Vulkan sharing, GPU access after producer release and re-export, with 32,768 payload words and 512 guards checked. [Display evidence](tegra-x1-wddm/docs/NATIVE_STARTUP_RESULT.md) · [Sharing evidence](tegra-x1-wddm/docs/VULKAN_WIN32_MEMORY.md) |
 | OpenGL and the earlier desktop frontend | FTEQW also ran the LibreQuake map through x86 and x64 Zink. Development of the earlier Gallium/Zink desktop path on `main` is paused. [Application tests](tegra-x1-wddm/docs/DXVK_GAMES.md) [Earlier desktop results](tegra-x1-wddm/docs/NATIVE_DESKTOP_158.md) |
 

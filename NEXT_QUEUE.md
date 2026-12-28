@@ -1,16 +1,18 @@
 # Next queue after owner baseline selection
 
-## Current GPU baseline · 2026-12-27
+## Current GPU baseline · 2026-12-29
 
-The [selected desktop](tegra-x1-wddm/docs/graphics-baseline.json) pairs KMD .165 from `375d0837` with tgd3d and NVK from `bec0efe0`.
-[Boot 161930](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/permanent-readback.json) confirms the running desktop and permanent approval. A subsequent boot and games remain unverified.
-Keep the [previous .165 profile](tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/previous-device-baseline.json) for recovery. Close the grant and reboot before replacing a running driver.
+The [selected desktop](tegra-x1-wddm/docs/graphics-baseline.json) pairs the signed .165 KMD from `375d0837` with tgd3d and NVK from `cfdde169`.
+[Boot 162118](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/permanent-readback.json) confirms permanent approval and GPU Code 0. A subsequent boot remains unverified.
+Keep the [`bec0efe0` profile](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/previous-device-baseline.json) for recovery. Close the grant and reboot before replacing a running driver.
+
+The owner reported [60+ FPS indoors and 100+ FPS in combat in PAL4](README.md#switch-lite-performance). Reproduce the separate FP32 throughput gap against NVIDIA’s proprietary driver with the same workload and clocks.
 
 Profile the [1080p H.264 path](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json). The initial allocation now succeeds.
 Measure the cost of tiled NV12 readback, escape buffer copies, D3D staging and browser transport separately. Check the 720p transition and seeks as well as continuous 1080p playback. Keep the browser fallback active.
 
 Hardware WebGL hangs and crashes remain open. **Use software rendering for WebGL.**
-The Widgets watchdog, Warcraft III loading failure and PAL4 rendering still need separate validation.
+The Widgets watchdog, Warcraft III loading failure and PAL4 audio and rendering issues still need separate validation.
 
 ## Earlier platform and GPU decisions · 2026-12-04
 

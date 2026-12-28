@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "source_commit": "ca2cc51f0843077bec74a40def04dfb3a27063d9",
-  "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-bec0efe0-165",
+  "source_commit": "cfdde169e218ecb36965ac6b4365b2f432c40a68",
+  "directory": "C:\\ProgramData\\SwitchWOA\\GpuUpdate\\woa-cfdde169-165",
   "components": {
     "tegragpurender.sys": "fde144735fb9c3b5e154a4792d9c127d04e243b57b3bdf530d041ab345779123",
-    "TegraGpuD3DVk.dll": "1d4a63e54ac5f2856f59b5ee25e5542b9892e66a627db7e45bc7da78850a2f6a",
+    "TegraGpuD3DVk.dll": "6dea6f8b5af34bd3760296a08f4b0537e76bee85acfb2b5c5b0d514affe83291",
     "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
-    "tg_d3d_arm64.dll": "1d4a63e54ac5f2856f59b5ee25e5542b9892e66a627db7e45bc7da78850a2f6a",
-    "tg_d3d_x64.dll": "1d4a63e54ac5f2856f59b5ee25e5542b9892e66a627db7e45bc7da78850a2f6a",
-    "tg_nvk_arm64.dll": "af29d317392f496102059ea08b1319e8cecd13f9dcd82ca465343f9bb2747320",
-    "tg_nvk_x64.dll": "5efea98b4b268d6ca5b0bf3146d4e82cd96ca2746293305a8467f15afa5a429e",
-    "private-x86/TegraGpuD3DVk.dll": "17b48c31b1ee3019d71d16cbbb8903f2998ab44db1b704eb07c2ca4c46a59038",
-    "private-x86/libvulkan_nouveau.dll": "7dd9c40d30bf618d8c7897814530b407c7cf4865ec26779229508e7dbe80ead0",
+    "tg_d3d_arm64.dll": "6dea6f8b5af34bd3760296a08f4b0537e76bee85acfb2b5c5b0d514affe83291",
+    "tg_d3d_x64.dll": "6dea6f8b5af34bd3760296a08f4b0537e76bee85acfb2b5c5b0d514affe83291",
+    "tg_nvk_arm64.dll": "1cc5512829249b268b6954a077f1294b8b67cabbd2adf183fb2792b81d46637e",
+    "tg_nvk_x64.dll": "da8cc0e972e7691f26cfbebc40b79e0a21f15377d0b1976c944f4c54de3e7457",
+    "private-x86/TegraGpuD3DVk.dll": "07a76968c7d5a1efc9e5891f7314b80d99ffa392a7639f5256888ea245be6d8c",
+    "private-x86/libvulkan_nouveau.dll": "3e8d0a606161141f0988c8950ce71ec3353e79e8dbc1597e929bb8caaebbb282",
     "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
   },
-  "qualification": "tegra-x1-wddm/docs/owner-baseline-165-bec0efe0-20261227/qualification.json",
-  "qualification_sha256": "f8f6254ea053b9c4a4b0adf92e3ec341f039e74f01c0362f90b9856be4369626"
+  "qualification": "tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/qualification.json",
+  "qualification_sha256": "f07100a0546de79a59b852b59276a803c42743f20537d5009fa57855f4c9cada"
 }

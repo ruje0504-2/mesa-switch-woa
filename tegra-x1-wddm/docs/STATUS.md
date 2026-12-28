@@ -1,7 +1,9 @@
 ## Current hardware status
 
-The [Switch Lite desktop baseline](graphics-baseline.json) pairs KMD .165 from `375d0837` with tgd3d and NVK from `bec0efe0`.
-The [readback on boot 161930](owner-baseline-165-bec0efe0-20261227/permanent-readback.json) confirmed all ten component hashes, GPU Code 0 and the loaded desktop modules. No restart followed this approval. The [previous .165 desktop](owner-baseline-165-bec0efe0-20261227/previous-device-baseline.json) remains the recovery profile.
+The [Switch Lite desktop baseline](graphics-baseline.json) pairs the signed .165 KMD from `375d0837` with tgd3d and NVK from `cfdde169`.
+The [readback on boot 162118](owner-baseline-165-cfdde169-20261229/permanent-readback.json) confirmed all ten component hashes, GPU Code 0 and the expected desktop modules. The owner approved permanent boot without a restart. The [`bec0efe0` profile](owner-baseline-165-cfdde169-20261229/previous-device-baseline.json) remains available for recovery.
+
+The [owner’s results](../../README.md#switch-lite-performance) on this profile are 60+ FPS indoors and 100+ FPS in combat in PAL4. The owner also reported FP32 throughput at about half that of NVIDIA’s proprietary driver.
 
 The initial .165 package used tgd3d `9aaa2ca0` and NVK `b2272ede`. Its [permanent grant](owner-baseline-165-20261227/permanent-readback.json) on boot 161371 survived a [Windows restart](owner-baseline-165-20261227/permanent-restart.json) on boot 161460. The following video results apply to that package.
 

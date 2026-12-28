@@ -2,4 +2,4 @@
 *.json -text
 q35-native-primary-20261202/fullscreen-blt-caps-148349.txt -text
 # Windows writes these signed-off device receipts with CRLF. Keep their original digests.
-owner-baseline-*-20261227/*-device-baseline.json whitespace=cr-at-eol
+owner-baseline-*-20??????/*-device-baseline.json whitespace=cr-at-eol

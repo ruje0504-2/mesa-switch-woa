@@ -26,9 +26,17 @@ MustBlock {Assert-SwitchPromotion $missing $e.Data $e.Sha256 $e.Data.components 
 'PASS exact owner closeout; changed qualification, code, components, scope and fault history rejected'
 
 # These desktop selections retain the previous accepted profile and the open incident.
-foreach ($profileId in '162','163','164','165','165-6d35815e','165-bec0efe0') {
+$docs=Join-Path $PSScriptRoot '../../../docs'
+$profiles=@(Get-ChildItem -LiteralPath $docs -Directory -Filter 'owner-baseline-165-*-20??????' |
+    Where-Object { $_.Name -cmatch '^owner-baseline-165-[0-9a-f]{8}-20[0-9]{6}$' } |
+    Sort-Object Name | ForEach-Object { $_.Name.Substring('owner-baseline-'.Length) })
+foreach ($required in '165-6d35815e-20261227','165-bec0efe0-20261227','165-cfdde169-20261229') {
+    if ($required -cnotin $profiles) { throw "Missing desktop evidence for $required" }
+}
+foreach ($folderName in (@('162-20261227','163-20261227','164-20261227','165-20261227') + $profiles)) {
+    $profileId=$folderName -replace '-20[0-9]{6}$',''
     $version=$profileId.Split('-')[0]
-    $d=Join-Path $PSScriptRoot "../../../docs/owner-baseline-$profileId-20261227"
+    $d=Join-Path $docs "owner-baseline-$folderName"
     $path=Join-Path $d 'qualification.json'
     $e=Read-SwitchEvidence $path
     $ledger=Read-SwitchPolicyJson (Join-Path $d 'selection-faults.json')
@@ -61,7 +69,7 @@ foreach ($profileId in '162','163','164','165','165-6d35815e','165-bec0efe0') {
     $readback=Read-SwitchPolicyJson (Join-Path $d 'permanent-readback.json')
     $approval=Read-SwitchPolicyJson (Join-Path $d 'permanent-grant.json')
     if ($profileId -like '165-*') {
-        # The two later profiles recorded the deployment and grant as JSON lines.
+        # Revision-specific profiles record the deployment and grant as JSON lines.
         $deviceHash=(Get-FileHash -LiteralPath (Join-Path $d 'accepted-device-baseline.json')).Hash
         if ($approval.receipt -ine $deviceHash -or
             $approval.previous_receipt -cne $e.Data.predecessor_device_sha256 -or
