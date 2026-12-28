@@ -160,6 +160,8 @@ static HRESULT blit_view(Device *dev, Resource *res, UINT subresource, bool samp
       return hr;
    if (!slot) {
       slot = &res->storage.blitViews[0];
+      // An evicted blit view is not counted by the DDI view cache.
+      res->storage.viewsDeferred = true;
       defer(dev, DeferredType::ImageView, (uint64_t)slot->handle, res->storage.lastUse,
             res->storage.image);
    }

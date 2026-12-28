@@ -1926,8 +1926,47 @@ static void device_error_contract()
    std::puts("PASS: device loss uses the D3D DDI callback code and blocks new submissions");
 }
 
+/* A fifth source subresource evicts a blit view. If creating the
+ * destination fails, no submission will retire it before the image. */
+static void evicted_blit_view()
+{
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   dev.blitPipelineLayout = handle<VkPipelineLayout>(1);
+   dev.blitVertex[0] = dev.blitFragment = handle<VkShaderEXT>(2);
+   dev.blitPointSampler = handle<VkSampler>(3);
+   Resource src, dst;
+   for (Resource *r : {&src, &dst}) {
+      r->dev = &dev;
+      r->kind = ResKind::Image;
+      r->format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      r->vkFormat = VK_FORMAT_B8G8R8A8_UNORM;
+      r->width = r->height = 16;
+      r->bind = D3D10_DDI_BIND_RENDER_TARGET;
+   }
+   src.mips = 5;
+   src.storage.image = handle<VkImage>(10);
+   dst.storage.image = handle<VkImage>(11);
+   CHECK(reserve_deferred(&dev, 5)); // Four cached views and the source image.
+   for (UINT i = 0; i < 4; ++i)
+      src.storage.blitViews[i] = {handle<VkImageView>(20 + i), src.vkFormat, i, 0, true};
+   dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *,
+                                VkImageView *out) VKAPI_CALL {
+      if (info->image == handle<VkImage>(11)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+      CHECK(info->image == handle<VkImage>(10) && info->subresourceRange.baseMipLevel == 4);
+      *out = handle<VkImageView>(24);
+      return VK_SUCCESS;
+   };
+   const RECT pixel = {0, 0, 1, 1};
+   CHECK(blit_bgra_targets(&dev, &dst, 0, pixel, &src, 4, pixel) == E_OUTOFMEMORY);
+   CHECK(dev.deferred.size() == 1 && !src.storage.lastUse && !src.storage.cachedViews);
+   storage_destroy(&dev, src.storage, false);
+   CHECK(events == std::vector<unsigned>({4, 4, 4, 4, 4, 5}) && dev.deferred.empty() && !dev.deferredReserved);
+   std::puts("PASS: an evicted blit view precedes its image after destination allocation fails");
+}
+
 static void rotated_views()
 {
+   evicted_blit_view();
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
    Resource a, b; a.dev = b.dev = &dev;
    a.kind = b.kind = ResKind::Image;
