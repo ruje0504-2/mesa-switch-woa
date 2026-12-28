@@ -130,6 +130,11 @@ struct DrawState {
    // Of the previous draw, while LegacyDevice::stale has no more than parts.
    Shader *vertex = nullptr, *pixel = nullptr;
    NativeLayout *native = nullptr;
+   // What a draw may read in place, see draw_in_place(), while neither
+   // STALE_STREAMS nor STALE_INDICES says otherwise.
+   int64_t vertices = 0;         // Held by every stream in use; zero if one needs a closer look.
+   uint32_t writtenStreams = 0;  // Streams whose buffers are not settled.
+   UINT indices = 0;
 };
 
 static void encode_blend(const LegacyDevice *dev, DrawState &s);
@@ -485,6 +490,7 @@ static HRESULT APIENTRY set_stream(HANDLE handle, const D3DDDIARG_SETSTREAMSOURC
    auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
+   dev->stale |= STALE_STREAMS;
    dev->vertexStreams[args->Stream] = nullptr;
    auto &stream = s->streams[args->Stream];
    stream.streamOffset = 0;
@@ -515,8 +521,11 @@ static HRESULT APIENTRY set_buffer_stream(HANDLE handle, const D3DDDIARG_SETSTRE
       return E_INVALIDARG;
    auto *s = draw_state(dev);
    if (!s) return E_OUTOFMEMORY;
-   dev->vertexStreams[args->Stream] = buffer;
    auto &stream = s->streams[args->Stream];
+   if (dev->vertexStreams[args->Stream] == buffer && !stream.stream && stream.streamOffset == args->Offset &&
+       stream.stride == args->Stride) return S_OK;
+   dev->stale |= STALE_STREAMS;
+   dev->vertexStreams[args->Stream] = buffer;
    stream.stream = nullptr;
    stream.streamOffset = args->Offset;
    stream.stride = args->Stride;
@@ -567,9 +576,12 @@ static HRESULT APIENTRY set_indices(HANDLE handle, const D3DDDIARG_SETINDICES *a
    auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
+   const UINT size = buffer ? args->Stride : 0;
+   if (dev->indexStream == buffer && !s->userIndices && s->indexSize == size) return S_OK;
+   dev->stale |= STALE_INDICES;
    dev->indexStream = buffer;
    s->userIndices = nullptr;
-   s->indexSize = buffer ? args->Stride : 0;
+   s->indexSize = size;
    return S_OK;
 }
 
@@ -581,6 +593,7 @@ static HRESULT APIENTRY set_indices_um(HANDLE handle, UINT size, const void *ind
    auto *s = draw_state(dev);
    if (!s)
       return E_OUTOFMEMORY;
+   dev->stale |= STALE_INDICES;
    dev->indexStream = nullptr;
    s->userIndices = static_cast<const BYTE *>(indices);
    s->indexSize = size;
@@ -1152,7 +1165,7 @@ static HRESULT vertex_buffer(LegacyDevice *dev, VertexStream &s, UINT bytes, uin
    return dev->error;
 }
 
-static HRESULT bind_vertex_buffers(LegacyDevice *dev, NativeLayout &layout, D3D10DDI_HRESOURCE *vertices,
+static inline HRESULT bind_vertex_buffers(LegacyDevice *dev, NativeLayout &layout, D3D10DDI_HRESOURCE *vertices,
                                    UINT *strides, UINT *starts)
 {
    if (FAILED(dev->error)) return dev->error;
@@ -1185,6 +1198,21 @@ struct IndexSpan {
    Surface *buffer = nullptr; // Only owned resource indices can reuse GPU storage.
 };
 
+// The bounds of a window in a buffer of ours which is not locked, scanned
+// once after every write.
+static IndexBounds buffer_index_bounds(Surface *buffer, UINT start, UINT count)
+{
+   const IndexBoundsCache::Window key{buffer->bufferUpload.contentVersion, start, count};
+   const auto *known = buffer->indexBounds.find(key);
+#ifndef TGD3D_VERIFY_INDEX_CACHE
+   if (known) return *known;
+#endif
+   const auto bounds = index_bounds(buffer->bufferData() + start, count, buffer->indexSize);
+   if (!known) buffer->indexBounds.store(key, bounds, buffer->width / buffer->indexSize);
+   else if (known->low != bounds.low || known->high != bounds.high) std::abort();
+   return bounds;
+}
+
 static IndexValidation validate_indices(const IndexSpan &span, UINT count, D3DPRIMITIVETYPE primitive,
                                         BYTE *upload = nullptr)
 {
@@ -1194,19 +1222,7 @@ static IndexValidation validate_indices(const IndexSpan &span, UINT count, D3DPR
    Surface *owner = span.buffer && !span.buffer->external && !span.buffer->locked ? span.buffer : nullptr;
    if (!owner) return upload ? copy_index_window(upload, values, window) :
                                check_index_window(index_bounds(values, count, span.size), window);
-   const IndexBoundsCache::Window key{owner->bufferUpload.contentVersion, UINT(span.start), count};
-   IndexBounds bounds;
-   if (const auto *known = owner->indexBounds.find(key)) {
-      bounds = *known;
-#ifdef TGD3D_VERIFY_INDEX_CACHE
-      const auto scanned = index_bounds(values, count, span.size);
-      if (scanned.low != bounds.low || scanned.high != bounds.high) std::abort();
-#endif
-   } else {
-      bounds = index_bounds(values, count, span.size);
-      owner->indexBounds.store(key, bounds, owner->width / span.size);
-   }
-   const auto result = check_index_window(bounds, window);
+   const auto result = check_index_window(buffer_index_bounds(owner, UINT(span.start), count), window);
    if (upload && result.valid) std::memcpy(upload, values, size_t(count) * span.size);
    return result;
 }
@@ -1477,8 +1493,8 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
 // The same for no more than STALE_PARTS, after triangles.
 static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
-   if (stale & STALE_CONSTANTS) {
-      prepare_fixed_constants(s);
+   if (stale & (STALE_CONSTANTS | STALE_REGISTERS)) {
+      if (stale & STALE_CONSTANTS) prepare_fixed_constants(s);
       const HRESULT hr = update_shader_constants(dev, s.fixedShaders, stale);
       if (FAILED(hr)) return hr;
    }
@@ -1488,6 +1504,116 @@ static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
    }
    if (stale & STALE_OUTPUT) set_output_state(dev, s, false);
    return dev->error;
+}
+
+// Finds out what draws with the current layout may read in place.
+static void look_at_streams(const LegacyDevice *dev, DrawState &s)
+{
+   const NativeLayout &native = *s.native;
+   s.vertices = s.writtenStreams = 0;
+   // Without these, prepare_state() does not take streams with data of instances.
+   if (!native.streamMask || native.packedStreams || s.indexedInstances) return;
+   int64_t vertices = INT64_MAX / 2; // A stream without stride gives all vertices the same.
+   for (uint32_t mask = native.streamMask; mask; mask &= mask - 1) {
+      const UINT slot = __builtin_ctz(mask), extent = native.extent[slot];
+      const auto &stream = s.streams[slot];
+      const Surface *buffer = dev->vertexStreams[slot];
+      if (!buffer || buffer->external || buffer->locked || !buffer->bufferData() ||
+          !resident_vertex_range(buffer->width, stream.stride, stream.streamOffset) ||
+          (stream.stride && stream.stride < extent) || extent > buffer->width - stream.streamOffset) return;
+      if (stream.stride)
+         vertices = std::min<int64_t>(vertices, (buffer->width - stream.streamOffset - extent) / stream.stride + 1);
+      if (!buffer->bufferUpload.settled()) s.writtenStreams |= 1u << slot;
+   }
+   s.vertices = vertices;
+}
+
+static void look_at_indices(const LegacyDevice *dev, DrawState &s)
+{
+   const Surface *buffer = dev->indexStream;
+   s.indices = buffer && !buffer->external && !buffer->locked && buffer->bufferData() &&
+      resident_index_range(buffer->width, buffer->indexSize, 0) ? buffer->width / buffer->indexSize : 0;
+}
+
+// The usual draw of a game: triangles which the GPU fetches from buffers of
+// ours as the application bound them, after no more than STALE_PARTS changed.
+// False if the draw is another one or may have to be refused; it has changed
+// nothing then which submit_draw() would not do as well.
+template<bool indexed>
+static bool draw_in_place(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
+                          UINT start, UINT minimum, UINT range, DrawResult *result)
+{
+   uint32_t stale = dev->stale;
+   if ((stale & ~STALE_PARTS) || UINT(primitive) - D3DPT_TRIANGLELIST > UINT(D3DPT_TRIANGLEFAN - D3DPT_TRIANGLELIST) ||
+       primitives - 1 >= max_primitives) return false;
+   DrawState &s = *dev->draw;
+   const UINT count = primitive == D3DPT_TRIANGLELIST ? primitives * 3 : primitives + 2;
+   if (!indexed) { minimum = 0; range = count; }
+   if (stale & STALE_STREAMS) look_at_streams(dev, s);
+   // As in submit_draw() the whole range has to exist, not just what is read.
+   if (vertexBase + minimum < 0 || vertexBase + minimum + range > s.vertices) return false;
+   Surface *buffer = dev->indexStream;
+   IndexBounds bounds{0, count - 1};
+   if (indexed) {
+      if (stale & STALE_INDICES) look_at_indices(dev, s);
+      if (uint64_t(start) + count > s.indices || uint64_t(minimum) + range > uint64_t(max_vertex_index) + 1) return false;
+      bounds = buffer_index_bounds(buffer, start * buffer->indexSize, count);
+      if (bounds.low < minimum || bounds.high - minimum >= range || // Never within an empty range.
+          (primitive == D3DPT_TRIANGLESTRIP && index_strip_cut(bounds.high, buffer->indexSize))) return false;
+   }
+   dev->begin();
+   HRESULT hr = dev->error;
+   if (SUCCEEDED(hr) && (stale & STALE_STATE)) {
+      dev->stale = STALE_ALL; // Whatever a failure leaves behind.
+      hr = update_state(dev, s, stale);
+      if (SUCCEEDED(hr)) dev->stale = stale &= STALE_BUFFERS;
+   }
+   if (FAILED(hr)) { *result = hr; return true; }
+
+   for (uint32_t mask = s.writtenStreams; mask;) {
+      const UINT slot = __builtin_ctz(mask), extent = s.native->extent[slot];
+      const auto &stream = s.streams[slot];
+      Surface *vertices = dev->vertexStreams[slot];
+      const UINT first = stream.streamOffset + UINT(vertexBase + bounds.low) * stream.stride;
+      const UINT end = first + (bounds.high - bounds.low) * stream.stride + extent;
+      BufferUse use;
+      hr = use_buffer(vertices, first, end, uint64_t(bounds.high - bounds.low + 1) * extent <= buffer_copy_limit, &use);
+      if (FAILED(hr)) { *result = hr; return true; }
+      if (use == BufferUse::Copy) return false;
+      if (vertices->bufferUpload.settled()) s.writtenStreams &= ~(1u << slot);
+      // New storage lacks what other streams read from the same buffer.
+      mask = use == BufferUse::Replaced ? s.writtenStreams : mask & (mask - 1);
+   }
+   if (indexed && !buffer->bufferUpload.settled()) {
+      const UINT first = start * buffer->indexSize, end = first + count * buffer->indexSize;
+      BufferUse use;
+      hr = use_buffer(buffer, first, end, end - first <= buffer_copy_limit, &use);
+      if (FAILED(hr)) { *result = hr; return true; }
+      if (use == BufferUse::Copy) return false;
+   }
+
+   auto &table = dev->graphics; const auto h = dev->handle();
+   if (stale & STALE_STREAMS) {
+      D3D10DDI_HRESOURCE vertices[max_vertex_streams];
+      UINT strides[max_vertex_streams], starts[max_vertex_streams];
+      for (UINT i = 0; i < s.native->bindings(); ++i) {
+         const bool used = s.native->streamMask >> i & 1;
+         vertices[i] = used ? dev->vertexStreams[i]->resource() : D3D10DDI_HRESOURCE{};
+         strides[i] = used ? s.streams[i].stride : 0;
+         starts[i] = used ? s.streams[i].streamOffset : 0;
+      }
+      hr = bind_vertex_buffers(dev, *s.native, vertices, strides, starts);
+      if (FAILED(hr)) { *result = hr; return true; }
+   }
+   if (indexed && (stale & STALE_INDICES))
+      table.pfnIaSetIndexBuffer(h, buffer->resource(), buffer->indexSize == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+   dev->stale = indexed ? 0 : stale & STALE_INDICES;
+   if (UINT(dev->slot.state->topology) != UINT(primitive))
+      table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY(primitive));
+   if (indexed) table.pfnDrawIndexed(h, count, start, INT(vertexBase));
+   else table.pfnDraw(h, count, UINT(vertexBase));
+   *result = dev->error;
+   return true;
 }
 
 static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
@@ -1522,13 +1648,23 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
    HRESULT hr = S_OK;
-   if (stale) {
+   if (stale & ~STALE_BUFFERS) {
       dev->stale = STALE_ALL; // Whatever a failure leaves behind.
       const DrawResult prepared = stale & ~STALE_PARTS ? prepare_state(dev, *s, primitive, primitives) :
                                                          DrawResult(update_state(dev, *s, stale));
       if (FAILED(prepared.value)) return prepared;
-      if (triangles) dev->stale = 0;
+      if (triangles) {
+         dev->stale = STALE_BUFFERS;
+         DrawResult result = S_OK;
+         // Unless that has been tried already.
+         if ((stale & ~STALE_PARTS) && !streamZeroOffset && (!indices || indices->buffer) &&
+             (indices ? draw_in_place<true>(dev, primitive, primitives, vertexBase, UINT(indices->start / indices->size),
+                                            indices->minimum, indices->vertices, &result) :
+                        draw_in_place<false>(dev, primitive, primitives, vertexBase, 0, 0, 0, &result)))
+            return result;
+      }
    }
+   dev->stale |= STALE_BUFFERS; // The bindings below are those of this draw.
    auto *native = s->native;
    auto *layout = &native->layout;
    const uint32_t streamMask = native->streamMask;
@@ -1642,6 +1778,7 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
                          uint64_t(range) * native->uploadExtent[slot] <= buffer_copy_limit, &use);
          if (FAILED(hr)) return hr;
          source.resident = use != BufferUse::Copy;
+         if (!source.resident) dev->vertexStreams[slot]->bufferUpload.copied(bytes);
          again |= use == BufferUse::Replaced;
       }
    }
@@ -1651,6 +1788,7 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       hr = use_buffer(indexBuffer, UINT(indices->start), UINT(indices->start) + bytes, bytes <= buffer_copy_limit, &use);
       if (FAILED(hr)) return hr;
       if (use == BufferUse::Copy) {
+         indexBuffer->bufferUpload.copied(bytes);
          hr = upload_indices(dev, *s, *indices, count, &ib, &indexOffset, primitive, &check);
          if (FAILED(hr)) return hr;
       } else {
@@ -1810,13 +1948,18 @@ static void trace_accepted_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, b
       trace(TGD3D_TRACE_LEGACY9_DRAW, HRESULT(total), state, source);
 }
 
+static inline HRESULT finish_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, bool indexed, DrawResult result)
+{
+   if (FAILED(result.value)) dev->refusedLine = result.line;
+   else if (primitives && trace_enabled(TGD3D_TRACE_LEGACY9_DRAW)) trace_accepted_draw(dev, primitive, indexed);
+   return result.value;
+}
+
 static HRESULT draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, int64_t vertexBase,
                     const IndexSpan *indices = nullptr, int64_t streamZeroOffset = 0)
 {
-   const DrawResult result = submit_draw(dev, primitive, primitives, vertexBase, indices, streamZeroOffset);
-   if (FAILED(result.value)) dev->refusedLine = result.line;
-   else if (primitives && trace_enabled(TGD3D_TRACE_LEGACY9_DRAW)) trace_accepted_draw(dev, primitive, indices != nullptr);
-   return result.value;
+   return finish_draw(dev, primitive, primitives, indices != nullptr,
+                      submit_draw(dev, primitive, primitives, vertexBase, indices, streamZeroOffset));
 }
 
 void report_failure(HANDLE device, UINT slot, HRESULT result, uint64_t request)
@@ -1835,6 +1978,9 @@ static HRESULT APIENTRY draw_primitive(HANDLE handle, const D3DDDIARG_DRAWPRIMIT
    if (!handle || !args)
       return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
+   DrawResult result = S_OK;
+   if (draw_in_place<false>(dev, args->PrimitiveType, args->PrimitiveCount, args->VStart, 0, 0, 0, &result))
+      return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, false, result);
    return draw(dev, args->PrimitiveType, args->PrimitiveCount, args->VStart);
 }
 
@@ -1850,6 +1996,10 @@ static HRESULT APIENTRY draw_indexed(HANDLE handle, const D3DDDIARG_DRAWINDEXEDP
 {
    auto *dev = static_cast<LegacyDevice *>(handle);
    if (!dev || !args) return E_INVALIDARG;
+   DrawResult result = S_OK;
+   if (draw_in_place<true>(dev, args->PrimitiveType, args->PrimitiveCount, args->BaseVertexIndex, args->StartIndex,
+                           args->MinIndex, args->NumVertices, &result))
+      return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, true, result);
    const DrawState *s = dev->draw;
    if (!s || (!dev->indexStream && !s->userIndices)) return D3DERR_INVALIDCALL;
    Surface *buffer = dev->indexStream;

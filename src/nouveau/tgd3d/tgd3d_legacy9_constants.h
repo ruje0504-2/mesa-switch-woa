@@ -61,6 +61,12 @@ public:
       default: return 0;
       }
    }
+   // The banks, a bit for each, for which take_changes() has something to tell.
+   uint32_t changed(ShaderStage stage) const {
+      if (uint32_t(stage) >= 2) return 0;
+      const auto &from = changedFrom[uint32_t(stage)];
+      return uint32_t(from[0] != UINT32_MAX) | uint32_t(from[1] != UINT32_MAX) << 1 | uint32_t(from[2] != UINT32_MAX) << 2;
+   }
    // The first byte of a bank changed since the previous call, or UINT32_MAX.
    uint32_t take_changes(ShaderStage stage, ShaderBuffer bank) {
       if (uint32_t(stage) >= 2 || uint32_t(bank) > uint32_t(ShaderBuffer::Bool)) return UINT32_MAX;

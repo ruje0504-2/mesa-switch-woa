@@ -867,6 +867,9 @@ void buffer_controls() {
    upload.unlocked(120, 80);
    require(upload.busy(100, 200) && !upload.busy(200, 1024), "but not those before");
    require(!upload.prefer_copy(1024) && upload.prefer_copy(80), "small windows are copied while storage is mostly current");
+   for (int i = 0; i < 20; ++i) require(upload.prefer_copy(944) && !upload.prefer_copy(945), "asking costs nothing");
+   upload.copied(900);
+   require(upload.prefer_copy(44) && !upload.prefer_copy(45), "but copies add up");
    upload.replaced();
    require(!upload.current(0, 1) && !upload.busy(0, 1024), "new storage holds nothing and is not in use");
    upload.uploaded(0, 1024);

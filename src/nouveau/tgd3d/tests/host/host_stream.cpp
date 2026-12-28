@@ -128,6 +128,7 @@ StreamCheck::barrier_seen(uint32_t m, uint32_t v)
    switch (m) {
    case NVB06F_WFI:
    case NVB197_WAIT_FOR_IDLE:
+      gpu_.waits++;
       idle_ = now;
       writes_.clear();
       break;
@@ -222,7 +223,7 @@ StreamCheck::dispatch_seen(const uint32_t *qmd)
       writes_.push_back({c.dst, c.dst + c.bytes});
       return;
    }
-   surface_written_[c.dst] = now;
+   write_surface(c.dst, "a texture upload");
    if (!src)
       return;
    uploaded(c, src);
@@ -268,6 +269,16 @@ StreamCheck::read_surface(uint64_t address, const char *what)
    const auto written = surface_written_.find(address);
    if (written != surface_written_.end() && (written->second > idle_ || written->second > texels_invalidated_))
       error("%s: sampled without waiting for the last write", what);
+   sampled_.push_back(address);
+}
+
+void
+StreamCheck::write_surface(uint64_t address, const char *what)
+{
+   const auto read = surface_read_.find(address);
+   if (read != surface_read_.end() && read->second > idle_)
+      error("%s: written while a draw before may still sample it", what);
+   surface_written_[address] = ++clock_;
 }
 
 bool
@@ -365,6 +376,15 @@ StreamCheck::sampler_header(uint32_t index)
    return h;
 }
 
+/* A pass which starts with a clear of depth sets these up, others have ZCULL off. */
+static bool
+is_zcull_state(uint16_t method)
+{
+   const char *name = stream_method_name(method);
+   return strstr(name, "ZCULL_REGION") || strstr(name, "ZCULL_SUBREGION") || strstr(name, "ZCULL_CRITERION") ||
+          strstr(name, "ZCULL_DIR_FORMAT");
+}
+
 /* Everything a draw or clear depends on by value. Addresses are left out:
  * what they point to has been checked, and where things lie may differ. */
 struct StateMethod { uint16_t method; bool compiler, clear; int8_t stream; };
@@ -381,12 +401,10 @@ state_methods()
             program |= m == NVB197_SET_PIPELINE_PROGRAM(j);
             registers |= m == NVB197_SET_PIPELINE_REGISTER_COUNT(j);
          }
-         /* Checked at each clear. ZCULL is on only in passes which start with
-          * a clear. */
+         /* Checked at each clear. */
          const bool clear = (m >= NVB197_SET_COLOR_CLEAR_VALUE(0) && m <= NVB197_SET_COLOR_CLEAR_VALUE(3)) ||
                             m == NVB197_SET_Z_CLEAR_VALUE || m == NVB197_SET_STENCIL_CLEAR_VALUE ||
-                            m == NVB197_SET_CLEAR_RECT_HORIZONTAL || m == NVB197_SET_CLEAR_RECT_VERTICAL ||
-                            m == NVB197_SET_ACTIVE_ZCULL_REGION;
+                            m == NVB197_SET_CLEAR_RECT_HORIZONTAL || m == NVB197_SET_CLEAR_RECT_VERTICAL;
          int stream = -1;
          for (int j = 0; j < 32; j++) {
             if (m == NVB197_SET_VERTEX_STREAM_A_FORMAT(j) || m == NVB197_SET_VERTEX_STREAM_A_FREQUENCY(j) ||
@@ -405,8 +423,13 @@ void
 StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
 {
    std::vector<Change> changed;
-   if (draw)
+   if (draw) {
       streams_ = streams;
+      const uint64_t now = ++clock_;
+      for (uint64_t address : sampled_)
+         surface_read_[address] = now;
+      sampled_.clear();
+   }
    /* Direct3D clips at z = 0. */
    if (draw && reg(NVB197_SET_VIEWPORT_Z_CLIP) != NVB197_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W)
       error("the near plane is at -w");
@@ -464,7 +487,9 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    changes_[flushing].clear();
    writes_.clear();
    surface_written_.clear();
+   surface_read_.clear();
    surface_serial_.clear();
+   sampled_.clear();
    cached_constants_.clear();
    executed_ = draws_ = 0;
    streams_ = 0;
@@ -508,8 +533,13 @@ StreamCheck::compare_passes()
    for (size_t i = 0; i < changes_[0].size() && !failed(); i++) {
       for (unsigned f = 0; f < 2; f++)
          for (const Change &c : changes_[f][i]) value[f][c.first] = c.second;
+      constexpr uint32_t NO_REGION = 0x3f;
+      const bool zcull = value[0][NVB197_SET_ACTIVE_ZCULL_REGION] != NO_REGION &&
+                         value[1][NVB197_SET_ACTIVE_ZCULL_REGION] != NO_REGION;
       for (unsigned f = 0; f < 2; f++) {
          for (const Change &c : changes_[f][i]) {
+            if (!zcull && is_zcull_state(c.first))
+               continue;
             const uint32_t plain = value[0][c.first], flushed = value[1][c.first];
             /* Then it does not matter for the draw, see state_seen(). */
             const uint32_t leftover = StreamModel::leftover_value(c.first);

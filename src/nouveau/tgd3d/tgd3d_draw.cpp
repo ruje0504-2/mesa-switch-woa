@@ -212,8 +212,10 @@ bool srv_matches(uint8_t kind, const View *view)
 
 /* Makes every image a bound shader reads usable for sampling: initial layout
  * and ordering after an earlier write. May end the current render pass. */
-static void prepare_reads(Device *dev)
+static bool prepare_reads(Device *dev)
 {
+   const Resource *depth = dev->dsv ? dev->dsv->res : nullptr;
+   bool sampled = false;
    for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
       const StageBindings &stage = dev->stage[s];
       const Shader *shader = stage.shader;
@@ -231,12 +233,14 @@ static void prepare_reads(Device *dev)
             if (res->kind == ResKind::Image) {
                image_use(dev, res->storage, false);
                barrier_for_read(dev, res->storage.writeSerial);
+               sampled |= res == depth;
             } else if (res->kind == ResKind::Buffer) {
                buffer_use(dev, res);
             }
          }
       }
    }
+   return sampled;
 }
 
 static bool srv_arrayed(uint8_t kind)
@@ -513,11 +517,13 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
  * shaders get bound, and all slots are dirty in a new one. So the first draw
  * which reads a slot is the only one that has to set it and to extend the
  * lifetime of the buffer. */
+[[gnu::noinline]]
 static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
 {
    nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
    uint32_t count = 0;
-   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+   for (uint32_t dirty = dev->dirty & DIRTY_CONSTANTS; dirty; dirty &= dirty - 1) {
+      const uint32_t s = __builtin_ctz(dirty) - DIRTY_CONSTANTS_SHIFT;
       StageBindings &stage = dev->stage[s];
       if (!stage.shader)
          continue;
@@ -603,6 +609,67 @@ static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
 
 /* ------------------------------------------------------------------ */
 
+/* The depth and stencil state for the bound target, in `local` unless the
+ * state object has it. */
+static const nvk_tgd3d_depth_stencil_state &depth_stencil_state(const Device *dev, nvk_tgd3d_depth_stencil_state &local)
+{
+   static constexpr auto defaults = [] {
+      D3D10_DDI_DEPTH_STENCIL_DESC d{};
+      d.DepthEnable = TRUE;
+      d.DepthWriteMask = D3D10_DDI_DEPTH_WRITE_MASK_ALL;
+      d.DepthFunc = D3D10_DDI_COMPARISON_LESS;
+      return DepthStencilState::encode(d);
+   }();
+   const auto *packet = &defaults;
+   if (dev->depthStencil) {
+      if (dev->depthStencil->encoded.version) {
+         packet = &dev->depthStencil->encoded;
+      } else {
+         local = DepthStencilState::encode(dev->depthStencil->desc);
+         packet = &local;
+      }
+   }
+   const UINT readOnly = dev->dsv ? dev->dsv->dsvFlags : 0;
+   if (dev->stencilRef || (readOnly & (D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH |
+                                     D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL))) {
+      if (packet != &local) local = *packet;
+      if (readOnly & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH) local.depth_write = 0;
+      if (readOnly & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL) local.write_mask = 0;
+      local.reference = dev->stencilRef;
+      packet = &local;
+   }
+   return *packet;
+}
+
+/* Can a draw with this state change the depth or stencil target? */
+static bool writes_depth(const Device *dev)
+{
+   if (!dev->dsv)
+      return false;
+   nvk_tgd3d_depth_stencil_state local;
+   const auto &state = depth_stencil_state(dev, local);
+   static_assert(VK_STENCIL_OP_KEEP == 0);
+   auto changes = [](const uint32_t (&face)[4]) { return face[0] || face[1] || face[2]; };
+   return state.depth_write || /* never set without the depth test */
+          (state.stencil_test && state.write_mask && (dev->dsv->formatFlags & FMT_STENCIL) &&
+           (changes(state.front) || changes(state.back)));
+}
+
+/* Before something in the open pass changes the depth or stencil target. Ends
+ * the pass, and returns false, if that has to wait for draws in it which read
+ * the target as a texture. */
+static bool depth_written(Device *dev)
+{
+   if (dev->depthSampled) {
+      end_rendering(dev);
+      return false;
+   }
+   if (!dev->depthWritten)
+      image_use(dev, dev->dsv->res->storage, true);
+   dev->depthWritten = true;
+   return true;
+}
+
 static bool begin_rendering(Device *dev, bool hasStorageOutput)
 {
    uint32_t width = ~0u, height = ~0u, layers = ~0u, colors = 0;
@@ -663,8 +730,12 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
    for (uint32_t i = 0; i < colors; i++)
       if (dev->rtv[i])
          image_use(dev, dev->rtv[i]->res->storage, true);
-   if (dev->dsv)
-      image_use(dev, dev->dsv->res->storage, true);
+   if (dev->dsv) {
+      dev->depthWritten = writes_depth(dev);
+      for (const PendingClear &clear : dev->pendingClears)
+         dev->depthWritten |= clear.view == dev->dsv;
+      image_use(dev, dev->dsv->res->storage, dev->depthWritten);
+   }
 
    VkRenderingAttachmentInfo color[D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT];
    VkRenderingAttachmentInfo depth = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -715,7 +786,11 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
       if (!depth.imageView)
          return false;
       depth.imageLayout = stencil.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-      depth.storeOp = stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      /* Shaders may read what the view does not let draws change. */
+      depth.storeOp = view->dsvFlags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH ? VK_ATTACHMENT_STORE_OP_NONE :
+                                                                              VK_ATTACHMENT_STORE_OP_STORE;
+      stencil.storeOp = view->dsvFlags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL ? VK_ATTACHMENT_STORE_OP_NONE :
+                                                                                  VK_ATTACHMENT_STORE_OP_STORE;
       take_clear(view, VK_IMAGE_ASPECT_DEPTH_BIT, &depth);
       info.pDepthAttachment = &depth;
       if (view->formatFlags & FMT_STENCIL) {
@@ -887,33 +962,8 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    }
 
    if (dirty & DIRTY_DEPTH_STENCIL) {
-      static constexpr auto defaults = [] {
-         D3D10_DDI_DEPTH_STENCIL_DESC d{};
-         d.DepthEnable = TRUE;
-         d.DepthWriteMask = D3D10_DDI_DEPTH_WRITE_MASK_ALL;
-         d.DepthFunc = D3D10_DDI_COMPARISON_LESS;
-         return DepthStencilState::encode(d);
-      }();
       nvk_tgd3d_depth_stencil_state local;
-      const auto *packet = &defaults;
-      if (dev->depthStencil) {
-         if (dev->depthStencil->encoded.version) {
-            packet = &dev->depthStencil->encoded;
-         } else {
-            local = DepthStencilState::encode(dev->depthStencil->desc);
-            packet = &local;
-         }
-      }
-      const UINT readOnly = dev->dsv ? dev->dsv->dsvFlags : 0;
-      if (dev->stencilRef || (readOnly & (D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH |
-                                        D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL))) {
-         if (packet != &local) local = *packet;
-         if (readOnly & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH) local.depth_write = 0;
-         if (readOnly & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL) local.write_mask = 0;
-         local.reference = dev->stencilRef;
-         packet = &local;
-      }
-      const auto &state = *packet;
+      const auto &state = depth_stencil_state(dev, local);
       bool packed = false;
       if (vk.SetDepthStencilState)
          packed = vk.SetDepthStencilState(dev->vkdev, cmd, sizeof(state), &state);
@@ -1220,7 +1270,10 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    }
    if (!prepare_image_writes(dev, writes, count))
       return false;
-   prepare_reads(dev);
+   const bool samplesDepth = prepare_reads(dev);
+   /* A draw does not wait for the clears its pass begins with. */
+   if (samplesDepth)
+      flush_pending_clears(dev, nullptr);
    // SO targets may have been read as vertex/indirect data in the preceding
    // draw. Order those reads as well as earlier SO writes before capturing.
    if (output.capturing) end_rendering(dev);
@@ -1235,6 +1288,9 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    }
    if (FAILED(dev->lost) || (!dev->rendering && !begin_rendering(dev, bool(output))))
       return false;
+   // The buffer barrier, stream output or a UAV can close the old pass
+   // after prepare_reads(). Record the read in the pass that gets the draw.
+   dev->depthSampled |= samplesDepth;
    return cmd_draw(dev) != VK_NULL_HANDLE;
 }
 
@@ -1268,9 +1324,16 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       if (output)
          dev->passReady = false;
    }
+   /* Only a draw which reads one aspect and writes the other leaves both set. */
+   if (dev->rendering && (dev->depthWritten ? dev->depthSampled : (dev->dirty & DIRTY_DEPTH_STENCIL) != 0) &&
+       writes_depth(dev))
+      depth_written(dev);
    /* This ends the pass if a new resource has to be waited for. */
-   if (dev->passReady && (dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
-      prepare_reads(dev);
+   if (dev->passReady && (dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS))) {
+      const bool samplesDepth = prepare_reads(dev);
+      if (dev->rendering)
+         dev->depthSampled |= samplesDepth;
+   }
    if (!dev->passReady && !enter_pass(dev, output))
       return VK_NULL_HANDLE;
    const VkCommandBuffer cmd = dev->cmd;
@@ -1321,11 +1384,19 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
 template<typename DrawCommand>
 static void record_draw(Device *dev, bool indexed, DrawCommand draw)
 {
-   /* The common case of a draw with the same state as the one before. */
-   if (dev->passReady && !(dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER))) && SUCCEEDED(dev->lost)) {
-      ++dev->stats.draws;
-      draw(dev->cmd);
-      return;
+   /* Most draws have the state of the one before or just other constants,
+    * which nothing else depends on. */
+   if (dev->passReady && SUCCEEDED(dev->lost)) {
+      const uint32_t dirty = dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER));
+      if (!dirty || (!(dirty & ~DIRTY_CONSTANTS) && dev->vk.Binding.owner)) {
+         if (dirty) {
+            set_constant_buffers_direct(dev, dev->cmd);
+            dev->dirty &= ~DIRTY_CONSTANTS;
+         }
+         ++dev->stats.draws;
+         draw(dev->cmd);
+         return;
+      }
    }
    RemovalOnlyErrorScope errors(dev);
    VkCommandBuffer cmd = prepare_draw(dev, indexed);
@@ -1450,7 +1521,8 @@ static void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, cons
             bound = true;
          }
       }
-      if (bound && view->width == dev->renderWidth && view->height == dev->renderHeight) {
+      if (bound && view->width == dev->renderWidth && view->height == dev->renderHeight &&
+          (view != dev->dsv || depth_written(dev))) {
          const VkClearRect rect = {{{0, 0}, {dev->renderWidth, dev->renderHeight}}, 0, view->layers};
          dev->vk.CmdClearAttachments(dev->cmd, 1, &attachment, 1, &rect);
          return;

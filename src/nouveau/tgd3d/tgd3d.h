@@ -525,7 +525,8 @@ enum Dirty : uint32_t {
    DIRTY_TEXEL_BUFFERS = 1u << 11,
    DIRTY_STATIC = 1u << 12,       /* state set once per command buffer */
    DIRTY_GRAPHICS_UAVS = 1u << 13,
-   DIRTY_CONSTANTS = 1u << 14,    /* which slots: StageBindings::cbDirty */
+   DIRTY_CONSTANTS_SHIFT = 14,    /* a bit for each graphics stage */
+   DIRTY_CONSTANTS = 0x1fu << DIRTY_CONSTANTS_SHIFT, /* which slots: StageBindings::cbDirty */
    DIRTY_ALL = 0xffffffffu,
 };
 
@@ -785,6 +786,9 @@ struct Device : DeviceSlot {
     * nothing but the targets and read none of them. Until the pass ends, the
     * next draws depend on nothing except the state which is dirty. */
    bool passReady = false;
+   /* What the draws of the open render pass may have done with the depth and
+    * stencil target so far. Shaders may read it as long as none writes it. */
+   bool depthWritten = false, depthSampled = false;
    std::vector<VkCommandBuffer> freeCommands;
    std::list<SubmittedCommands> submittedCommands;
    std::vector<VkDescriptorPool> framePools, freePools;
@@ -1022,6 +1026,11 @@ static inline uint32_t indirect_srv_binding(uint32_t stage, uint32_t slot, bool 
 {
    return (2 * stage + !buffer) * D3D_SRV_SLOTS + slot;
 }
+static inline uint32_t dirty_constants(uint32_t stage)
+{
+   static_assert(DIRTY_CONSTANTS >> DIRTY_CONSTANTS_SHIFT == (1u << GRAPHICS_STAGE_COUNT) - 1);
+   return 1u << (DIRTY_CONSTANTS_SHIFT + stage);
+}
 /* Slots of a stage hold other constant buffers or other storage of them. */
 static inline void constants_changed(Device *dev, uint32_t stage, uint32_t slots)
 {
@@ -1029,7 +1038,7 @@ static inline void constants_changed(Device *dev, uint32_t stage, uint32_t slots
    s.cbDirty |= slots;
    /* Other slots matter once a shader which reads them gets bound. */
    if (stage < GRAPHICS_STAGE_COUNT && s.shader && (s.shader->cbMask & slots))
-      dev->dirty |= DIRTY_CONSTANTS;
+      dev->dirty |= dirty_constants(stage);
 }
 /* All views and samplers have to be looked at again before the next draw. */
 static inline void textures_changed(Device *dev)
@@ -1100,6 +1109,7 @@ void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
+bool slab_exchange(Device *dev, Slice *slice, uint64_t lastUse);
 HRESULT slice_map(Device *dev, Slice slice);
 void slice_unmap(Device *dev, Slice slice);
 void slice_hold(Slice slice); /* one more owner; each releases it */

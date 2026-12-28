@@ -62,7 +62,7 @@ struct TextureRef {
    Texture object;
    ShaderResourceView view;
    RenderTargetView target;
-   DepthStencilView zeta;
+   DepthStencilView zeta[4]; /* by D3D11_DDI_CREATE_DSV_READ_ONLY_* */
    uint32_t serial = 0; /* contents of the first subresource, if known */
    unsigned group = 0;  /* targets of one group fit together */
    bool cleared = false, offered = false;
@@ -92,6 +92,7 @@ struct State {
    UINT ib_offset = 0;
    bool ib32 = false;
    TextureRef *color[2] = {}, *zeta = nullptr;
+   UINT zeta_flags = 0;
    UINT viewports = 0;
 };
 
@@ -127,6 +128,8 @@ struct ExpectDraw {
    Bytes index;
    bool index32 = false;
    ExpectTarget color[2], zeta;
+   UINT zeta_flags = 0;
+   bool stencil = false;
 };
 
 class Check : public StreamCheck {
@@ -194,7 +197,7 @@ private:
 
    struct {
       uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
-         readbacks, offers, dropped;
+         readbacks, offers, dropped, sampled_depths;
    } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
 
@@ -249,7 +252,6 @@ target_format(DXGI_FORMAT format)
 void
 Check::clear_seen(uint32_t v)
 {
-   const uint64_t now = ++clock_;
    log("clear %x\n", v);
    /* Direct3D clears views as a whole, whatever else is bound. */
    const auto covers = [this](uint32_t width, uint32_t height) {
@@ -270,7 +272,7 @@ Check::clear_seen(uint32_t v)
          value[0] = reg(NVB197_SET_Z_CLEAR_VALUE);
       if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE))
          value[1] = reg(NVB197_SET_STENCIL_CLEAR_VALUE);
-      surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
+      write_surface(model_->address3d(NVB197_SET_ZT_A), "a clear of depth");
    }
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE)) {
       const unsigned rt = NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT);
@@ -279,7 +281,7 @@ Check::clear_seen(uint32_t v)
                                                NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(rt)), NVB197, SET_COLOR_TARGET_FORMAT, V))];
       for (unsigned i = 0; i < 4; i++)
          value[i] = reg(NVB197_SET_COLOR_CLEAR_VALUE(i));
-      surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(rt))] = now;
+      write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(rt)), "a clear");
    }
    seen.clears++;
    state_seen(nullptr);
@@ -348,7 +350,9 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       const UINT last = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, RES_VIEW_MAX_MIP_LEVEL);
       const UINT components = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, COMPONENTS);
       if (components != (t.desc.format == DXGI_FORMAT_R8G8B8A8_UNORM ? NVB197_TEXHEAD_BL_COMPONENTS_SIZES_A8B8G8R8 :
-                                                                      NVB197_TEXHEAD_BL_COMPONENTS_SIZES_R16_G16_B16_A16))
+                         t.desc.format == DXGI_FORMAT_D24_UNORM_S8_UINT ? NVB197_TEXHEAD_BL_COMPONENTS_SIZES_S8Z24 :
+                         t.desc.format == DXGI_FORMAT_D32_FLOAT ? NVB197_TEXHEAD_BL_COMPONENTS_SIZES_ZF32 :
+                                                                  NVB197_TEXHEAD_BL_COMPONENTS_SIZES_R16_G16_B16_A16))
          error("%s: components %x do not fit format %u", what, components, t.desc.format);
       if (width != t.desc.width || height != t.desc.height || last + 1 != t.desc.mips ||
           type != (t.array ? NVB197_TEXHEAD_BL_TEXTURE_TYPE_TWO_D_ARRAY : NVB197_TEXHEAD_BL_TEXTURE_TYPE_TWO_D) ||
@@ -503,13 +507,12 @@ Check::draw_seen(const StreamDraw &d)
       else if (same(begin, e.index, "index buffer", 0))
          read_linear(begin, e.index.bytes, "index buffer");
    }
-   const uint64_t now = ++clock_;
    for (unsigned i = 0; i < 2; i++) {
       check_target(e.color[i], i, reg(NVB197_SET_COLOR_TARGET_WIDTH(i)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(i)),
                    NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(i)), NVB197, SET_COLOR_TARGET_FORMAT, V),
                    model_->address3d(NVB197_SET_COLOR_TARGET_A(i)));
       if (e.color[i].present)
-         surface_written_[model_->address3d(NVB197_SET_COLOR_TARGET_A(i))] = now;
+         write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(i)), "a render target");
    }
    for (unsigned i = 0; i < 8; i++) {
       if ((i >= 2 || !e.color[i].present) && i < NVVAL_GET(reg(NVB197_SET_CT_SELECT), NVB197, SET_CT_SELECT, TARGET_COUNT) &&
@@ -526,8 +529,25 @@ Check::draw_seen(const StreamDraw &d)
    }
    check_target(e.zeta, 8, reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B), DEPTH_BUFFER,
                 model_->address3d(NVB197_SET_ZT_A));
-   if (e.zeta.present)
-      surface_written_[model_->address3d(NVB197_SET_ZT_A)] = now;
+   if (e.zeta.present) {
+      const bool depth = reg(NVB197_SET_DEPTH_TEST) && reg(NVB197_SET_DEPTH_WRITE);
+      const auto changes = [this](uint32_t op) {
+         const uint32_t v = reg(op);
+         return v != NVB197_SET_STENCIL_OP_FAIL_V_OGL_KEEP && v != NVB197_SET_STENCIL_OP_FAIL_V_D3D_KEEP;
+      };
+      const bool stencil = e.stencil && reg(NVB197_SET_STENCIL_TEST) &&
+         ((reg(NVB197_SET_STENCIL_MASK) && (changes(NVB197_SET_STENCIL_OP_FAIL) || changes(NVB197_SET_STENCIL_OP_ZFAIL) ||
+                                            changes(NVB197_SET_STENCIL_OP_ZPASS))) ||
+          (reg(NVB197_SET_BACK_STENCIL_MASK) && (changes(NVB197_SET_BACK_STENCIL_OP_FAIL) || changes(NVB197_SET_BACK_STENCIL_OP_ZFAIL) ||
+                                                 changes(NVB197_SET_BACK_STENCIL_OP_ZPASS))));
+      if ((depth && (e.zeta_flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH)) ||
+          (stencil && (e.zeta_flags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL)))
+         error("the draw writes to depth or stencil through a view which is read-only");
+      const uint64_t address = model_->address3d(NVB197_SET_ZT_A);
+      seen.sampled_depths += std::count(sampled_.begin(), sampled_.end(), address) != 0;
+      if (depth || stencil)
+         write_surface(address, "the depth buffer");
+   }
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
    state_seen(&d, streams);
@@ -576,6 +596,18 @@ Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT la
       t->desc.width = 128;
       t->desc.height = 200 + group;
    }
+   if (bind & D3D10_DDI_BIND_DEPTH_STENCIL) {
+      /* Shaders can read the depth of such a resource as well. */
+      const bool stencil = format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+      TextureDesc typeless = t->desc, depth = t->desc;
+      typeless.format = stencil ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_R32_TYPELESS;
+      depth.format = stencil ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+      t->object = d3d_->texture(typeless);
+      t->view = d3d_->srv(t->object, depth);
+      for (UINT flags = 0; flags < (stencil ? 4u : 2u); flags++)
+         t->zeta[flags] = d3d_->dsv(t->object, t->desc, flags);
+      return t;
+   }
    std::vector<uint32_t> data;
    if (group < 0 && usage == D3D10_DDI_USAGE_DEFAULT) {
       /* Every subresource starts with the same texels; only the first is
@@ -595,8 +627,6 @@ Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT la
       t->view = d3d_->srv(t->object, t->desc);
    if (bind & D3D10_DDI_BIND_RENDER_TARGET)
       t->target = d3d_->rtv(t->object, t->desc);
-   if (bind & D3D10_DDI_BIND_DEPTH_STENCIL)
-      t->zeta = d3d_->dsv(t->object, t->desc);
    return t;
 }
 
@@ -705,7 +735,8 @@ Check::create()
             colors_.push_back(new_texture(f, D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
                                           D3D10_DDI_USAGE_DEFAULT, 1, 1, g));
       }
-      zetas_.push_back(new_texture(groups[g].zeta, D3D10_DDI_BIND_DEPTH_STENCIL, D3D10_DDI_USAGE_DEFAULT, 1, 1, g));
+      zetas_.push_back(new_texture(groups[g].zeta, D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE,
+                                   D3D10_DDI_USAGE_DEFAULT, 1, 1, g));
    }
    for (UINT i = 0; i < 6; i++) {
       auto s = std::make_unique<SamplerRef>();
@@ -753,7 +784,8 @@ Check::destroy()
       for (auto &t : *list) {
          if (t->view) ddi.pfnDestroyShaderResourceView(h, t->view.handle);
          if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
-         if (t->zeta) ddi.pfnDestroyDepthStencilView(h, t->zeta.handle);
+         for (auto &v : t->zeta)
+            if (v) ddi.pfnDestroyDepthStencilView(h, v.handle);
          ddi.pfnDestroyResource(h, t->object.handle);
       }
    }
@@ -841,10 +873,17 @@ Check::set_resources(unsigned stage)
          if (slot.buffer->buffer->offered)
             slot.buffer = nullptr;
       } else if (chance(90)) {
-         slot.texture = chance(75) ? any(textures_) : any(colors_);
-         if (bound(slot.texture) || slot.texture->offered || (slot.texture->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-                                    slot.texture->desc.format != DXGI_FORMAT_R16G16B16A16_FLOAT))
-            slot.texture = nullptr;
+         const bool read_only = now_.zeta_flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH;
+         if (chance(read_only ? 30 : 5)) {
+            slot.texture = read_only && chance(80) ? now_.zeta : any(zetas_);
+            if (slot.texture == now_.zeta && !read_only)
+               slot.texture = nullptr;
+         } else {
+            slot.texture = chance(75) ? any(textures_) : any(colors_);
+            if (bound(slot.texture) || slot.texture->offered || (slot.texture->desc.format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+                                       slot.texture->desc.format != DXGI_FORMAT_R16G16B16A16_FLOAT))
+               slot.texture = nullptr;
+         }
       }
       now_.stage[stage].srv[start + i] = slot;
       if (slot.texture)
@@ -922,11 +961,14 @@ Check::set_targets()
    }
    if (next[1] == next[0])
       next[1] = nullptr;
+   const bool stencil = zeta && zeta->desc.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+   const UINT flags = zeta && chance(50) ? pick(stencil ? 4 : 2) : 0;
+   const TextureRef *written = flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH ? nullptr : zeta;
    /* The runtime unbinds what is about to become a target. */
    for (unsigned s = 0; s < STAGES; s++) {
       for (UINT slot = 0; slot < D3D_SRV_SLOTS; slot++) {
          SrvSlot &v = now_.stage[s].srv[slot];
-         if (!v.texture || (v.texture != next[0] && v.texture != next[1]))
+         if (!v.texture || (v.texture != next[0] && v.texture != next[1] && v.texture != written))
             continue;
          const D3D10DDI_HSHADERRESOURCEVIEW none = {};
          (s == STAGE_VS ? d3d_->ddi.pfnVsSetShaderResources : s == STAGE_GS ? d3d_->ddi.pfnGsSetShaderResources :
@@ -941,7 +983,8 @@ Check::set_targets()
          views[i] = next[i]->target.handle;
    }
    now_.zeta = zeta;
-   d3d_->ddi.pfnSetRenderTargets(d3d_->h, views, count, 8 - count, zeta ? zeta->zeta.handle : D3D10DDI_HDEPTHSTENCILVIEW{},
+   now_.zeta_flags = flags;
+   d3d_->ddi.pfnSetRenderTargets(d3d_->h, views, count, 8 - count, zeta ? zeta->zeta[flags].handle : D3D10DDI_HDEPTHSTENCILVIEW{},
                                  nullptr, nullptr, 0, 0, 0, 0);
 }
 
@@ -1102,12 +1145,20 @@ Check::clear()
    } else {
       TextureRef &t = now_.zeta ? *now_.zeta : *any(zetas_);
       const FLOAT depth = serial_ / 1048576.0f;
+      /* Through the view which is bound, which may not allow all of it, or
+       * the one which does. */
+      const UINT flags = &t == now_.zeta && chance(50) ? now_.zeta_flags : 0;
       const bool stencil = t.desc.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
-      d3d_->ddi.pfnClearDepthStencilView(d3d_->h, t.zeta.handle, D3D10_DDI_CLEAR_DEPTH | (stencil ? D3D10_DDI_CLEAR_STENCIL : 0),
+      d3d_->ddi.pfnClearDepthStencilView(d3d_->h, t.zeta[flags].handle, D3D10_DDI_CLEAR_DEPTH | (stencil ? D3D10_DDI_CLEAR_STENCIL : 0),
                                          depth, UINT8(serial_));
-      memcpy(&t.clear[0], &depth, 4);
-      t.clear[1] = stencil ? serial_ & 0xff : 0;
-      t.cleared = true;
+      if (!(flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH)) {
+         memcpy(&t.clear[0], &depth, 4);
+         t.cleared = true;
+      }
+      if (stencil && !(flags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL)) {
+         t.clear[1] = serial_ & 0xff;
+         t.cleared = true;
+      }
       use(&t, "a cleared target");
    }
 }
@@ -1482,6 +1533,8 @@ Check::expect(ExpectDraw &e, bool indexed)
    for (unsigned i = 0; i < 2; i++)
       e.color[i] = target(now_.color[i]);
    e.zeta = target(now_.zeta);
+   e.zeta_flags = now_.zeta_flags;
+   e.stencil = now_.zeta && now_.zeta->desc.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
 }
 
 void
@@ -1689,6 +1742,7 @@ Check::report() const
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
           ", events %" PRIu64 ", occlusion queries %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
+   printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
 }
 
 }

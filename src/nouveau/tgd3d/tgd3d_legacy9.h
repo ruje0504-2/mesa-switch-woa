@@ -51,14 +51,20 @@ enum : uint32_t {
    STALE_VERTEX_CONSTANTS = 1u << legacy_sampler_count, // The values in any buffer of the stage.
    STALE_PIXEL_CONSTANTS = STALE_VERTEX_CONSTANTS << 1,
    STALE_CONSTANTS = STALE_VERTEX_CONSTANTS | STALE_PIXEL_CONSTANTS,
-   STALE_OUTPUT = STALE_PIXEL_CONSTANTS << 1, // Rasterizer, depth, stencil and blend state.
-   STALE_PARTS = STALE_TEXTURES | STALE_CONSTANTS | STALE_OUTPUT,
+   STALE_VERTEX_REGISTERS = STALE_PIXEL_CONSTANTS << 1, // Only what ShaderConstants::changed() tells.
+   STALE_PIXEL_REGISTERS = STALE_VERTEX_REGISTERS << 1,
+   STALE_REGISTERS = STALE_VERTEX_REGISTERS | STALE_PIXEL_REGISTERS,
+   STALE_OUTPUT = STALE_PIXEL_REGISTERS << 1, // Rasterizer, depth, stencil and blend state.
+   STALE_STATE = STALE_TEXTURES | STALE_CONSTANTS | STALE_REGISTERS | STALE_OUTPUT,
+   STALE_STREAMS = STALE_OUTPUT << 1,  // The vertex buffers: what they hold for the GPU and how they are bound.
+   STALE_INDICES = STALE_STREAMS << 1, // The index buffer, for indexed draws.
+   STALE_BUFFERS = STALE_STREAMS | STALE_INDICES,
+   STALE_PARTS = STALE_STATE | STALE_BUFFERS,
    STALE_ALL = UINT32_MAX, // Also what has no part of its own: targets, shaders, layouts.
 };
 
 // The calls between the draws of a frame. Each adds to `stale` what it changes
-// for a draw, and nothing if it sets what is set already. Vertex and index
-// buffers have no part in this, every draw looks at them.
+// for a draw, and nothing if it sets what is set already.
 constexpr bool marks_changes(UINT slot)
 {
 #define TGD3D_SLOT(member) (offsetof(D3DDDI_DEVICEFUNCS, member) / sizeof(void *))
@@ -276,7 +282,8 @@ VkSampleCountFlags target_sample_counts(Adapter *adapter, DXGI_FORMAT format, UI
 enum class BufferUse {
    Ready,    // From the GPU buffer, which holds the range now.
    Replaced, // The same, in new storage which holds nothing but this range.
-   Copy,     // The storage is in use: give this draw a copy from the CPU store.
+   Copy,     // The storage is in use: give this draw a copy from the CPU store
+             // and tell bufferUpload.copied(). Asking again changes nothing.
 };
 // Only a caller which can make that copy passes copyable.
 HRESULT use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use);
@@ -301,7 +308,7 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
                                     const FixedShader *fixed = nullptr, bool linePerspective = false,
                                     bool transformed = false);
 // Other values for the shaders which the call above prepared, in the stages of
-// the given STALE_CONSTANTS.
+// the given STALE_CONSTANTS and STALE_REGISTERS.
 HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,
                             uint64_t version, bool inclusive, uint32_t lastPrimitive);

@@ -610,13 +610,19 @@ HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *args)
    return FAILED(hr) || src->format != dst->format ? traced(hr) : hr;
 }
 
+// What the next draw has to look at again after a Lock or an Unlock.
+uint32_t lock_changes(const Surface *res)
+{
+   return !res->isBuffer() ? STALE_ALL : res->indexSize ? STALE_INDICES : STALE_STREAMS;
+}
+
 HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
 {
    if (!h || !args || !args->hResource) return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(h);
    auto *res = find_surface(dev, args->hResource);
    if (!res) return E_INVALIDARG;
-   if (!res->isBuffer()) dev->stale = STALE_ALL;
+   dev->stale |= lock_changes(res);
    if (res->texture) return lock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner != dev || res->locked) return E_INVALIDARG;
@@ -687,7 +693,7 @@ HRESULT APIENTRY unlock_surface(HANDLE h, const D3DDDIARG_UNLOCK *args)
    auto *dev=static_cast<LegacyDevice *>(h);
    auto *res=find_surface(dev, args->hResource);
    if (!res) return E_INVALIDARG;
-   if (!res->isBuffer()) dev->stale = STALE_ALL;
+   dev->stale |= lock_changes(res);
    if (res->texture) return unlock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner!=dev || !res->locked) return E_INVALIDARG;

@@ -2558,7 +2558,11 @@ static void direct_binding_contract()
          CHECK(cmd && count && first + count <= NVK_TGD3D_MAX_HANDLES);
          handleWrites.push_back({first, {handles, handles + count}});
       };
-      binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL { CHECK(false); };
+      static std::vector<nvk_tgd3d_constant_buffer> constantWrites; constantWrites.clear();
+      binding.set_constant_buffers = [](VkCommandBuffer cmd, uint32_t set, uint32_t count, const nvk_tgd3d_constant_buffer *buffers) VKAPI_CALL {
+         CHECK(cmd && set == SET_CB && count && constantWrites.empty()); // one call for a draw
+         constantWrites.assign(buffers, buffers + count);
+      };
       binding.get_sampler_handle = [](VkSampler s) VKAPI_CALL { return uint32_t(uintptr_t(s)) << 20; };
       binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
       binding.get_texel_buffer_handle = [](VkBufferView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
@@ -2621,6 +2625,7 @@ static void direct_binding_contract()
          s->dev = &dev; s->stage = s == &vs ? STAGE_VS : STAGE_PS;
          s->variants.push_back({0, handle<VkShaderEXT>(600 + (s == &vs) + 2 * (s == &ps))});
       }
+      vs.cbMask = 1 << 1; ps.cbMask = 1 << 0 | 1 << 3;
       ps.samplerMask = 5; ps.srvMask[0] = 1u << 0 | 1u << 1 | 1u << 9;
       ps.srvKind[0] = ps.srvKind[1] = ps.srvKind[9] = 5; // Texture2D
       arrays.srvMask[0] = 1; arrays.srvKind[0] = 6; // Texture2DArray
@@ -2635,7 +2640,7 @@ static void direct_binding_contract()
       for (unsigned i = 0; i < 3; ++i) image(images[i], views[i], 0x80 + i, ViewType::SRV);
       dev.rtv[0] = &rtv; dev.viewportCount = 1; dev.viewports[0].Width = dev.viewports[0].Height = 32;
       dev.stage[STAGE_VS].shader = &vs; dev.stage[STAGE_PS].shader = &ps;
-      auto draw = [&] { handleWrites.clear(); directDraws = 0; table.pfnDraw({&dev}, 3, 0); return directDraws == 1; };
+      auto draw = [&] { handleWrites.clear(); constantWrites.clear(); directDraws = 0; table.pfnDraw({&dev}, 3, 0); return directDraws == 1; };
       auto clean = [&] { return !(dev.dirty & ~DIRTY_INDEX_BUFFER); };
       auto srv = [&](UINT slot, View *view) { D3D10DDI_HSHADERRESOURCEVIEW h{view}; table.pfnPsSetShaderResources({&dev}, slot, 1, &h); };
       auto wrote = [&](std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> want) {
@@ -2678,6 +2683,54 @@ static void direct_binding_contract()
       /* A new command buffer knows no handles. */
       CHECK(SUCCEEDED(flush(&dev, false)) && !dev.cmd);
       CHECK(draw() && wrote({{first + 13, {7u << 20, UINT32_MAX, 0x55u << 20, 0x80, 0x81}}, {first + 25, {0x82}}}));
+      /* Constant buffers: the changed slots which a shader reads, whether
+       * something else changed as well or not. */
+      Chunk chunk; chunk.address = 0x10000; chunk.buffer = handle<VkBuffer>(500);
+      Resource buffers[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 256;
+         buffers[i].slice = {&chunk, 256u * i, 256};
+         buffers[i].bind = D3D10_DDI_BIND_CONSTANT_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER;
+      }
+      auto constants = [&](Stage stage, UINT slot, int i) {
+         const D3D10DDI_HRESOURCE b{i < 0 ? nullptr : &buffers[i]};
+         (stage == STAGE_VS ? table.pfnVsSetConstantBuffers : table.pfnPsSetConstantBuffers)({&dev}, slot, 1, &b);
+      };
+      auto constant = [&](Stage stage, UINT slot, int i) { // -1 reads zero
+         return nvk_tgd3d_constant_buffer{i < 0 ? 0 : 0x10000 + 256u * i, i < 0 ? 0 : 256u, stage * dev.caps->cbSlots + slot};
+      };
+      auto recorded = [&](std::initializer_list<nvk_tgd3d_constant_buffer> want) {
+         return constantWrites.size() == want.size() &&
+                std::equal(want.begin(), want.end(), constantWrites.begin(), [](const auto &x, const auto &y) {
+                   return x.address == y.address && x.size == y.size && x.slot == y.slot; });
+      };
+      auto only = [&](uint32_t dirty) { return (dev.dirty & ~DIRTY_INDEX_BUFFER) == dirty; };
+      CHECK(draw() && wrote({}) && recorded({}) && dev.passReady);
+      constants(STAGE_PS, 3, 0); CHECK(only(dirty_constants(STAGE_PS)));
+      CHECK(draw() && wrote({}) && recorded({constant(STAGE_PS, 3, 0)}) && clean() && buffers[0].sliceLastUse == dev.recordingSeq());
+      constants(STAGE_VS, 1, 1); CHECK(only(dirty_constants(STAGE_VS)));
+      constants(STAGE_PS, 0, 2); constants(STAGE_PS, 2, 1); // Nobody reads slot 2.
+      CHECK(draw() && recorded({constant(STAGE_VS, 1, 1), constant(STAGE_PS, 0, 2)}) && clean() && draw() && recorded({}));
+      constants(STAGE_PS, 3, -1); CHECK(draw() && wrote({}) && recorded({constant(STAGE_PS, 3, -1)}));
+      constants(STAGE_PS, 3, 1); srv(0, &views[1]);
+      CHECK(draw() && wrote({{first + 16, {0x81}}}) && recorded({constant(STAGE_PS, 3, 1)}) && clean());
+      srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x80}}}) && recorded({}));
+      /* An index buffer still waits for the first indexed draw. */
+      table.pfnIaSetIndexBuffer({&dev}, {&buffers[0]}, DXGI_FORMAT_R16_UINT, 0); constants(STAGE_VS, 1, 2);
+      CHECK(draw() && recorded({constant(STAGE_VS, 1, 2)}) && dev.dirty == DIRTY_INDEX_BUFFER);
+      /* Slots keep what they hold while a shader is bound which reads others. */
+      table.pfnPsSetShader({&dev}, {&arrays}); constants(STAGE_PS, 0, 1); CHECK(draw() && recorded({}));
+      table.pfnPsSetShader({&dev}, {&ps}); CHECK(draw() && recorded({constant(STAGE_PS, 0, 1)}) && draw() && recorded({}));
+      /* Every stage has a mark of its own. */
+      for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
+         const auto before = dev.stage[s]; const uint32_t dirty = dev.dirty;
+         Shader any; any.cbMask = 1 << 4; dev.stage[s].shader = &any; dev.dirty = 0;
+         constants_changed(&dev, s, 1 << 5); CHECK(!dev.dirty);
+         constants_changed(&dev, s, 1 << 4); CHECK(dev.dirty == dirty_constants(s) && !(dev.dirty & ~DIRTY_CONSTANTS));
+         dev.stage[s] = before; dev.dirty = dirty;
+      }
+      for (UINT slot : {0, 1, 2, 3}) { constants(STAGE_VS, slot, -1); constants(STAGE_PS, slot, -1); }
+      table.pfnIaSetIndexBuffer({&dev}, {}, DXGI_FORMAT_R16_UINT, 0); CHECK(draw());
       /* A slot which lost its sampler reads through the default one. */
       bound = {}; table.pfnPsSetSamplers({&dev}, 2, 1, &bound);
       CHECK(draw() && wrote({{first + 13, {0x55u << 20}}}));
@@ -2707,6 +2760,8 @@ static void direct_binding_contract()
       for (auto &entry : views[0].cache) entry = {};
       srv(9, &views[0]); directViewFails = true;
       CHECK(!draw() && wrote({}) && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
+      constantWrites.clear(); directDraws = 0; dev.dirty = dirty_constants(STAGE_PS); // Nor does one follow.
+      table.pfnDraw({&dev}, 3, 0); CHECK(!directDraws && constantWrites.empty());
       cmd_destroy(&dev);
    }
    std::puts("PASS: handles of 5 x (16 + 32) or 4 x (16 + 48) slots; only changed slots that shaders read are written, in ascending ranges; "
@@ -2872,7 +2927,7 @@ static void repeated_draw_contract()
    stream(3, 12, 16); CHECK(draw() == streams && dev.emittedVB.offsets[3] == 256 + 16 && dev.emittedVB.sizes[3] == 240);
    stream(2, 12, 16); CHECK(draw() == one && !dev.emittedVB.buffers[2]); // the layout does not read it
    stream(3, 12, 256); CHECK(draw() == streams && !dev.emittedVB.buffers[3] && dev.emittedVB.sizes[3] == VK_WHOLE_SIZE);
-   BlendState blends[2]; FLOAT factor[4] = {}; blends[1].dualSourceEncoded = blends[1].dualSource = true;
+   BlendState blends[2]{}; FLOAT factor[4] = {}; blends[1].dualSourceEncoded = blends[1].dualSource = true;
    Commands blending{"CmdSetLogicOpEnableEXT", "CmdSetColorBlendEnableEXT", "CmdSetColorBlendEquationEXT",
                      "CmdSetColorWriteMaskEXT", "CmdSetBlendConstants", "CmdSetAlphaToCoverageEnableEXT", "CmdDraw"};
    table.pfnSetBlendState(h, {&blends[0]}, factor, ~0u); CHECK(draw() == blending && draw() == one);
@@ -2881,7 +2936,7 @@ static void repeated_draw_contract()
    table.pfnSetBlendState(h, {&blends[1]}, factor, 1); Commands dual = blending;
    dual.insert(dual.begin(), "CmdBindShadersEXT"); CHECK(draw() == dual && dev.psKey == 1u << 31);
    table.pfnSetBlendState(h, {&blends[0]}, factor, 1); CHECK(draw() == dual && !dev.psKey);
-   RasterizerState rasters[2]; rasters[1].desc.ScissorEnable = TRUE;
+   RasterizerState rasters[2]{}; rasters[1].desc.ScissorEnable = TRUE;
    Commands raster{"CmdSetCullMode", "CmdSetFrontFace", "CmdSetPolygonModeEXT", "CmdSetDepthBiasEnable", "CmdSetDepthBias",
                    "CmdSetDepthClampEnableEXT", "CmdSetDepthClipEnableEXT", "CmdDraw"};
    table.pfnSetRasterizerState(h, {&rasters[0]}); CHECK(draw() == raster && draw() == one);
@@ -3726,6 +3781,151 @@ static void indirect_draw_contract()
       CHECK(setErrorCalls == 1 && !cpuWaits);
    }
    std::puts("PASS: indirect draw uses GPU-only arguments with bounds/flags/features checked, write ordering and completion-based retirement; no CPU readback (CPU control)");
+}
+
+/* Shaders may read the depth target while no draw writes it. Only what
+ * changes it has to wait for them, and they for that. */
+static void sampled_depth_contract()
+{
+   using Commands = std::vector<std::string>;
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   adapter.vk.caps.maxFramebufferWidth = adapter.vk.caps.maxFramebufferHeight = 1024;
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
+   TGD3D_VK_DEVICE_FUNCS(X)
+   TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+   struct Pass { VkRenderingAttachmentInfo depth, stencil; };
+   static std::vector<Pass> passes;
+   passes.clear();
+   dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
+      commands.push_back("CmdBeginRendering");
+      passes.push_back({*info->pDepthAttachment, info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{}});
+   };
+   dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *,
+                                        const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSetLayout>(100 + layouts++); return VK_SUCCESS;
+   };
+   dev.framePools.push_back(handle<VkDescriptorPool>(200));
+   dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSet>(300 + descriptorSets++); return VK_SUCCESS;
+   };
+   CHECK(device_layouts_create(&dev) == S_OK);
+   D3D10DDI_DEVICEFUNCS table = {};
+   draw_fill_table(&table); state_fill_table(&table); shader_fill_table(&table);
+   const D3D10DDI_HDEVICE h = {&dev};
+   Shader vs, plain, reader; // Only the reader looks at textures, the depth first.
+   for (Shader *shader : {&vs, &plain, &reader}) {
+      shader->dev = &dev; shader->stage = shader == &vs ? STAGE_VS : STAGE_PS;
+      shader->variants.push_back({0, handle<VkShaderEXT>(600 + (shader == &plain) + 2 * (shader == &reader))});
+   }
+   reader.srvMask[0] = 1 << 0 | 1 << 1; reader.srvKind[0] = reader.srvKind[1] = 5;
+   Resource target, depth, textures[2]; View rtv, dsvs[4], onlyDepth, srvs[3];
+   auto view = [&](View &v, Resource &res, ViewType type, UINT flags = 0, uint16_t format = 0) {
+      res.dev = &dev; res.kind = ResKind::Image; res.samples = VK_SAMPLE_COUNT_1_BIT;
+      res.storage.image = handle<VkImage>(uintptr_t(&res)); res.storage.layoutReady = true;
+      v.dev = &dev; v.res = &res; v.type = type; v.width = v.height = 32; v.layers = 1; v.dsvFlags = flags; v.formatFlags = format;
+      v.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      v.cache[0] = {res.storage.image, handle<VkImageView>(uintptr_t(&v)), false};
+   };
+   constexpr UINT noDepth = D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH, noStencil = D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL;
+   view(rtv, target, ViewType::RTV);
+   for (UINT flags = 0; flags < 4; ++flags) view(dsvs[flags], depth, ViewType::DSV, flags, FMT_DEPTH | FMT_STENCIL);
+   view(onlyDepth, depth, ViewType::DSV, noDepth, FMT_DEPTH);
+   view(srvs[0], depth, ViewType::SRV); view(srvs[1], textures[0], ViewType::SRV); view(srvs[2], textures[1], ViewType::SRV);
+   enum { Test, Depth, Stencil, Keep, Masked, Off, States };
+   DepthStencilState states[States] = {};
+   for (UINT i = 0; i < States; ++i) {
+      auto &d = states[i].desc;
+      d.DepthEnable = i != Off; d.DepthFunc = D3D10_DDI_COMPARISON_LESS_EQUAL;
+      d.DepthWriteMask = i == Depth || i == Off ? D3D10_DDI_DEPTH_WRITE_MASK_ALL : D3D10_DDI_DEPTH_WRITE_MASK_ZERO;
+      d.StencilEnable = i == Stencil || i == Keep || i == Masked; d.StencilWriteMask = i == Masked ? 0 : 0xf0;
+      const auto pass = i == Keep ? D3D10_DDI_STENCIL_OP_KEEP : D3D10_DDI_STENCIL_OP_REPLACE;
+      d.FrontEnable = d.BackEnable = TRUE;
+      d.FrontFace = {D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_COMPARISON_ALWAYS};
+      d.BackFace = {D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, pass, D3D10_DDI_COMPARISON_ALWAYS};
+   }
+   auto targets = [&](View *dsv) { D3D10DDI_HRENDERTARGETVIEW r{&rtv}; table.pfnSetRenderTargets(h, &r, 1, 7, {dsv}); };
+   auto state = [&](UINT i) { table.pfnSetDepthStencilState(h, {&states[i]}, 0); };
+   auto shader = [&](Shader *ps) { table.pfnPsSetShader(h, {ps}); };
+   auto srv = [&](UINT slot, View *v) { D3D10DDI_HSHADERRESOURCEVIEW r{v}; table.pfnPsSetShaderResources(h, slot, 1, &r); };
+   auto draw = [&] { commands.clear(); table.pfnDraw(h, 3, 0); CHECK(!setErrorCalls); return commands; };
+   auto has = [&](const Commands &list, const char *name) { return std::count(list.begin(), list.end(), name) == 1; };
+   // How a draw went on: in the pass, or in one of its own after waiting.
+   auto same_pass = [&] { const auto l = draw(); return dev.rendering && l.back() == "CmdDraw" && !has(l, "CmdBeginRendering") && !has(l, "CmdPipelineBarrier2"); };
+   auto new_pass = [&] { const auto l = draw(); return l.back() == "CmdDraw" && l.front() == "CmdEndRendering" && has(l, "CmdPipelineBarrier2") && has(l, "CmdBeginRendering"); };
+   const Commands one{"CmdDraw"};
+   auto stored = [&](VkAttachmentStoreOp depth, VkAttachmentStoreOp stencil) { return passes.back().depth.storeOp == depth && passes.back().stencil.storeOp == stencil; };
+   auto loaded = [&](const Pass &p, VkAttachmentLoadOp op) { return p.depth.loadOp == op && p.stencil.loadOp == op; };
+   constexpr auto STORE = VK_ATTACHMENT_STORE_OP_STORE, NONE = VK_ATTACHMENT_STORE_OP_NONE;
+   const D3D10_DDI_VIEWPORT viewport{0, 0, 32, 32, 0, 1}; table.pfnSetViewports(h, 1, 15, &viewport);
+   table.pfnVsSetShader(h, {&vs}); shader(&reader); srv(0, &srvs[0]); srv(1, &srvs[1]);
+
+   // The view allows no writes, whatever the state asks for.
+   targets(&dsvs[noDepth | noStencil]); state(Depth);
+   uint64_t written = depth.storage.writeSerial = ++dev.writeSerial;
+   CHECK(has(draw(), "CmdBeginRendering") && dev.passReady && draw() == one && draw() == one && depth.storage.writeSerial == written);
+   CHECK(stored(NONE, NONE) && loaded(passes.back(), VK_ATTACHMENT_LOAD_OP_LOAD));
+   for (UINT i = 0; i < States; ++i) { state(i); CHECK(same_pass() && draw() == one); }
+   srv(1, &srvs[2]); CHECK(same_pass() && draw() == one && depth.storage.lastUse == dev.recordingSeq());
+   table.pfnClearDepthStencilView(h, {&dsvs[3]}, D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL, 1, 0);
+   CHECK(draw() == one && depth.storage.writeSerial == written && dev.stats.renderPasses == 1);
+
+   // It allows writes of stencil: those of the state decide.
+   state(Test); targets(&dsvs[noDepth]); CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
+   CHECK(stored(NONE, STORE));
+   for (const UINT i : {Depth, Keep, Masked, Off}) { state(i); CHECK(same_pass() && draw() == one); }
+   CHECK(depth.storage.writeSerial == written);
+   state(Stencil); CHECK(new_pass() && depth.storage.writeSerial > written && !dev.passReady && new_pass() && new_pass());
+   state(Test); CHECK(new_pass()); written = depth.storage.writeSerial; CHECK(draw() == one && draw() == one && depth.storage.writeSerial == written);
+   // A draw which read the depth and wrote the stencil has to be waited for by
+   // others which write, even if they read nothing, but by no others.
+   state(Stencil); CHECK(new_pass()); shader(&plain); CHECK(new_pass() && draw() == one && draw() == one);
+   shader(&reader); CHECK(new_pass()); shader(&plain); state(Test); CHECK(same_pass() && draw() == one);
+   state(Stencil); CHECK(new_pass() && draw() == one); state(Test); shader(&reader); CHECK(new_pass() && draw() == one);
+   written = depth.storage.writeSerial;
+   // Without a stencil there is nothing to write.
+   state(Stencil); targets(&onlyDepth); CHECK(has(draw(), "CmdBeginRendering") && draw() == one && depth.storage.writeSerial == written);
+   CHECK(passes.back().depth.storeOp == NONE && !passes.back().stencil.imageView);
+
+   // What the draws before have read counts, not what this one reads.
+   state(Test); targets(&dsvs[0]); CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
+   CHECK(stored(STORE, STORE));
+   // Re-enter with a pending buffer write. The barrier closes the old
+   // pass after the new draw has already identified its texture reads.
+   buffer_written(&dev);
+   dev.passReady = false;
+   CHECK(new_pass() && dev.depthSampled);
+   shader(&plain); CHECK(same_pass() && draw() == one);
+   state(Depth); CHECK(new_pass() && depth.storage.writeSerial > written && draw() == one && draw() == one);
+   written = depth.storage.writeSerial; state(Test); CHECK(same_pass()); state(Stencil); CHECK(same_pass() && draw() == one && depth.storage.writeSerial == written);
+   // Nobody has read it: the pass goes on. Who reads it now has to wait.
+   end_rendering(&dev); state(Off); CHECK(has(draw(), "CmdBeginRendering") && depth.storage.writeSerial == written);
+   state(Depth); CHECK(same_pass() && draw() == one && depth.storage.writeSerial > written);
+   state(Test); shader(&reader); CHECK(new_pass() && draw() == one);
+
+   // Another texture ends the pass after the depth has been looked at.
+   textures[1].storage.writeSerial = ++dev.writeSerial; srv(1, &srvs[1]); draw(); textures[0].storage.writeSerial = ++dev.writeSerial;
+   srv(1, &srvs[2]); CHECK(new_pass() && draw() == one);
+   shader(&plain); CHECK(same_pass()); state(Stencil); CHECK(new_pass() && draw() == one);
+
+   // Clears in the pass write as well.
+   auto clear = [&](View *v) { commands.clear(); table.pfnClearDepthStencilView(h, {v}, D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL, 0.5f, 3); return commands; };
+   end_rendering(&dev); state(Test); draw(); written = depth.storage.writeSerial;
+   CHECK(clear(&dsvs[0]) == Commands{"CmdClearAttachments"} && depth.storage.writeSerial > written && draw() == one);
+   shader(&reader); CHECK(new_pass() && draw() == one); written = depth.storage.writeSerial;
+   auto cleared = [&](const Pass &p) {
+      return loaded(p, VK_ATTACHMENT_LOAD_OP_CLEAR) && p.depth.clearValue.depthStencil.depth == 0.5f && p.stencil.clearValue.depthStencil.stencil == 3; };
+   auto clear_waits = [&] { passes.clear(); return clear(&dsvs[0]) == Commands{"CmdEndRendering"} && dev.pendingClears.size() == 1; };
+   // A draw has to wait for the clear if it reads the target. Else its pass begins with that.
+   CHECK(clear_waits() && draw() == (Commands{"CmdPipelineBarrier2", "CmdBeginRendering", "CmdEndRendering", "CmdPipelineBarrier2", "CmdBeginRendering", "CmdDraw"}));
+   CHECK(passes.size() == 2 && cleared(passes[0]) && loaded(passes[1], VK_ATTACHMENT_LOAD_OP_LOAD) && dev.pendingClears.empty());
+   CHECK(depth.storage.writeSerial > written && draw() == one);
+   CHECK(clear_waits()); shader(&plain); CHECK(has(draw(), "CmdBeginRendering") && commands.back() == "CmdDraw");
+   CHECK(passes.size() == 1 && cleared(passes[0]) && dev.pendingClears.empty() && draw() == one);
+   shader(&reader); CHECK(new_pass() && draw() == one);
+   end_rendering(&dev);
+   CHECK(!dev.depthSampled && !cpuWaits && !setErrorCalls);
+   std::puts("PASS: shaders read a depth target in one pass until something writes it (CPU control)");
 }
 
 static void readonly_depth_contract(bool packed=false)
@@ -4979,7 +5179,7 @@ int main(int argc, char **argv)
    clear_view_contract();
    device_error_contract();
    rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
-   packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true);
+   packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract();
    color_tir_contract();
    independent_blend_contract();
    msaa_draw_resolve_contract();

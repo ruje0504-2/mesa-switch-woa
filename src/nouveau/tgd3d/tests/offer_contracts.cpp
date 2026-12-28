@@ -429,7 +429,9 @@ static void buffer_rename_contracts()
       D3D10DDI_MAPPED_SUBRESOURCE result = {};
       if (discard) table.pfnDynamicIABufferMapDiscard({&dev}, {res}, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &result);
       else table.pfnDynamicIABufferMapNoOverwrite({&dev}, {res}, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &result);
-      if (result.pData) table.pfnDynamicIABufferUnmap({&dev}, {res}, 0);
+      if (!result.pData) return static_cast<BYTE *>(nullptr);
+      CHECK(res->bufferMapped && result.RowPitch == res->size && result.DepthPitch == res->size);
+      table.pfnDynamicIABufferUnmap({&dev}, {res}, 0); CHECK(!res->bufferMapped);
       return static_cast<BYTE *>(result.pData);
    };
    create(a, 256); create(b, 200); create(c, 256);
@@ -467,6 +469,42 @@ static void buffer_rename_contracts()
    CHECK(s.pooledAllocations == 1 && dev.renames == 601 && dev.renameAllocations == 1 && !s.errors);
    s.render = dev.submitted; retire(&dev);
    CHECK(!resource_runtime(b) && s.allocations.size() == 1 && a->slice.chunk == b->slice.chunk && a->slice.chunk->live == 2);
+   // All of these end with a slot for the buffer, whichever way they take.
+   auto update = [&](Resource *res, UINT begin, UINT end, BYTE value) {
+      std::vector<BYTE> bytes(end - begin, value);
+      const D3D10_DDI_BOX box = {LONG(begin), 0, 0, LONG(end), 1, 1};
+      table.pfnResourceUpdateSubresourceUP({&dev}, {res}, 0, begin || end != res->size ? &box : nullptr, bytes.data(), end - begin, end - begin, 0);
+   };
+   for (const bool atHand : {true, false}) for (UINT way = 0; way < 4; ++way) {
+      std::vector<Slice> taken; // Leaves no slot in the slabs there are.
+      while (!atHand && dev.slabs[a->slice.chunk->slabClass].partial.first) {
+         taken.emplace_back(); CHECK(resource_slice_alloc(a, &taken.back()) == S_OK);
+      }
+      BYTE *before = a->slice.cpu(); std::memset(before, 0x21, 256);
+      const UINT renames = dev.renames, allocations = s.pooledAllocations;
+      if (way) a->sliceLastUse = ++dev.submitted; // Else nothing uses it.
+      if (way == 3) { a->sliceLastWrite = a->sliceLastUse; a->sliceLastUse = 0; }
+      if (way < 2 || way == 3) { CHECK(map(a, true)); std::memset(a->slice.cpu(), 0x43, 256); }
+      else update(a, 0, 256, 0x43);
+      CHECK((a->slice.cpu() == before) == !way && a->slice.cpu()[0] == 0x43 && a->slice.cpu()[255] == 0x43);
+      CHECK(!way || (before[0] == 0x21 && before[255] == 0x21 && !a->sliceLastUse && !a->sliceLastWrite));
+      CHECK(dev.renames == renames + !!way && s.pooledAllocations - allocations <= UINT(way && !atHand) && !s.errors);
+      for (auto slice : taken) slice_release(&dev, slice, 0);
+      s.render = dev.submitted; retire(&dev);
+   }
+   a->sliceLastUse = ++dev.submitted; BYTE *part = a->slice.cpu(); std::memset(part, 0x11, 256);
+   update(a, 16, 32, 0x22); // The rest of the contents goes along.
+   CHECK(a->slice.cpu() != part && a->slice.cpu()[15] == 0x11 && a->slice.cpu()[16] == 0x22 && a->slice.cpu()[31] == 0x22);
+   CHECK(a->slice.cpu()[32] == 0x11 && a->slice.cpu()[255] == 0x11 && part[16] == 0x11 && !s.errors);
+   s.render = dev.submitted; retire(&dev);
+   // A device which is gone maps nothing and exchanges nothing.
+   dev.lost = DXGI_ERROR_DEVICE_REMOVED; const Slice still = a->slice;
+   for (const uint64_t use : {uint64_t(0), ++dev.submitted}) {
+      a->sliceLastUse = use;
+      CHECK(!map(a, true) && s.errors == 1 && a->slice.chunk == still.chunk && a->slice.offset == still.offset); s.errors = 0;
+   }
+   CHECK(!slab_exchange(&dev, &a->slice, dev.submitted) && a->slice.chunk == still.chunk && a->slice.offset == still.offset);
+   dev.lost = S_OK; a->sliceLastUse = 0; s.render = dev.submitted;
    // Whoever reads the buffer has to look at it again, and nobody else.
    Shader reader; reader.dev = &dev; reader.stage = STAGE_PS; reader.cbMask = 1 << 2; reader.srvBufferMask[1] = 1 << 3;
    auto &ps = dev.stage[STAGE_PS]; ps.shader = &reader;
@@ -482,7 +520,7 @@ static void buffer_rename_contracts()
    CHECK(renamed(a) == DIRTY_VERTEX_BUFFERS && !ps.cbDirty && !ps.srvDirty[1]);
    a->bind = D3D10_DDI_BIND_CONSTANT_BUFFER; bind(7, a);
    CHECK(!renamed(a) && ps.cbDirty == 1 << 7); // The shader does not read this slot.
-   bind(2, a); CHECK(renamed(a) == DIRTY_CONSTANTS && ps.cbDirty == (1 << 7 | 1 << 2));
+   bind(2, a); CHECK(renamed(a) == dirty_constants(STAGE_PS) && ps.cbDirty == (1 << 7 | 1 << 2));
    CHECK(!(renamed(b) & DIRTY_CONSTANTS) && !ps.cbDirty);
    bind(2, nullptr); bind(7, nullptr); CHECK(!renamed(a) && !ps.cbDirty);
    a->bind = D3D10_DDI_BIND_SHADER_RESOURCE;
@@ -547,7 +585,7 @@ static void buffer_rename_contracts()
    priority.hResource = (DXGI_DDI_HRESOURCE)a; CHECK(dxgi.pfnSetResourcePriority(&priority) == S_OK);
    priority.hResource = (DXGI_DDI_HRESOURCE)c; CHECK(dxgi.pfnSetResourcePriority(&priority) == E_FAIL);
    for (auto *res : {a, b, c, d}) table.pfnDestroyResource({&dev}, {res});
-   CHECK(s.allocations.empty() && s.memory.empty() && s.pooled.size() == 1 && dev.idleSlabBytes == dev.slabBytes);
+   CHECK(s.allocations.empty() && s.memory.empty() && s.pooled.size() == dev.chunks.size() && dev.idleSlabBytes == dev.slabBytes);
    CHECK(trim_memory(&dev) == S_OK && s.pooled.empty() && s.buffers.empty() && !dev.slabBytes && dev.chunks.empty());
    // A view can skip a generation while the buffer is used only as vertex data.
    // Have Vulkan recycle the original VkBuffer value at the same byte offset.
@@ -608,6 +646,15 @@ static void buffer_pool_contents_contract(UINT inFlight)
          if (h.slice.cpu()[i] != h.value) return false;
       return h.slice.cpu()[h.slice.size - 1] == h.value;
    };
+   auto apart = [&](const Slice &slice, size_t except) {
+      for (size_t i = 0; i < held.size(); ++i) {
+         const Slice &other = held[i].slice;
+         if (i != except && other.chunk == slice.chunk && other.offset < slice.offset + slice.size &&
+             slice.offset < other.offset + other.size) return false;
+      }
+      return true;
+   };
+   UINT exchanged = 0;
    for (UINT step = 0; step < 40000; ++step) {
       const UINT action = pick(100);
       if (action < 45 && held.size() < 300) {
@@ -624,14 +671,34 @@ static void buffer_pool_contents_contract(UINT inFlight)
          if (chunk->kind == ChunkKind::Slab)
             CHECK(res.size <= chunk->slotSize && !(first % chunk->slotSize) &&
                   (chunk->slotSize <= 1024 ? chunk->slotSize - res.size < 256 : 4 * (chunk->slotSize - res.size) < chunk->slotSize));
-         for (const auto &other : held)
-            CHECK(other.slice.chunk != chunk || other.slice.offset >= end || other.slice.offset + other.slice.size <= first);
+         CHECK(apart(entry.slice, held.size()));
          std::memset(entry.slice.cpu(), entry.value, entry.slice.size);
          held.push_back(entry);
       } else if (action < 85 && !held.empty()) {
-         auto &entry = held[pick(UINT(held.size()))];
+         const size_t index = pick(UINT(held.size()));
+         auto &entry = held[index];
          if (entry.released) continue;
          CHECK(same(entry));
+         if (pick(2)) {
+            // The buffer goes on in another slot if one is at hand.
+            Held old = entry;
+            const Chunk *slab = old.slice.chunk->kind == ChunkKind::Slab ? dev.slabs[old.slice.chunk->slabClass].partial.first : nullptr;
+            const UINT allocations = s.pooledAllocations;
+            old.seq = s.render + 1 + pick(UINT(dev.submitted + 1 - s.render)); // not over yet
+            CHECK(slab_exchange(&dev, &entry.slice, old.seq) == (slab != nullptr) && s.pooledAllocations == allocations);
+            CHECK(entry.slice.size == old.slice.size && entry.slice.chunk == (slab ? slab : old.slice.chunk));
+            if (!slab) { CHECK(entry.slice.offset == old.slice.offset); continue; }
+            ++exchanged;
+            CHECK(!(entry.slice.offset % slab->slotSize) && entry.slice.offset + slab->slotSize <= slab->size);
+            old.released = true;
+            entry.value = BYTE(step * 31 + 1);
+            const Slice fresh = entry.slice;
+            const BYTE value = entry.value;
+            held.push_back(old); // Its bytes stay until that use is over.
+            CHECK(apart(fresh, index));
+            std::memset(fresh.cpu(), value, fresh.size);
+            continue;
+         }
          // Never used, used by finished or unfinished work or the current recording.
          entry.seq = pick(4) ? dev.submitted + 1 - std::min<uint64_t>(dev.submitted, pick(inFlight)) : 0;
          entry.released = true;
@@ -659,7 +726,7 @@ static void buffer_pool_contents_contract(UINT inFlight)
    VkDeviceSize charge = 0;
    for (const auto *chunk : dev.chunks) { CHECK(!chunk->live && !chunk->retiring); charge += chunk->charge; }
    CHECK(charge == dev.idleSlabBytes + dev.idleDedicatedBytes && dev.slabBytes == dev.idleSlabBytes);
-   CHECK(slabs > 20 && s.pooledAllocations < dev.renames / 20 && !s.errors);
+   CHECK(slabs > 20 && exchanged > 1000 && s.pooledAllocations < dev.renames / 20 && !s.errors);
    CHECK(trim_memory(&dev) == S_OK && dev.chunks.empty() && s.pooled.empty() && s.buffers.empty());
    for (const auto &sizes : dev.slabs) CHECK(!sizes.count && !sizes.partial.first && !sizes.idle.first);
    runtime_device_destroy(&dev);
