@@ -1493,8 +1493,8 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
 // The same for no more than STALE_PARTS, after triangles.
 static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
-   if (stale & STALE_CONSTANTS) {
-      prepare_fixed_constants(s);
+   if (stale & (STALE_CONSTANTS | STALE_REGISTERS)) {
+      if (stale & STALE_CONSTANTS) prepare_fixed_constants(s);
       const HRESULT hr = update_shader_constants(dev, s.fixedShaders, stale);
       if (FAILED(hr)) return hr;
    }

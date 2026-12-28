@@ -104,6 +104,7 @@ struct NativeIo {
    D3D10_DDI_SAMPLER_DESC lastSampler{};
    std::unordered_map<Sampler *, D3D10_DDI_SAMPLER_DESC> samplerDescriptions;
    bool failConstantMap = false, failSamplerCreate = false, failTextureUpload = false;
+   bool emptyConstantMap = false; // Succeeds without any memory to write to.
    bool failVertexMap = false;
 };
 NativeIo *nativeIo;
@@ -194,6 +195,11 @@ void APIENTRY cpu_map(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE handle, UINT subresou
       }
       auto &bytes = nativeIo->memory.at(r);
       std::fill(bytes.begin(), bytes.end(), 0xcd); // New storage: only what is written now is there.
+      if (nativeIo->emptyConstantMap) {
+         nativeIo->emptyConstantMap = false;
+         out->pData = nullptr;
+         return;
+      }
    } else if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) {
       if (nativeIo->changeIndexOnMap) {
          *nativeIo->changeIndexOnMap = UINT16_MAX;
@@ -1377,10 +1383,23 @@ void native_constant_ranges()
    // A failure leaves everything pending: the old copy may be gone.
    set(9, 1);
    const D3DDDIARG_DRAWPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 1};
-   const UINT draws = f.io.draws;
+   UINT draws = f.io.draws;
    f.io.failConstantMap = true;
    CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws);
    CHECK(draw(wide, 10) == 10);
+   // It is gone here, even what comes before the change.
+   set(9, 1);
+   draws = f.io.draws;
+   f.io.emptyConstantMap = true;
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws);
+   CHECK(draw(narrow, 1) && draw(wide, 10) <= 10);
+
+   // A bank which no shader has read so far has no buffer.
+   const D3DDDIARG_SETVERTEXSHADERCONSTB b0{0, 1};
+   const BOOL yes = TRUE;
+   const size_t resources = f.io.memory.size();
+   CHECK(!draw(narrow, 1) && t.pfnSetVertexShaderConstB(device, &b0, &yes) == S_OK && !draw(narrow, 1));
+   CHECK(f.io.memory.size() == resources && !f.device.stage[STAGE_VS].cb[UINT(ShaderBuffer::Bool)]);
 
    // The other banks count their own registers.
    const INT loop[]{1, 0, 1, 7};
@@ -1622,12 +1641,43 @@ void native_state_reuse()
    const FLOAT number[]{1, 2, 3, 4};
    const INT count[]{3, 0, 0, 0};
    const BOOL yes = TRUE;
-   step(SLOT(pfnSetVertexShaderConst), STALE_VERTEX_CONSTANTS, 0, [&] { return t.pfnSetVertexShaderConst(device, &vf, number); });
-   step(SLOT(pfnSetVertexShaderConstI), STALE_VERTEX_CONSTANTS, 0, [&] { return t.pfnSetVertexShaderConstI(device, &vi, count); });
-   step(SLOT(pfnSetVertexShaderConstB), STALE_VERTEX_CONSTANTS, 0, [&] { return t.pfnSetVertexShaderConstB(device, &vb, &yes); });
-   step(SLOT(pfnSetPixelShaderConst), STALE_PIXEL_CONSTANTS, 0, [&] { return t.pfnSetPixelShaderConst(device, &pf, number); });
-   step(SLOT(pfnSetPixelShaderConstI), STALE_PIXEL_CONSTANTS, 0, [&] { return t.pfnSetPixelShaderConstI(device, &pi, count); });
-   step(SLOT(pfnSetPixelShaderConstB), STALE_PIXEL_CONSTANTS, 0, [&] { return t.pfnSetPixelShaderConstB(device, &pb, &yes); });
+   step(SLOT(pfnSetVertexShaderConst), STALE_VERTEX_REGISTERS, 0, [&] { return t.pfnSetVertexShaderConst(device, &vf, number); });
+   step(SLOT(pfnSetVertexShaderConstI), STALE_VERTEX_REGISTERS, 0, [&] { return t.pfnSetVertexShaderConstI(device, &vi, count); });
+   step(SLOT(pfnSetVertexShaderConstB), STALE_VERTEX_REGISTERS, 0, [&] { return t.pfnSetVertexShaderConstB(device, &vb, &yes); });
+   step(SLOT(pfnSetPixelShaderConst), STALE_PIXEL_REGISTERS, 0, [&] { return t.pfnSetPixelShaderConst(device, &pf, number); });
+   step(SLOT(pfnSetPixelShaderConstI), STALE_PIXEL_REGISTERS, 0, [&] { return t.pfnSetPixelShaderConstI(device, &pi, count); });
+   step(SLOT(pfnSetPixelShaderConstB), STALE_PIXEL_REGISTERS, 0, [&] { return t.pfnSetPixelShaderConstB(device, &pb, &yes); });
+   // Each bank is a buffer of its own, which stays bound. Only what changed is written again.
+   static decltype(f.legacy.graphics.pfnVsSetConstantBuffers) bindVertex, bindPixel;
+   static UINT bindings;
+   bindVertex = f.legacy.graphics.pfnVsSetConstantBuffers;
+   bindPixel = f.legacy.graphics.pfnPsSetConstantBuffers;
+   bindings = 0;
+   f.legacy.graphics.pfnVsSetConstantBuffers = [](D3D10DDI_HDEVICE h, UINT slot, UINT count, const D3D10DDI_HRESOURCE *buffers) APIENTRY {
+      ++bindings;
+      bindVertex(h, slot, count, buffers);
+   };
+   f.legacy.graphics.pfnPsSetConstantBuffers = [](D3D10DDI_HDEVICE h, UINT slot, UINT count, const D3D10DDI_HRESOURCE *buffers) APIENTRY {
+      ++bindings;
+      bindPixel(h, slot, count, buffers);
+   };
+   const auto uploads = [&] {
+      const UINT maps = f.io.cbMapAttempts;
+      CHECK(draw() == S_OK && complete());
+      return f.io.cbMapAttempts - maps;
+   };
+   const FLOAT reversed[]{4, 3, 2, 1};
+   const INT twice[]{2, 0, 0, 0};
+   const BOOL no = FALSE;
+   const D3DDDIARG_SETVERTEXSHADERCONST unread{200, 1};
+   CHECK(t.pfnSetVertexShaderConst(device, &vf, reversed) == S_OK && uploads() == 1 && !uploads());
+   CHECK(t.pfnSetVertexShaderConstI(device, &vi, twice) == S_OK && uploads() == 1);
+   CHECK(t.pfnSetPixelShaderConstB(device, &pb, &no) == S_OK && uploads() == 1);
+   CHECK(t.pfnSetPixelShaderConstI(device, &pi, twice) == S_OK && t.pfnSetPixelShaderConst(device, &pf, reversed) == S_OK);
+   CHECK(t.pfnSetVertexShaderConstB(device, &vb, &no) == S_OK && uploads() == 3);
+   CHECK(t.pfnSetVertexShaderConst(device, &unread, reversed) == S_OK && !uploads() && !bindings);
+   f.legacy.graphics.pfnVsSetConstantBuffers = bindVertex;
+   f.legacy.graphics.pfnPsSetConstantBuffers = bindPixel;
 
    // Textures and samplers, and one sampler which no shader reads.
    constexpr uint32_t vertexSampler = STALE_TEXTURE << pixel_sampler_count;
@@ -3479,7 +3529,7 @@ void native_fragment_states()
    CHECK(prepare()==E_OUTOFMEMORY && f.io.cbMapAttempts==initialMaps+3);
    CHECK(prepare()==S_OK && f.io.cbMapAttempts==initialMaps+4 && creates==compiled);encoded();
    CHECK(t.pfnSetPixelShader(device,p3.ShaderHandle)==S_OK && prepare()==S_OK);
-   CHECK(!f.device.stage[STAGE_PS].cb[UINT(ShaderBuffer::Fog)]);const UINT sm3Maps=f.io.cbMapAttempts;
+   CHECK(!(f.device.stage[STAGE_PS].shader->cbMask&1u<<UINT(ShaderBuffer::Fog)));const UINT sm3Maps=f.io.cbMapAttempts;
    CHECK(state(D3DDDIRS_FOGCOLOR,0xff203040)==S_OK && prepare()==S_OK && f.io.cbMapAttempts==sm3Maps);
    CHECK(t.pfnSetPixelShader(device,p2.ShaderHandle)==S_OK && prepare()==S_OK && f.io.cbMapAttempts==sm3Maps+1);encoded();
    CHECK(state(D3DDDIRS_FOGENABLE,0)==S_OK && state(D3DDDIRS_ALPHATESTENABLE,0)==S_OK);

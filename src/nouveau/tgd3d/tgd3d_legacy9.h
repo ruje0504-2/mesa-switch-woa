@@ -51,8 +51,11 @@ enum : uint32_t {
    STALE_VERTEX_CONSTANTS = 1u << legacy_sampler_count, // The values in any buffer of the stage.
    STALE_PIXEL_CONSTANTS = STALE_VERTEX_CONSTANTS << 1,
    STALE_CONSTANTS = STALE_VERTEX_CONSTANTS | STALE_PIXEL_CONSTANTS,
-   STALE_OUTPUT = STALE_PIXEL_CONSTANTS << 1, // Rasterizer, depth, stencil and blend state.
-   STALE_STATE = STALE_TEXTURES | STALE_CONSTANTS | STALE_OUTPUT,
+   STALE_VERTEX_REGISTERS = STALE_PIXEL_CONSTANTS << 1, // Only what ShaderConstants::changed() tells.
+   STALE_PIXEL_REGISTERS = STALE_VERTEX_REGISTERS << 1,
+   STALE_REGISTERS = STALE_VERTEX_REGISTERS | STALE_PIXEL_REGISTERS,
+   STALE_OUTPUT = STALE_PIXEL_REGISTERS << 1, // Rasterizer, depth, stencil and blend state.
+   STALE_STATE = STALE_TEXTURES | STALE_CONSTANTS | STALE_REGISTERS | STALE_OUTPUT,
    STALE_STREAMS = STALE_OUTPUT << 1,  // The vertex buffers: what they hold for the GPU and how they are bound.
    STALE_INDICES = STALE_STREAMS << 1, // The index buffer, for indexed draws.
    STALE_BUFFERS = STALE_STREAMS | STALE_INDICES,
@@ -305,7 +308,7 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
                                     const FixedShader *fixed = nullptr, bool linePerspective = false,
                                     bool transformed = false);
 // Other values for the shaders which the call above prepared, in the stages of
-// the given STALE_CONSTANTS.
+// the given STALE_CONSTANTS and STALE_REGISTERS.
 HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
 HRESULT prepare_line_shader(LegacyDevice *dev, Shader *vertex, const D3DDDIARG_VIEWPORTINFO &viewport,
                             uint64_t version, bool inclusive, uint32_t lastPrimitive);
