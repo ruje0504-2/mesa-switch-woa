@@ -31,6 +31,7 @@
 #include "nvk_image_view.h"
 #include "nvk_sampler.h"
 
+#include "host_arguments.h"
 #include "nvk_host.h"
 
 #include "nv_push_cl9097.h"
@@ -2470,8 +2471,8 @@ run_seed(uint32_t operations)
 int
 main(int argc, char **argv)
 {
-   const uint32_t seeds = argc > 1 ? atoi(argv[1]) : 40;
-   const uint32_t operations = argc > 2 ? atoi(argv[2]) : 2000;
+   const uint32_t seeds = host_count(argc, argv, 1, 40);
+   const uint32_t operations = host_count(argc, argv, 2, 2000);
 
    static const char *const instance_extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
    nvk_host_init_instance(&host, vk_icdGetInstanceProcAddr, ARRAY_SIZE(instance_extensions), instance_extensions);

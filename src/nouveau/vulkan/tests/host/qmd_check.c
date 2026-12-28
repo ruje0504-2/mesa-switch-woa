@@ -8,6 +8,8 @@
  * all of it each time.  This compares both for random shaders, descriptors and
  * sizes, often with fields at their limits.
  */
+#include "host_arguments.h"
+
 #include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set.h"
 #include "nvk_device.h"
@@ -146,7 +148,7 @@ random_descriptors(struct nvk_descriptor_state *desc, struct nvk_descriptor_set 
 int
 main(int argc, char **argv)
 {
-   const unsigned shaders = argc > 1 ? strtoul(argv[1], NULL, 10) : 20000;
+   const unsigned shaders = host_count(argc, argv, 1, 20000);
 
    static struct nvk_physical_device pdev;
    pdev.info.cls_eng3d = MAXWELL_B;

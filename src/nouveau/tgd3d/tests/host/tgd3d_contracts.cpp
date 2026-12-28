@@ -18,6 +18,7 @@
 #include "../contracts.cpp"
 #undef main
 #include "host_support.h"
+#include <charconv>
 #include <filesystem>
 #include <unistd.h>
 
@@ -111,21 +112,29 @@ static const Contract contracts[] = {
 
 int main(int argc, char **argv)
 {
+   const size_t count = std::size(contracts);
+   const auto number = [&](int i) {
+      size_t value = count;
+      const char *end = argv[i] + std::strlen(argv[i]);
+      return std::from_chars(argv[i], end, value).ptr == end ? value : count;
+   };
+   const size_t first = argc > 1 ? number(1) : 0, last = argc > 2 ? number(2) : argc > 1 ? first : count - 1;
+   if (first > last || last >= count) {
+      std::fprintf(stderr, "usage: %s [first [last]], the numbers of contracts from 0 to %zu\n", argv[0], count - 1);
+      return 2;
+   }
    /* The shader files which some contracts write, and the program contracts'
     * disk cache, go to a directory of their own. */
    char directory[] = "/tmp/tgd3d-contracts-XXXXXX";
    CHECK(mkdtemp(directory) && !chdir(directory));
    setenv("MESA_SHADER_CACHE_DIR", directory, 1);
-   const size_t count = std::size(contracts);
-   const size_t first = argc > 1 ? std::strtoul(argv[1], nullptr, 0) : 0;
-   const size_t last = argc > 2 ? std::strtoul(argv[2], nullptr, 0) : argc > 1 ? first : count - 1;
-   for (size_t i = first; i <= last && i < count; ++i) {
+   for (size_t i = first; i <= last; ++i) {
       std::printf("%02zu %s\n", i, contracts[i].name);
       std::fflush(stdout);
       contracts[i].run();
    }
    std::error_code ignored;
    std::filesystem::remove_all(directory, ignored);
-   std::printf("%zu contracts passed\n", std::min(last, count - 1) - first + 1);
+   std::printf("%zu contracts passed\n", last - first + 1);
    return 0;
 }

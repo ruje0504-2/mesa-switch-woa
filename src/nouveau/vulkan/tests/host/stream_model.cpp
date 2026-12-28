@@ -360,9 +360,11 @@ StreamFault::parse(const char *text)
    for (int k = BIND; k < KINDS; k++) {
       const size_t length = strlen(names[k]);
       if (!strncmp(text, names[k], length)) {
+         const char *number = text + length;
+         char *end;
          kind = Kind(k);
-         index = strtoull(text + length, nullptr, 0);
-         return true;
+         index = strtoull(number, &end, 10);
+         return *number >= '0' && *number <= '9' && !*end;
       }
    }
    return false;

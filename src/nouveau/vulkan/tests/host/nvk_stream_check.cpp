@@ -26,6 +26,7 @@
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
  */
+#include "host_arguments.h"
 #include "nvk_dispatches.h"
 #include "nvk_internal.h"
 #include "nvk_passes.h"
@@ -2052,8 +2053,8 @@ main(int argc, char **argv)
       fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n", argv[0]);
       return 2;
    }
-   const unsigned seeds = argc > 4 ? atoi(argv[4]) : 20;
-   const unsigned draws = argc > 5 ? atoi(argv[5]) : 2000;
+   const unsigned seeds = host_count(argc, argv, 4, 20);
+   const unsigned draws = host_count(argc, argv, 5, 2000);
    StreamFault fault;
    if (argc > 6 && !fault.parse(argv[6])) {
       fprintf(stderr, "unknown fault %s\n", argv[6]);

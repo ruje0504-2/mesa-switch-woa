@@ -1087,6 +1087,13 @@ main(int argc, char **argv)
    int arg = 1;
    never_overlaps = arg < argc && !strcmp(argv[arg], "sync");
    arg += never_overlaps;
+   bool known = arg >= argc;
+   for (uint32_t i = 0; i < ARRAYSIZE(cases); i++)
+      known |= arg < argc && !strcmp(argv[arg], cases[i].name);
+   if (!known) {
+      fprintf(stderr, "there is no case \"%s\"\n", argv[arg]);
+      return 2;
+   }
    /* The driver only looks once. */
    if (never_overlaps)
       _putenv("MESA_WSI_WIN32_PRESENT_OVERLAP=false");

@@ -9,6 +9,8 @@
  * sequences of everything that happens to the state of a command buffer, once
  * with each of the two, and compares all of it after every step.
  */
+#include "host_arguments.h"
+
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
 #include "vk_common_entrypoints.h"
@@ -158,7 +160,7 @@ free_nothing(void *data, void *memory)
 int
 main(int argc, char **argv)
 {
-   const unsigned sequences = argc > 1 ? atoi(argv[1]) : 200, operations = argc > 2 ? atoi(argv[2]) : 2000;
+   const unsigned sequences = host_count(argc, argv, 1, 200), operations = host_count(argc, argv, 2, 2000);
    static struct state pipelines[PIPELINES], change;
    struct vk_static_state *prepared[PIPELINES];
    static struct commands ordinary, skipping, saved[2];
