@@ -59,7 +59,6 @@ struct BufferRef {
       return false;
    }
 };
-struct Level { UINT width, height; std::vector<uint32_t> texels; };
 struct TextureRef {
    HANDLE handle = nullptr;
    bool target = false;
@@ -165,7 +164,6 @@ private:
    /* Observation */
    void draw_seen(const StreamDraw &d) override;
    void clear_seen(uint32_t value) override;
-   void uploaded(const Copy &c, const uint32_t *src) override;
    /* The driver chooses where a draw finds its vertices and indices, and
     * Direct3D 9 shaders cannot see their numbers. */
    bool comparable(uint32_t method) const override
@@ -241,25 +239,12 @@ private:
    };
    bool look_at(const QueryRef &q);
    std::vector<QueryRef> queries_;
-   /* Image address and level -> what uploads have left there */
-   std::map<std::pair<uint64_t, uint32_t>, std::vector<uint32_t>> texels_;
 };
 
-enum : UINT { DEPTH_WIDTH = 200, DEPTH_HEIGHT = 200, TEXELS = 128 /* row length in texels_ */ };
+enum : UINT { DEPTH_WIDTH = 200, DEPTH_HEIGHT = 200 };
 
 /* ------------------------------------------------------------------ */
 /* Observation                                                          */
-
-void
-Check9::uploaded(const Copy &c, const uint32_t *src)
-{
-   auto &level = texels_[{c.dst, c.region.imageSubresource.mipLevel}];
-   level.resize(TEXELS * TEXELS);
-   const UINT x = c.region.imageOffset.x, y = c.region.imageOffset.y;
-   HOST_CHECK(x + c.row_bytes / 4 <= TEXELS && y + c.rows <= TEXELS);
-   for (UINT row = 0; row < c.rows; row++)
-      memcpy(&level[(y + row) * TEXELS + x], src + row * (c.row_pitch / 4), c.row_bytes);
-}
 
 void
 Check9::clear_seen(uint32_t v)
@@ -439,15 +424,8 @@ Check9::check_stage(const ExpectStage &e, unsigned s)
       log("  texture %u %08x %08x\n", t.sampler, h[0], h[7]); /* format, swizzle and color space */
       read_surface(address, what);
       for (uint32_t l = 0; l < t.levels.size(); l++) {
-         const Level &want = *t.levels[l];
-         if (want.texels.empty()) continue;
-         const auto found = texels_.find({address, l});
-         for (UINT y = 0; y < want.height; y++) {
-            if (found != texels_.end() && !memcmp(&found->second[y * TEXELS], &want.texels[y * want.width], want.width * 4))
-               continue;
-            error("%s: level %u row %u does not hold what Direct3D wrote", what, l, y);
+         if (!t.levels[l]->texels.empty() && !same(address, l, 0, *t.levels[l], what))
             return;
-         }
       }
    }
    slots_done(e.shader, stage_name[s]);
@@ -719,7 +697,6 @@ Check9::forget()
    shaders_[1].clear();
    declarations_.clear();
    targets_.clear();
-   texels_.clear();
    queries_.clear();
    expected_.clear();
 }

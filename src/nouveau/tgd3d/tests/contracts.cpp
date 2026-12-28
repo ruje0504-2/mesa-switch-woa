@@ -3243,11 +3243,24 @@ static void repeated_draw_contract()
    /* The next recording starts from nothing. */
    CHECK(SUCCEEDED(flush(&dev, false)) && !dev.passReady);
    Commands again = draw(); CHECK(again.size() > 20 && has(again, "CmdBeginRendering") && draw() == one);
+   /* Without anything to draw into nothing is recorded. So nothing is in use,
+    * and a clear of something else keeps waiting. */
+   CHECK(SUCCEEDED(flush(&dev, false)) && !dev.cmdHasWork);
+   FLOAT color[4] = {}; table.pfnClearRenderTargetView(h, {&rtv}, color);
+   CHECK(retarget(nullptr).empty() && indexed().empty() && !dev.cmdHasWork && dev.pendingClears.size() == 1);
+   for (const Resource &r : textures) CHECK(r.storage.lastUse <= dev.submitted);
+   for (const Resource &r : buffers) CHECK(r.sliceLastUse <= dev.submitted && r.sliceLastWrite <= dev.submitted);
+   /* A wait for this recording submits what it has, if it has anything. */
+   const uint64_t next = dev.recordingSeq();
+   CHECK(wait_sequence(&dev, next, TGD3D_WAIT_DESTROY) == S_OK && dev.submitted == next && completedValue == next && cpuWaits == 1);
+   CHECK(retarget(nullptr).empty() && wait_sequence(&dev, next + 1, TGD3D_WAIT_DESTROY) == S_OK);
+   CHECK(dev.submitted == next && completedValue == next && cpuWaits == 1);
+   CHECK(retarget(&rtv).size() > 20 && draw() == one && textures[0].storage.lastUse == next + 1);
    CHECK(!setErrorCalls);
    dev.lost = DXGI_ERROR_DEVICE_REMOVED; CHECK(draw().empty() && indexed().empty());
    cmd_destroy(&dev);
    std::puts("PASS: a repeated draw is one command and a changed state costs what depends on it; index, constant and texture bindings, "
-             "ended passes, dependencies, feedback, stream output, no-ops, new recordings and device loss (CPU control)");
+             "ended passes, dependencies, feedback, stream output, no-ops, nothing to draw into, new recordings and device loss (CPU control)");
 }
 
 static VkResult drawFailure;

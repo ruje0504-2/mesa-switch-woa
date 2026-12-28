@@ -219,6 +219,8 @@ StreamModel::matters(uint32_t m, bool indexed) const
          return on(NVB197_SET_WINDOW_CLIP_ENABLE);
    }
    const bool constant = within(NVB197_SET_BLEND_CONST_RED, NVB197_SET_BLEND_CONST_ALPHA);
+   if (m == NVB197_SET_LOGIC_OP_FUNC && !on(NVB197_SET_LOGIC_OP))
+      return false;
    if (constant || m == NVB197_SET_LOGIC_OP || m == NVB197_SET_LOGIC_OP_FUNC) {
       for (unsigned j = 0; j < 8; j++) {
          if (reg3d(NVB197_SET_COLOR_TARGET_FORMAT(j)) != NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED &&

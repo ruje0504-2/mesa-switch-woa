@@ -454,8 +454,9 @@ static bool copy_flags(Device *dev, UINT flags)
    if (!valid) {
       TG_ERROR(dev, E_INVALIDARG); return false;
    }
-   /* Preserve the existing synchronized copy. Discard permits forgetting
-    * earlier contents; it does not require freeing or overwriting them early. */
+   /* update_subresource() makes use of both for buffers. Otherwise preserve
+    * the existing synchronized copy. Discard permits forgetting earlier
+    * contents; it does not require freeing or overwriting them early. */
    return true;
 }
 
@@ -472,7 +473,7 @@ static void APIENTRY UpdateResource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, 
 {
    Device *dev = D(h);
    RemovalOnlyErrorScope errors(dev);
-   if (copy_flags(dev, flags)) legacy().pfnResourceUpdateSubresourceUP(h, dst, sub, box, data, rowPitch, depthPitch);
+   if (copy_flags(dev, flags)) update_subresource(dev, R(dst), sub, box, data, rowPitch, depthPitch, flags);
 }
 
 static BOOL APIENTRY Flush(D3D10DDI_HDEVICE h, UINT flags)

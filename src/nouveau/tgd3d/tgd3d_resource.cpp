@@ -394,6 +394,21 @@ static VkImageSubresourceLayers layers_of(const Resource *res, UINT sub, VkImage
    return l;
 }
 
+static CopyRange bytes_of(const Slice &slice, VkDeviceSize begin, VkDeviceSize bytes)
+{
+   begin += slice.offset;
+   return {(uint64_t)slice.buffer(), 0, {uint32_t(begin), 0, 0}, {uint32_t(begin + bytes), 1, 1}};
+}
+
+static CopyRange texels_of(const Resource *res, UINT sub, const VkOffset3D &at, const VkExtent3D &size)
+{
+   /* An allocation which is made to be opened can have two images here. */
+   const bool shared = res->storage.preinitialized || res->storage.externalShared;
+   return {shared ? CopyRange::ANYTHING : (uint64_t)res->storage.image, sub,
+           {uint32_t(at.x), uint32_t(at.y), uint32_t(at.z)},
+           {at.x + size.width, at.y + size.height, at.z + size.depth}};
+}
+
 /* Uploads a box of texels to an image through a transient host slice. */
 static HRESULT upload_texels(Device *dev, Resource *res, UINT sub, const D3D10_DDI_BOX *box,
                              const void *data, UINT row_pitch, UINT depth_pitch)
@@ -422,17 +437,16 @@ static HRESULT upload_texels(Device *dev, Resource *res, UINT sub, const D3D10_D
    for (uint32_t z = 0; z < depth; z++)
       copy_rows(slice.cpu() + (size_t)z * bytes * rows, bytes,
                 static_cast<const uint8_t *>(data) + (size_t)z * depth_pitch, row_pitch, bytes, rows);
-   VkCommandBuffer cmd = cmd_begin(dev, &res->storage);
-   if (!cmd) {
-      slice_release(dev, slice, 0);
-      return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
-   }
-   image_use(dev, res->storage, true);
    VkBufferImageCopy region = {};
    region.bufferOffset = slice.offset;
    region.imageSubresource = layers_of(res, sub, copy_aspect(res));
    region.imageOffset = {box->left, box->top, box->front};
    region.imageExtent = {width, height, depth};
+   VkCommandBuffer cmd = copy_begin(dev, &res->storage, texels_of(res, sub, region.imageOffset, region.imageExtent), {});
+   if (!cmd) {
+      slice_release(dev, slice, 0);
+      return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
+   }
    dev->vk.CmdCopyBufferToImage(cmd, slice.buffer(), res->storage.image, VK_IMAGE_LAYOUT_GENERAL,
                                 1, &region);
    dev->stats.uploadBytes += total;
@@ -1389,6 +1403,14 @@ static bool buffer_exchange(Device *dev, Resource *res, uint64_t last)
    return true;
 }
 
+static void buffer_replace(Device *dev, Resource *res, const Slice &fresh, uint64_t last)
+{
+   slice_release(dev, res->slice, last);
+   res->slice = fresh;
+   res->sliceLastUse = res->sliceLastWrite = 0;
+   buffer_renamed(dev, res);
+}
+
 /* Gives the buffer storage that no recorded or queued command references. */
 static HRESULT buffer_discard(Device *dev, Resource *res)
 {
@@ -1397,13 +1419,9 @@ static HRESULT buffer_discard(Device *dev, Resource *res)
       return S_OK;
    Slice fresh;
    HRESULT hr = resource_slice_alloc(res, &fresh);
-   if (FAILED(hr))
-      return hr;
-   slice_release(dev, res->slice, last);
-   res->slice = fresh;
-   res->sliceLastUse = res->sliceLastWrite = 0;
-   buffer_renamed(dev, res);
-   return S_OK;
+   if (SUCCEEDED(hr))
+      buffer_replace(dev, res, fresh, last);
+   return hr;
 }
 
 static HRESULT wait_for_cpu(Device *dev, uint64_t seq, UINT flags)
@@ -1525,18 +1543,17 @@ static void APIENTRY ResourceUnmap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE 
    const FormatInfo *info = format_info(res->format);
    const UINT mip = sub % res->mips;
    const uint32_t pitch = (row_bytes(info, res->mipWidth(mip)) + 3) & ~3u;
-   VkCommandBuffer cmd = cmd_begin(dev, &res->storage);
-   if (!cmd) {
-      slice_release(dev, map.upload, 0);
-      map.upload = Slice();
-      return;
-   }
-   image_use(dev, res->storage, true);
    VkBufferImageCopy region = {};
    region.bufferOffset = map.upload.offset;
    region.bufferRowLength = pitch / info->bytes * block_dim(info);
    region.imageSubresource = layers_of(res, sub, copy_aspect(res));
    region.imageExtent = {res->mipWidth(mip), res->mipHeight(mip), res->mipDepth(mip)};
+   VkCommandBuffer cmd = copy_begin(dev, &res->storage, texels_of(res, sub, {}, region.imageExtent), {});
+   if (!cmd) {
+      slice_release(dev, map.upload, 0);
+      map.upload = Slice();
+      return;
+   }
    dev->vk.CmdCopyBufferToImage(cmd, map.upload.buffer(), res->storage.image,
                                 VK_IMAGE_LAYOUT_GENERAL, 1, &region);
    dev->stats.uploadBytes += map.upload.size;
@@ -1598,14 +1615,63 @@ static BOOL APIENTRY ResourceIsStagingBusy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HR
    return last && !sequence_done(dev, last);
 }
 
-static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
-                                                 UINT sub, const D3D10_DDI_BOX *box,
-                                                 const VOID *data, UINT row_pitch, UINT depth_pitch)
+/* Up to here the CPU reads what an update of a part leaves alone. That is
+ * slow in mapped memory, but keeps an open render pass. */
+constexpr VkDeviceSize MAX_CARRIED_BYTES = 4096;
+
+/* Replaces a part of a buffer in use, after the work so far and without
+ * waiting for it. */
+static HRESULT buffer_patch(Device *dev, Resource *res, VkDeviceSize begin, const void *data, VkDeviceSize bytes)
+{
+   Slice upload;
+   HRESULT hr = slice_alloc(dev, bytes, 16, &upload);
+   if (FAILED(hr))
+      return hr;
+   memcpy(upload.cpu(), data, bytes);
+   VkCommandBuffer cmd = copy_begin(dev, nullptr, bytes_of(res->slice, begin, bytes), {});
+   if (!cmd) {
+      slice_release(dev, upload, 0);
+      return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
+   }
+   const VkBufferCopy region = {upload.offset, res->slice.offset + begin, bytes};
+   dev->vk.CmdCopyBuffer(cmd, upload.buffer(), res->slice.buffer(), 1, &region);
+   buffer_use(dev, res, true);
+   slice_release(dev, upload, dev->recordingSeq());
+   return S_OK;
+}
+
+static HRESULT buffer_update(Device *dev, Resource *res, VkDeviceSize begin, VkDeviceSize end, const void *data, UINT flags)
+{
+   const VkDeviceSize bytes = end - begin;
+   const bool writing = res->sliceLastWrite && !sequence_done(dev, res->sliceLastWrite);
+   HRESULT hr = S_OK;
+   if (bytes == res->size || (flags & D3D11_1DDI_COPY_DISCARD)) {
+      hr = buffer_discard(dev, res);
+   } else if (writing || !(flags & D3D11_1DDI_COPY_NO_OVERWRITE)) {
+      if (const uint64_t last = pending_use(dev, res)) {
+         if (writing || res->size - bytes > MAX_CARRIED_BYTES)
+            return buffer_patch(dev, res, begin, data, bytes);
+         /* Recorded draws still read the old contents. Take new storage and
+          * carry over the bytes this update does not replace. */
+         Slice fresh;
+         hr = slice_map(dev, res->slice);
+         if (SUCCEEDED(hr)) hr = resource_slice_alloc(res, &fresh);
+         if (FAILED(hr)) return hr;
+         memcpy(fresh.cpu(), res->slice.cpu(), begin);
+         memcpy(fresh.cpu() + end, res->slice.cpu() + end, res->size - end);
+         buffer_replace(dev, res, fresh, last);
+      }
+   }
+   if (SUCCEEDED(hr)) hr = slice_map(dev, res->slice);
+   if (SUCCEEDED(hr)) memcpy(res->slice.cpu() + begin, data, bytes);
+   return hr;
+}
+
+void update_subresource(Device *dev, Resource *res, UINT sub, const D3D10_DDI_BOX *box, const void *data,
+                        UINT row_pitch, UINT depth_pitch, UINT flags)
 {
    if (empty_box(box))
       return;
-   Device *dev = D(hDevice);
-   Resource *res = R(hDst);
    HRESULT hr = S_OK;
    if (resource_is_offered(res)) { TG_ERROR(dev, DXGI_ERROR_INVALID_CALL); return; }
    if (res->samples != VK_SAMPLE_COUNT_1_BIT) { TG_ERROR(dev, E_INVALIDARG); return; }
@@ -1616,40 +1682,9 @@ static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10
          TG_ERROR(dev, E_INVALIDARG);
          return;
       }
-      const bool whole = begin == 0 && end == res->size;
-      const uint64_t last = pending_use(dev, res);
-      if (last && !(whole && buffer_exchange(dev, res, last))) {
-         /* Recorded draws still read the old contents. Take new storage and
-          * carry over the bytes this update does not replace. */
-         Slice old = res->slice;
-         Slice fresh;
-         hr = resource_slice_alloc(res, &fresh);
-         if (FAILED(hr)) {
-            TG_ERROR(dev, hr);
-            return;
-         }
-         if (!whole) {
-            if (res->sliceLastWrite && !sequence_done(dev, res->sliceLastWrite))
-               hr = wait_sequence(dev, res->sliceLastWrite, TGD3D_WAIT_READBACK);
-            if (SUCCEEDED(hr)) hr = slice_map(dev, old);
-            if (FAILED(hr)) {
-               slice_release(dev, fresh, 0);
-               TG_ERROR(dev, hr);
-               return;
-            }
-            memcpy(fresh.cpu(), old.cpu(), res->size);
-         }
-         slice_release(dev, old, last);
-         res->slice = fresh;
-         res->sliceLastUse = res->sliceLastWrite = 0;
-         buffer_renamed(dev, res);
-      }
-      hr = slice_map(dev, res->slice);
+      hr = buffer_update(dev, res, begin, end, data, flags);
       if (FAILED(hr)) { TG_ERROR(dev, hr); return; }
-      memcpy(res->slice.cpu() + begin, data, end - begin);
       dev->stats.uploadBytes += end - begin;
-      if (FAILED(hr))
-         TG_ERROR(dev, hr);
       return;
    }
    if (sub >= res->subresources()) {
@@ -1699,6 +1734,13 @@ static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10
       TG_ERROR(dev, hr);
 }
 
+static void APIENTRY ResourceUpdateSubresourceUP(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
+                                                 UINT sub, const D3D10_DDI_BOX *box,
+                                                 const VOID *data, UINT row_pitch, UINT depth_pitch)
+{
+   update_subresource(D(hDevice), R(hDst), sub, box, data, row_pitch, depth_pitch, 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* GPU copies                                                          */
 
@@ -1715,6 +1757,17 @@ static VkBufferImageCopy staging_region(const Resource *staging, UINT sub, uint3
    region.bufferImageHeight = ((l.height + block - 1) / block) * block;
    region.imageSubresource = layers_of(image, image_sub, copy_aspect(image));
    return region;
+}
+
+/* The bytes of such a region, from its first to its last. */
+static CopyRange staging_bytes(const Resource *staging, UINT sub, const VkBufferImageCopy &region)
+{
+   const FormatInfo *info = format_info(staging->format);
+   const SubLayout &l = staging->layout[sub];
+   const VkExtent3D &size = region.imageExtent;
+   return bytes_of(staging->slice, region.bufferOffset - staging->slice.offset,
+                   (VkDeviceSize)(size.depth - 1) * l.depthPitch +
+                      (VkDeviceSize)(row_count(info, size.height) - 1) * l.rowPitch + row_bytes(info, size.width));
 }
 
 static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT dy, UINT dz,
@@ -1739,33 +1792,30 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       if (begin >= end || end > src->size || dx + (end - begin) > dst->size)
          return false;
       const bool same_buffer = src->slice.buffer() == dst->slice.buffer();
-      const VkDeviceSize from = src->slice.offset + begin, to = dst->slice.offset + dx;
+      const VkDeviceSize from = src->slice.offset + begin, to = dst->slice.offset + dx, bytes = end - begin;
       if (same_buffer && from == to) return true;
-      const bool overlap = same_buffer && from < to + (end - begin) && to < from + (end - begin);
-      Slice scratch;
-      if (overlap) {
-         hr = slice_alloc(dev, end - begin, 256, &scratch);
-         if (FAILED(hr)) { TG_ERROR(dev, hr); return false; }
-      }
-      VkCommandBuffer cmd = cmd_begin(dev);
-      if (!cmd) { slice_release(dev, scratch, 0); return false; }
-      barrier_for_read(dev, dev->writeSerial);
-      VkBufferCopy region = {src->slice.offset + begin, dst->slice.offset + dx, end - begin};
-      if (overlap) {
+      auto copy = [&](const Slice &source, VkDeviceSize at, const Slice &target, VkDeviceSize where) {
+         VkCommandBuffer cmd = copy_begin(dev, nullptr, bytes_of(target, where, bytes), bytes_of(source, at, bytes));
+         const VkBufferCopy region = {source.offset + at, target.offset + where, bytes};
+         if (cmd) dev->vk.CmdCopyBuffer(cmd, source.buffer(), target.buffer(), 1, &region);
+         return cmd != VK_NULL_HANDLE;
+      };
+      bool copied;
+      if (same_buffer && from < to + bytes && to < from + bytes) {
          /* Vulkan forbids overlapping source/destination bytes in one copy.
           * Capture the source before writing any part of the destination. */
-         VkBufferCopy first = {from, scratch.offset, region.size};
-         dev->vk.CmdCopyBuffer(cmd, src->slice.buffer(), scratch.buffer(), 1, &first);
-         buffer_written(dev);
-         barrier_for_read(dev, dev->bufferWriteSerial);
-         region.srcOffset = scratch.offset;
+         Slice scratch;
+         hr = slice_alloc(dev, bytes, 256, &scratch);
+         if (FAILED(hr)) { TG_ERROR(dev, hr); return false; }
+         copied = copy(src->slice, begin, scratch, 0) && copy(scratch, 0, dst->slice, dx);
+         slice_release(dev, scratch, dev->recordingSeq());
+      } else {
+         copied = copy(src->slice, begin, dst->slice, dx);
       }
-      dev->vk.CmdCopyBuffer(cmd, overlap ? scratch.buffer() : src->slice.buffer(), dst->slice.buffer(), 1, &region);
-      buffer_written(dev);
+      if (!copied) return false;
       buffer_use(dev, src);
       buffer_use(dev, dst, true);
-      if (overlap) slice_release(dev, scratch, dev->recordingSeq());
-      dev->stats.copyBytes += end - begin;
+      dev->stats.copyBytes += bytes;
       return true;
    }
    if (dst->kind == ResKind::Buffer || src->kind == ResKind::Buffer ||
@@ -1892,52 +1942,54 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       return true;
    }
 
-   VkCommandBuffer cmd = cmd_begin(dev, dst->kind == ResKind::Image ? &dst->storage : nullptr);
-   if (!cmd) return false;
-   if (src->kind == ResKind::Image) {
-      image_use(dev, src->storage, false);
-      barrier_for_read(dev, src->storage.writeSerial);
-   } else {
-      barrier_for_read(dev, dev->writeSerial);
-      buffer_use(dev, src);
-   }
-   if (dst->kind == ResKind::Image)
-      image_use(dev, dst->storage, true);
-   cmd = cmd_draw(dev);
-   if (!cmd) return false;
+   const VkOffset3D from = {box->left, box->top, box->front}, to = {(int32_t)dx, (int32_t)dy, (int32_t)dz};
    const uint64_t bytes = (uint64_t)row_bytes(info, extent.width) * row_count(info, extent.height) *
                           extent.depth;
-   if (dst->kind == ResKind::Image && src->kind == ResKind::Image) {
+   /* One texel here can stand for a compressed block there and vice versa. */
+   const bool texels = dst->kind == ResKind::Image && block_dim(info) == block_dim(format_info(dst->format));
+   const CopyRange target = texels ? texels_of(dst, dst_sub, to, extent) :
+      texels_of(dst, dst_sub, {}, {dst->mipWidth(dst_mip), dst->mipHeight(dst_mip), dst->mipDepth(dst_mip)});
+   if (src->kind == ResKind::Staging) {
+      VkBufferImageCopy region = staging_region(src, src_sub, box->left, box->top, box->front,
+                                                dst, dst_sub);
+      region.imageOffset = to;
+      region.imageExtent = extent;
+      VkCommandBuffer cmd = copy_begin(dev, &dst->storage, target, staging_bytes(src, src_sub, region));
+      if (!cmd) return false;
+      dev->vk.CmdCopyBufferToImage(cmd, src->slice.buffer(), dst->storage.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+      buffer_use(dev, src);
+      dev->stats.uploadBytes += bytes;
+      return true;
+   }
+   const CopyRange source = texels_of(src, src_sub, from, extent);
+   if (dst->kind == ResKind::Staging) {
+      VkBufferImageCopy region = staging_region(dst, dst_sub, dx, dy, dz, src, src_sub);
+      region.imageOffset = from;
+      region.imageExtent = extent;
+      VkCommandBuffer cmd = copy_begin(dev, nullptr, staging_bytes(dst, dst_sub, region), source);
+      if (cmd) image_use(dev, src->storage, false);
+      if (!cmd || FAILED(dev->lost)) return false;
+      dev->vk.CmdCopyImageToBuffer(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL,
+                                   dst->slice.buffer(), 1, &region);
+      buffer_use(dev, dst, true);
+   } else {
       VkImageCopy region = {};
       region.srcSubresource = layers_of(src, src_sub, copy_aspect(src));
-      region.srcOffset = {box->left, box->top, box->front};
+      region.srcOffset = from;
       region.dstSubresource = layers_of(dst, dst_sub, copy_aspect(dst));
-      region.dstOffset = {(int32_t)dx, (int32_t)dy, (int32_t)dz};
+      region.dstOffset = to;
       region.extent = extent;
       /* Depth-stencil images copy both aspects together. */
       if (src->aspects == dst->aspects)
          region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = src->aspects;
+      VkCommandBuffer cmd = copy_begin(dev, &dst->storage, target, source);
+      if (cmd) image_use(dev, src->storage, false);
+      if (!cmd || FAILED(dev->lost)) return false;
       dev->vk.CmdCopyImage(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL, dst->storage.image,
                            VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-      dev->stats.copyBytes += bytes;
-   } else if (dst->kind == ResKind::Staging) {
-      VkBufferImageCopy region = staging_region(dst, dst_sub, dx, dy, dz, src, src_sub);
-      region.imageOffset = {box->left, box->top, box->front};
-      region.imageExtent = extent;
-      dev->vk.CmdCopyImageToBuffer(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL,
-                                   dst->slice.buffer(), 1, &region);
-      buffer_use(dev, dst, true);
-      buffer_written(dev);
-      dev->stats.copyBytes += bytes;
-   } else {
-      VkBufferImageCopy region = staging_region(src, src_sub, box->left, box->top, box->front,
-                                                dst, dst_sub);
-      region.imageOffset = {(int32_t)dx, (int32_t)dy, (int32_t)dz};
-      region.imageExtent = extent;
-      dev->vk.CmdCopyBufferToImage(cmd, src->slice.buffer(), dst->storage.image,
-                                   VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-      dev->stats.uploadBytes += bytes;
    }
+   dev->stats.copyBytes += bytes;
    return true;
 }
 

@@ -168,14 +168,14 @@ Texture D3D::texture(const TextureDesc &t)
    return out;
 }
 
-ShaderResourceView D3D::srv(const Texture &texture, const TextureDesc &t)
+ShaderResourceView D3D::srv(const Texture &texture, const TextureDesc &t, UINT mip, UINT layer)
 {
    ShaderResourceView v;
    D3D11DDIARG_CREATESHADERRESOURCEVIEW d = {};
    d.hDrvResource = texture.handle;
    d.Format = t.format;
    d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
-   d.Tex2D = {0, 0, t.mips, t.layers};
+   d.Tex2D = {mip, layer, t.mips - mip, t.layers - layer};
    v.reset(ddi.pfnCalcPrivateShaderResourceViewSize(h, &d));
    ddi.pfnCreateShaderResourceView(h, &d, v.handle, {v.memory.get()});
    check("CreateShaderResourceView");

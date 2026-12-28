@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace host {
 
@@ -125,17 +126,19 @@ StreamCheck::check_residency()
 void
 StreamCheck::barrier_seen(uint32_t m, uint32_t v)
 {
+   /* What the driver waits for on its own while it copies an image is nothing
+    * that Direct3D can rely on. */
+   if (inside_)
+      return;
    const uint64_t now = ++clock_;
    switch (m) {
    case NVB06F_WFI:
    case NVB197_WAIT_FOR_IDLE:
       gpu_.waits++;
       idle_ = now;
-      writes_.clear();
       break;
    case NVB197_INVALIDATE_SHADER_CACHES: /* waits as well */
       idle_ = now;
-      writes_.clear();
       [[fallthrough]];
    case NVB197_INVALIDATE_SHADER_CACHES_NO_WFI:
    case NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI:
@@ -147,12 +150,27 @@ StreamCheck::barrier_seen(uint32_t m, uint32_t v)
       texels_invalidated_ = now;
       break;
    }
+   if (idle_ == now) {
+      writes_.clear();
+      reads_.clear();
+      box_reads_.clear();
+   }
+   const uint64_t seen = std::min(idle_, texels_invalidated_);
+   box_writes_.erase(std::remove_if(box_writes_.begin(), box_writes_.end(), [seen](const Box &b) { return b.clock < seen; }),
+                     box_writes_.end());
 }
 
 void
 StreamCheck::record(VkCommandBuffer cmd, const Transfer &t)
 {
    Copy c = {t.kind};
+   c.value = t.value;
+   c.marker = t.marker ? nvk_probe_buffer_address(t.marker) : 0;
+   const auto box = [](VkImage image, const VkImageSubresourceLayers &sub, uint32_t layer, const VkOffset3D &at, uint32_t width,
+                       uint32_t height) {
+      return Box{nvk_probe_image_address(image), sub.mipLevel, sub.baseArrayLayer + layer, uint32_t(at.x), uint32_t(at.y),
+                 width, height, 0};
+   };
    switch (t.kind) {
    case Transfer::CopyBuffer:
       c.src = nvk_probe_buffer_address(t.src) + t.range.srcOffset;
@@ -160,22 +178,40 @@ StreamCheck::record(VkCommandBuffer cmd, const Transfer &t)
    case Transfer::FillBuffer:
       c.dst = nvk_probe_buffer_address(t.dst) + t.range.dstOffset;
       c.bytes = t.range.size;
-      c.value = t.value;
       break;
-   default: {
+   case Transfer::BufferToImage:
+   case Transfer::ImageToBuffer: {
       const VkBufferImageCopy &r = t.region;
+      const bool upload = t.kind == Transfer::BufferToImage;
       HOST_CHECK(r.imageExtent.depth == 1 && r.imageSubresource.layerCount == 1);
-      c.region = r;
-      c.src = nvk_probe_buffer_address(t.src) + r.bufferOffset;
-      c.dst = nvk_probe_image_address(t.image);
+      (upload ? c.src : c.dst) = nvk_probe_buffer_address(upload ? t.src : t.dst) + r.bufferOffset;
       c.row_bytes = r.imageExtent.width * 4;
       c.row_pitch = r.bufferRowLength ? r.bufferRowLength * 4 : c.row_bytes;
       c.rows = r.imageExtent.height;
       c.bytes = (uint64_t)c.row_pitch * (c.rows - 1) + c.row_bytes;
+      const Box image = box(t.image, r.imageSubresource, 0, r.imageOffset, r.imageExtent.width, r.imageExtent.height);
+      c.boxes = {upload ? std::make_pair(Box{}, image) : std::make_pair(image, Box{})};
+      break;
+   }
+   case Transfer::ImageToImage: {
+      const VkImageCopy &r = t.copy;
+      HOST_CHECK(r.extent.depth == 1 && r.srcSubresource.layerCount == 1 && r.dstSubresource.layerCount == 1);
+      c.boxes = {{box(t.image, r.srcSubresource, 0, r.srcOffset, r.extent.width, r.extent.height),
+                  box(t.target, r.dstSubresource, 0, r.dstOffset, r.extent.width, r.extent.height)}};
+      break;
+   }
+   case Transfer::Blit: {
+      const VkImageBlit &r = t.blit;
+      HOST_CHECK(r.srcSubresource.layerCount == r.dstSubresource.layerCount);
+      for (uint32_t layer = 0; layer < r.srcSubresource.layerCount; layer++)
+         c.boxes.push_back({box(t.image, r.srcSubresource, layer, r.srcOffsets[0], r.srcOffsets[1].x - r.srcOffsets[0].x,
+                                r.srcOffsets[1].y - r.srcOffsets[0].y),
+                            box(t.target, r.dstSubresource, layer, r.dstOffsets[0], r.dstOffsets[1].x - r.dstOffsets[0].x,
+                                r.dstOffsets[1].y - r.dstOffsets[0].y)});
       break;
    }
    }
-   recorded_[cmd].push_back(c);
+   recorded_[cmd].push_back(std::move(c));
 }
 
 /* NVK transfers with compute shaders. Do what the shader would do now. */
@@ -188,8 +224,6 @@ StreamCheck::dispatch_seen(const uint32_t *qmd)
       error("the GPU dispatches something Direct3D did not ask for");
       return;
    }
-   const Copy c = submitted_.front();
-   submitted_.pop_front();
    const uint64_t root = (uint64_t)NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_UPPER(0)) << 32 |
                          NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, CONSTANT_BUFFER_ADDR_LOWER(0));
    const auto *push = static_cast<const uint32_t *>(nvk_stream_map(root + nvk_probe_root_push(), 32));
@@ -198,70 +232,161 @@ StreamCheck::dispatch_seen(const uint32_t *qmd)
       return;
    }
    const auto address = [push](unsigned i) { return (uint64_t)push[i + 1] << 32 | push[i]; };
-   const uint64_t now = ++clock_;
+   const auto fills = [&](uint64_t dst, uint32_t value, uint64_t bytes) {
+      return address(0) == dst && push[2] == value && push[3] == bytes;
+   };
+   if (inside_) {
+      if (fills(submitted_.front().marker, 2 * submitted_.front().value + 1, 4)) {
+         submitted_.pop_front();
+         inside_ = false;
+      }
+      return;
+   }
+   ++clock_;
    gpu_.transfers++;
-   if (c.kind == Transfer::FillBuffer ? address(0) != c.dst || push[2] != c.value || push[3] != c.bytes :
+   const Copy &c = submitted_.front();
+   if (c.marker ? !fills(c.marker, 2 * c.value, 4) :
+       c.kind == Transfer::FillBuffer ? !fills(c.dst, c.value, c.bytes) :
        address(0) != c.src || (c.kind == Transfer::CopyBuffer && (address(2) != c.dst || push[4] != c.bytes))) {
       error("a transfer starts out of order or with stale constants");
       return;
    }
-   const auto *src = c.src ? static_cast<const uint32_t *>(nvk_stream_map(c.src, c.bytes)) : nullptr;
+   perform(c);
+   inside_ = c.marker != 0;
+   if (!inside_)
+      submitted_.pop_front();
+}
+
+/* Moves the contents of the real memory and of the texels which stand for
+ * those of images. */
+void
+StreamCheck::perform(const Copy &c)
+{
+   const uint32_t *src = nullptr;
+   uint32_t *dst = nullptr;
    if (c.src) {
       read_linear(c.src, c.bytes, "a transfer");
-      if (!src)
-         error("a transfer reads unmapped memory");
+      src = static_cast<const uint32_t *>(nvk_stream_map(c.src, c.bytes));
    }
-   if (c.kind != Transfer::BufferToImage) {
-      auto *dst = static_cast<uint32_t *>(nvk_stream_map(c.dst, c.bytes));
-      if (!dst) {
-         error("a transfer writes unmapped memory");
-         return;
-      }
+   if (c.dst) {
+      write_linear(c.dst, c.bytes, "a transfer");
+      dst = static_cast<uint32_t *>(nvk_stream_map(c.dst, c.bytes));
+   }
+   if ((c.src && !src) || (c.dst && !dst)) {
+      error("a transfer %s unmapped memory", dst || !c.dst ? "reads" : "writes");
+      return;
+   }
+   if (c.boxes.empty()) {
       if (src)
          memmove(dst, src, c.bytes);
       else
          std::fill_n(dst, c.bytes / 4, c.value);
-      writes_.push_back({c.dst, c.dst + c.bytes});
       return;
    }
-   write_surface(c.dst, "a texture upload");
-   if (!src)
-      return;
-   uploaded(c, src);
-   if (!failed())
-      gpu_.uploads++;
-}
-
-void
-StreamCheck::uploaded(const Copy &c, const uint32_t *src)
-{
-   /* Only the contents of the first subresource are followed. */
-   const bool whole = !c.region.imageSubresource.mipLevel && !c.region.imageSubresource.baseArrayLayer;
-   if (whole)
-      surface_serial_.erase(c.dst);
-   const uint32_t serial = src[0] >> 14;
-   for (uint32_t i = 0; i < c.row_bytes / 4 * c.rows; i++) {
-      const uint32_t row = i / (c.row_bytes / 4), word = src[row * (c.row_pitch / 4) + i % (c.row_bytes / 4)];
-      if (word != pattern(serial, i)) {
-         error("a texture upload reads update %u word %u at word %u, but starts with update %u", word >> 14,
-               word & 0x3fff, i, serial);
+   for (const auto &[from, to] : c.boxes) {
+      if (from.image)
+         read_box(from);
+      if (to.image)
+         write_box(to);
+      if (failed())
          return;
+      /* Both may be the same level, which may have to grow first. */
+      if (from.image)
+         texels(from, from.y + from.height);
+      uint32_t pitch = c.row_pitch / 4, source_pitch = pitch;
+      if (to.image) {
+         dst = texels(to, to.y + to.height) + to.y * ROW + to.x;
+         pitch = ROW;
+      }
+      if (from.image) {
+         src = texels(from, 0) + from.y * ROW + from.x;
+         source_pitch = ROW;
+      }
+      const uint32_t width = to.image ? to.width : from.width, height = to.image ? to.height : from.height;
+      for (uint32_t y = 0; y < height; y++) {
+         if (c.kind != Transfer::Blit) {
+            memcpy(dst + y * pitch, src + y * source_pitch, width * 4);
+            continue;
+         }
+         /* To half the size: takes one of four texels. */
+         for (uint32_t x = 0; x < width; x++)
+            dst[y * pitch + x] = src[y * from.height / height * source_pitch + x * from.width / width];
       }
    }
-   if (whole)
-      surface_serial_[c.dst] = serial;
+   gpu_.uploads += c.kind == Transfer::BufferToImage;
+}
+
+bool
+StreamCheck::overlap(const Box &a, const Box &b)
+{
+   return a.image == b.image && a.level == b.level && a.layer == b.layer && a.x < b.x + b.width && b.x < a.x + a.width &&
+          a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+uint32_t *
+StreamCheck::texels(const Box &box, uint32_t rows)
+{
+   HOST_CHECK(box.x + box.width <= ROW);
+   auto &level = texels_[{box.image, box.level, box.layer}];
+   if (level.size() < rows * ROW)
+      level.resize(rows * ROW, UNKNOWN);
+   return level.data();
 }
 
 /* ------------------------------------------------------------------ */
-/* What the GPU reads                                                   */
+/* What the GPU reads and writes                                        */
 
 void
 StreamCheck::read_linear(uint64_t address, uint64_t bytes, const char *what)
 {
-   for (const Write &w : writes_) {
+   for (const Range &w : writes_) {
       if (address < w.end && w.begin < address + bytes)
          error("%s reads memory which a copy may still be writing", what);
    }
+   reads_.push_back({address, address + bytes});
+}
+
+void
+StreamCheck::write_linear(uint64_t address, uint64_t bytes, const char *what)
+{
+   for (const auto *list : {&writes_, &reads_}) {
+      for (const Range &r : *list) {
+         if (address < r.end && r.begin < address + bytes)
+            error("%s writes memory which something before it may still %s", what, list == &reads_ ? "read" : "write");
+      }
+   }
+   writes_.push_back({address, address + bytes});
+}
+
+/* One subresource can be read and written in several places at a time. */
+void
+StreamCheck::read_box(const Box &box)
+{
+   const auto drawn = surface_drawn_.find(box.image);
+   if (drawn != surface_drawn_.end() && (drawn->second > idle_ || drawn->second > texels_invalidated_))
+      error("a copy reads an image without waiting for the draw which wrote it");
+   for (const Box &w : box_writes_)
+      if (overlap(w, box))
+         error("a copy reads texels without waiting for the copy which wrote them");
+   box_reads_.push_back(box);
+   box_reads_.back().clock = ++clock_;
+}
+
+void
+StreamCheck::write_box(Box box)
+{
+   const auto drawn = surface_drawn_.find(box.image), read = surface_read_.find(box.image);
+   if (drawn != surface_drawn_.end() && drawn->second > idle_)
+      error("a copy writes to an image which a draw before may still be writing");
+   if (read != surface_read_.end() && read->second > idle_)
+      error("a copy writes to an image which a draw before may still sample");
+   for (const auto *list : {&box_writes_, &box_reads_}) {
+      for (const Box &b : *list)
+         if (b.clock > idle_ && overlap(b, box))
+            error("a copy writes texels which a copy before may still %s", list == &box_reads_ ? "read" : "write");
+   }
+   box.clock = surface_written_[box.image] = ++clock_;
+   box_writes_.push_back(box);
 }
 
 void
@@ -279,7 +404,35 @@ StreamCheck::write_surface(uint64_t address, const char *what)
    const auto read = surface_read_.find(address);
    if (read != surface_read_.end() && read->second > idle_)
       error("%s: written while a draw before may still sample it", what);
-   surface_written_[address] = ++clock_;
+   for (const auto *list : {&box_writes_, &box_reads_}) {
+      for (const Box &b : *list)
+         if (b.image == address && b.clock > idle_)
+            error("%s: written while a copy may still %s it", what, list == &box_reads_ ? "read" : "write");
+   }
+   surface_written_[address] = surface_drawn_[address] = ++clock_;
+   texels_.erase({address, 0, 0});
+}
+
+bool
+StreamCheck::same(uint64_t image, uint32_t level, uint32_t layer, const Level &want, const char *what)
+{
+   const auto found = texels_.find({image, level, layer});
+   for (uint32_t y = 0; y < want.height; y++) {
+      const uint32_t *row = &want.texels[y * want.width];
+      const bool there = found != texels_.end() && found->second.size() >= (y + 1) * ROW;
+      const uint32_t *gpu = there ? &found->second[y * ROW] : nullptr;
+      if (there && !memcmp(gpu, row, want.width * 4))
+         continue;
+      for (uint32_t x = 0; x < want.width; x++) {
+         const uint32_t have = there ? gpu[x] : UNKNOWN;
+         if (row[x] == UNKNOWN || row[x] == have)
+            continue;
+         error("%s: level %u layer %u has update %u word %u at %u, %u, Direct3D wrote update %u word %u", what, level, layer,
+               have >> 14, have & 0x3fff, x, y, row[x] >> 14, row[x] & 0x3fff);
+         return false;
+      }
+   }
+   return true;
 }
 
 bool
@@ -436,6 +589,9 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
    /* Direct3D clips at z = 0. */
    if (draw && reg(NVB197_SET_VIEWPORT_Z_CLIP) != NVB197_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W)
       error("the near plane is at -w");
+   /* What is left over depends on where a command buffer begins. */
+   if (std::exchange(begun_, model_->counters.command_buffers) != model_->counters.command_buffers)
+      log("event begin\n");
    for (const StateMethod &m : state_methods()) {
       /* How to step through a stream without data makes no difference. */
       if (m.stream >= 0 && !(streams_ & 1u << m.stream))
@@ -476,23 +632,29 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    flushing_ = flushing;
    log("== seed %u\n", seed);
    rng_.seed(seed);
+   begun_ = 0;
    model_ = std::make_unique<StreamModel>();
    bindings_ = std::make_unique<StreamBindings>(*model_);
    /* Only the first run loses something, so that the second can show it. */
    model_->fault = flushing ? StreamFault{} : fault_;
    for (unsigned k = 0; k < StreamFault::KINDS; k++)
       model_->fault_points[k] = flushing ? 0 : fault_points_[k];
-   model_->on_draw = [this](const StreamDraw &d) { if (!failed()) draw_seen(d); };
-   model_->on_clear = [this](uint32_t v) { if (!failed()) clear_seen(v); };
+   model_->on_draw = [this](const StreamDraw &d) { if (!failed() && !inside_) draw_seen(d); };
+   model_->on_clear = [this](uint32_t v) { if (!failed() && !inside_) clear_seen(v); };
    model_->on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
    model_->on_barrier = [this](uint32_t m, uint32_t v) { barrier_seen(m, v); };
    shown_.assign(0x1000, {});
    changes_[flushing].clear();
    writes_.clear();
+   reads_.clear();
+   box_writes_.clear();
+   box_reads_.clear();
    surface_written_.clear();
+   surface_drawn_.clear();
    surface_read_.clear();
-   surface_serial_.clear();
+   texels_.clear();
    sampled_.clear();
+   inside_ = false;
    cached_constants_.clear();
    executed_ = draws_ = 0;
    streams_ = 0;

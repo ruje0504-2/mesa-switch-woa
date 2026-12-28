@@ -332,6 +332,58 @@ VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write)
    return cmd;
 }
 
+static bool overlap(const CopyRange &a, const CopyRange &b)
+{
+   if (a.object == CopyRange::ANYTHING || b.object == CopyRange::ANYTHING) return true;
+   if (a.object != b.object || a.sub != b.sub) return false;
+   for (UINT i = 0; i < 3; ++i)
+      if (a.begin[i] >= b.end[i] || b.begin[i] >= a.end[i]) return false;
+   return true;
+}
+
+/* cmd_begin() for a copy, which also notes that it writes. Copies often come in
+ * a row: tiles of a window, glyphs of a text, parts of a vertex buffer. One has
+ * to wait for another only if they have something in common that one of them
+ * writes. `from` stays empty for memory which only the CPU writes. */
+VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to, const CopyRange &from)
+{
+   end_rendering(dev);
+   /* Clears of images which the copy leaves alone wait for their render pass:
+    * it can still begin with them. */
+   auto touches = [](const CopyRange &range, const ImageStorage &cleared) {
+      return range.object == CopyRange::ANYTHING || range.object == (uint64_t)cleared.image;
+   };
+   for (const PendingClear &clear : dev->pendingClears) {
+      const ImageStorage &cleared = clear.view->res->storage;
+      if (touches(to, cleared) || touches(from, cleared)) {
+         flush_pending_clears(dev, nullptr);
+         break;
+      }
+   }
+   const ImageStorage *image = write;
+   if (!prepare_image_writes(dev, &image, 1) || !ensure_cmd(dev))
+      return VK_NULL_HANDLE;
+   const uint32_t before = dev->copiesSinceBarrier;
+   bool wait = !dev->barrierDedup || dev->workSinceBarrier || before == std::size(dev->copiesTo);
+   for (uint32_t i = 0; !wait && i < before; ++i)
+      wait = overlap(dev->copiesTo[i], to) || overlap(dev->copiesTo[i], from) || overlap(dev->copiesFrom[i], to);
+   if (wait) {
+      command_barrier(dev);
+      dev->copiesSinceBarrier = 0;
+   }
+   dev->copiesTo[dev->copiesSinceBarrier] = to;
+   dev->copiesFrom[dev->copiesSinceBarrier++] = from;
+   if (write)
+      image_use(dev, *write, true);
+   else
+      dev->bufferWriteSerial = ++dev->writeSerial;
+   /* Everything since the barrier is in the lists. A new image also got its
+    * layout, but nothing before can have used that. */
+   dev->workSinceBarrier = false;
+   dev->cmdHasWork = true;
+   return SUCCEEDED(dev->lost) ? dev->cmd : VK_NULL_HANDLE;
+}
+
 /* D3D's implicit ordering covers RAW, WAR and WAW hazards, including
  * attachment LOAD across separate dynamic rendering instances. */
 void command_barrier(Device *dev)
@@ -756,6 +808,8 @@ HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason)
       HRESULT hr = flush(dev, false);
       if (FAILED(hr))
          return hr;
+      /* Without any work in the recording there was nothing to submit. */
+      seq = std::min(seq, dev->submitted);
    }
    HRESULT hr = wait_cpu(dev, seq, reason);
    if (FAILED(hr))

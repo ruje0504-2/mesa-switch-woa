@@ -15,6 +15,7 @@
 #include "host_support.h"
 #include "nouveau/vulkan/tests/host/stream_bindings.h"
 
+#include <array>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
@@ -48,6 +49,13 @@ struct Bytes {
    uint32_t total = 0;    /* size of the binding; bytes covers what is defined */
 };
 
+/* The texels of one level and layer of an image, four bytes each. */
+constexpr uint32_t UNKNOWN = ~0u; /* what no application writes */
+struct Level {
+   uint32_t width = 0, height = 0;
+   std::vector<uint32_t> texels;
+};
+
 class StreamCheck {
 public:
    virtual ~StreamCheck();
@@ -78,15 +86,6 @@ protected:
    /* What the check derived from this one does about each. */
    virtual void draw_seen(const StreamDraw &d) = 0;
    virtual void clear_seen(uint32_t value) = 0;
-   /* A transfer with its addresses, waiting for the dispatch which does it. */
-   struct Copy {
-      Transfer::Kind kind;
-      uint64_t src, dst, bytes;
-      uint32_t row_bytes, row_pitch, rows, value;
-      VkBufferImageCopy region;
-   };
-   /* A texture upload. All of it has to be one update of the application. */
-   virtual void uploaded(const Copy &c, const uint32_t *src);
    /* Does this state have to be the same whenever Direct3D asks for the same? */
    virtual bool comparable(uint32_t) const { return true; }
 
@@ -95,12 +94,14 @@ protected:
    void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
    void log(const char *format, ...) __attribute__((format(printf, 2, 3)));
    bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
+   /* Does a level of an image have the texels which are known? */
+   bool same(uint64_t image, uint32_t level, uint32_t layer, const Level &want, const char *what);
    /* May the GPU read this now? */
    void read_linear(uint64_t address, uint64_t bytes, const char *what);
    /* Has the last write to a surface been waited for before sampling it? */
    void read_surface(uint64_t address, const char *what);
-   /* Have the draws before this one which sample a surface been waited for
-    * before writing to it? */
+   /* Before a draw or a clear writes to a surface, have the draws which sample
+    * it and all copies been waited for? Its texels are unknown afterwards. */
    void write_surface(uint64_t address, const char *what);
    /* What a shader loads to address a texture, a texel buffer or a sampler. */
    enum class Slot { Sampler, Image, Buffer };
@@ -131,9 +132,9 @@ protected:
    bool late_ = false;               /* run submissions as late as possible */
    bool flushing_ = false;
    uint64_t clock_ = 1, idle_ = 1, constants_invalidated_ = 1, texels_invalidated_ = 1;
-   std::map<uint64_t, uint64_t> surface_written_, surface_read_; /* address -> clock */
+   /* Address -> clock: the last write, the last one of a draw, and the last draw which samples it */
+   std::map<uint64_t, uint64_t> surface_written_, surface_drawn_, surface_read_;
    std::vector<uint64_t> sampled_;   /* by the draw being looked at */
-   std::map<uint64_t, uint32_t> surface_serial_;               /* address -> contents, see uploaded() */
    std::map<uint64_t, std::pair<uint64_t, uint32_t>> cached_constants_; /* address -> clock, first word */
    std::mt19937 rng_;
    uint64_t executed_ = 0;           /* draws the GPU has run */
@@ -141,6 +142,16 @@ protected:
    struct { uint64_t late, transfers, uploads, handles, descriptors, waits; } gpu_ = {};
 
 private:
+   /* A part of one level and layer of an image. */
+   struct Box { uint64_t image; uint32_t level, layer, x, y, width, height; uint64_t clock; };
+   /* A transfer with its addresses, waiting for the dispatch which does it. */
+   struct Copy {
+      Transfer::Kind kind;
+      uint64_t src, dst, bytes; /* in memory */
+      uint32_t row_bytes, row_pitch, rows, value;
+      uint64_t marker;
+      std::vector<std::pair<Box, Box>> boxes; /* from and to, one per layer; memory leaves its box empty */
+   };
    using Change = std::pair<uint16_t, uint32_t>; /* method, value */
    struct Exec {
       uint64_t submission;
@@ -153,6 +164,13 @@ private:
    void record(VkCommandBuffer cmd, const Transfer &t);
    void dispatch_seen(const uint32_t *qmd);
    void barrier_seen(uint32_t method, uint32_t value);
+   void write_linear(uint64_t address, uint64_t bytes, const char *what);
+   void read_box(const Box &box);
+   void write_box(Box box);
+   void perform(const Copy &c);
+   /* What an image holds there, from one row to before another. */
+   uint32_t *texels(const Box &box, uint32_t rows);
+   static bool overlap(const Box &a, const Box &b);
 
    FILE *log_[2];
    std::string error_, lost_;
@@ -163,13 +181,18 @@ private:
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;
+   bool inside_ = false;                         /* between the markers of a copy */
    struct Use { const tgd3d::RuntimeResource *runtime; const char *what; };
    std::vector<Use> used_;
    unsigned seed_ = 0;
    uint32_t streams_ = 0;                        /* read by the last draw */
-   struct Write { uint64_t begin, end; };
-   std::vector<Write> writes_;                   /* linear, by copies, not waited for */
+   struct Range { uint64_t begin, end; };
+   std::vector<Range> writes_, reads_;           /* of memory, not waited for: by copies, by anything */
+   std::vector<Box> box_writes_, box_reads_;     /* of images, by copies; writes stay until texels are read anew */
+   enum : uint32_t { ROW = 256 };
+   std::map<std::array<uint64_t, 3>, std::vector<uint32_t>> texels_; /* image, level, layer -> rows of ROW */
    struct Shown { uint32_t logged = 0, drawn = 0; };
+   uint64_t begun_ = 0;                          /* command buffers when the log was last written */
    std::vector<Shown> shown_;                    /* by method: last logged, at the last draw */
    std::vector<std::vector<Change>> changes_[2]; /* between draws, without and with flushes */
 };

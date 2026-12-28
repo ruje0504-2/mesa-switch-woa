@@ -191,6 +191,15 @@ enum class ResKind : uint8_t {
    Staging,   /* CPU-accessible texture: texels live in a host-visible slice */
 };
 
+/* What a copy reads or writes: bytes of a buffer, or a box of texels in a
+ * subresource of an image. */
+struct CopyRange {
+   static constexpr uint64_t ANYTHING = ~uint64_t(0);
+   uint64_t object = 0; /* VkBuffer or VkImage */
+   uint32_t sub = 0;
+   uint32_t begin[3] = {}, end[3] = {};
+};
+
 /* Everything that DXGI identity rotation moves between two resources. */
 struct ImageStorage {
    VkImage image = VK_NULL_HANDLE;
@@ -1006,6 +1015,11 @@ struct Device : DeviceSlot {
    FrameCounters frame;
    uint64_t firstCommandQpc = 0;
 
+   /* Unless there was other work since the last barrier: what the copies
+    * behind it write and read, see copy_begin(). */
+   uint32_t copiesSinceBarrier = 0;
+   CopyRange copiesTo[12], copiesFrom[12];
+
    /* Sequence the command buffer being recorded will signal. */
    uint64_t recordingSeq() const { return submitted + 1; }
    uint64_t lastSeq() const { return cmdHasWork ? recordingSeq() : submitted; }
@@ -1159,6 +1173,7 @@ void mark_amortized_processing(Device *dev);
 
 /* tgd3d_cmd.cpp: command recording, submission and the queue fence */
 VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write = nullptr);
+VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to, const CopyRange &from);
 bool prepare_image_writes(Device *dev, const ImageStorage *const *images, UINT count);
 VkCommandBuffer cmd_draw(Device *dev);        /* mark subsequent recording without inserting another barrier */
 void end_rendering(Device *dev);
@@ -1216,6 +1231,9 @@ void upload_trim(Device *dev);
 /* tgd3d_resource.cpp */
 HRESULT resource_result(VkResult result);
 void resource_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::Runtime);
+/* `flags` are those of D3D11_1DDI_COPY_FLAGS. */
+void update_subresource(Device *dev, Resource *res, UINT sub, const D3D10_DDI_BOX *box, const void *data,
+                        UINT row_pitch, UINT depth_pitch, UINT flags);
 void create_resource_with_stride(D3D10DDI_HDEVICE, const D3D10DDIARG_CREATERESOURCE *,
                                  D3D10DDI_HRESOURCE, D3D10DDI_HRTRESOURCE, UINT stride);
 void resource_creation_error(Device *dev, HRESULT hr, DXGI_DDI_PRIMARY_DESC *primary = nullptr);
