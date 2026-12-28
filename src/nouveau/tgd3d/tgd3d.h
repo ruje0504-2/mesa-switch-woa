@@ -514,10 +514,13 @@ struct Shader {
    uint32_t srvMask[4] = {};
    uint32_t srvBufferMask[4] = {};
    uint8_t srvKind[D3D_SRV_SLOTS] = {};      /* dxbc_spv::ir::ResourceKind per slot */
+   uint8_t srvWords = D3D_SRV_SLOTS / 32;    /* those of srvMask behind them are zero */
+   uint32_t srvFlat[4] = {};                 /* the slots with plain 2D textures, as nearly all are */
    uint64_t uavMask = 0, uavBufferMask = 0;
    uint32_t inputRegisters = 0;     /* VS: v# registers read */
    uint32_t outputRegisters = 0;    /* PS: o# registers written */
    bool reads_srv(UINT slot) const { return srvMask[slot / 32] >> (slot % 32) & 1; }
+   void srvs_known();
    bool reflected = false;
    bool usesTexelBuffers = false;
    UINT groupSize = 0;
@@ -530,6 +533,19 @@ struct Shader {
 
 /* ------------------------------------------------------------------ */
 /* Device                                                              */
+
+constexpr uint8_t srv_kind_flat = 5; /* ResourceKind::eImage2D */
+
+/* What binding a shader wants to know about srvMask and srvKind. */
+inline void Shader::srvs_known()
+{
+   for (srvWords = D3D_SRV_SLOTS / 32; srvWords && !srvMask[srvWords - 1];)
+      --srvWords;
+   for (uint32_t slot = 0; slot < D3D_SRV_SLOTS; ++slot) {
+      const uint32_t bit = 1u << (slot % 32), flat = reads_srv(slot) && srvKind[slot] == srv_kind_flat ? bit : 0;
+      srvFlat[slot / 32] = (srvFlat[slot / 32] & ~bit) | flat;
+   }
+}
 
 enum Dirty : uint32_t {
    DIRTY_VERTEX_INPUT = 1u << 1,
@@ -569,6 +585,10 @@ struct StageBindings {
     * last draw which read the slot. */
    uint32_t samplerDirty = ~0u, srvDirty[D3D_SRV_SLOTS / 32] = {~0u, ~0u, ~0u, ~0u};
    uint8_t srvKind[D3D_SRV_SLOTS] = {};
+   uint32_t srvFlat[D3D_SRV_SLOTS / 32] = {}; /* whose srvKind is srv_kind_flat, unless dirty */
+   /* Slots which the draws of the open render pass have looked at, for as
+    * long as they are not dirty again: see prepare_reads(). */
+   uint32_t srvChecked[D3D_SRV_SLOTS / 32] = {};
    VkShaderEXT bound = VK_NULL_HANDLE;
 
    void textures_changed() { samplerDirty = ~0u; for (auto &word : srvDirty) word = ~0u; }
@@ -1228,7 +1248,11 @@ void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
                           const UINT *first = nullptr, const UINT *sizes = nullptr);
 void set_shader_resources(Device *, Stage, UINT, UINT, const D3D10DDI_HSHADERRESOURCEVIEW *);
 void set_samplers(Device *, Stage, UINT, UINT, const D3D10DDI_HSAMPLER *);
-bool blend_uses_dual_source(const BlendState *state);
+bool blend_uses_dual_source_slow(const BlendState &state);
+inline bool blend_uses_dual_source(const BlendState *state)
+{
+   return state && (state->dualSourceEncoded ? state->dualSource : blend_uses_dual_source_slow(*state));
+}
 
 /* tgd3d_shader.cpp */
 void shader_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::Runtime);

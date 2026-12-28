@@ -1205,37 +1205,50 @@ static uint32_t missing_textures(const Shader &shader, uint64_t handed)
 // STALE_SHADERS all others which the device lacks for them. Without it they
 // are the shaders of the previous draw: it left the same bits for textures of
 // the same kinds.
-static HRESULT programmable_textures(LegacyDevice *dev, DrawState &s, uint32_t stale)
+template<ShaderStage legacyStage>
+[[gnu::noinline]]
+static HRESULT hand_textures(LegacyDevice *dev, DrawState &s, const Shader &shader, uint32_t samplers, bool switched)
 {
-   const Shader *shaders[]{s.vertex, s.pixel};
-   for (UINT stage = 0; stage < 2; ++stage) {
-      const auto legacyStage = ShaderStage(stage);
-      const UINT base = shader_sampler_base(legacyStage);
-      const Shader &shader = *shaders[stage];
-      auto &handed = s.handedTextures[stage];
-      const uint32_t changed = stale >> base & shader_sampler_mask(legacyStage);
-      for (uint32_t unread = changed & ~shader.samplerMask; unread; unread &= unread - 1)
-         handed &= ~texture_bits(__builtin_ctz(unread));
-      uint32_t mask = changed & shader.samplerMask;
-      if ((stale & STALE_SHADERS) && (shader.samplerMask & ~changed)) mask |= missing_textures(shader, handed);
-      for (; mask; mask &= mask - 1) {
-         const UINT index = __builtin_ctz(mask);
-         UINT dimension = shader_texture_dimension(index, shader.srvMask);
-         if (dimension == 3) continue;
-         const UINT slot = base + index;
-         auto *texture = dev->sampled[slot];
-         const bool dynamic = dimension == dynamic_texture_dimension;
-         if (dynamic) dimension = texture ? texture->textureDimension() : 0;
-         const HRESULT hr = texture_sampler(dev, s.samplers[slot], texture,
-            stage == UINT(ShaderStage::Vertex) ? STAGE_VS : STAGE_PS, index, dimension, dynamic);
-         if (FAILED(hr)) return hr;
-         if (!(stale & STALE_SHADERS)) continue;
-         handed &= ~texture_bits(index);
-         handed |= uint64_t(1) << shader_texture_slot(index, dimension);
-         if (dynamic) handed |= texture ? dynamic_texture_bit(index) : texture_bits(index);
-      }
+   auto &handed = s.handedTextures[UINT(legacyStage)];
+   for (; samplers; samplers &= samplers - 1) {
+      const UINT index = __builtin_ctz(samplers);
+      UINT dimension = shader_texture_dimension(index, shader.srvMask);
+      if (dimension == 3) continue;
+      const UINT slot = shader_sampler_base(legacyStage) + index;
+      auto *texture = dev->sampled[slot];
+      const bool dynamic = dimension == dynamic_texture_dimension;
+      if (dynamic) dimension = texture ? texture->textureDimension() : 0;
+      const HRESULT hr = texture_sampler(dev, s.samplers[slot], texture,
+         legacyStage == ShaderStage::Vertex ? STAGE_VS : STAGE_PS, index, dimension, dynamic);
+      if (FAILED(hr)) return hr;
+      if (!switched) continue;
+      handed &= ~texture_bits(index);
+      handed |= uint64_t(1) << shader_texture_slot(index, dimension);
+      if (dynamic) handed |= texture ? dynamic_texture_bit(index) : texture_bits(index);
    }
    return S_OK;
+}
+
+// Mostly there is nothing to hand over for a stage, so only finding that out
+// happens in line.
+template<ShaderStage legacyStage>
+[[gnu::always_inline]]
+static inline HRESULT stage_textures(LegacyDevice *dev, DrawState &s, const Shader &shader, uint32_t stale)
+{
+   auto &handed = s.handedTextures[UINT(legacyStage)];
+   const uint32_t changed = stale >> shader_sampler_base(legacyStage) & shader_sampler_mask(legacyStage);
+   for (uint32_t unread = changed & ~shader.samplerMask; unread; unread &= unread - 1)
+      handed &= ~texture_bits(__builtin_ctz(unread));
+   uint32_t samplers = changed & shader.samplerMask;
+   const bool switched = stale & STALE_SHADERS;
+   if (switched && (shader.samplerMask & ~changed)) samplers |= missing_textures(shader, handed);
+   return samplers ? hand_textures<legacyStage>(dev, s, shader, samplers, switched) : S_OK;
+}
+
+static inline HRESULT programmable_textures(LegacyDevice *dev, DrawState &s, uint32_t stale)
+{
+   const HRESULT hr = stage_textures<ShaderStage::Vertex>(dev, s, *s.vertex, stale);
+   return FAILED(hr) ? hr : stage_textures<ShaderStage::Pixel>(dev, s, *s.pixel, stale);
 }
 
 static HRESULT vertex_buffer(LegacyDevice *dev, VertexStream &s, UINT bytes, uint32_t *initial = nullptr,
@@ -1630,6 +1643,13 @@ static DrawResult prepare_state(LegacyDevice *dev, DrawState &s, D3DPRIMITIVETYP
    return dev->error;
 }
 
+// Out of line, so that update_state() can be in line.
+[[gnu::noinline]]
+static HRESULT update_textures(LegacyDevice *dev, DrawState &s, uint32_t stale)
+{
+   return programmable_textures(dev, s, stale);
+}
+
 // The same for no more than STALE_PARTS, after triangles.
 static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
 {
@@ -1638,7 +1658,7 @@ static HRESULT update_state(LegacyDevice *dev, DrawState &s, uint32_t stale)
       if (FAILED(hr)) return hr;
    }
    if (stale & STALE_TEXTURES) {
-      const HRESULT hr = programmable_textures(dev, s, stale);
+      const HRESULT hr = update_textures(dev, s, stale);
       if (FAILED(hr)) return hr;
    }
    if (stale & STALE_OUTPUT) update_output_state(dev, s, stale);

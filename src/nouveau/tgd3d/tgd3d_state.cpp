@@ -82,13 +82,9 @@ void BlendState::set_target(UINT index, const D3D11_1_DDI_RENDER_TARGET_BLEND_DE
    dualSourceEncoded = true;
 }
 
-bool blend_uses_dual_source(const BlendState *state)
+bool blend_uses_dual_source_slow(const BlendState &state)
 {
-   if (!state)
-      return false;
-   if (state->dualSourceEncoded)
-      return state->dualSource;
-   const auto &d = state->desc;
+   const auto &d = state.desc;
    bool enabled = false;
    for (BOOL e : d.BlendEnable)
       enabled |= e != 0;

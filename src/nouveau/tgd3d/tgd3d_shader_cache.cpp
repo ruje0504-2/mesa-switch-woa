@@ -590,6 +590,7 @@ VkResult import_graphics_shader(GraphicsShaderShortcut &s, const VkShaderCreateI
       memcpy(shader.srvMask, r.srvMask, sizeof(r.srvMask));
       memcpy(shader.srvBufferMask, r.srvBufferMask, sizeof(r.srvBufferMask));
       memcpy(shader.srvKind, s.srvKind, sizeof(shader.srvKind));
+      shader.srvs_known();
       shader.usesTexelBuffers = r.srvBufferMask[0] || r.srvBufferMask[1] || r.srvBufferMask[2] || r.srvBufferMask[3];
       shader.bindings.swap(s.bindings);
       shader.computeSet = set;

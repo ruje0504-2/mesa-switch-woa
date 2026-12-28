@@ -210,61 +210,74 @@ bool srv_matches(uint8_t kind, const View *view)
    }
 }
 
-/* Makes every image a bound shader reads usable for sampling: initial layout
- * and ordering after an earlier write. May end the current render pass.
- *
- * A draw of this command buffer has used the slots which are not dirty, see
- * bind_textures_direct(). And while a pass is ready, nothing but its targets
- * gets written. Then only new textures are left to look at, and for another
- * shader whether it reads a target in one of the slots which the shaders
- * before did not read. */
-[[nodiscard]] static bool prepare_reads(Device *dev)
+/* Makes what a shader reads in these slots of a word usable: initial layout of
+ * images, unless a draw of this command buffer has read them before, and
+ * ordering after an earlier write. May end the current render pass. Returns
+ * whether one of them is the depth target. */
+[[gnu::noinline]]
+static bool read_slots(Device *dev, const StageBindings &stage, uint32_t word, uint32_t slots, uint32_t fresh)
 {
    const Resource *depth = dev->dsv ? dev->dsv->res : nullptr;
-   const bool ready = dev->passReady && dev->directSrvs;
-   const uint32_t dirty = ready ? dev->dirty : ~0u;
-   const uint32_t shaders = (dirty & DIRTY_SHADERS) >> DIRTY_SHADERS_SHIFT;
-   const uint32_t textures = (dirty & DIRTY_TEXTURES) >> DIRTY_TEXTURES_SHIFT;
    bool sampled = false;
-   for (uint32_t stages = shaders | textures; stages; stages &= stages - 1) {
-      const uint32_t s = __builtin_ctz(stages);
-      const StageBindings &stage = dev->stage[s];
-      const Shader *shader = stage.shader;
-      for (uint32_t word = 0; shader && word < std::size(shader->srvMask); word++) {
-         uint32_t mask = shader->srvMask[word];
-         if (!mask)
-            continue;
-         const uint32_t fresh = ready ? stage.srvDirty[word] : ~0u;
-         if (!(shaders >> s & 1))
-            mask &= fresh;
-         for (; mask; mask &= mask - 1) {
-            const uint32_t bit = __builtin_ctz(mask);
-            View *view = stage.srv[word * 32 + bit];
-            if (!view)
-               continue;
-            Resource *res = view->res;
-            if (res->kind == ResKind::Image) {
-               if (fresh >> bit & 1)
-                  image_read(dev, res->storage);
-               if (res->storage.writeSerial > dev->barrierSerial)
-                  command_barrier(dev);
-               sampled |= res == depth;
-            } else if (res->kind == ResKind::Buffer) {
-               buffer_use(dev, res);
-            }
-         }
+   for (; slots; slots &= slots - 1) {
+      const uint32_t bit = __builtin_ctz(slots);
+      View *view = stage.srv[word * 32 + bit];
+      if (!view)
+         continue;
+      Resource *res = view->res;
+      if (res->kind == ResKind::Image) {
+         if (fresh >> bit & 1)
+            image_read(dev, res->storage);
+         if (res->storage.writeSerial > dev->barrierSerial)
+            command_barrier(dev);
+         sampled |= res == depth;
+      } else if (res->kind == ResKind::Buffer) {
+         buffer_use(dev, res);
       }
    }
    return sampled;
 }
 
-/* Only keep the read on a surviving pass. If a barrier split it, enter_pass()
- * rechecks every bound slot for the pass that receives the draw. */
-static void prepare_pass_reads(Device *dev)
+/* For everything the bound shaders read, before a pass begins or in one where
+ * every draw has to look at it. */
+[[nodiscard]] static bool prepare_reads(Device *dev)
 {
-   const bool samplesDepth = prepare_reads(dev);
+   bool sampled = false;
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+      StageBindings &stage = dev->stage[s];
+      memset(stage.srvChecked, 0, sizeof(stage.srvChecked));
+      for (uint32_t word = 0; stage.shader && word < stage.shader->srvWords; word++) {
+         stage.srvChecked[word] = stage.shader->srvMask[word];
+         sampled |= read_slots(dev, stage, word, stage.srvChecked[word], ~0u);
+      }
+   }
+   return sampled;
+}
+
+/* The same if the pass is ready. Then nothing but its targets gets written,
+ * and a draw of this command buffer has used the slots which are not dirty,
+ * see bind_textures_direct(). So only new textures are left to look at, and
+ * whether one is a target in the slots which no draw of the pass has read.
+ * If that ends the pass, enter_pass() looks at everything for the next one. */
+static inline void prepare_new_reads(Device *dev)
+{
+   bool sampled = !dev->directSrvs && prepare_reads(dev);
+   uint32_t stages = dev->directSrvs ? dev->dirty >> DIRTY_SHADERS_SHIFT | dev->dirty >> DIRTY_TEXTURES_SHIFT : 0;
+   stages &= (1u << GRAPHICS_STAGE_COUNT) - 1;
+   for (; stages; stages &= stages - 1) {
+      StageBindings &stage = dev->stage[__builtin_ctz(stages)];
+      const Shader *shader = stage.shader;
+      for (uint32_t word = 0; shader && word < shader->srvWords; word++) {
+         const uint32_t reads = shader->srvMask[word], fresh = stage.srvDirty[word];
+         const uint32_t slots = reads & (fresh | ~stage.srvChecked[word]);
+         if (!slots)
+            continue;
+         stage.srvChecked[word] |= reads;
+         sampled |= read_slots(dev, stage, word, slots, fresh);
+      }
+   }
    if (dev->rendering)
-      dev->depthSampled |= samplesDepth;
+      dev->depthSampled |= sampled;
 }
 
 /* Brings Device::handles and its copy in the command buffer up to date. Only
@@ -374,7 +387,7 @@ static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
             out.set(direct_sampler_binding(dev, s, slot), sampler ? sampler->handle : dev->defaultSamplerHandle);
          }
          stage.samplerDirty &= ~shader->samplerMask;
-         for (uint32_t word = 0; word < std::size(stage.srvDirty); word++) {
+         for (uint32_t word = 0; word < shader->srvWords; word++) {
             const uint32_t slots = stage.srvDirty[word] & shader->srvMask[word];
             if (!slots)
                continue;
@@ -391,7 +404,9 @@ static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
                   return false;
                out.set(direct_srv_binding(dev, s, slot), handle);
             }
-            stage.srvDirty[word] ^= slots ^ mask;
+            const uint32_t done = slots ^ mask;
+            stage.srvFlat[word] = (stage.srvFlat[word] & ~done) | (shader->srvFlat[word] & done);
+            stage.srvDirty[word] ^= done;
          }
       }
    }
@@ -399,7 +414,7 @@ static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
       if (!bind_indirect_srvs(dev, cmd))
          return false;
       for (auto &stage : dev->stage)
-         for (uint32_t word = 0; stage.shader && word < std::size(stage.srvDirty); word++)
+         for (uint32_t word = 0; stage.shader && word < stage.shader->srvWords; word++)
             stage.srvDirty[word] &= ~stage.shader->srvMask[word];
    }
    return true;
@@ -1405,7 +1420,7 @@ static bool reads_targets(const Device *dev)
 {
    for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
       const Shader *shader = dev->stage[s].shader;
-      for (uint32_t word = 0; shader && word < std::size(shader->srvMask); word++) {
+      for (uint32_t word = 0; shader && word < shader->srvWords; word++) {
          for (uint32_t mask = shader->srvMask[word]; mask; mask &= mask - 1) {
             const View *view = dev->stage[s].srv[word * 32 + __builtin_ctz(mask)];
             if (view && view->res->kind == ResKind::Image && view->res->storage.writeSerial > dev->barrierSerial)
@@ -1435,7 +1450,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       depth_written(dev);
    /* This ends the pass if a new resource has to be waited for. */
    if (dev->passReady && (dev->dirty & (DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
-      prepare_pass_reads(dev);
+      prepare_new_reads(dev);
    if (!dev->passReady && !enter_pass(dev, output))
       return VK_NULL_HANDLE;
    const VkCommandBuffer cmd = dev->cmd;
@@ -1489,7 +1504,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
 static bool bind_changed_textures(Device *dev)
 {
    RemovalOnlyErrorScope errors(dev);
-   prepare_pass_reads(dev);
+   prepare_new_reads(dev);
    return dev->passReady && SUCCEEDED(dev->lost) && bind_textures_direct(dev, dev->cmd);
 }
 
