@@ -4,9 +4,12 @@
  * they do not run a GPU or prove WDDM/physical display behavior.
  */
 #include "tgd3d.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <random>
 
 using namespace tgd3d;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
@@ -14,7 +17,25 @@ using namespace tgd3d;
 namespace {
 struct Memory { std::vector<uint8_t> bytes; };
 struct Buffer { size_t size; Memory *memory = nullptr; };
-struct Image { UINT width, height, depth; std::vector<uint8_t> bytes; };
+struct Image {
+   UINT width, height, depth;
+   std::vector<uint8_t> bytes;
+   UINT mips = 1, layers = 1, block = 1, texel = 4;
+   Image *alias = nullptr; /* has the memory */
+   bool shared = false;    /* other images can have the same memory */
+
+   static UINT level(UINT size, UINT mip) { return std::max(size >> mip, 1u); }
+   UINT blocks(UINT texels) const { return (texels + block - 1) / block; }
+   size_t row(UINT texels) const { return (size_t)blocks(texels) * texel; }
+   size_t size(UINT mip) const { return row(level(width, mip)) * blocks(level(height, mip)) * level(depth, mip); }
+   size_t at(UINT mip, UINT layer, UINT x = 0, UINT y = 0, UINT z = 0) const
+   {
+      size_t begin = 0;
+      for (UINT i = 0; i < mips; ++i) begin += size(i) * (layer + (i < mip));
+      return begin + ((size_t)z * blocks(level(height, mip)) + y / block) * row(level(width, mip)) + x / block * texel;
+   }
+   std::vector<uint8_t> &memory() { return alias ? alias->bytes : bytes; }
+};
 struct Copy {
    Image *srcImage = nullptr, *dstImage = nullptr;
    Buffer *srcBuffer = nullptr, *dstBuffer = nullptr;
@@ -413,10 +434,632 @@ static void dxgi_linear_destination_contract()
    storage_destroy(&dev,src.storage,true); storage_destroy(&dev,dst.storage,true);
    std::puts("PASS: legal DXGI copy to a transfer-only linear destination with untouched border");
 }
+
+/* Rows of copies. Vulkan gives no order to commands between two barriers. Here
+ * those run backwards, and not before the GPU is said to be done with them: a
+ * missing barrier shows in the bytes, and so does what the CPU writes early. */
+struct Span { const std::vector<uint8_t> *memory; size_t begin, end; };
+struct Move { const std::vector<uint8_t> *from; std::vector<uint8_t> *to; size_t source, target, bytes; };
+constexpr uint16_t UNKNOWN = 0xffff;
+static bool same(const uint8_t *bytes, const std::vector<uint16_t> &want)
+{
+   for (size_t i = 0; i < want.size(); ++i) if (want[i] != UNKNOWN && want[i] != bytes[i]) return false;
+   return true;
+}
+struct Seen { std::vector<uint8_t> got; std::vector<uint16_t> want; };
+struct Command {
+   std::vector<Move> moves;
+   std::vector<Span> reads, writes;
+   std::shared_ptr<Seen> seen; /* what a draw reads */
+   bool shared = false;        /* the driver does not know what else has this memory */
+   unsigned barrier = 0;
+};
+struct Submission { uint64_t seq; std::vector<Command> commands; };
+static std::vector<Command> recorded;
+static std::vector<Submission> queued;
+static unsigned lastBarrier, sinceBarrier, joined, separated;
+static const Image *newLayout;
+static bool otherWork, everyCopyWaits, pass;
+static const Device *running;
+static bool uploading; /* The source has only been written by the CPU. */
+
+static bool meet(const std::vector<Span> &a, const std::vector<Span> &b)
+{
+   for (const Span &x : a) for (const Span &y : b)
+      if (x.memory == y.memory && x.begin < y.end && y.begin < x.end) return true;
+   return false;
+}
+
+static void record(Command c)
+{
+   sinceBarrier = barriers == lastBarrier ? sinceBarrier + 1 : 1;
+   c.barrier = lastBarrier = barriers; newLayout = nullptr; pass = false;
+   recorded.push_back(std::move(c));
+}
+
+/* A copy of the driver. It waits if it meets one of those since the last
+ * barrier, after anything else and if there are too many to look at. */
+static void copied(Command c, const Image *source = nullptr)
+{
+   bool wait = everyCopyWaits || otherWork || sinceBarrier == std::size(Device{}.copiesTo);
+   for (size_t i = recorded.size() - sinceBarrier; !wait && i < recorded.size(); ++i)
+      wait = c.shared || recorded[i].shared || meet(recorded[i].writes, c.writes) || meet(recorded[i].writes, c.reads) || meet(recorded[i].reads, c.writes);
+   CHECK(barriers == lastBarrier + wait);
+   ++(wait ? separated : joined);
+   /* The first use of a source puts its layout behind that barrier. */
+   otherWork = newLayout && newLayout == source;
+   record(std::move(c));
+}
+
+template<typename From, typename To>
+static Command rows(const std::vector<uint8_t> &from, std::vector<uint8_t> &to, size_t bytes, UINT height, UINT depth,
+                    From source, To target)
+{
+   Command c;
+   for (UINT z = 0; z < depth; ++z) for (UINT y = 0; y < height; ++y)
+      c.moves.push_back({&from, &to, source(y, z), target(y, z), bytes});
+   return c;
+}
+/* An image has the texels of each row, a buffer everything from first to last. */
+static std::vector<Span> read_by(const Command &c, bool texels)
+{
+   std::vector<Span> v;
+   for (const Move &m : c.moves) v.push_back({m.from, m.source, m.source + m.bytes});
+   return texels ? v : std::vector<Span>{{v[0].memory, v[0].begin, v.back().end}};
+}
+static std::vector<Span> written_by(const Command &c, bool texels)
+{
+   std::vector<Span> v;
+   for (const Move &m : c.moves) v.push_back({m.to, m.target, m.target + m.bytes});
+   return texels ? v : std::vector<Span>{{v[0].memory, v[0].begin, v.back().end}};
+}
+
+/* What the driver notes of a copy is what Vulkan is told to do. */
+static bool alike(const CopyRange &a, const CopyRange &b)
+{
+   return a.object == b.object && a.sub == b.sub && std::equal(a.begin, a.begin + 3, b.begin) && std::equal(a.end, a.end + 3, b.end);
+}
+static bool notes(const CopyRange &range, VkBuffer buffer, const std::vector<Span> &bytes)
+{
+   return alike(range, {(uint64_t)(uintptr_t)buffer, 0, {UINT(bytes[0].begin), 0, 0}, {UINT(bytes[0].end), 1, 1}});
+}
+static bool notes(const CopyRange &range, const Image &i, const VkImageSubresourceLayers &sub, VkOffset3D at, VkExtent3D size, bool level = false)
+{
+   if (i.shared) return range.object == CopyRange::ANYTHING;
+   const UINT mip = sub.mipLevel;
+   if (level) at = {}, size = {Image::level(i.width, mip), Image::level(i.height, mip), Image::level(i.depth, mip)};
+   return alike(range, {(uint64_t)(uintptr_t)&i, mip + sub.baseArrayLayer * i.mips, {UINT(at.x), UINT(at.y), UINT(at.z)},
+                        {at.x + size.width, at.y + size.height, at.z + size.depth}});
+}
+/* The levels a render target view stands for. */
+struct Target {
+   Image *image; UINT mip, layers;
+   View view;
+   void init(Device &dev, Resource &r, UINT level, UINT count)
+   {
+      image = object<Image>(r.storage.image); mip = level; layers = count;
+      view.dev = &dev; view.res = &r; view.type = ViewType::RTV;
+      view.width = r.mipWidth(mip); view.height = r.mipHeight(mip); view.layers = layers;
+      view.cache[0] = {r.storage.image, handle<VkImageView>(this), false, 0};
+   }
+};
+static const CopyRange &target() { return running->copiesTo[running->copiesSinceBarrier - 1]; }
+static const CopyRange &source() { return running->copiesFrom[running->copiesSinceBarrier - 1]; }
+
+static std::vector<uint8_t> &bytes_of(VkBuffer b) { return object<Buffer>(b)->memory->bytes; }
+static size_t linear(const Image &i, const VkBufferImageCopy &r, UINT y, UINT z)
+{
+   const UINT width = r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width;
+   const UINT height = r.bufferImageHeight ? r.bufferImageHeight : r.imageExtent.height;
+   return r.bufferOffset + ((size_t)z * i.blocks(height) + y) * i.row(width);
+}
+static size_t tiled(const Image &i, const VkImageSubresourceLayers &sub, const VkOffset3D &at, UINT y, UINT z)
+{
+   CHECK(sub.layerCount == 1);
+   return i.at(sub.mipLevel, sub.baseArrayLayer, at.x, at.y + y * i.block, at.z + z);
+}
+
+static void init_rows(Device &dev, Adapter &adapter)
+{
+   init(dev, adapter);
+   recorded.clear(); queued.clear(); newLayout = nullptr; running = &dev; uploading = true;
+   lastBarrier = sinceBarrier = joined = separated = 0; otherWork = true; everyCopyWaits = !dev.barrierDedup;
+   dev.vk.CreateImage = [](VkDevice, const VkImageCreateInfo *in, const VkAllocationCallbacks *, VkImage *out) VKAPI_CALL {
+      auto image = new Image{in->extent.width, in->extent.height, in->extent.depth, {}};
+      image->mips = in->mipLevels; image->layers = in->arrayLayers;
+      if (in->format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK) image->block = 4;
+      if (in->format != VK_FORMAT_B8G8R8A8_UNORM) image->texel = 8;
+      image->bytes.resize(image->at(0, image->layers));
+      *out = handle<VkImage>(image); ++images; return VK_SUCCESS;
+   };
+   dev.vk.AllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo *, VkCommandBuffer *out) VKAPI_CALL {
+      *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY;
+   };
+   dev.vk.BeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo *) VKAPI_CALL {
+      CHECK(recorded.empty()); lastBarrier = barriers; sinceBarrier = 0; otherWork = true; pass = false; return VK_SUCCESS;
+   };
+   dev.vk.CmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo *in) VKAPI_CALL {
+      barriers += in->memoryBarrierCount;
+      if (in->imageMemoryBarrierCount) newLayout = object<Image>(in->pImageMemoryBarriers->image);
+   };
+   dev.vk.CmdCopyBuffer = [](VkCommandBuffer, VkBuffer src, VkBuffer dst, UINT count, const VkBufferCopy *r) VKAPI_CALL {
+      CHECK(count == 1);
+      Command c; c.moves.push_back({&bytes_of(src), &bytes_of(dst), r->srcOffset, r->dstOffset, r->size});
+      c.reads = read_by(c, false); c.writes = written_by(c, false);
+      CHECK(notes(target(), dst, c.writes) && (uploading ? !source().object : notes(source(), src, c.reads)));
+      CHECK(!meet(c.reads, c.writes)); copied(std::move(c));
+   };
+   dev.vk.CmdCopyImage = [](VkCommandBuffer, VkImage src, VkImageLayout, VkImage dst, VkImageLayout, UINT count,
+                            const VkImageCopy *r) VKAPI_CALL {
+      Image &from = *object<Image>(src), &to = *object<Image>(dst);
+      CHECK(count == 1 && from.texel == to.texel && !uploading);
+      CHECK(notes(target(), to, r->dstSubresource, r->dstOffset, r->extent, from.block != to.block));
+      CHECK(notes(source(), from, r->srcSubresource, r->srcOffset, r->extent));
+      Command c = rows(from.memory(), to.memory(), from.row(r->extent.width), from.blocks(r->extent.height), r->extent.depth,
+         [&](UINT y, UINT z) { return tiled(from, r->srcSubresource, r->srcOffset, y, z); },
+         [&](UINT y, UINT z) { return tiled(to, r->dstSubresource, r->dstOffset, y, z); });
+      c.reads = read_by(c, true); c.writes = written_by(c, true);
+      CHECK(!meet(c.reads, c.writes));
+      /* Blocks of another size: the driver looks at the whole level. */
+      const size_t begin = to.at(r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
+      if (from.block != to.block) c.writes = {{&to.memory(), begin, begin + to.size(r->dstSubresource.mipLevel)}};
+      c.shared = from.shared || to.shared; copied(std::move(c), &from != &to ? &from : nullptr);
+   };
+   dev.vk.CmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer src, VkImage dst, VkImageLayout, UINT count, const VkBufferImageCopy *r) VKAPI_CALL {
+      Image &to = *object<Image>(dst); CHECK(count == 1);
+      Command c = rows(bytes_of(src), to.memory(), to.row(r->imageExtent.width), to.blocks(r->imageExtent.height), r->imageExtent.depth,
+         [&](UINT y, UINT z) { return linear(to, *r, y, z); },
+         [&](UINT y, UINT z) { return tiled(to, r->imageSubresource, r->imageOffset, y, z); });
+      c.reads = read_by(c, false); c.writes = written_by(c, true); c.shared = to.shared;
+      CHECK(notes(target(), to, r->imageSubresource, r->imageOffset, r->imageExtent));
+      CHECK(uploading ? !source().object : notes(source(), src, c.reads));
+      copied(std::move(c));
+   };
+   dev.vk.CmdCopyImageToBuffer = [](VkCommandBuffer, VkImage src, VkImageLayout, VkBuffer dst, UINT count, const VkBufferImageCopy *r) VKAPI_CALL {
+      Image &from = *object<Image>(src); CHECK(count == 1);
+      Command c = rows(from.memory(), bytes_of(dst), from.row(r->imageExtent.width), from.blocks(r->imageExtent.height), r->imageExtent.depth,
+         [&](UINT y, UINT z) { return tiled(from, r->imageSubresource, r->imageOffset, y, z); },
+         [&](UINT y, UINT z) { return linear(from, *r, y, z); });
+      c.reads = read_by(c, true); c.writes = written_by(c, false); c.shared = from.shared;
+      CHECK(!uploading && notes(source(), from, r->imageSubresource, r->imageOffset, r->imageExtent) && notes(target(), dst, c.writes));
+      copied(std::move(c), &from);
+   };
+   /* A clear which nothing else could take along. */
+   dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *in) VKAPI_CALL {
+      CHECK(in->colorAttachmentCount == 1 && in->pColorAttachments->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      const Target &t = *object<Target>(in->pColorAttachments->imageView);
+      Command c; c.seen = std::make_shared<Seen>();
+      c.seen->got.assign(t.image->size(t.mip), uint8_t(in->pColorAttachments->clearValue.color.float32[0] * 255 + 0.5f));
+      for (UINT i = 0; i < t.layers; ++i)
+         c.moves.push_back({&c.seen->got, &t.image->memory(), 0, t.image->at(t.mip, i), t.image->size(t.mip)});
+      otherWork = true; record(std::move(c));
+   };
+   dev.vk.CmdEndRendering = [](VkCommandBuffer) VKAPI_CALL {};
+}
+
+static void submit(Device &dev)
+{
+   flush_pending_clears(&dev, nullptr);
+   if (!dev.cmd) return;
+   queued.push_back({dev.recordingSeq(), std::move(recorded)}); recorded.clear();
+   dev.submitted = dev.recordingSeq(); dev.sharedImages.clear();
+   dev.freeCommands.push_back(dev.cmd); dev.cmd = VK_NULL_HANDLE; dev.cmdHasWork = false;
+}
+
+static void complete(Device &dev)
+{
+   if (queued.empty()) return;
+   const Submission s = std::move(queued.front()); queued.erase(queued.begin());
+   for (size_t begin = 0, end; begin < s.commands.size(); begin = end) {
+      for (end = begin; end < s.commands.size() && s.commands[end].barrier == s.commands[begin].barrier;) ++end;
+      for (size_t i = end; i-- > begin;) {
+         for (const Move &m : s.commands[i].moves) std::memcpy(m.to->data() + m.target, m.from->data() + m.source, m.bytes);
+         if (const Seen *seen = s.commands[i].seen.get()) CHECK(same(seen->got.data(), seen->want));
+      }
+   }
+   completed = s.seq; retire(&dev);
+}
+
+/* What a draw or dispatch does here: it reads or writes a whole resource. */
+static void draw_reads(Device &dev, Resource &r, const std::vector<uint16_t> &want)
+{
+   flush_pending_clears(&dev, nullptr);
+   if (!pass) command_barrier(&dev); // Each pass begins with one.
+   Command c; c.seen = std::make_shared<Seen>(); c.seen->got.resize(want.size()); c.seen->want = want;
+   if (r.kind == ResKind::Image) {
+      image_use(&dev, r.storage, false); barrier_for_read(&dev, r.storage.writeSerial);
+      c.moves.push_back({&object<Image>(r.storage.image)->memory(), &c.seen->got, 0, 0, want.size()});
+   } else {
+      barrier_for_read(&dev, dev.bufferWriteSerial); buffer_use(&dev, &r);
+      c.moves.push_back({&bytes_of(r.slice.buffer()), &c.seen->got, r.slice.offset, 0, want.size()});
+   }
+   CHECK(cmd_draw(&dev)); otherWork = true; record(std::move(c)); pass = true;
+}
+static void draw_writes(Device &dev, Resource &r, std::vector<uint16_t> &want, uint8_t value)
+{
+   Command c; c.seen = std::make_shared<Seen>(); c.seen->got.assign(want.size(), value);
+   want.assign(want.size(), value);
+   CHECK(cmd_begin(&dev, r.kind == ResKind::Image ? &r.storage : nullptr));
+   if (r.kind == ResKind::Image) {
+      image_use(&dev, r.storage, true);
+      c.moves.push_back({&c.seen->got, &object<Image>(r.storage.image)->memory(), 0, 0, want.size()});
+   } else {
+      buffer_use(&dev, &r, true); buffer_written(&dev);
+      c.moves.push_back({&c.seen->got, &bytes_of(r.slice.buffer()), 0, r.slice.offset, want.size()});
+   }
+   CHECK(cmd_draw(&dev)); otherWork = true; record(std::move(c));
+}
+
+static void copies_in_a_row(uint32_t seed, bool dedup)
+{
+   Adapter adapter; Device dev; dev.barrierDedup = dedup; init_rows(dev, adapter);
+   D3DWDDM1_3DDI_DEVICEFUNCS t; device_fill_table13(&t);
+   std::mt19937 random(seed);
+   const auto pick = [&](UINT n) { return UINT(random() % n); };
+   struct Thing {
+      Resource r;
+      Image shape;
+      std::vector<uint16_t> own, *want = &own; /* what Direct3D has written, laid out like the memory */
+      std::vector<uint64_t> busy;              /* of a buffer: until when each four bytes are in use */
+      uint8_t *cpu() { return r.kind == ResKind::Image ? object<Image>(r.storage.image)->memory().data() : r.slice.cpu(); }
+   };
+   constexpr auto plain = DXGI_FORMAT_B8G8R8A8_UNORM;
+   const struct { UINT width, height, depth, mips, layers; DXGI_FORMAT format; VkFormat vk; UINT block, texel; } shapes[]{
+      {13, 9, 1, 3, 2, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4}, {16, 8, 1, 2, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4},
+      {8, 6, 4, 2, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4},
+      /* Two images of one allocation each, as if a device opened what it shares. */
+      {12, 12, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4}, {12, 12, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4},
+      {10, 10, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4}, {10, 10, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4},
+      {16, 16, 1, 2, 1, DXGI_FORMAT_BC1_UNORM, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 4, 8},
+      {16, 16, 1, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 8}};
+   constexpr UINT PLAIN = 7;
+   Thing textures[std::size(shapes)], stagings[2], buffers_[4];
+   for (UINT i = 0; i < std::size(shapes); ++i) {
+      Thing &a = textures[i]; Resource &r = a.r; const auto &s = shapes[i];
+      r.dev = &dev; r.kind = ResKind::Image; r.format = s.format; r.vkFormat = s.vk; r.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      r.dim = s.depth > 1 ? D3D10DDIRESOURCE_TEXTURE3D : D3D10DDIRESOURCE_TEXTURE2D;
+      r.imageType = s.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+      r.width = s.width; r.height = s.height; r.depth = s.depth; r.mips = s.mips; r.arraySize = s.layers;
+      r.maps.resize(r.subresources());
+      CHECK(image_create(&dev, &r) == S_OK);
+      a.shape = {s.width, s.height, s.depth, {}}; a.shape.mips = s.mips; a.shape.layers = s.layers; a.shape.block = s.block; a.shape.texel = s.texel;
+      a.own.resize(a.shape.at(0, s.layers));
+      CHECK(a.own.size() == object<Image>(r.storage.image)->bytes.size());
+      r.storage.preinitialized = i == 3 || i == 4; r.storage.externalShared = i == 5 || i == 6;
+      object<Image>(r.storage.image)->shared = i >= 3 && i <= 6;
+      if (i == 4 || i == 6) { object<Image>(r.storage.image)->alias = object<Image>(textures[i - 1].r.storage.image); a.want = &textures[i - 1].own; }
+   }
+   Target targets[PLAIN];
+   for (UINT i = 0; i < PLAIN; ++i) targets[i].init(dev, textures[i].r, i & 1 ? shapes[i].mips - 1 : 0, i & 1 ? 1 : shapes[i].layers);
+   for (UINT i = 0; i < 2; ++i) {
+      Thing &a = stagings[i]; Resource &r = a.r; const auto &s = shapes[i ? 2 : 0];
+      r.dev = &dev; r.kind = ResKind::Staging; r.format = s.format; r.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      r.dim = s.depth > 1 ? D3D10DDIRESOURCE_TEXTURE3D : D3D10DDIRESOURCE_TEXTURE2D;
+      r.width = s.width; r.height = s.height; r.depth = s.depth; r.mips = s.mips; r.arraySize = s.layers;
+      a.shape = {s.width, s.height, s.depth, {}}; a.shape.mips = s.mips; a.shape.layers = s.layers;
+      for (UINT sub = 0; sub < r.subresources(); ++sub) {
+         const UINT mip = sub % r.mips, pitch = r.mipWidth(mip) * 4 + 12;
+         r.layout.push_back({r.size, pitch, pitch * r.mipHeight(mip), r.mipWidth(mip), r.mipHeight(mip), r.mipDepth(mip)});
+         r.size += (VkDeviceSize)pitch * r.mipHeight(mip) * r.mipDepth(mip);
+      }
+      CHECK(slice_alloc(&dev, r.size, 256, &r.slice) == S_OK);
+      std::memset(r.slice.cpu(), 0, r.size); a.own.resize(r.size);
+   }
+   for (UINT i = 0; i < 4; ++i) {
+      Thing &a = buffers_[i]; Resource &r = a.r;
+      constexpr UINT sizes[]{256, 4096, 6000, 20000};
+      r.dev = &dev; r.size = r.width = sizes[i];
+      CHECK(resource_slice_alloc(&r, &r.slice) == S_OK);
+      std::memset(r.slice.cpu(), 0, r.size); a.own.resize(r.size); a.busy.resize(r.size / 4);
+   }
+
+   /* Where a texel lies in the memory of a texture or staging texture. */
+   const auto at = [](const Thing &a, UINT sub, UINT x, UINT y, UINT z) {
+      if (a.r.kind == ResKind::Image) return a.shape.at(sub % a.r.mips, sub / a.r.mips, x, y, z);
+      const SubLayout &l = a.r.layout[sub];
+      return size_t(l.offset + (size_t)z * l.depthPitch + (size_t)y * l.rowPitch + x * 4);
+   };
+   const auto some = [&](UINT size, UINT most, UINT step, UINT &begin, UINT &count) { // In steps, or up to the edge.
+      count = 1 + pick(std::min(most, size)); begin = pick(size - count + 1);
+      begin -= begin % step; count = std::min(size - begin, (count + step - 1) / step * step);
+   };
+   std::vector<uint8_t> data;
+   const auto fresh = [&](size_t bytes) { data.resize(bytes); for (auto &b : data) b = uint8_t(random()); };
+   const auto use = [&](Thing &a, size_t begin, size_t end) {
+      for (size_t i = begin / 4; i < std::min(a.busy.size(), (end + 3) / 4); ++i) a.busy[i] = dev.recordingSeq();
+   };
+
+   const auto update_texture = [&](Thing &a) {
+      const UINT sub = pick(a.r.subresources()), mip = sub % a.r.mips;
+      UINT x = 0, y = 0, z = 0, w = a.r.mipWidth(mip), h = a.r.mipHeight(mip), d = a.r.mipDepth(mip);
+      const bool whole = !pick(4), mapped = whole && pick(2);
+      if (!whole) { some(w, 6, a.shape.block, x, w); some(h, 5, a.shape.block, y, h); some(d, 2, 1, z, d); }
+      const size_t bytes = a.shape.row(w); const UINT count = a.shape.blocks(h);
+      UINT pitch = UINT(bytes) + 4 * pick(3), depthPitch = pitch * count + 4 * pick(3);
+      const D3D10_DDI_BOX box{LONG(x), LONG(y), LONG(z), LONG(x + w), LONG(y + h), LONG(z + d)};
+      if (mapped) {
+         D3D10DDI_MAPPED_SUBRESOURCE m{}; t.pfnResourceMap({&dev}, {&a.r}, sub, D3D10_DDI_MAP_WRITE_DISCARD, 0, &m);
+         CHECK(m.pData); pitch = m.RowPitch; depthPitch = m.DepthPitch; fresh((size_t)depthPitch * d);
+         std::memcpy(m.pData, data.data(), data.size()); t.pfnResourceUnmap({&dev}, {&a.r}, sub);
+      } else {
+         fresh((size_t)depthPitch * d);
+         t.pfnResourceUpdateSubresourceUP({&dev}, {&a.r}, sub, whole ? nullptr : &box, data.data(), pitch, depthPitch, pick(3));
+      }
+      for (UINT k = 0; k < d; ++k) for (UINT j = 0; j < count; ++j)
+         std::copy_n(&data[(size_t)k * depthPitch + (size_t)j * pitch], bytes, &(*a.want)[at(a, sub, x, y + j * a.shape.block, z + k)]);
+      std::fill(data.begin(), data.end(), 0xee);
+   };
+   const auto copy_texture = [&](Thing &to, Thing &from) {
+      const UINT fs = from.shape.block, ts = to.shape.block; // A block here can be a texel there.
+      const UINT src = pick(from.r.subresources()), dst = pick(to.r.subresources()), sm = src % from.r.mips, dm = dst % to.r.mips;
+      const auto place = [&](UINT have, UINT room, UINT f, UINT u, UINT &begin, UINT &count, UINT &where) {
+         const UINT blocks = (have + f - 1) / f, places = f > u ? room / f : (room + u - 1) / u, n = 1 + pick(std::min(blocks, places));
+         begin = pick(blocks - n + 1) * f; count = std::min(have - begin, n * f);
+         where = f > u ? pick(room - n * f + 1) : pick(places - n + 1) * u;
+      };
+      UINT x, y, z, w, h, d, dx, dy, dz;
+      place(from.r.mipWidth(sm), to.r.mipWidth(dm), fs, ts, x, w, dx);
+      place(from.r.mipHeight(sm), to.r.mipHeight(dm), fs, ts, y, h, dy);
+      place(from.r.mipDepth(sm), to.r.mipDepth(dm), 1, 1, z, d, dz);
+      const D3D10_DDI_BOX box{LONG(x), LONG(y), LONG(z), LONG(x + w), LONG(y + h), LONG(z + d)};
+      uploading = false;
+      t.pfnResourceCopyRegion({&dev}, {&to.r}, dst, dx, dy, dz, {&from.r}, src, &box, pick(3));
+      uploading = true;
+      const std::vector<uint16_t> before = *from.want;
+      for (UINT k = 0; k < d; ++k) for (UINT j = 0; j < from.shape.blocks(h); ++j)
+         std::copy_n(&before[at(from, src, x, y + j * fs, z + k)], from.shape.row(w), &(*to.want)[at(to, dst, dx, dy + j * ts, dz + k)]);
+   };
+   const auto update_buffer = [&](Thing &a) {
+      const UINT size = UINT(a.r.size);
+      constexpr UINT hints[]{D3D11_1DDI_COPY_DISCARD, D3D11_1DDI_COPY_NO_OVERWRITE};
+      UINT begin = 0, end = size, flags = pick(4) ? 0 : hints[pick(2)];
+      if (pick(6)) { UINT count; some(size, pick(2) ? 64 : size, 4, begin, count); end = begin + count; }
+      if (flags == D3D11_1DDI_COPY_NO_OVERWRITE) // Only for what is not in use.
+         for (UINT i = begin / 4; i < (end + 3) / 4; ++i) if (a.busy[i] > completed) flags = 0;
+      if (flags == D3D11_1DDI_COPY_DISCARD) a.want->assign(size, UNKNOWN);
+      fresh(end - begin);
+      const D3D10_DDI_BOX box{LONG(begin), 0, 0, LONG(end), 1, 1};
+      t.pfnResourceUpdateSubresourceUP({&dev}, {&a.r}, 0, begin || end != size || pick(2) ? &box : nullptr, data.data(), 0, 0, flags);
+      std::copy(data.begin(), data.end(), a.want->begin() + begin);
+      std::fill(data.begin(), data.end(), 0xee);
+   };
+   const auto copy_buffer = [&](Thing &to, Thing &from) {
+      UINT begin, count; some(UINT(from.r.size), UINT(std::min(from.r.size, to.r.size)), 4, begin, count);
+      const UINT where = pick(UINT(to.r.size) - count + 1) & ~3u;
+      const D3D10_DDI_BOX box{LONG(begin), 0, 0, LONG(begin + count), 1, 1};
+      uploading = false; t.pfnResourceCopyRegion({&dev}, {&to.r}, 0, where, 0, 0, {&from.r}, 0, &box, 0); uploading = true;
+      const std::vector<uint16_t> before(from.want->begin() + begin, from.want->begin() + begin + count);
+      std::copy(before.begin(), before.end(), to.want->begin() + where);
+      use(from, begin, begin + count); use(to, where, where + count);
+   };
+   /* Clears wait for the render pass of their image, or for a copy of it. */
+   const auto clear = [&](UINT i) {
+      Thing &a = textures[i]; const Target &to = targets[i];
+      const uint8_t value = uint8_t(random()); FLOAT color[4]; std::fill_n(color, 4, value / 255.0f);
+      const size_t commands = recorded.size();
+      t.pfnClearRenderTargetView({&dev}, {&targets[i].view}, color);
+      CHECK(recorded.size() == commands && !dev.pendingClears.empty());
+      for (UINT layer = 0; layer < to.layers; ++layer)
+         std::fill_n(a.want->begin() + a.shape.at(to.mip, layer), a.shape.size(to.mip), value);
+   };
+   UINT passed = 0;
+   const auto beside = [&](const Thing &x, const Thing &y, auto &&copy) {
+      size_t waiting = dev.pendingClears.size();
+      for (const PendingClear &c : dev.pendingClears) for (const Thing *thing : {&x, &y})
+         if (thing->r.kind == ResKind::Image && (c.view->res == &thing->r || object<Image>(thing->r.storage.image)->shared)) waiting = 0;
+      copy();
+      CHECK(dev.pendingClears.size() == waiting); passed += waiting != 0;
+   };
+   const auto any = [&]() -> Thing & {
+      const UINT i = pick(std::size(shapes) + 4); return i < std::size(shapes) ? textures[i] : buffers_[i - std::size(shapes)];
+   };
+   const auto check = [&] {
+      for (auto &a : textures) CHECK(same(a.cpu(), *a.want));
+      for (auto &a : stagings) CHECK(same(a.cpu(), *a.want));
+      for (auto &a : buffers_) CHECK(same(a.cpu(), *a.want));
+   };
+   UINT draws = 0, checks = 0;
+   for (UINT step = 0; step < 1500; ++step) {
+      const UINT kind = pick(17), count = pick(3) ? 1 + pick(6) : 1 + pick(30);
+      Thing &a = textures[pick(std::size(shapes))], &b = buffers_[pick(4)], &s = stagings[pick(2)];
+      const bool one = pick(2); // Often many copies into one resource.
+      for (UINT i = 0; i < count; ++i) {
+         if (kind < 4) { Thing &to = one ? a : textures[pick(std::size(shapes))]; beside(to, to, [&] { update_texture(to); }); }
+         else if (kind < 6) {
+            Thing &from = textures[pick(PLAIN)], &to = one && &a < &textures[PLAIN] ? a : textures[pick(PLAIN)];
+            if (from.want != to.want || &from == &to) beside(to, from, [&] { copy_texture(to, from); });
+         } else if (kind == 6) {
+            Thing &from = textures[PLAIN + pick(2)], &to = textures[PLAIN + pick(2)];
+            beside(to, from, [&] { copy_texture(to, from); });
+         } else if (kind < 9) { // Through one staging texture, in both directions.
+            Thing &other = textures[pick(PLAIN)]; const bool down = pick(2);
+            beside(s, other, [&] { if (down) copy_texture(s, other); else copy_texture(other, s); });
+         }
+         else if (kind < 12) { Thing &to = one ? b : buffers_[pick(4)]; beside(to, to, [&] { update_buffer(to); }); }
+         else if (kind == 12) { Thing &to = one ? b : buffers_[pick(4)], &from = buffers_[pick(4)]; beside(to, from, [&] { copy_buffer(to, from); }); }
+         else if (i > 4) break;
+         else if (kind == 16) { constexpr UINT own[]{0, 1, 2, 3, 5}; clear(own[pick(5)]); }
+         else if (kind == 13) { Thing &r = any(); draw_reads(dev, r.r, *r.want); use(r, 0, r.r.size); ++draws; }
+         else if (kind == 14) { Thing &r = any(); draw_writes(dev, r.r, *r.want, uint8_t(random())); use(r, 0, r.r.size); ++draws; }
+         else if (pick(2)) submit(dev);
+         else complete(dev);
+         CHECK(!errors && !waits && SUCCEEDED(dev.lost));
+      }
+      if (step % 100 == 99) {
+         submit(dev); while (!queued.empty()) complete(dev);
+         check(); ++checks;
+      }
+      /* An image which no command has used yet gets its layout again. */
+      if (!pick(20) && a.r.storage.lastUse != dev.recordingSeq()) a.r.storage.layoutReady = false;
+   }
+   CHECK(draws > 100 && checks == 15 && separated > 1000 && passed > 200 && (dedup ? joined > 700 : !joined));
+   for (auto &a : textures) storage_destroy(&dev, a.r.storage, true);
+   for (auto &a : stagings) slice_release(&dev, a.r.slice, 0);
+   for (auto &a : buffers_) slice_release(&dev, a.r.slice, 0);
+   upload_destroy(&dev); CHECK(!images && !buffers && !memories && !waits);
+}
+
+/* An update of a part leaves the rest alone and what earlier work reads. It
+ * never waits: the CPU carries over what little there is, else the GPU copies. */
+static void buffer_updates()
+{
+   enum State { Idle, Read, ReadSubmitted, Written, WrittenSubmitted, Done };
+   constexpr UINT begin = 64, part = 256;
+   for (const UINT size : {part + 4096, part + 4096 + 4, 100000u}) for (const bool whole : {false, true})
+   for (const UINT flags : {0, int(D3D11_1DDI_COPY_DISCARD), int(D3D11_1DDI_COPY_NO_OVERWRITE)})
+   for (const State state : {Idle, Read, ReadSubmitted, Written, WrittenSubmitted, Done}) for (const bool unmapped : {false, true}) {
+      Adapter adapter; Device dev; init_rows(dev, adapter);
+      D3DWDDM1_3DDI_DEVICEFUNCS t; device_fill_table13(&t);
+      Resource r; r.dev = &dev; r.size = r.width = size;
+      CHECK(resource_slice_alloc(&r, &r.slice) == S_OK);
+      std::vector<uint8_t> data(size); fill(data);
+      std::memcpy(r.slice.cpu(), data.data(), size);
+      std::vector<uint16_t> want(data.begin(), data.end());
+      auto early = want; // Without a promise the update does not show there.
+      if (flags == D3D11_1DDI_COPY_NO_OVERWRITE && !whole) std::fill_n(early.begin() + begin, part, UNKNOWN);
+      if (state == Read || state == ReadSubmitted || state == Done) draw_reads(dev, r, early);
+      if (state == Written || state == WrittenSubmitted) draw_writes(dev, r, want, 0x5a);
+      if (state == ReadSubmitted || state == WrittenSubmitted || state == Done) submit(dev);
+      if (state == Done) complete(dev);
+
+      const Slice before = r.slice; const size_t commands = recorded.size();
+      const D3D10_DDI_BOX box{LONG(begin), 0, 0, LONG(begin + part), 1, 1};
+      uint8_t *const mapping = r.slice.chunk->cpu;
+      if (unmapped) r.slice.chunk->cpu = nullptr; // As after an Offer.
+      data.assign(size, 0xc3);
+      t.pfnResourceUpdateSubresourceUP({&dev}, {&r}, 0, whole ? nullptr : &box, data.data(), 0, 0, flags);
+      if (flags == D3D11_1DDI_COPY_DISCARD) want.assign(size, UNKNOWN);
+      std::fill_n(want.begin() + (whole ? 0 : begin), whole ? size : part, 0xc3);
+
+      const bool writing = state == Written || state == WrittenSubmitted, reading = state == Read || state == ReadSubmitted;
+      const bool forget = whole || flags == D3D11_1DDI_COPY_DISCARD, little = size - part <= 4096;
+      const bool patched = !forget && (writing || (reading && !flags && !little));
+      const bool renamed = (writing || reading) && (forget || (!writing && !flags && little));
+      CHECK(!errors && !waits && recorded.size() == commands + patched);
+      CHECK((r.slice.chunk != before.chunk || r.slice.offset != before.offset) == renamed);
+      CHECK(!renamed || (!r.sliceLastUse && !r.sliceLastWrite));
+      before.chunk->cpu = mapping;
+      CHECK(patched ? r.sliceLastWrite == dev.recordingSeq() && r.sliceLastUse == dev.recordingSeq() : same(r.slice.cpu(), want));
+      draw_reads(dev, r, want); submit(dev);
+      while (!queued.empty()) complete(dev);
+      CHECK(same(r.slice.cpu(), want));
+      slice_release(&dev, r.slice, 0); upload_destroy(&dev); CHECK(!buffers && !memories && !waits);
+   }
+}
+
+/* A submission can write to 16 allocations of the runtime at most. Copies to
+ * more of them go into another one, and none is recorded if that fails. The
+ * same goes for a clear which waited for all of them. */
+static void copies_to_displayable_images()
+{
+   for (const bool clearing : {false, true}) for (const bool failing : {false, true}) {
+      Adapter adapter; Device dev; init_rows(dev, adapter);
+      D3D10DDI_DEVICEFUNCS t{}; resource_fill_table(&t); draw_fill_table(&t);
+      static std::vector<std::vector<uint32_t>> written; static bool fail;
+      written.clear(); fail = failing;
+      dev.vk.EndCommandBuffer = [](VkCommandBuffer) VKAPI_CALL { return VK_SUCCESS; };
+      dev.vk.ResetCommandBuffer = [](VkCommandBuffer, VkCommandBufferResetFlags) VKAPI_CALL { return VK_SUCCESS; };
+      dev.vk.QueueSubmit2 = [](VkQueue, uint32_t count, const VkSubmitInfo2 *in, VkFence) VKAPI_CALL {
+         CHECK(count == 1 && in->pNext);
+         if (fail) return VK_ERROR_DEVICE_LOST;
+         const auto *w = static_cast<const wsi_win32_written_primaries *>(in->pNext);
+         written.emplace_back(w->allocations, w->allocations + w->count);
+         queued.push_back({in->pSignalSemaphoreInfos->value, std::move(recorded)}); recorded.clear();
+         return VK_SUCCESS;
+      };
+      dev.freeCommands.push_back((VkCommandBuffer)(uintptr_t)9);
+      Resource images_[17]; std::vector<uint16_t> want[17];
+      for (UINT i = 0; i < 17; ++i) {
+         Resource &r = images_[i];
+         r.dev = &dev; r.kind = ResKind::Image; r.format = DXGI_FORMAT_B8G8R8A8_UNORM; r.vkFormat = VK_FORMAT_B8G8R8A8_UNORM;
+         r.aspects = VK_IMAGE_ASPECT_COLOR_BIT; r.dim = D3D10DDIRESOURCE_TEXTURE2D; r.imageType = VK_IMAGE_TYPE_2D;
+         r.width = r.height = 4; r.maps.resize(1);
+         CHECK(image_create(&dev, &r) == S_OK);
+         r.storage.writtenAllocation = 100 + i;
+      }
+      const auto update = [&](UINT i, uint8_t value) {
+         std::vector<uint8_t> data(64, value); want[i].assign(64, value);
+         t.pfnResourceUpdateSubresourceUP({&dev}, {&images_[i]}, 0, nullptr, data.data(), 16, 64);
+      };
+      Target last; last.init(dev, images_[16], 0, 1);
+      if (clearing) {
+         FLOAT color[]{17 / 255.0f, 17 / 255.0f, 17 / 255.0f, 17 / 255.0f}; want[16].assign(64, 17);
+         t.pfnClearRenderTargetView({&dev}, {&last.view}, color);
+      }
+      for (UINT i = 0; i < 16; ++i) update(i, uint8_t(i + 1));
+      CHECK(!errors && queued.empty() && recorded.size() == 16 && dev.writtenCount == 16 && dev.pendingClears.size() == clearing);
+      if (clearing) flush_pending_clears(&dev, nullptr);
+      else update(16, 17);
+      if (failing) CHECK(errors && FAILED(dev.lost) && recorded.size() == 16 && !images_[16].storage.lastUse);
+      else {
+         CHECK(!errors && queued.size() == 1 && recorded.size() == 1 && dev.writtenCount == 1 && dev.writtenAllocations[0] == 116);
+         CHECK(written.size() == 1 && written[0].size() == 16 && written[0][0] == 100 && written[0][15] == 115);
+         CHECK(images_[0].storage.lastUse == 7 && images_[16].storage.lastUse == 8);
+         if (!clearing) update(16, 18);
+         CHECK(dev.writtenCount == 1);
+         CHECK(flush(&dev, false) == S_OK && queued.size() == 2 && written[1] == std::vector<uint32_t>{116});
+         while (!queued.empty()) complete(dev);
+         for (UINT i = 0; i < 17; ++i) CHECK(same(object<Image>(images_[i].storage.image)->bytes.data(), want[i]));
+      }
+      for (Resource &r : images_) storage_destroy(&dev, r.storage, true);
+      upload_destroy(&dev); CHECK(!images && !buffers && !memories && !waits);
+   }
+}
+
+/* Whatever fails, the buffer keeps its bytes and its storage, and what was
+ * taken for the update goes back. */
+static void buffer_update_failures()
+{
+   enum Failure { NoStorage, NoUpload, NoMapping, NoCommands, Lost };
+   for (const Failure failure : {NoStorage, NoUpload, NoMapping, NoCommands, Lost}) {
+      Adapter adapter; Device dev; init_rows(dev, adapter);
+      D3D10DDI_DEVICEFUNCS t{}; resource_fill_table(&t);
+      const UINT size = failure == NoStorage || failure == NoMapping ? 4000 : 100000; // The CPU or the GPU
+      Resource r; r.dev = &dev; r.size = r.width = size;
+      CHECK(resource_slice_alloc(&r, &r.slice) == S_OK);
+      std::vector<uint8_t> data(size); fill(data); std::memcpy(r.slice.cpu(), data.data(), size);
+      std::vector<uint16_t> want(data.begin(), data.end());
+      draw_reads(dev, r, want);
+      std::vector<Slice> taken; Slice slice;
+      if (failure == NoStorage) { failStage = 2; while (SUCCEEDED(resource_slice_alloc(&r, &slice))) taken.push_back(slice); }
+      CHECK(slice_alloc(&dev, 16, 16, &slice) == (failure == NoStorage ? E_OUTOFMEMORY : S_OK));
+      if (failure == NoUpload) { failStage = 2; dev.currentChunk->used = dev.currentChunk->size; }
+      if (failure == NoCommands) { submit(dev); dev.freeCommands.clear(); }
+      if (failure == Lost) dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+      uint8_t *const mapped = r.slice.chunk->cpu;
+      if (failure == NoMapping) { failStage = 7; r.slice.chunk->cpu = nullptr; }
+      const Slice before = r.slice; const uint64_t last = r.sliceLastUse;
+      std::vector<uint32_t> live; for (const Chunk *c : dev.chunks) live.push_back(c->live);
+      const size_t commands = recorded.size(); errors = 0;
+      const D3D10_DDI_BOX box{64, 0, 0, 320, 1, 1};
+      data.assign(256, 0xc3);
+      t.pfnResourceUpdateSubresourceUP({&dev}, {&r}, 0, &box, data.data(), 0, 0);
+      r.slice.chunk->cpu = mapped;
+      CHECK(errors && recorded.size() == commands && r.slice.chunk == before.chunk && r.slice.offset == before.offset);
+      CHECK(r.sliceLastUse == last && !r.sliceLastWrite && same(r.slice.cpu(), want) && dev.chunks.size() == live.size());
+      for (size_t i = 0; i < live.size(); ++i) CHECK(dev.chunks[i]->live == live[i]);
+      CHECK(FAILED(dev.lost) == (failure == NoCommands || failure == Lost));
+      if (failure == NoStorage || failure == NoUpload) CHECK(errors == 1 && error == E_OUTOFMEMORY);
+      /* Nothing is wrong with the next one. */
+      failStage = errors = 0; dev.lost = S_OK;
+      if (failure == NoCommands) dev.freeCommands.push_back((VkCommandBuffer)(uintptr_t)2);
+      t.pfnResourceUpdateSubresourceUP({&dev}, {&r}, 0, &box, data.data(), 0, 0);
+      std::fill_n(want.begin() + 64, 256, 0xc3);
+      CHECK(!errors); draw_reads(dev, r, want); submit(dev);
+      while (!queued.empty()) complete(dev);
+      CHECK(same(r.slice.cpu(), want) && !waits);
+      for (const Slice &s : taken) slice_release(&dev, s, 0);
+      if (failure != NoStorage) slice_release(&dev, slice, 0);
+      slice_release(&dev, r.slice, 0); upload_destroy(&dev); CHECK(!buffers && !memories);
+   }
+}
 }
 
 void overlap_contracts()
 {
+   buffer_updates(); buffer_update_failures(); copies_to_displayable_images();
+   for (uint32_t seed = 1; seed <= 6; ++seed) copies_in_a_row(seed, seed % 3);
+   std::puts("PASS: copies in a row wait only for those they have something in common with, partial buffer updates never wait for the GPU, and the order between two barriers makes no difference (CPU control)");
    dxgi_linear_destination_contract();
    dxgi_self_blt(1, 1, 3, 2); dxgi_self_blt(3, 2, 1, 1);
    buffer_copy(4, 12); buffer_copy(12, 4);
