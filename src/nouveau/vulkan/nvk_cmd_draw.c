@@ -2179,8 +2179,13 @@ nvk_cmd_bind_graphics_shader(struct nvk_cmd_buffer *cmd,
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
    }
 
+   const VkShaderStageFlags bit = mesa_to_vk_shader_stage(stage);
    cmd->state.gfx.shaders[stage] = shader;
-   cmd->state.gfx.shaders_dirty |= mesa_to_vk_shader_stage(stage);
+   cmd->state.gfx.shaders_dirty |= bit;
+   if (shader != NULL)
+      cmd->state.gfx.shaders_bound |= bit;
+   else
+      cmd->state.gfx.shaders_bound &= ~bit;
 }
 
 #define NVK_MME_TESS_PARAMS(domain, spacing, prims) \
@@ -2555,22 +2560,24 @@ nvk_cmd_update_cbuf_groups(struct nvk_cmd_buffer *cmd)
 {
    struct nvk_graphics_state *gfx = &cmd->state.gfx;
 
-   const struct nvk_shader *mesh_shader = gfx->shaders[MESA_SHADER_MESH];
+   /* Without mesh shaders every stage has a group of its own */
+   const bool has_mesh_stages = nvk_cmd_buffer_3d_cls(cmd) >= TURING_A;
+   const struct nvk_shader *mesh_shader =
+      has_mesh_stages ? gfx->shaders[MESA_SHADER_MESH] : NULL;
    const bool has_task_shader =
       mesh_shader != NULL && mesh_shader->info.mesh.has_task_shader;
 
    struct nvk_root_reads reads = { 0 };
    uint32_t memory_sets = 0;
    uint32_t used_groups = 0;
-   for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
+   u_foreach_bit(stage, gfx->shaders_bound) {
       const struct nvk_shader *shader = gfx->shaders[stage];
-      if (shader == NULL)
-         continue;
 
       reads.bits |= shader->cbuf_map.root_reads.bits;
       memory_sets |= shader->cbuf_memory_sets;
 
-      const uint32_t g = nvk_cbuf_binding_for_stage(stage, has_task_shader);
+      const uint32_t g = !has_mesh_stages ? stage :
+         nvk_cbuf_binding_for_stage(stage, has_task_shader);
       struct nvk_cbuf_group *group = &gfx->cbuf_groups[g];
       used_groups |= BITFIELD_BIT(g);
       if (group->shader == shader)
@@ -2721,11 +2728,9 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
    if (nvk_cmd_buffer_3d_cls(cmd) >= TURING_A) {
       nvk_cmd_emit_turing_shaders(cmd);
    } else {
-      for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage <= MESA_SHADER_FRAGMENT; stage++) {
-         if (!(gfx->shaders_dirty & mesa_to_vk_shader_stage(stage)))
-            continue;
-
+      u_foreach_bit(stage, gfx->shaders_dirty & NVK_SHADER_STAGE_GRAPHICS_BITS &
+                           ~(VK_SHADER_STAGE_TASK_BIT_EXT |
+                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
          /* See mesa_to_nv9097_shader_type() */
          STATIC_ASSERT(NV9097_SET_PIPELINE_SHADER_TYPE_VERTEX ==
                        MESA_SHADER_VERTEX + 1);
@@ -2747,13 +2752,8 @@ nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
    }
 
    if (gfx->shaders_dirty & NVK_SHADER_STAGE_VTGM_BITS) {
-      const struct nvk_shader *last_vtgm = NULL;
-      u_foreach_bit(s, NVK_SHADER_STAGE_VTGM_BITS) {
-         mesa_shader_stage stage = vk_to_mesa_shader_stage(1 << s);
-         if (gfx->shaders[stage] != NULL)
-            last_vtgm = gfx->shaders[stage];
-      }
-
+      const struct nvk_shader *last_vtgm =
+         gfx->shaders[nvk_last_vtgm_shader_stage(gfx->shaders_bound)];
       assert(last_vtgm->vtgm_push_dw_count > last_vtgm->push_dw_count);
       if (last_vtgm->vtgm_setup_id == 0 ||
           gfx->hw_shaders.vtgm_setup_id != last_vtgm->vtgm_setup_id) {

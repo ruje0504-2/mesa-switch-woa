@@ -73,6 +73,8 @@ public:
    void restart();
    /* This command buffer knows nothing yet. */
    void begin(VkCommandBuffer cmd);
+   /* Somebody else took the shader away. */
+   void unbind() { now_.shader = nullptr; }
    void change();
    ExpectedDispatch dispatch(bool require_nonzero_direct = false);
    /* Has the dispatches between these calls counted. */

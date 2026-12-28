@@ -391,6 +391,7 @@ struct nvk_graphics_state {
    struct nvk_descriptor_state descriptors;
 
    VkShaderStageFlags shaders_dirty;
+   VkShaderStageFlags shaders_bound; /* Those of shaders[] which aren't NULL */
    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
    struct nvk_shader_shadow hw_shaders;
 

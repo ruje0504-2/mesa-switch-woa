@@ -1328,6 +1328,40 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
 }
 
+/** Leaves the shader to the next draw or dispatch
+ *
+ * Returns false if there is no memory for its calls and spills.
+ */
+static inline bool
+nvk_cmd_bind_shader(struct nvk_cmd_buffer *cmd, mesa_shader_stage stage,
+                    struct vk_shader *vk_shader)
+{
+   struct nvk_shader *shader = container_of(vk_shader, struct nvk_shader, vk);
+   const bool compute = stage == MESA_SHADER_COMPUTE ||
+                        stage == MESA_SHADER_KERNEL;
+
+   /* Usually true for the stages which nobody uses */
+   if (!compute && cmd->state.gfx.shaders[stage] == shader)
+      return true;
+
+   if (shader != NULL && (shader->info.slm_size | shader->info.crs_size)) {
+      VkResult result = nvk_device_ensure_slm(nvk_cmd_buffer_device(cmd),
+                                              shader->info.slm_size,
+                                              shader->info.crs_size);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return false;
+      }
+   }
+
+   if (compute)
+      nvk_cmd_bind_compute_shader(cmd, shader);
+   else
+      nvk_cmd_bind_graphics_shader(cmd, stage, shader);
+
+   return true;
+}
+
 void
 nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
                      uint32_t stage_count,
@@ -1335,31 +1369,36 @@ nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
                      struct vk_shader ** const shaders)
 {
    struct nvk_cmd_buffer *cmd = container_of(vk_cmd, struct nvk_cmd_buffer, vk);
-   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 
    for (uint32_t i = 0; i < stage_count; i++) {
-      struct nvk_shader *shader =
-         container_of(shaders[i], struct nvk_shader, vk);
-      const bool compute = stages[i] == MESA_SHADER_COMPUTE ||
-                           stages[i] == MESA_SHADER_KERNEL;
+      if (!nvk_cmd_bind_shader(cmd, stages[i], shaders[i]))
+         return;
+   }
+}
 
-      /* Usually true for the stages which nobody uses */
-      if (!compute && cmd->state.gfx.shaders[stages[i]] == shader)
-         continue;
+/* Does what vk_common_CmdBindShadersEXT() does without making lists first */
+VKAPI_ATTR void VKAPI_CALL
+nvk_CmdBindShadersEXT(VkCommandBuffer commandBuffer,
+                      uint32_t stageCount,
+                      const VkShaderStageFlagBits *pStages,
+                      const VkShaderEXT *pShaders)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 
-      if (shader != NULL && (shader->info.slm_size | shader->info.crs_size)) {
-         VkResult result = nvk_device_ensure_slm(dev, shader->info.slm_size,
-                                                 shader->info.crs_size);
-         if (result != VK_SUCCESS) {
-            vk_command_buffer_set_error(vk_cmd, result);
-            return;
-         }
-      }
+   VkShaderStageFlags stages = 0;
+   for (uint32_t i = 0; i < stageCount; i++)
+      stages |= pStages[i];
 
-      if (compute)
-         nvk_cmd_bind_compute_shader(cmd, shader);
-      else
-         nvk_cmd_bind_graphics_shader(cmd, stages[i], shader);
+   if (stages & cmd->vk.pipeline_shader_stages)
+      vk_cmd_unbind_pipelines_for_stages(&cmd->vk, stages);
+   if (stages & ~VK_SHADER_STAGE_COMPUTE_BIT)
+      vk_cmd_set_rp_attachments(&cmd->vk, ~0);
+
+   for (uint32_t i = 0; i < stageCount; i++) {
+      if (!nvk_cmd_bind_shader(cmd, vk_to_mesa_shader_stage(pStages[i]),
+                               pShaders == NULL ? NULL :
+                               vk_shader_from_handle(pShaders[i])))
+         return;
    }
 }
 
