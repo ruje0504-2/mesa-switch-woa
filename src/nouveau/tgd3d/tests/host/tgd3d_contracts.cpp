@@ -28,7 +28,6 @@ static void absent(const char *what)
    std::exit(1);
 }
 #define ABSENT(name) void name() { absent(#name); }
-ABSENT(device_contracts)
 ABSENT(video_contracts)
 ABSENT(frame_pacing_contracts)
 ABSENT(legacy9_blend_contracts)
@@ -105,6 +104,7 @@ static const Contract contracts[] = {
    C(presentation_rotation_contract), C(runtime_contracts), C(runtime_queue_contracts), C(resource_creation_contracts),
    C(offer_contracts), C(shader_program_contracts), C(sampled_depth_contract),
    {"sampled_depth_contract with handles", [] { sampled_depth_contract(true); }},
+   C(device_contracts),
 };
 #undef C
 

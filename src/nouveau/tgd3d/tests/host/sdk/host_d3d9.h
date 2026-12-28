@@ -298,6 +298,7 @@ struct D3DDDI_DEVICEFUNCS {
    HRESULT (APIENTRY *pfnLock)(HANDLE, D3DDDIARG_LOCK *);
    HostSet<D3DDDIARG_UNLOCK> pfnUnlock;
    HostSet<D3DDDIARG_UPDATESUBRESOURCEUP> pfnUpdateSubresourceUP;
+   HostSet<void> pfnBufBlt, pfnTexBlt, pfnVolBlt; /* of earlier versions */
    HostSet<D3DDDIARG_BUFFERBLT1> pfnBufBlt1;
    HostSet<D3DDDIARG_TEXBLT1> pfnTexBlt1;
    HostSet<D3DDDIARG_VOLUMEBLT1> pfnVolBlt1;

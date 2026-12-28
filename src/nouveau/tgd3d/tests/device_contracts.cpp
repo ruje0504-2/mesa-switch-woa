@@ -893,14 +893,15 @@ static void legacy9_initialization_contract()
    }
    auto *legacy = static_cast<legacy9::LegacyDevice *>(device);
    Device *graphics = legacy->slot.state;
-   // The D3D9 layer computes the effective rectangle on the next draw.
-   // Native scissoring stays enabled even when API scissoring is off.
-   struct Transition { UINT id, before, after, dirty; };
+   // The D3D9 layer computes the effective rectangle and encodes the depth
+   // state on the next draw. Native scissoring stays enabled even when API
+   // scissoring is off.
+   struct Transition { UINT id, before, after, dirty, stale; };
    const Transition changes[] = {
-      {D3DRS_CULLMODE, D3DCULL_CCW, D3DCULL_NONE, DIRTY_RASTERIZER},
-      {D3DRS_SCISSORTESTENABLE, FALSE, TRUE, 0},
-      {D3DRS_ZWRITEENABLE, FALSE, TRUE, DIRTY_DEPTH_STENCIL},
-      {D3DRS_ZFUNC, D3DCMP_LESSEQUAL, D3DCMP_NEVER, DIRTY_DEPTH_STENCIL},
+      {D3DRS_CULLMODE, D3DCULL_CCW, D3DCULL_NONE, DIRTY_RASTERIZER, legacy9::STALE_RASTERIZER},
+      {D3DRS_SCISSORTESTENABLE, FALSE, TRUE, 0, legacy9::STALE_RASTERIZER},
+      {D3DRS_ZWRITEENABLE, FALSE, TRUE, 0, legacy9::STALE_DEPTH},
+      {D3DRS_ZFUNC, D3DCMP_LESSEQUAL, D3DCMP_NEVER, 0, legacy9::STALE_DEPTH},
    };
    for (const auto &change : changes) {
       state = {static_cast<D3DDDIRENDERSTATETYPE>(change.id), change.before};
@@ -910,7 +911,7 @@ static void legacy9_initialization_contract()
          legacy->stale = 0;
          state.Value = value;
          CHECK(table.pfnSetRenderState(device, &state) == S_OK);
-         CHECK(graphics->dirty == change.dirty && legacy->stale == legacy9::STALE_OUTPUT);
+         CHECK(graphics->dirty == change.dirty && legacy->stale == change.stale);
          graphics->dirty = 0;
          legacy->stale = 0;
          CHECK(table.pfnSetRenderState(device, &state) == S_OK);
