@@ -221,6 +221,10 @@ struct ImageStorage {
       UINT mip = 0, layer = 0;
       bool sampled = false;
    } blitViews[4];                        /* follows backing across identity rotation */
+   /* Entries for this image in the caches of `View`. Too many are counted once
+    * one was replaced or went without its image, but never too few. */
+   uint32_t cachedViews = 0;
+   bool viewsDeferred = false;          /* others may wait for their destruction */
 };
 
 struct SubLayout {
@@ -237,7 +241,7 @@ struct MapState {
 
 struct Resource {
    Device *dev = nullptr;
-   Resource *next = nullptr;           /* device-owned list; no allocation on creation */
+   Resource *next = nullptr, *previous = nullptr; /* device-owned list; no allocation on creation */
    D3D10DDI_HRTRESOURCE hRT = {};
    D3D10DDIRESOURCE_TYPE dim = D3D10DDIRESOURCE_BUFFER;
    UINT usage = 0, bind = 0, mapFlags = 0, misc = 0, structureStride = 0;
@@ -288,6 +292,7 @@ struct View {
    Device *dev = nullptr;
    Resource *res = nullptr;
    View *next = nullptr;
+   uint32_t index = 0;               /* in Device::views */
    ViewType type = ViewType::SRV;
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
    uint16_t formatFlags = 0;
@@ -598,6 +603,7 @@ struct StageBindings {
    /* Slots which the draws of the open render pass have looked at, for as
     * long as they are not dirty again: see prepare_reads(). */
    uint32_t srvChecked[D3D_SRV_SLOTS / 32] = {};
+   uint32_t srvEnd = 0; /* Of the slots which ever had a view, but for texture_replace(). */
    VkShaderEXT bound = VK_NULL_HANDLE;
 
    void textures_changed() { samplerDirty = ~0u; for (auto &word : srvDirty) word = ~0u; }
@@ -1264,6 +1270,7 @@ void state_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::R
 void set_constant_buffers(Device *dev, Stage stage, UINT start, UINT count,
                           const D3D10DDI_HRESOURCE *buffers,
                           const UINT *first = nullptr, const UINT *sizes = nullptr);
+UINT srvs_extend(Device *, Stage, UINT start, UINT count, const D3D10DDI_HSHADERRESOURCEVIEW *);
 void set_shader_resources(Device *, Stage, UINT, UINT, const D3D10DDI_HSHADERRESOURCEVIEW *);
 void set_samplers(Device *, Stage, UINT, UINT, const D3D10DDI_HSAMPLER *);
 bool blend_uses_dual_source_slow(const BlendState &state);

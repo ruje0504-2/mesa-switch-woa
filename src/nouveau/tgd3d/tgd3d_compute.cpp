@@ -10,9 +10,8 @@ void APIENTRY CsSetShaderResources(D3D10DDI_HDEVICE h, UINT start, UINT count,
                                    const D3D10DDI_HSHADERRESOURCEVIEW *views)
 {
    Device *dev = D(h);
-   if (start > D3D_SRV_SLOTS || count > D3D_SRV_SLOTS - start || (count && !views)) {
-      TG_ERROR(dev, E_INVALIDARG); return;
-   }
+   if (count && !views) { TG_ERROR(dev, E_INVALIDARG); return; }
+   count = srvs_extend(dev, STAGE_CS, start, count, views);
    for (UINT i = 0; i < count; ++i) {
       const View *v = static_cast<const View *>(views[i].pDrvPrivate);
       if (v && (v->dev != dev || v->type != ViewType::SRV)) { TG_ERROR(dev, E_INVALIDARG); return; }

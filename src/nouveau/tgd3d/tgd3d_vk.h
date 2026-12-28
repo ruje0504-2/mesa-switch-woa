@@ -189,6 +189,7 @@ enum : uint32_t {
    D3D_CB_SLOTS = 14,       /* D3D10_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT */
    D3D_SAMPLER_SLOTS = 16,
    D3D_SRV_SLOTS = 128,
+   D3D9_SRV_SLOTS = 48, /* Of a stage in Direct3D 9: three for each of 16 samplers. */
    D3D_UAV_SLOTS = 64,
    /* Set 0: uniform buffers, binding = stage * cbSlots + slot.
     * Set 1: stage * SET1_STRIDE + [0,16) samplers, + 16 + [0,128) sampled images.

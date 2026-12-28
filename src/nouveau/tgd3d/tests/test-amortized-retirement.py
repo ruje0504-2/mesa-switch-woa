@@ -58,7 +58,7 @@ res_view_get = "\n".join((
     slice_between(resource_cpp, "static const View::Entry *view_entry(", "static View *view_init("),
     slice_between(tgd3d_h, "static inline bool view_get_handle(", "\n}", include_end=True),
 ))
-res_view_destroy = slice_between(resource_cpp, "static void view_destroy(", "   view->~View();\n}", include_end=True)
+res_view_destroy = slice_between(resource_cpp, "static void view_release_images(", "   view->~View();\n}", include_end=True)
 
 dxgi_present = slice_between(dxgi_cpp, "static HRESULT present_result(", "static bool inside(")
 dxgi_present1 = slice_between(dxgi_cpp, "static HRESULT APIENTRY Present1(", "static bool mpo_plane(")
@@ -166,6 +166,7 @@ static inline bool FAILED(HRESULT hr) { return hr < 0; }
 constexpr UINT D3D10_0_DDI_INTERFACE_VERSION = 0x00030001u;
 constexpr UINT D3D11_1_DDI_INTERFACE_VERSION = 0x00070001u;
 constexpr UINT D3DWDDM2_0_DDI_INTERFACE_VERSION = 0x00080001u;
+constexpr UINT D3D9_RUNTIME_INTERFACE = 9, D3D9_SRV_SLOTS = 48;
 constexpr DWORD INFINITE = 0xFFFFFFFFu;
 constexpr UINT D3D10_DDI_USAGE_DEFAULT = 0, D3D10_DDI_USAGE_IMMUTABLE = 1, D3D10_DDI_USAGE_DYNAMIC = 2, D3D10_DDI_USAGE_STAGING = 3;
 constexpr uint64_t TGD3D_MAX_IN_FLIGHT = 8;
@@ -491,6 +492,8 @@ struct ImageStorage {
       UINT mip = 0, layer = 0;
       bool sampled = false;
    } blitViews[4];
+   uint32_t cachedViews = 0;
+   bool viewsDeferred = false;
 };
 struct View;
 struct Resource {
@@ -521,6 +524,7 @@ struct View {
    Device *dev = nullptr;
    Resource *res = nullptr;
    View *next = nullptr;
+   uint32_t index = 0;
    ViewType type = ViewType::SRV;
    uint32_t handle = 0;
    uint8_t handleKind = 0;
@@ -590,6 +594,7 @@ struct VkDeviceApi {
    VkResult (*EndCommandBuffer)(VkCommandBuffer) = nullptr;
    VkResult (*QueueSubmit2)(VkQueue, uint32_t, const VkSubmitInfo2 *, uintptr_t) = nullptr;
 };
+struct PendingClear { View *view; };
 struct FramePacerStub {
    HRESULT prepare() { return S_OK; }
    HRESULT finish(uint64_t *ns) { *ns = 0; return S_OK; }
@@ -659,12 +664,14 @@ struct Device : DeviceSlot {
    size_t deferredReserved = 0;
    bool unqueuedDeferredHandles = false;
    std::vector<View *> views;
+   std::vector<PendingClear> pendingClears;
    Resource *resources = nullptr;
    RuntimeResource *parkedImages = nullptr;
    std::vector<VkImage> sharedImages;
    uint32_t directSrvs = 0;
    struct {
       View *srv[16]{};
+      uint32_t srvEnd = 16;
       uint32_t srvDirty = 0;
       void textures_changed() { srvDirty = ~0u; }
    } stage[1]{};

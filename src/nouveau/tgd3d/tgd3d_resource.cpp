@@ -308,9 +308,12 @@ void storage_destroy(Device *dev, ImageStorage &storage, bool immediate)
        FAILED(runtime_make_resident(dev, storage.runtime)))
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
    /* Rotation leaves cached views in other logical resources. Retire all
-    * views of this backing before its image, including already-deferred ones. */
+    * views of this backing before its image, including already-deferred ones.
+    * Usually there are none left: views go before their resource. Those which
+    * have to wait like the image are in front of it in the list. */
    const bool ready = immediate || sequence_done(dev, seq);
-   for (auto it = dev->deferred.begin(); it != dev->deferred.end();) {
+   const bool search = storage.cachedViews || (ready && storage.viewsDeferred);
+   for (auto it = dev->deferred.begin(); search && it != dev->deferred.end();) {
       if (!storage.image || it->type != DeferredType::ImageView || it->image != storage.image) {
          ++it;
       } else if (ready) {
@@ -335,7 +338,8 @@ void storage_destroy(Device *dev, ImageStorage &storage, bool immediate)
       if (view.handle) retire_view(view.handle);
       view = {};
    }
-   for (View *view : dev->views) {
+   for (size_t i = 0; storage.cachedViews && i < dev->views.size(); i++) {
+      View *view = dev->views[i];
       for (auto &entry : view->cache) {
          if (entry.view && entry.image == storage.image) {
             retire_view(entry.view);
@@ -507,11 +511,19 @@ static HRESULT init_image_fields(Device *dev, Resource *res)
    return S_OK;
 }
 
+static void resource_track(Device *dev, Resource *res)
+{
+   res->next = dev->resources;
+   if (res->next) res->next->previous = res;
+   dev->resources = res;
+}
+
 static void resource_untrack(Device *dev, Resource *res)
 {
-   for (Resource **link = &dev->resources; *link; link = &(*link)->next) {
-      if (*link == res) { *link = res->next; res->next = nullptr; return; }
-   }
+   if (res->next) res->next->previous = res->previous;
+   if (res->previous) res->previous->next = res->next;
+   else if (dev->resources == res) dev->resources = res->next;
+   res->next = res->previous = nullptr;
 }
 
 void resource_creation_error(Device *dev, HRESULT hr, DXGI_DDI_PRIMARY_DESC *primary)
@@ -723,8 +735,7 @@ void create_resource_with_stride(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_CRE
    res->dev = dev;
    res->hRT = hRT;
    res->structureStride = stride;
-   res->next = dev->resources;
-   dev->resources = res;
+   resource_track(dev, res);
    trace(TGD3D_TRACE_RESOURCE_PHASE, E_PENDING, 0, (uintptr_t)res);
    HRESULT hr = create_resource(dev, desc, res);
    if (desc->pPrimaryDesc && desc->MipLevels && desc->pMipInfoList)
@@ -757,8 +768,7 @@ static void APIENTRY OpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OP
    Resource *res = new (hResource.pDrvPrivate) Resource();
    res->dev = dev;
    res->hRT = hRT;
-   res->next = dev->resources;
-   dev->resources = res;
+   resource_track(dev, res);
    res->opened = true;
    RuntimeSharedDescription d = {};
    HRESULT hr = FAILED(dev->lost) ? dev->lost :
@@ -800,10 +810,8 @@ bool resource_is_offered(const Resource *res)
    return res->offered || runtime_is_offered(resource_runtime(res));
 }
 
-void resource_unbind(Device *dev, Resource *res)
+static void unbind_views(Device *dev, const Resource *res)
 {
-   for (auto &target : dev->soTargets)
-      if (target == res) target = nullptr;
    for (auto &uav : dev->computeUav)
       if (uav && uav->res == res) uav = nullptr;
    for (auto &uav : dev->graphicsUav)
@@ -821,6 +829,12 @@ void resource_unbind(Device *dev, Resource *res)
    if (dev->dsv && dev->dsv->res == res) {
       end_rendering(dev); dev->dsv = nullptr; dev->dirty = DIRTY_ALL;
    }
+}
+
+static void unbind_buffer(Device *dev, Resource *res)
+{
+   for (auto &target : dev->soTargets)
+      if (target == res) target = nullptr;
    for (unsigned s = 0; s < STAGE_COUNT; ++s) {
       constants_changed(dev, s, res->cbSlots[s]);
       for (uint32_t mask = std::exchange(res->cbSlots[s], 0); mask; mask &= mask - 1)
@@ -837,13 +851,26 @@ void resource_unbind(Device *dev, Resource *res)
    }
 }
 
+void resource_unbind(Device *dev, Resource *res)
+{
+   unbind_views(dev, res);
+   unbind_buffer(dev, res);
+}
+
 static void APIENTRY DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
    Device *dev = D(hDevice);
    RemovalOnlyErrorScope errors(dev);
    Resource *res = R(hResource);
-   flush_pending_clears(dev, nullptr);
-   resource_unbind(dev, res);
+   /* Usually all its views are gone, and with them what they were bound to.
+    * Then the open render pass and clears which wait have nothing to do with
+    * the resource. */
+   if (res->views) {
+      flush_pending_clears(dev, nullptr);
+      unbind_views(dev, res);
+   }
+   if (res->kind == ResKind::Buffer)
+      unbind_buffer(dev, res);
    for (auto &map : res->maps)
       if (map.upload)
          slice_release(dev, map.upload, 0);
@@ -922,6 +949,7 @@ static const View::Entry *view_entry(View *view, bool arrayed)
    }
    deferredReserve.commit();
    *slot = {image, handle, key, 0};
+   ++res->storage.cachedViews;
    if (dev->directSrvs && view->type == ViewType::SRV)
       slot->handle = dev->vk.Binding.get_image_handle(handle);
    return slot;
@@ -993,50 +1021,96 @@ static View *view_init(Device *dev, void *memory, Resource *res, ViewType type, 
    view->formatFlags = info ? info->flags : 0;
    view->next = res->views;
    res->views = view;
+   view->index = uint32_t(dev->views.size());
    dev->views.push_back(view);
    return view;
 }
 
-static void view_destroy(Device *dev, View *view)
+/* Gives up the Vulkan views in the cache. Commands use them only along with
+ * their image, so they need not wait for any others. If an image is with
+ * another resource by now, nothing here knows when that was. */
+static void view_release_images(Device *dev, View *view)
 {
-   for (auto &uav : dev->computeUav)
-      if (uav == view) uav = nullptr;
-   for (auto &uav : dev->graphicsUav)
-      if (uav == view) { uav = nullptr; dev->dirty |= DIRTY_GRAPHICS_UAVS; }
-   if (view->counter) slice_release(dev, view->counter, dev->lastSeq());
-   flush_pending_clears(dev, nullptr);
-   end_rendering(dev);
-   for (auto &stage : dev->stage)
-      for (auto &srv : stage.srv)
-         if (srv == view) {
-            srv = nullptr;
-            textures_changed(dev);
-         }
-   for (auto &rtv : dev->rtv) {
-      if (rtv == view) {
-         rtv = nullptr;
-         dev->dirty |= DIRTY_BLEND;
+   ImageStorage &storage = view->res->storage;
+   for (const auto &entry : view->cache) {
+      if (!entry.view)
+         continue;
+      if (entry.image != storage.image) {
+         defer(dev, DeferredType::ImageView, (uint64_t)entry.view, dev->lastSeq(), entry.image);
+         continue;
+      }
+      if (storage.cachedViews)
+         --storage.cachedViews;
+      if (sequence_done(dev, storage.lastUse)) {
+         dev->vk.DestroyImageView(dev->vkdev, entry.view, nullptr);
+         unreserve_deferred(dev, 1);
+      } else {
+         storage.viewsDeferred = true;
+         defer(dev, DeferredType::ImageView, (uint64_t)entry.view, storage.lastUse, entry.image);
       }
    }
-   if (dev->dsv == view) {
-      dev->dsv = nullptr;
-      dev->dirty |= DIRTY_DEPTH_STENCIL | DIRTY_BLEND;
+}
+
+/* Ends the open render pass only if it renders to the view. */
+static void view_destroy(Device *dev, View *view)
+{
+   for (const PendingClear &clear : dev->pendingClears) {
+      if (clear.view == view) {
+         flush_pending_clears(dev, nullptr);
+         break;
+      }
    }
-   const uint64_t seq = dev->lastSeq();
-   for (auto &entry : view->cache)
-      defer(dev, DeferredType::ImageView, (uint64_t)entry.view, seq, entry.image);
-   defer(dev, DeferredType::BufferView, (uint64_t)view->bufferView, seq);
+   switch (view->type) {
+   case ViewType::SRV:
+      for (auto &stage : dev->stage) {
+         const uint32_t end = dev->interfaceVersion == D3D9_RUNTIME_INTERFACE ? D3D9_SRV_SLOTS : stage.srvEnd;
+         for (uint32_t i = 0; i < end; i++) {
+            if (stage.srv[i] == view) {
+               stage.srv[i] = nullptr;
+               textures_changed(dev);
+            }
+         }
+      }
+      break;
+   case ViewType::UAV:
+      for (auto &uav : dev->computeUav)
+         if (uav == view) uav = nullptr;
+      for (auto &uav : dev->graphicsUav)
+         if (uav == view) { uav = nullptr; dev->dirty |= DIRTY_GRAPHICS_UAVS; }
+      if (view->counter) slice_release(dev, view->counter, dev->lastSeq());
+      break;
+   case ViewType::RTV:
+      for (auto &rtv : dev->rtv) {
+         if (rtv == view) {
+            end_rendering(dev);
+            rtv = nullptr;
+            dev->dirty |= DIRTY_BLEND;
+         }
+      }
+      break;
+   case ViewType::DSV:
+      if (dev->dsv == view) {
+         end_rendering(dev);
+         dev->dsv = nullptr;
+         dev->dirty |= DIRTY_DEPTH_STENCIL | DIRTY_BLEND;
+      }
+      break;
+   }
+   view_release_images(dev, view);
+   defer(dev, DeferredType::BufferView, (uint64_t)view->bufferView, dev->lastSeq());
    for (View **link = &view->res->views; *link; link = &(*link)->next) {
       if (*link == view) {
          *link = view->next;
          break;
       }
    }
-   for (size_t i = 0; i < dev->views.size(); i++) {
-      if (dev->views[i] == view) {
-         dev->views.erase(dev->views.begin() + i);
-         break;
-      }
+   size_t at = view->index;
+   if (at >= dev->views.size() || dev->views[at] != view)
+      at = std::find(dev->views.begin(), dev->views.end(), view) - dev->views.begin();
+   if (at < dev->views.size()) {
+      dev->views[at] = dev->views.back();
+      dev->views[at]->index = uint32_t(at);
+      dev->views.pop_back();
    }
    view->~View();
 }
