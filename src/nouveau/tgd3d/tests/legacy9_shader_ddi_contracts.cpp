@@ -256,7 +256,7 @@ void cpu_draw(D3D10DDI_HDEVICE h, UINT count, UINT start, INT base, bool indexed
       CHECK(d->indexOffset + start * nativeIo->expectedIndexSize == nativeIo->expectedIndexOffset);
       if (nativeIo->drawsInFlight) d->indexBuffer->sliceLastUse = d->recordingSeq();
       CHECK(d->indexFormat == (nativeIo->expectedIndexSize == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT));
-   } else CHECK(!d->indexBuffer);
+   } // A plain draw does not care whether an index buffer is bound.
    for (UINT i = 0; i < 3; ++i) {
       int64_t vertex = first + i;
       if (indexed) {
@@ -807,7 +807,7 @@ void native_index_residency()
    plain.PrimitiveType = D3DPT_TRIANGLELIST;
    plain.PrimitiveCount = plain.VStart = 1;
    io.expected = ordered;
-   CHECK(t.pfnDrawPrimitive(device, &plain, nullptr) == S_OK && !f.device.indexBuffer);
+   CHECK(t.pfnDrawPrimitive(device, &plain, nullptr) == S_OK && f.device.indexBuffer == gpuIB); // Kept for the next one.
    io.expected = thirdFirstSecond;
    CHECK(t.pfnDrawIndexedPrimitive(device, &draw) == S_OK && f.device.indexBuffer == gpuIB && missing(vb).empty());
    CHECK(t.pfnDestroyResource(device, ib) == S_OK && !f.legacy.indexStream && !f.device.indexBuffer);
@@ -1130,6 +1130,33 @@ void native_buffer_reuse()
       CHECK(io.bufferRenames != start || io.vertexMaps == seen + 1);
    }
    CHECK(copies > 1);
+   // So do copies of indices.
+   std::vector<UINT16> numbers(3 * 64);
+   for (UINT i = 0; i < numbers.size(); ++i) numbers[i] = UINT16(i);
+   auto *indices = native_buffer(f, numbers.data(), UINT(numbers.size() * sizeof(numbers[0])), false, 2);
+   const D3DDDIARG_SETINDICES bound{indices, 2};
+   CHECK(t.pfnSetIndices(device, &bound) == S_OK);
+   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
+      nativeIo->expectedOffset = 0;
+      nativeIo->expectedIndexOffset = D(h)->indexBuffer->usage == D3D10_DDI_USAGE_DYNAMIC ? D(h)->indexOffset : 6;
+      cpu_draw(h, count, start, base, true);
+   };
+   std::copy_n(&model[9 * 1], 9, io.expected.begin());
+   const D3DDDIARG_DRAWINDEXEDPRIMITIVE second{D3DPT_TRIANGLELIST, 0, 0, UINT(numbers.size()), 3, 1};
+   CHECK(t.pfnDrawIndexedPrimitive(device, &second) == S_OK && f.device.indexBuffer == R(indices->resource()));
+   D3DDDIARG_LOCK lock{indices};
+   lock.Flags.WriteOnly = lock.Flags.RangeValid = 1;
+   lock.Range.Offset = lock.Range.Size = 6;
+   const D3DDDIARG_UNLOCK unlock{indices};
+   CHECK(t.pfnLock(device, &lock) == S_OK && !std::memcmp(lock.pSurfData, &numbers[3], 6) && t.pfnUnlock(device, &unlock) == S_OK);
+   const UINT replaced = io.bufferRenames;
+   for (copies = 0; io.bufferRenames == replaced; ++copies) {
+      const UINT seen = io.indexAppends + io.indexDiscards;
+      CHECK(t.pfnDrawIndexedPrimitive(device, &second) == S_OK && copies < 2 * 64);
+      CHECK(io.bufferRenames != replaced || io.indexAppends + io.indexDiscards == seen + 1);
+   }
+   CHECK(copies > 1 && f.device.indexBuffer == R(indices->resource()));
+   CHECK(t.pfnDestroyResource(device, indices) == S_OK);
    CHECK(t.pfnDestroyResource(device, buffer) == S_OK && io.mappedBuffers.empty());
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 }
@@ -1438,7 +1465,8 @@ void native_state_reuse()
    const HANDLE device = &f.legacy;
    auto &caps = f.adapter.vk.caps;
    caps.bresenhamLines = caps.geometryShader = caps.depthClamp = caps.exactUnormDepthBias = true;
-   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY { ++nativeIo->draws; };
+   static UINT firstVertex;
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT first) APIENTRY { ++nativeIo->draws; firstVertex = first; };
    f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE, UINT, UINT, INT) APIENTRY { ++nativeIo->draws; };
 
    // Both stages read float, integer and boolean constants and textures.
@@ -1540,32 +1568,37 @@ void native_state_reuse()
 
    std::vector<bool> covered(sizeof(D3DDDI_DEVICEFUNCS) / sizeof(void *));
 #define SLOT(member) (offsetof(D3DDDI_DEVICEFUNCS, member) / sizeof(void *))
+   // Draws without indices leave a change of the index buffer to later ones.
+   const auto stale_now = [&]() { return f.legacy.stale == STALE_ALL ? uint32_t(STALE_ALL) : f.legacy.stale & ~STALE_INDICES; };
    // The state after a normal draw has to be the one after a complete draw,
    // which in turn finds nothing left to upload or create.
    const auto complete = [&]() {
-      CHECK(!f.legacy.stale);
+      CHECK(!stale_now());
       const auto reused = handed_over(f);
       const UINT maps = f.io.cbMapAttempts, samplers = f.io.samplerCreates, compiled = creates;
       f.changed();
-      CHECK(draw() == S_OK && !f.legacy.stale);
+      CHECK(draw() == S_OK && !stale_now());
       CHECK(f.io.cbMapAttempts == maps && f.io.samplerCreates == samplers && creates == compiled);
       return handed_over(f) == reused;
    };
    UINT steps = 0;
-   const auto step = [&](UINT slot, uint32_t stale, UINT dirty, auto &&call, bool visible = true) {
+   const auto step = [&](UINT slot, uint32_t stale, UINT dirty, auto &&call, bool visible = true, bool repeated = false) {
       ++steps;
       covered[slot] = true;
-      CHECK(!f.legacy.stale);
+      CHECK(!stale_now());
       const auto before = handed_over(f);
       f.device.dirty = 0;
       CHECK(call() == S_OK);
-      if (f.legacy.stale != stale) std::fprintf(stderr, "step %u leaves %08x stale, not %08x\n", steps, f.legacy.stale, stale);
-      CHECK(f.legacy.stale == stale);
-      CHECK(draw() == S_OK && !f.legacy.stale && (f.device.dirty & dirty) == dirty);
+      if (stale_now() != stale) std::fprintf(stderr, "step %u leaves %08x stale, not %08x\n", steps, stale_now(), stale);
+      CHECK(stale_now() == stale);
+      CHECK(draw() == S_OK && !stale_now() && (f.device.dirty & dirty) == dirty);
       if ((handed_over(f) != before) != visible) std::fprintf(stderr, "step %u: wrong effect\n", steps);
       CHECK((handed_over(f) != before) == visible);
       CHECK(complete());
-      if (marks_changes(slot)) CHECK(call() == S_OK && !f.legacy.stale); // Nothing changes any more.
+      if (!marks_changes(slot)) return;
+      CHECK(call() == S_OK);
+      if (repeated) CHECK(stale_now() == stale && draw() == S_OK);
+      CHECK(!stale_now()); // Nothing changes any more.
    };
    const auto unseen = [&](UINT slot, uint32_t stale, auto &&call) { step(slot, stale, 0, call, false); };
 
@@ -1577,7 +1610,7 @@ void native_state_reuse()
    const D3DDDIARG_SETDEPTHSTENCIL bindDepth{&depth};
    const RECT scissor{8, 8, 40, 40};
    CHECK(t.pfnSetDepthStencil(device, &bindDepth) == S_OK && t.pfnSetScissorRect(device, &scissor) == S_OK);
-   CHECK(draw() == S_OK && !f.legacy.stale && complete());
+   CHECK(draw() == S_OK && !stale_now() && complete());
 
    // Constants of both stages.
    const D3DDDIARG_SETVERTEXSHADERCONST vf{1, 1};
@@ -1650,47 +1683,108 @@ void native_state_reuse()
    unseen(states, 0, [&] { return state(D3DRS_LASTPIXEL, FALSE); });              // For lines, see below.
    unseen(states, 0, [&] { return state(D3DRS_DITHERENABLE, TRUE); });
 
-   // Shaders and vertex layouts, and vertices, which every draw looks at.
+   // Shaders and vertex layouts, and vertices.
    step(SLOT(pfnSetVertexShaderFunc), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetVertexShaderFunc(device, vertex[1]); });
    step(SLOT(pfnSetPixelShader), STALE_ALL, DIRTY_SHADERS, [&] { return t.pfnSetPixelShader(device, pixel[1]); });
    step(SLOT(pfnSetVertexShaderDecl), STALE_ALL, DIRTY_VERTEX_INPUT, [&] { return t.pfnSetVertexShaderDecl(device, layouts[1]); });
-   unseen(SLOT(pfnSetStreamSource), 0, [&] { return stream(streams[1]); });
+   unseen(SLOT(pfnSetStreamSource), STALE_STREAMS, [&] { return stream(streams[1]); });
    CHECK(f.device.vb[0].buffer == R(streams[1]->resource()));
+   // The driver does not know when the memory changes, so it never belongs to
+   // what is in place already.
    const D3DDDIARG_SETSTREAMSOURCEUM user{0, 16};
-   unseen(SLOT(pfnSetStreamSourceUm), 0, [&] { return t.pfnSetStreamSourceUm(device, &user, vertices[0]); });
-   CHECK(f.device.vb[0].buffer != R(streams[1]->resource()) && stream(streams[1]) == S_OK);
+   CHECK(t.pfnSetStreamSourceUm(device, &user, vertices[0]) == S_OK && f.legacy.stale & STALE_STREAMS);
+   for (UINT i = 0; i < 2; ++i) CHECK(draw() == S_OK && f.legacy.stale & STALE_STREAMS && !(f.legacy.stale & ~STALE_BUFFERS));
+   covered[SLOT(pfnSetStreamSourceUm)] = true;
+   CHECK(f.device.vb[0].buffer != R(streams[1]->resource()) && stream(nullptr) == S_OK && draw() == D3DERR_INVALIDCALL);
+   CHECK(stream(streams[1]) == S_OK && draw() == S_OK);
+   CHECK(f.device.vb[0].buffer == R(streams[1]->resource()) && complete());
    const D3DDDIARG_DRAWINDEXEDPRIMITIVE indexed{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
    for (UINT i = 0; i < 2; ++i) {
       unseen(SLOT(pfnSetIndices), 0, [&] { return index(indices[i]); });
+      CHECK(f.legacy.stale == STALE_INDICES);
       unseen(SLOT(pfnDrawIndexedPrimitive), 0, [&] { return t.pfnDrawIndexedPrimitive(device, &indexed); });
       CHECK(t.pfnDrawIndexedPrimitive(device, &indexed) == S_OK && f.device.indexBuffer == R(indices[i]->resource()));
+      CHECK(!f.legacy.stale && index(indices[i]) == S_OK && !f.legacy.stale);
    }
+   for (UINT i = 0; i < 2; ++i) { // The vertices stay in place.
+      CHECK(t.pfnSetIndicesUm(device, 2, numbers[i]) == S_OK && f.legacy.stale & STALE_INDICES);
+      CHECK(t.pfnDrawIndexedPrimitive(device, &indexed) == S_OK && f.legacy.stale & STALE_INDICES);
+      const BYTE *used = f.io.memory.at(f.device.indexBuffer).data() + f.device.indexOffset;
+      CHECK(f.device.indexBuffer != R(indices[1]->resource()) && !std::memcmp(used, numbers[i], 3 * sizeof(numbers[i][0])));
+   }
+   CHECK(index(nullptr) == S_OK && t.pfnDrawIndexedPrimitive(device, &indexed) == D3DERR_INVALIDCALL && draw() == S_OK);
    unseen(SLOT(pfnSetIndicesUm), 0, [&] { return t.pfnSetIndicesUm(device, 2, numbers[1]); });
    const D3DDDIARG_DRAWPRIMITIVE plain{D3DPT_TRIANGLELIST, 0, 1};
    unseen(SLOT(pfnDrawPrimitive), 0, [&] { return t.pfnDrawPrimitive(device, &plain, nullptr); });
    const D3DDDIARG_DRAWPRIMITIVE2 plain2{D3DPT_TRIANGLELIST, 0, 1};
-   unseen(SLOT(pfnDrawPrimitive2), 0, [&] { return t.pfnDrawPrimitive2(device, &plain2); });
+   // Bound in a way of its own, so the next draw does that again.
+   step(SLOT(pfnDrawPrimitive2), STALE_STREAMS, 0, [&] { return t.pfnDrawPrimitive2(device, &plain2); }, false, true);
    D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed2{};
    indexed2.PrimitiveType = D3DPT_TRIANGLELIST;
    indexed2.NumVertices = 3;
    indexed2.PrimitiveCount = 1;
-   unseen(SLOT(pfnDrawIndexedPrimitive2), 0, [&] { return t.pfnDrawIndexedPrimitive2(device, &indexed2, 2, numbers[0], nullptr); });
+   step(SLOT(pfnDrawIndexedPrimitive2), STALE_STREAMS, 0,
+        [&] { return t.pfnDrawIndexedPrimitive2(device, &indexed2, 2, numbers[0], nullptr); }, false, true);
+   // They start or read their indices where the buffers which are bound do not say.
+   const D3DDDIARG_DRAWPRIMITIVE2 second{D3DPT_TRIANGLELIST, 16, 1};
+   CHECK(index(indices[1]) == S_OK);
+   for (UINT i = 0; i < 4; ++i) {
+      const auto &vb = f.device.vb[0];
+      if (i & 1) f.legacy.stale = STALE_ALL;
+      CHECK(t.pfnDrawPrimitive2(device, &second) == S_OK && vb.buffer == R(streams[1]->resource()) && vb.offset + firstVertex * vb.stride == 16);
+      if (i & 1) f.legacy.stale = STALE_ALL;
+      CHECK(t.pfnDrawIndexedPrimitive2(device, &indexed2, 2, numbers[0], nullptr) == S_OK && f.device.indexBuffer != R(indices[1]->resource()));
+      CHECK(!std::memcmp(f.io.memory.at(f.device.indexBuffer).data() + f.device.indexOffset, numbers[0], 3 * sizeof(numbers[0][0])));
+   }
+   CHECK(draw() == S_OK && complete());
    const D3DDDIARG_WINFO w{0, 1};
    unseen(SLOT(pfnUpdateWInfo), 0, [&] { return t.pfnUpdateWInfo(device, &w); });
 
-   // Locks of buffers matter to the vertices only, others to the whole draw.
-   for (Surface *surface : {streams[1], textures[0]}) {
-      const uint32_t stale = surface->isBuffer() ? 0u : uint32_t(STALE_ALL);
+   // All vertices in one place, but no more of them than Direct3D has.
+   const D3DDDIARG_SETSTREAMSOURCE same{0, streams[1], 0, 0};
+   D3DDDIARG_DRAWINDEXEDPRIMITIVE many{D3DPT_TRIANGLELIST, 0, 0, max_vertex_index + 1, 0, 1};
+   CHECK(index(indices[1]) == S_OK && t.pfnSetStreamSource(device, &same) == S_OK);
+   for (UINT i = 0; i < 2; ++i) CHECK(t.pfnDrawIndexedPrimitive(device, &many) == S_OK && !f.legacy.stale);
+   CHECK(f.device.vb[0].buffer == R(streams[1]->resource()) && !f.device.vb[0].stride);
+   ++many.NumVertices;
+   const UINT drawn = f.io.draws;
+   for (UINT i = 0; i < 2; ++i) CHECK(t.pfnDrawIndexedPrimitive(device, &many) == E_INVALIDARG && f.io.draws == drawn);
+   // What lies too far into a vertex for the GPU is copied to other offsets.
+   BYTE far[2056]{};
+   std::memcpy(far + 2044, vertices[0], 12);
+   const D3DDDIVERTEXELEMENT farElement{0, 2044, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+   D3DDDIARG_CREATEVERTEXSHADERDECL farLayout{};
+   farLayout.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &farLayout, &farElement) == S_OK);
+   Surface *farStream = native_buffer(f, far, sizeof(far));
+   const D3DDDIARG_SETSTREAMSOURCE farSource{0, farStream, 0, 0};
+   CHECK(t.pfnSetVertexShaderDecl(device, farLayout.ShaderHandle) == S_OK && t.pfnSetStreamSource(device, &farSource) == S_OK);
+   for (UINT i = 0; i < 2; ++i) {
+      CHECK(draw() == S_OK);
+      const auto &bound = f.device.vb[0];
+      CHECK(bound.buffer != R(farStream->resource()) && !std::memcmp(f.io.memory.at(bound.buffer).data() + bound.offset, vertices[0], 12));
+   }
+   CHECK(t.pfnSetVertexShaderDecl(device, layouts[1]) == S_OK && stream(streams[1]) == S_OK && draw() == S_OK && complete());
+
+   // Locks of buffers matter to these only, others to the whole draw.
+   f.legacy.stale = 0;
+   for (Surface *surface : {streams[1], indices[1], textures[0]}) {
+      const uint32_t stale = surface == streams[1] ? STALE_STREAMS : surface == indices[1] ? STALE_INDICES : STALE_ALL;
       D3DDDIARG_LOCK lock{surface};
       const D3DDDIARG_UNLOCK unlock{surface};
       surface->lockable = true;
-      lock.Flags.WriteOnly = 1;
+      // Changed vertices would find their storage in use and be copied.
+      if (surface->isBuffer()) lock.Flags.ReadOnly = 1;
+      else lock.Flags.WriteOnly = 1;
       CHECK(!f.legacy.stale && t.pfnLock(device, &lock) == S_OK && f.legacy.stale == stale);
       f.legacy.stale = 0;
       CHECK(t.pfnUnlock(device, &unlock) == S_OK && f.legacy.stale == stale);
       f.changed();
       CHECK(draw() == S_OK && complete());
+      f.legacy.stale = 0;
    }
+   f.changed();
+   CHECK(draw() == S_OK);
    covered[SLOT(pfnLock)] = covered[SLOT(pfnUnlock)] = true;
 
    // Fixed-function pixels: their constants, and what selects another shader.
@@ -1753,11 +1847,11 @@ void native_state_reuse()
    const D3DDDIARG_SETVERTEXSHADERCONST beyond{256, 1};
    CHECK(t.pfnSetVertexShaderConst(device, &beyond, number) == E_INVALIDARG && state(D3DRS_CULLMODE, 9) == E_INVALIDARG);
    CHECK(t.pfnSetTexture(device, 0, &t) == D3DERR_INVALIDCALL && t.pfnSetPixelShader(device, &t) == E_INVALIDARG);
-   CHECK(state(D3DRS_CLIPPLANEENABLE, 64) == E_INVALIDARG && !f.legacy.stale);
+   CHECK(state(D3DRS_CLIPPLANEENABLE, 64) == E_INVALIDARG && !stale_now());
 
    // A line has a state of its own. It must neither leave it to the triangles
    // which follow nor take over theirs.
-   CHECK(state(D3DRS_LASTPIXEL, TRUE) == S_OK && !f.legacy.stale);
+   CHECK(state(D3DRS_LASTPIXEL, TRUE) == S_OK && !stale_now());
    const auto triangles = handed_over(f);
    for (UINT i = 0; i < 2; ++i) {
       CHECK(draw(D3DPT_LINELIST) == S_OK && f.legacy.stale == STALE_ALL && handed_over(f) != triangles);
@@ -2704,7 +2798,7 @@ void native_multiple_streams()
          CHECK(d->inputLayout->elements[2].InputSlot == 1 && !d->vb[1].buffer);
          CHECK(d->inputLayout->elements[2].InputRegister == 2);
       }
-      CHECK(bool(d->indexBuffer) == indexed);
+      CHECK(d->indexBuffer || !indexed);
       for (UINT j = 0; j < 2; ++j) {
          const auto &vb = d->vb[j ? 15 : 0];
          CHECK(vb.buffer && nativeIo->memory.count(vb.buffer));
@@ -2888,7 +2982,7 @@ void native_small_topology(D3DPRIMITIVETYPE primitive)
       auto *d = D(h);
       CHECK(count == 4 && indexed == expected.indexed && d->topology == expected.topology);
       CHECK(d->rasterizer && d->rasterizer->legacySmoothLine==expected.smooth);
-      CHECK(d->inputLayout && d->inputLayout->count == 1 && bool(d->indexBuffer) == indexed);
+      CHECK(d->inputLayout && d->inputLayout->count == 1 && (d->indexBuffer || !indexed));
       const auto &vb = d->vb[0]; const auto &bytes = nativeIo->memory.at(vb.buffer);
       for (UINT i = 0; i < 4; ++i) {
          INT vertex = start + i;
@@ -3520,7 +3614,7 @@ void native_instancing()
    static auto verify=+[](D3D10DDI_HDEVICE h,UINT count,UINT instances,UINT start,INT base,UINT firstInstance,bool indexed) {
       auto *d=D(h);
       CHECK(count==3 && instances==expected.instances && !firstInstance && indexed==expected.indexed);
-      CHECK(bool(d->indexBuffer)==indexed);
+      CHECK(d->indexBuffer || !indexed);
       const int64_t first=indexed?int64_t(base)+2:int64_t(start);
       const auto *layout=d->inputLayout;
       CHECK(layout && layout->count==2 && layout->registerMask==3);
@@ -3612,7 +3706,7 @@ void native_instancing()
    CHECK(frequency(15,1)==S_OK && t.pfnSetStreamSource(device,&gs)==S_OK);
    is.Stride=0;CHECK(t.pfnSetStreamSource(device,&is)==S_OK);
    f.legacy.graphics.pfnDraw=[](D3D10DDI_HDEVICE h,UINT count,UINT start) APIENTRY {
-      auto *d=D(h);CHECK(count==3 && !d->indexBuffer && d->inputLayout->elements[1].InputSlotClass==D3D10_DDI_INPUT_PER_VERTEX_DATA);
+      auto *d=D(h);CHECK(count==3 && d->inputLayout->elements[1].InputSlotClass==D3D10_DDI_INPUT_PER_VERTEX_DATA);
       CHECK(!d->inputLayout->elements[1].InstanceDataStepRate && stream_offset(d->vb[0],20,start) && !d->vb[15].stride);
       ++nativeIo->draws;
    };

@@ -156,6 +156,9 @@ public:
       unlocked(offset, bytes);
    }
 
+   /* The storage holds everything and no lock has followed: neither has a
+    * draw anything to upload nor does anybody have to know what it reads. */
+   bool settled() const { return ready && !m_followed; }
    bool current(uint32_t first, uint32_t end) const { return m_present.contains(first, end); }
    template<typename Visit> void missing(uint32_t first, uint32_t end, Visit &&visit) const {
       m_present.gaps(first, end, visit);
@@ -169,13 +172,12 @@ public:
    /* New storage has to be allocated and filled again, a copy of just the
     * range serves one draw. Changes storage once copies have cost as much,
     * which is never worse than twice the better choice. */
-   bool prefer_copy(uint32_t bytes) {
+   bool prefer_copy(uint32_t bytes) const {
       const uint64_t allocation = m_size / 8;
       const uint64_t loss = m_present.bytes() + (m_uploaded < allocation ? allocation - m_uploaded : 0);
-      if (m_copied + bytes > loss) return false;
-      m_copied += bytes;
-      return true;
+      return m_copied + bytes <= loss;
    }
+   void copied(uint32_t bytes) { m_copied += bytes; }
 
    void idle() { m_guarded.clear(); m_promised.clear(); }
    void replaced() {
