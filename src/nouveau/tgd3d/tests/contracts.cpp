@@ -2558,7 +2558,11 @@ static void direct_binding_contract()
          CHECK(cmd && count && first + count <= NVK_TGD3D_MAX_HANDLES);
          handleWrites.push_back({first, {handles, handles + count}});
       };
-      binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL { CHECK(false); };
+      static std::vector<nvk_tgd3d_constant_buffer> constantWrites; constantWrites.clear();
+      binding.set_constant_buffers = [](VkCommandBuffer cmd, uint32_t set, uint32_t count, const nvk_tgd3d_constant_buffer *buffers) VKAPI_CALL {
+         CHECK(cmd && set == SET_CB && count && constantWrites.empty()); // one call for a draw
+         constantWrites.assign(buffers, buffers + count);
+      };
       binding.get_sampler_handle = [](VkSampler s) VKAPI_CALL { return uint32_t(uintptr_t(s)) << 20; };
       binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
       binding.get_texel_buffer_handle = [](VkBufferView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
@@ -2621,6 +2625,7 @@ static void direct_binding_contract()
          s->dev = &dev; s->stage = s == &vs ? STAGE_VS : STAGE_PS;
          s->variants.push_back({0, handle<VkShaderEXT>(600 + (s == &vs) + 2 * (s == &ps))});
       }
+      vs.cbMask = 1 << 1; ps.cbMask = 1 << 0 | 1 << 3;
       ps.samplerMask = 5; ps.srvMask[0] = 1u << 0 | 1u << 1 | 1u << 9;
       ps.srvKind[0] = ps.srvKind[1] = ps.srvKind[9] = 5; // Texture2D
       arrays.srvMask[0] = 1; arrays.srvKind[0] = 6; // Texture2DArray
@@ -2635,7 +2640,7 @@ static void direct_binding_contract()
       for (unsigned i = 0; i < 3; ++i) image(images[i], views[i], 0x80 + i, ViewType::SRV);
       dev.rtv[0] = &rtv; dev.viewportCount = 1; dev.viewports[0].Width = dev.viewports[0].Height = 32;
       dev.stage[STAGE_VS].shader = &vs; dev.stage[STAGE_PS].shader = &ps;
-      auto draw = [&] { handleWrites.clear(); directDraws = 0; table.pfnDraw({&dev}, 3, 0); return directDraws == 1; };
+      auto draw = [&] { handleWrites.clear(); constantWrites.clear(); directDraws = 0; table.pfnDraw({&dev}, 3, 0); return directDraws == 1; };
       auto clean = [&] { return !(dev.dirty & ~DIRTY_INDEX_BUFFER); };
       auto srv = [&](UINT slot, View *view) { D3D10DDI_HSHADERRESOURCEVIEW h{view}; table.pfnPsSetShaderResources({&dev}, slot, 1, &h); };
       auto wrote = [&](std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> want) {
@@ -2678,6 +2683,54 @@ static void direct_binding_contract()
       /* A new command buffer knows no handles. */
       CHECK(SUCCEEDED(flush(&dev, false)) && !dev.cmd);
       CHECK(draw() && wrote({{first + 13, {7u << 20, UINT32_MAX, 0x55u << 20, 0x80, 0x81}}, {first + 25, {0x82}}}));
+      /* Constant buffers: the changed slots which a shader reads, whether
+       * something else changed as well or not. */
+      Chunk chunk; chunk.address = 0x10000; chunk.buffer = handle<VkBuffer>(500);
+      Resource buffers[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 256;
+         buffers[i].slice = {&chunk, 256u * i, 256};
+         buffers[i].bind = D3D10_DDI_BIND_CONSTANT_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER;
+      }
+      auto constants = [&](Stage stage, UINT slot, int i) {
+         const D3D10DDI_HRESOURCE b{i < 0 ? nullptr : &buffers[i]};
+         (stage == STAGE_VS ? table.pfnVsSetConstantBuffers : table.pfnPsSetConstantBuffers)({&dev}, slot, 1, &b);
+      };
+      auto constant = [&](Stage stage, UINT slot, int i) { // -1 reads zero
+         return nvk_tgd3d_constant_buffer{i < 0 ? 0 : 0x10000 + 256u * i, i < 0 ? 0 : 256u, stage * dev.caps->cbSlots + slot};
+      };
+      auto recorded = [&](std::initializer_list<nvk_tgd3d_constant_buffer> want) {
+         return constantWrites.size() == want.size() &&
+                std::equal(want.begin(), want.end(), constantWrites.begin(), [](const auto &x, const auto &y) {
+                   return x.address == y.address && x.size == y.size && x.slot == y.slot; });
+      };
+      auto only = [&](uint32_t dirty) { return (dev.dirty & ~DIRTY_INDEX_BUFFER) == dirty; };
+      CHECK(draw() && wrote({}) && recorded({}) && dev.passReady);
+      constants(STAGE_PS, 3, 0); CHECK(only(dirty_constants(STAGE_PS)));
+      CHECK(draw() && wrote({}) && recorded({constant(STAGE_PS, 3, 0)}) && clean() && buffers[0].sliceLastUse == dev.recordingSeq());
+      constants(STAGE_VS, 1, 1); CHECK(only(dirty_constants(STAGE_VS)));
+      constants(STAGE_PS, 0, 2); constants(STAGE_PS, 2, 1); // Nobody reads slot 2.
+      CHECK(draw() && recorded({constant(STAGE_VS, 1, 1), constant(STAGE_PS, 0, 2)}) && clean() && draw() && recorded({}));
+      constants(STAGE_PS, 3, -1); CHECK(draw() && wrote({}) && recorded({constant(STAGE_PS, 3, -1)}));
+      constants(STAGE_PS, 3, 1); srv(0, &views[1]);
+      CHECK(draw() && wrote({{first + 16, {0x81}}}) && recorded({constant(STAGE_PS, 3, 1)}) && clean());
+      srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x80}}}) && recorded({}));
+      /* An index buffer still waits for the first indexed draw. */
+      table.pfnIaSetIndexBuffer({&dev}, {&buffers[0]}, DXGI_FORMAT_R16_UINT, 0); constants(STAGE_VS, 1, 2);
+      CHECK(draw() && recorded({constant(STAGE_VS, 1, 2)}) && dev.dirty == DIRTY_INDEX_BUFFER);
+      /* Slots keep what they hold while a shader is bound which reads others. */
+      table.pfnPsSetShader({&dev}, {&arrays}); constants(STAGE_PS, 0, 1); CHECK(draw() && recorded({}));
+      table.pfnPsSetShader({&dev}, {&ps}); CHECK(draw() && recorded({constant(STAGE_PS, 0, 1)}) && draw() && recorded({}));
+      /* Every stage has a mark of its own. */
+      for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
+         const auto before = dev.stage[s]; const uint32_t dirty = dev.dirty;
+         Shader any; any.cbMask = 1 << 4; dev.stage[s].shader = &any; dev.dirty = 0;
+         constants_changed(&dev, s, 1 << 5); CHECK(!dev.dirty);
+         constants_changed(&dev, s, 1 << 4); CHECK(dev.dirty == dirty_constants(s) && !(dev.dirty & ~DIRTY_CONSTANTS));
+         dev.stage[s] = before; dev.dirty = dirty;
+      }
+      for (UINT slot : {0, 1, 2, 3}) { constants(STAGE_VS, slot, -1); constants(STAGE_PS, slot, -1); }
+      table.pfnIaSetIndexBuffer({&dev}, {}, DXGI_FORMAT_R16_UINT, 0); CHECK(draw());
       /* A slot which lost its sampler reads through the default one. */
       bound = {}; table.pfnPsSetSamplers({&dev}, 2, 1, &bound);
       CHECK(draw() && wrote({{first + 13, {0x55u << 20}}}));
@@ -2707,6 +2760,8 @@ static void direct_binding_contract()
       for (auto &entry : views[0].cache) entry = {};
       srv(9, &views[0]); directViewFails = true;
       CHECK(!draw() && wrote({}) && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
+      constantWrites.clear(); directDraws = 0; dev.dirty = dirty_constants(STAGE_PS); // Nor does one follow.
+      table.pfnDraw({&dev}, 3, 0); CHECK(!directDraws && constantWrites.empty());
       cmd_destroy(&dev);
    }
    std::puts("PASS: handles of 5 x (16 + 32) or 4 x (16 + 48) slots; only changed slots that shaders read are written, in ascending ranges; "

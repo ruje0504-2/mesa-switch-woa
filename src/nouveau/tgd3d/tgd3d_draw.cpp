@@ -513,11 +513,13 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
  * shaders get bound, and all slots are dirty in a new one. So the first draw
  * which reads a slot is the only one that has to set it and to extend the
  * lifetime of the buffer. */
+[[gnu::noinline]]
 static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
 {
    nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
    uint32_t count = 0;
-   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
+   for (uint32_t dirty = dev->dirty & DIRTY_CONSTANTS; dirty; dirty &= dirty - 1) {
+      const uint32_t s = __builtin_ctz(dirty) - DIRTY_CONSTANTS_SHIFT;
       StageBindings &stage = dev->stage[s];
       if (!stage.shader)
          continue;
@@ -1321,11 +1323,19 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
 template<typename DrawCommand>
 static void record_draw(Device *dev, bool indexed, DrawCommand draw)
 {
-   /* The common case of a draw with the same state as the one before. */
-   if (dev->passReady && !(dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER))) && SUCCEEDED(dev->lost)) {
-      ++dev->stats.draws;
-      draw(dev->cmd);
-      return;
+   /* Most draws have the state of the one before or just other constants,
+    * which nothing else depends on. */
+   if (dev->passReady && SUCCEEDED(dev->lost)) {
+      const uint32_t dirty = dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER));
+      if (!dirty || (!(dirty & ~DIRTY_CONSTANTS) && dev->vk.Binding.owner)) {
+         if (dirty) {
+            set_constant_buffers_direct(dev, dev->cmd);
+            dev->dirty &= ~DIRTY_CONSTANTS;
+         }
+         ++dev->stats.draws;
+         draw(dev->cmd);
+         return;
+      }
    }
    RemovalOnlyErrorScope errors(dev);
    VkCommandBuffer cmd = prepare_draw(dev, indexed);

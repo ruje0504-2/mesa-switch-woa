@@ -520,7 +520,7 @@ static void buffer_rename_contracts()
    CHECK(renamed(a) == DIRTY_VERTEX_BUFFERS && !ps.cbDirty && !ps.srvDirty[1]);
    a->bind = D3D10_DDI_BIND_CONSTANT_BUFFER; bind(7, a);
    CHECK(!renamed(a) && ps.cbDirty == 1 << 7); // The shader does not read this slot.
-   bind(2, a); CHECK(renamed(a) == DIRTY_CONSTANTS && ps.cbDirty == (1 << 7 | 1 << 2));
+   bind(2, a); CHECK(renamed(a) == dirty_constants(STAGE_PS) && ps.cbDirty == (1 << 7 | 1 << 2));
    CHECK(!(renamed(b) & DIRTY_CONSTANTS) && !ps.cbDirty);
    bind(2, nullptr); bind(7, nullptr); CHECK(!renamed(a) && !ps.cbDirty);
    a->bind = D3D10_DDI_BIND_SHADER_RESOURCE;
