@@ -3783,6 +3783,146 @@ static void indirect_draw_contract()
    std::puts("PASS: indirect draw uses GPU-only arguments with bounds/flags/features checked, write ordering and completion-based retirement; no CPU readback (CPU control)");
 }
 
+/* Shaders may read the depth target while no draw writes it. Only what
+ * changes it has to wait for them, and they for that. */
+static void sampled_depth_contract()
+{
+   using Commands = std::vector<std::string>;
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   adapter.vk.caps.maxFramebufferWidth = adapter.vk.caps.maxFramebufferHeight = 1024;
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
+   TGD3D_VK_DEVICE_FUNCS(X)
+   TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+   struct Pass { VkRenderingAttachmentInfo depth, stencil; };
+   static std::vector<Pass> passes;
+   passes.clear();
+   dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
+      commands.push_back("CmdBeginRendering");
+      passes.push_back({*info->pDepthAttachment, info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{}});
+   };
+   dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *,
+                                        const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSetLayout>(100 + layouts++); return VK_SUCCESS;
+   };
+   dev.framePools.push_back(handle<VkDescriptorPool>(200));
+   dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSet>(300 + descriptorSets++); return VK_SUCCESS;
+   };
+   CHECK(device_layouts_create(&dev) == S_OK);
+   D3D10DDI_DEVICEFUNCS table = {};
+   draw_fill_table(&table); state_fill_table(&table); shader_fill_table(&table);
+   const D3D10DDI_HDEVICE h = {&dev};
+   Shader vs, plain, reader; // Only the reader looks at textures, the depth first.
+   for (Shader *shader : {&vs, &plain, &reader}) {
+      shader->dev = &dev; shader->stage = shader == &vs ? STAGE_VS : STAGE_PS;
+      shader->variants.push_back({0, handle<VkShaderEXT>(600 + (shader == &plain) + 2 * (shader == &reader))});
+   }
+   reader.srvMask[0] = 1 << 0 | 1 << 1; reader.srvKind[0] = reader.srvKind[1] = 5;
+   Resource target, depth, textures[2]; View rtv, dsvs[4], onlyDepth, srvs[3];
+   auto view = [&](View &v, Resource &res, ViewType type, UINT flags = 0, uint16_t format = 0) {
+      res.dev = &dev; res.kind = ResKind::Image; res.samples = VK_SAMPLE_COUNT_1_BIT;
+      res.storage.image = handle<VkImage>(uintptr_t(&res)); res.storage.layoutReady = true;
+      v.dev = &dev; v.res = &res; v.type = type; v.width = v.height = 32; v.layers = 1; v.dsvFlags = flags; v.formatFlags = format;
+      v.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      v.cache[0] = {res.storage.image, handle<VkImageView>(uintptr_t(&v)), false};
+   };
+   constexpr UINT noDepth = D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH, noStencil = D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL;
+   view(rtv, target, ViewType::RTV);
+   for (UINT flags = 0; flags < 4; ++flags) view(dsvs[flags], depth, ViewType::DSV, flags, FMT_DEPTH | FMT_STENCIL);
+   view(onlyDepth, depth, ViewType::DSV, noDepth, FMT_DEPTH);
+   view(srvs[0], depth, ViewType::SRV); view(srvs[1], textures[0], ViewType::SRV); view(srvs[2], textures[1], ViewType::SRV);
+   enum { Test, Depth, Stencil, Keep, Masked, Off, States };
+   DepthStencilState states[States] = {};
+   for (UINT i = 0; i < States; ++i) {
+      auto &d = states[i].desc;
+      d.DepthEnable = i != Off; d.DepthFunc = D3D10_DDI_COMPARISON_LESS_EQUAL;
+      d.DepthWriteMask = i == Depth || i == Off ? D3D10_DDI_DEPTH_WRITE_MASK_ALL : D3D10_DDI_DEPTH_WRITE_MASK_ZERO;
+      d.StencilEnable = i == Stencil || i == Keep || i == Masked; d.StencilWriteMask = i == Masked ? 0 : 0xf0;
+      const auto pass = i == Keep ? D3D10_DDI_STENCIL_OP_KEEP : D3D10_DDI_STENCIL_OP_REPLACE;
+      d.FrontEnable = d.BackEnable = TRUE;
+      d.FrontFace = {D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_COMPARISON_ALWAYS};
+      d.BackFace = {D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, pass, D3D10_DDI_COMPARISON_ALWAYS};
+   }
+   auto targets = [&](View *dsv) { D3D10DDI_HRENDERTARGETVIEW r{&rtv}; table.pfnSetRenderTargets(h, &r, 1, 7, {dsv}); };
+   auto state = [&](UINT i) { table.pfnSetDepthStencilState(h, {&states[i]}, 0); };
+   auto shader = [&](Shader *ps) { table.pfnPsSetShader(h, {ps}); };
+   auto srv = [&](UINT slot, View *v) { D3D10DDI_HSHADERRESOURCEVIEW r{v}; table.pfnPsSetShaderResources(h, slot, 1, &r); };
+   auto draw = [&] { commands.clear(); table.pfnDraw(h, 3, 0); CHECK(!setErrorCalls); return commands; };
+   auto has = [&](const Commands &list, const char *name) { return std::count(list.begin(), list.end(), name) == 1; };
+   // How a draw went on: in the pass, or in one of its own after waiting.
+   auto same_pass = [&] { const auto l = draw(); return dev.rendering && l.back() == "CmdDraw" && !has(l, "CmdBeginRendering") && !has(l, "CmdPipelineBarrier2"); };
+   auto new_pass = [&] { const auto l = draw(); return l.back() == "CmdDraw" && l.front() == "CmdEndRendering" && has(l, "CmdPipelineBarrier2") && has(l, "CmdBeginRendering"); };
+   const Commands one{"CmdDraw"};
+   auto stored = [&](VkAttachmentStoreOp depth, VkAttachmentStoreOp stencil) { return passes.back().depth.storeOp == depth && passes.back().stencil.storeOp == stencil; };
+   auto loaded = [&](const Pass &p, VkAttachmentLoadOp op) { return p.depth.loadOp == op && p.stencil.loadOp == op; };
+   constexpr auto STORE = VK_ATTACHMENT_STORE_OP_STORE, NONE = VK_ATTACHMENT_STORE_OP_NONE;
+   const D3D10_DDI_VIEWPORT viewport{0, 0, 32, 32, 0, 1}; table.pfnSetViewports(h, 1, 15, &viewport);
+   table.pfnVsSetShader(h, {&vs}); shader(&reader); srv(0, &srvs[0]); srv(1, &srvs[1]);
+
+   // The view allows no writes, whatever the state asks for.
+   targets(&dsvs[noDepth | noStencil]); state(Depth);
+   uint64_t written = depth.storage.writeSerial = ++dev.writeSerial;
+   CHECK(has(draw(), "CmdBeginRendering") && dev.passReady && draw() == one && draw() == one && depth.storage.writeSerial == written);
+   CHECK(stored(NONE, NONE) && loaded(passes.back(), VK_ATTACHMENT_LOAD_OP_LOAD));
+   for (UINT i = 0; i < States; ++i) { state(i); CHECK(same_pass() && draw() == one); }
+   srv(1, &srvs[2]); CHECK(same_pass() && draw() == one && depth.storage.lastUse == dev.recordingSeq());
+   table.pfnClearDepthStencilView(h, {&dsvs[3]}, D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL, 1, 0);
+   CHECK(draw() == one && depth.storage.writeSerial == written && dev.stats.renderPasses == 1);
+
+   // It allows writes of stencil: those of the state decide.
+   state(Test); targets(&dsvs[noDepth]); CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
+   CHECK(stored(NONE, STORE));
+   for (const UINT i : {Depth, Keep, Masked, Off}) { state(i); CHECK(same_pass() && draw() == one); }
+   CHECK(depth.storage.writeSerial == written);
+   state(Stencil); CHECK(new_pass() && depth.storage.writeSerial > written && !dev.passReady && new_pass() && new_pass());
+   state(Test); CHECK(new_pass()); written = depth.storage.writeSerial; CHECK(draw() == one && draw() == one && depth.storage.writeSerial == written);
+   // A draw which read the depth and wrote the stencil has to be waited for by
+   // others which write, even if they read nothing, but by no others.
+   state(Stencil); CHECK(new_pass()); shader(&plain); CHECK(new_pass() && draw() == one && draw() == one);
+   shader(&reader); CHECK(new_pass()); shader(&plain); state(Test); CHECK(same_pass() && draw() == one);
+   state(Stencil); CHECK(new_pass() && draw() == one); state(Test); shader(&reader); CHECK(new_pass() && draw() == one);
+   written = depth.storage.writeSerial;
+   // Without a stencil there is nothing to write.
+   state(Stencil); targets(&onlyDepth); CHECK(has(draw(), "CmdBeginRendering") && draw() == one && depth.storage.writeSerial == written);
+   CHECK(passes.back().depth.storeOp == NONE && !passes.back().stencil.imageView);
+
+   // What the draws before have read counts, not what this one reads.
+   state(Test); targets(&dsvs[0]); CHECK(has(draw(), "CmdBeginRendering") && draw() == one);
+   CHECK(stored(STORE, STORE));
+   shader(&plain); CHECK(same_pass() && draw() == one);
+   state(Depth); CHECK(new_pass() && depth.storage.writeSerial > written && draw() == one && draw() == one);
+   written = depth.storage.writeSerial; state(Test); CHECK(same_pass()); state(Stencil); CHECK(same_pass() && draw() == one && depth.storage.writeSerial == written);
+   // Nobody has read it: the pass goes on. Who reads it now has to wait.
+   end_rendering(&dev); state(Off); CHECK(has(draw(), "CmdBeginRendering") && depth.storage.writeSerial == written);
+   state(Depth); CHECK(same_pass() && draw() == one && depth.storage.writeSerial > written);
+   state(Test); shader(&reader); CHECK(new_pass() && draw() == one);
+
+   // Another texture ends the pass after the depth has been looked at.
+   textures[1].storage.writeSerial = ++dev.writeSerial; srv(1, &srvs[1]); draw(); textures[0].storage.writeSerial = ++dev.writeSerial;
+   srv(1, &srvs[2]); CHECK(new_pass() && draw() == one);
+   shader(&plain); CHECK(same_pass()); state(Stencil); CHECK(new_pass() && draw() == one);
+
+   // Clears in the pass write as well.
+   auto clear = [&](View *v) { commands.clear(); table.pfnClearDepthStencilView(h, {v}, D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL, 0.5f, 3); return commands; };
+   end_rendering(&dev); state(Test); draw(); written = depth.storage.writeSerial;
+   CHECK(clear(&dsvs[0]) == Commands{"CmdClearAttachments"} && depth.storage.writeSerial > written && draw() == one);
+   shader(&reader); CHECK(new_pass() && draw() == one); written = depth.storage.writeSerial;
+   auto cleared = [&](const Pass &p) {
+      return loaded(p, VK_ATTACHMENT_LOAD_OP_CLEAR) && p.depth.clearValue.depthStencil.depth == 0.5f && p.stencil.clearValue.depthStencil.stencil == 3; };
+   auto clear_waits = [&] { passes.clear(); return clear(&dsvs[0]) == Commands{"CmdEndRendering"} && dev.pendingClears.size() == 1; };
+   // A draw has to wait for the clear if it reads the target. Else its pass begins with that.
+   CHECK(clear_waits() && draw() == (Commands{"CmdPipelineBarrier2", "CmdBeginRendering", "CmdEndRendering", "CmdPipelineBarrier2", "CmdBeginRendering", "CmdDraw"}));
+   CHECK(passes.size() == 2 && cleared(passes[0]) && loaded(passes[1], VK_ATTACHMENT_LOAD_OP_LOAD) && dev.pendingClears.empty());
+   CHECK(depth.storage.writeSerial > written && draw() == one);
+   CHECK(clear_waits()); shader(&plain); CHECK(has(draw(), "CmdBeginRendering") && commands.back() == "CmdDraw");
+   CHECK(passes.size() == 1 && cleared(passes[0]) && dev.pendingClears.empty() && draw() == one);
+   shader(&reader); CHECK(new_pass() && draw() == one);
+   end_rendering(&dev);
+   CHECK(!dev.depthSampled && !cpuWaits && !setErrorCalls);
+   std::puts("PASS: shaders read a depth target in one pass until something writes it (CPU control)");
+}
+
 static void readonly_depth_contract(bool packed=false)
 {
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
@@ -5034,7 +5174,7 @@ int main(int argc, char **argv)
    clear_view_contract();
    device_error_contract();
    rotated_views(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
-   packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true);
+   packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract();
    color_tir_contract();
    independent_blend_contract();
    msaa_draw_resolve_contract();

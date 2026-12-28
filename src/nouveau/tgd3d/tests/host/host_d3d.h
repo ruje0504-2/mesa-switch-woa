@@ -73,7 +73,7 @@ public:
    ShaderResourceView srv(const Texture &texture, const TextureDesc &desc);
    ShaderResourceView buffer_srv(const Buffer &buffer, DXGI_FORMAT format, UINT first, UINT count);
    RenderTargetView rtv(const Texture &texture, const TextureDesc &desc);
-   DepthStencilView dsv(const Texture &texture, const TextureDesc &desc);
+   DepthStencilView dsv(const Texture &texture, const TextureDesc &desc, UINT flags = 0);
    SamplerState sampler(float max_lod = 1000.0f, D3D10_DDI_FILTER filter = D3D10_DDI_FILTER_MIN_MAG_MIP_LINEAR);
    BlendObject blend(bool enable, UINT8 mask = 15, D3D10_DDI_BLEND dst = D3D10_DDI_BLEND_INV_SRC_ALPHA);
    DepthObject depth(bool enable, bool write, D3D10_DDI_COMPARISON_FUNC func = D3D10_DDI_COMPARISON_LESS, bool stencil = false);

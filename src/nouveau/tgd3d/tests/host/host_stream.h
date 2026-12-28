@@ -97,6 +97,9 @@ protected:
    void read_linear(uint64_t address, uint64_t bytes, const char *what);
    /* Has the last write to a surface been waited for before sampling it? */
    void read_surface(uint64_t address, const char *what);
+   /* Have the draws before this one which sample a surface been waited for
+    * before writing to it? */
+   void write_surface(uint64_t address, const char *what);
    /* What a shader loads to address a texture, a texel buffer or a sampler. */
    enum class Slot { Sampler, Image, Buffer };
    struct SlotWord {
@@ -125,13 +128,14 @@ protected:
    bool late_ = false;               /* run submissions as late as possible */
    bool flushing_ = false;
    uint64_t clock_ = 1, idle_ = 1, constants_invalidated_ = 1, texels_invalidated_ = 1;
-   std::map<uint64_t, uint64_t> surface_written_;              /* address -> clock */
+   std::map<uint64_t, uint64_t> surface_written_, surface_read_; /* address -> clock */
+   std::vector<uint64_t> sampled_;   /* by the draw being looked at */
    std::map<uint64_t, uint32_t> surface_serial_;               /* address -> contents, see uploaded() */
    std::map<uint64_t, std::pair<uint64_t, uint32_t>> cached_constants_; /* address -> clock, first word */
    std::mt19937 rng_;
    uint64_t executed_ = 0;           /* draws the GPU has run */
    unsigned draws_ = 0;              /* draws the application has issued */
-   struct { uint64_t late, transfers, uploads, handles, descriptors; } gpu_ = {};
+   struct { uint64_t late, transfers, uploads, handles, descriptors, waits; } gpu_ = {};
 
 private:
    using Change = std::pair<uint16_t, uint32_t>; /* method, value */

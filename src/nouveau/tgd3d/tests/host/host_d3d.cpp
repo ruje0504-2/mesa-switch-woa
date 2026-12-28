@@ -210,12 +210,13 @@ RenderTargetView D3D::rtv(const Texture &texture, const TextureDesc &t)
    return v;
 }
 
-DepthStencilView D3D::dsv(const Texture &texture, const TextureDesc &t)
+DepthStencilView D3D::dsv(const Texture &texture, const TextureDesc &t, UINT flags)
 {
    DepthStencilView v;
    D3D11DDIARG_CREATEDEPTHSTENCILVIEW d = {};
    d.hDrvResource = texture.handle;
    d.Format = t.format;
+   d.Flags = flags;
    d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
    d.Tex2D = {0, 0, 1};
    v.reset(ddi.pfnCalcPrivateDepthStencilViewSize(h, &d));

@@ -19,10 +19,10 @@ enum : unsigned { TARGETS = 2, TEXTURES = 32, CONSTANTS = 64, MESHES = 32, SHADE
 /* The objects of a small game: a few materials, meshes and shaders. */
 struct Scene : D3D {
    TextureDesc colorDesc, depthDesc, textureDesc;
-   Texture color[TARGETS], depth, textures[TEXTURES];
+   Texture color[TARGETS], depth, sampledDepth, textures[TEXTURES];
    RenderTargetView colorView[TARGETS];
-   DepthStencilView depthView;
-   ShaderResourceView textureView[TEXTURES], tableView;
+   DepthStencilView depthView, readOnlyDepthView;
+   ShaderResourceView textureView[TEXTURES], tableView, depthTextureView;
    SamplerState samplers[2];
    Buffer frameConstants, objectConstants, materialConstants[CONSTANTS], bigConstants, defaultConstants;
    Buffer vertices[MESHES], indices[MESHES], dynamicVertices, dynamicIndices, table;
@@ -44,6 +44,13 @@ struct Scene : D3D {
       }
       depth = texture(depthDesc);
       depthView = dsv(depth, depthDesc);
+      TextureDesc both = depthDesc;
+      both.format = DXGI_FORMAT_R24G8_TYPELESS;
+      both.bind |= D3D10_DDI_BIND_SHADER_RESOURCE;
+      sampledDepth = texture(both);
+      readOnlyDepthView = dsv(sampledDepth, depthDesc, D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH | D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL);
+      both.format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+      depthTextureView = srv(sampledDepth, both);
       for (unsigned i = 0; i < TEXTURES; i++) {
          textures[i] = texture(textureDesc);
          textureView[i] = srv(textures[i], textureDesc);
@@ -114,6 +121,14 @@ struct Scene : D3D {
       ddi.pfnIaSetIndexBuffer(h, indices[i % MESHES].handle, DXGI_FORMAT_R16_UINT, 0);
    }
    void targets(unsigned i) { set_target(&colorView[i % TARGETS], &depthView); }
+   /* As for soft particles or decals: test against the depth buffer and read
+    * it in the pixel shader. */
+   void read_depth()
+   {
+      set_target(&colorView[0], &readOnlyDepthView);
+      states(1, 1, 0);
+      ddi.pfnPsSetShaderResources(h, 0, 1, &depthTextureView.handle);
+   }
    void clear()
    {
       FLOAT c[4] = {0, 0, 0, 1};
@@ -227,6 +242,9 @@ const BenchCase<Scene> cases[] = {
        if (i % 16 == 0) { s.set_vs(s.vs[(i / 16) % SHADERS]); s.set_ps(s.ps[(i / 16) % SHADERS]); }
        if (i % 32 == 0) s.states((i / 32) % 2, (i / 32) % 2, (i / 64) % 2);
        s.draw(); }, 1000, "a typical mixture"},
+   {"depth_sampled", [](Scene &s, unsigned i) {
+       if (!i) s.read_depth();
+       s.update(s.objectConstants, 256, i); s.draw(); }, 1000, "cb_discard while the depth buffer is a texture as well"},
    {"target", [](Scene &s, unsigned i) { s.targets(i); s.draw(); }, 200, "another render target"},
    {"flush", [](Scene &s, unsigned i) { s.update(s.objectConstants, 256, i); s.draw(); s.end(); }, 100,
     "one constant buffer, one draw, one submission"},

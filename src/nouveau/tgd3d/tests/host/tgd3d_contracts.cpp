@@ -103,7 +103,7 @@ static const Contract contracts[] = {
    C(color_tir_contract), C(independent_blend_contract), C(msaa_draw_resolve_contract), C(msaa_resolve_write_batches),
    C(msaa_srv_binding_contract), C(query_contract), C(query_failure_contract), C(so_producer_contract),
    C(presentation_rotation_contract), C(runtime_contracts), C(runtime_queue_contracts), C(resource_creation_contracts),
-   C(offer_contracts), C(shader_program_contracts),
+   C(offer_contracts), C(shader_program_contracts), C(sampled_depth_contract),
 };
 #undef C
 

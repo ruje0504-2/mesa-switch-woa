@@ -786,6 +786,9 @@ struct Device : DeviceSlot {
     * nothing but the targets and read none of them. Until the pass ends, the
     * next draws depend on nothing except the state which is dirty. */
    bool passReady = false;
+   /* What the draws of the open render pass may have done with the depth and
+    * stencil target so far. Shaders may read it as long as none writes it. */
+   bool depthWritten = false, depthSampled = false;
    std::vector<VkCommandBuffer> freeCommands;
    std::list<SubmittedCommands> submittedCommands;
    std::vector<VkDescriptorPool> framePools, freePools;
