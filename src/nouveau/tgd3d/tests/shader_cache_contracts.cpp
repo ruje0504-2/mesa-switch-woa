@@ -2,6 +2,7 @@
  * Real Windows cache files and separate processes; Vulkan is substituted.
  */
 #include "tgd3d_shader_shortcut.h"
+#include "tgd3d_legacy9_shader.h"
 #include <thread>
 #include "util/disk_cache.h"
 #include <cstdio>
@@ -109,6 +110,10 @@ static void shortcut_failures(Device &dev, const VkShaderCreateInfoEXT &info)
       disk_cache_wait_for_idle(cache);
    };
    replace(original.data(), original.size() - 1);
+   CHECK(!lookup() && !shader.reflected);
+   auto longer = original;
+   longer.push_back(0); // Only the record of a Direct3D 9 shader has more.
+   replace(longer.data(), longer.size());
    CHECK(!lookup() && !shader.reflected);
    auto reject = [&](GraphicsShaderRecord bad) {
       auto wire = original;
@@ -275,6 +280,86 @@ static void expanded_shortcut_contracts(Device &dev, VkShaderCreateInfoEXT info)
    std::puts("PASS: v2 source keys, variant and SO layout identity, sparse UAVs, tess domain validation and compute layout rollback");
 }
 
+/* The record of a Direct3D 9 shader also says what it takes and gives. Without
+ * that the first draw would have to convert the shader again. */
+static void legacy_shortcut_contracts(Device &dev, const VkShaderCreateInfoEXT &info)
+{
+   using namespace legacy9;
+   auto *cache = dev.adapter->vk.shaderCache;
+   const std::vector<uint32_t> vertex = {0xfffe0300, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000000, 0xe00f0000,
+      0x0200001f, 0x80000005, 0xe0030001, 0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe0030001, 0xa0e40005, 0xffff};
+   const std::vector<uint32_t> pixel = {0xffff0300, 0x0200001f, 0x80000005, 0x90030000, 0x02000001, 0x800f0800, 0x90e40000, 0xffff};
+   std::shared_ptr<const dxbc_spv::ir::IoMap> producer;
+   for (UINT kind = 0; kind < 4; ++kind) { // a vertex shader, a pixel shader, that behind the vertex shader, and its lines
+      const auto source = [&] {
+         ShaderError error;
+         const auto &code = kind == 0 || kind == 3 ? vertex : pixel;
+         auto result = ShaderSource::snapshot(code.data(), 4 * code.size(), kind == 0 || kind == 3 ? ShaderStage::Vertex : ShaderStage::Pixel, error);
+         CHECK(result);
+         return kind == 2 ? ShaderSource::link_pixel(result, producer) : kind == 3 ? ShaderSource::line_geometry(result) : result;
+      };
+      const auto fresh = [&] {
+         Shader shader = fresh_shader(dev);
+         shader.stage = kind == 0 ? STAGE_VS : kind == 3 ? STAGE_GS : STAGE_PS;
+         shader.legacy = source();
+         CHECK(shader.legacy && !shader.legacy->known_reflection());
+         return shader;
+      };
+      Shader first = fresh();
+      const auto container = first.legacy->identity();
+      GraphicsShaderShortcut key;
+      CHECK(!lookup_graphics_shader(&first, 0, nullptr, container, key) && key.source == &first);
+      const auto expected = first.legacy->reflection(); // As the front end finds it out.
+      if (!kind) producer = expected->outputs;
+      first.reflected = true;
+      first.cbMask = 1;
+      VkShaderEXT handle;
+      CHECK(create_shader_cached(&dev, info, &handle, nullptr, &key) == VK_SUCCESS);
+      disk_cache_wait_for_idle(cache);
+
+      Shader second = fresh();
+      CHECK(lookup_graphics_shader(&second, 0, nullptr, container, key) && key.legacy && !second.legacy->known_reflection());
+      binaryResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+      CHECK(import_graphics_shader(key, info, &handle) == binaryResult && !second.legacy->known_reflection());
+      binaryResult = VK_SUCCESS;
+      CHECK(import_graphics_shader(key, info, &handle) == VK_SUCCESS && second.reflected && second.cbMask == 1);
+      const auto known = second.legacy->known_reflection();
+      CHECK(known == key.legacy && known == second.legacy->reflection() && reflection_bytes(*known) == reflection_bytes(*expected));
+      CHECK(known->attributeCount == expected->attributeCount && known->attributes == expected->attributes);
+      CHECK(known->usedBytes[0] == expected->usedBytes[0] && known->outputIdentity == expected->outputIdentity);
+      // One which is known already stays what draws refer to.
+      Shader third = fresh();
+      const auto own = third.legacy->reflection();
+      CHECK(lookup_graphics_shader(&third, 0, nullptr, container, key));
+      CHECK(import_graphics_shader(key, info, &handle) == VK_SUCCESS && third.legacy->known_reflection() == own);
+
+      size_t length = 0;
+      auto *stored = static_cast<uint8_t *>(disk_cache_get(cache, key.key, &length));
+      const std::vector<uint8_t> wire(stored, stored + length);
+      free(stored);
+      const auto tail = reflection_bytes(*expected);
+      CHECK(length == sizeof(GraphicsShaderRecord) + tail.size() && !memcmp(wire.data() + sizeof(GraphicsShaderRecord), tail.data(), tail.size()));
+      auto looks = [&](const std::vector<uint8_t> &data, Shader &shader, const std::vector<uint8_t> &source) {
+         disk_cache_remove(cache, key.key);
+         disk_cache_put(cache, key.key, data.data(), data.size(), nullptr);
+         disk_cache_wait_for_idle(cache);
+         return lookup_graphics_shader(&shader, 0, nullptr, source, key);
+      };
+      Shader fourth = fresh();
+      for (size_t cut : {size_t(1), tail.size() / 2, tail.size() - 1})
+         CHECK(!looks({wire.begin(), wire.end() - cut}, fourth, container) && !key.legacy && !fourth.legacy->known_reflection());
+      auto wrong = wire;
+      wrong[sizeof(GraphicsShaderRecord) + 4 * shader_buffer_count + 3] = 1; // More is read than the buffer has.
+      CHECK(!looks(wrong, fourth, container));
+      // A record without this part is as good as those of the other shaders: the front end finds it out.
+      CHECK(looks({wire.begin(), wire.end() - tail.size()}, fourth, container) && !key.legacy);
+      CHECK(import_graphics_shader(key, info, &handle) == VK_SUCCESS && !fourth.legacy->known_reflection());
+      CHECK(reflection_bytes(*fourth.legacy->reflection()) == tail);
+      CHECK(looks(wire, fourth, container) && key.legacy);
+   }
+   std::puts("PASS: records of Direct3D 9 shaders keep their interfaces; incomplete and wrong ones are refused");
+}
+
 void shader_cache_contracts(bool child)
 {
    wchar_t root[MAX_PATH], temp[MAX_PATH];
@@ -419,6 +504,7 @@ void shader_cache_contracts(bool child)
    adapter.vk.shaderCache = create_shader_cache(props);
    CHECK(adapter.vk.shaderCache);
    shortcut_failures(dev, info);
+   legacy_shortcut_contracts(dev, info);
    expanded_shortcut_contracts(dev, info);
    adapter.vk.close();
    std::puts("PASS: binary cache cold/warm devices, SPIR-V/stage/driver keys, incompatible fallback, OOM/loss propagation and optional export failure (CPU control)");

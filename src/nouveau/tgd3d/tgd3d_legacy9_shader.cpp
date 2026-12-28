@@ -641,6 +641,86 @@ std::vector<uint8_t> shader_link_identity(const dxbc_spv::ir::IoMap &outputs)
    return out;
 }
 
+namespace {
+// Which attributes a vertex shader reads, by the semantics of its inputs.
+bool find_attributes(ShaderInterface &reflection)
+{
+   static const char *const names[]{"position", "weight", "blend", "normal", "psize", "texcoord", "tangent",
+      "binormal", "tessfactor", "position_t", "color", "fog", "depth", "sample"};
+   for (const auto &input : *reflection.inputs) {
+      if (input.getType() == ir::IoEntryType::eBuiltIn) continue;
+      const auto semantic = reflection.inputs->getSemanticForEntry(input);
+      uint32_t usage = 0;
+      while (usage < std::size(names) && semantic.name != names[usage]) ++usage;
+      if (usage == std::size(names) || input.getLocationIndex() >= 16 || reflection.attributeCount == 16) return false;
+      reflection.attributes[reflection.attributeCount++] = {usage, semantic.index, input.getLocationIndex()};
+   }
+   return true;
+}
+
+bool take_u32(const uint8_t *&at, const uint8_t *end, uint32_t &value)
+{
+   if (end - at < 4) return false;
+   value = at[0] | at[1] << 8 | at[2] << 16 | uint32_t(at[3]) << 24;
+   at += 4;
+   return true;
+}
+
+// The map of which shader_link_identity() gives just these bytes.
+std::shared_ptr<const ir::IoMap> link_map(const uint8_t *data, size_t size)
+{
+   const uint8_t *at = data + 8, *const end = data + size;
+   uint32_t count;
+   if (size < 12 || !take_u32(at, end, count)) return {};
+   auto map = std::make_shared<ir::IoMap>();
+   while (count--) {
+      uint32_t type, place, mask, index, length;
+      if (!take_u32(at, end, type) || !take_u32(at, end, place) || !take_u32(at, end, mask) || !take_u32(at, end, index) ||
+          !take_u32(at, end, length) || length > size_t(end - at) || type > uint32_t(ir::IoEntryType::eBuiltIn) || place >= 64)
+         return {};
+      const auto location = type == uint32_t(ir::IoEntryType::eBuiltIn) ? ir::IoLocation(ir::BuiltIn(place), mask) :
+         ir::IoLocation(ir::IoEntryType(type), place, mask);
+      map->add(location, {std::string(reinterpret_cast<const char *>(at), length), index});
+      at += length;
+   }
+   const auto same = shader_link_identity(*map);
+   return same.size() == size && !std::memcmp(same.data(), data, size) ? map : nullptr;
+}
+} // namespace
+
+std::vector<uint8_t> reflection_bytes(const ShaderInterface &reflection)
+{
+   if (!reflection.inputs || !reflection.outputs) return {};
+   std::vector<uint8_t> out;
+   for (const auto *values : {&reflection.bufferBytes, &reflection.usedBytes})
+      for (uint32_t value : *values) append_u32(out, value);
+   const auto inputs = shader_link_identity(*reflection.inputs);
+   append_u32(out, uint32_t(inputs.size()));
+   out.insert(out.end(), inputs.begin(), inputs.end());
+   if (!link_map(inputs.data(), inputs.size()) ||
+       !link_map(reflection.outputIdentity.data(), reflection.outputIdentity.size())) return {};
+   out.insert(out.end(), reflection.outputIdentity.begin(), reflection.outputIdentity.end());
+   return out;
+}
+
+std::shared_ptr<const ShaderInterface> reflection_from_bytes(ShaderStage stage, const uint8_t *data, size_t size)
+{
+   auto result = std::make_shared<ShaderInterface>();
+   const uint8_t *const end = data + size;
+   for (auto *values : {&result->bufferBytes, &result->usedBytes})
+      for (uint32_t &value : *values)
+         if (!take_u32(data, end, value)) return {};
+   for (uint32_t i = 0; i < shader_buffer_count; ++i)
+      if (result->usedBytes[i] > result->bufferBytes[i] || result->bufferBytes[i] > 65536) return {};
+   uint32_t inputBytes;
+   if (!take_u32(data, end, inputBytes) || inputBytes > size_t(end - data)) return {};
+   result->inputs = link_map(data, inputBytes);
+   result->outputs = link_map(data + inputBytes, size_t(end - data) - inputBytes);
+   if (!result->inputs || !result->outputs || (stage == ShaderStage::Vertex && !find_attributes(*result))) return {};
+   result->outputIdentity.assign(data + inputBytes, end);
+   return result;
+}
+
 bool pixel_takes_over(const ShaderInterface &pixel, const ShaderInterface &vertex)
 {
    using namespace dxbc_spv;
@@ -717,6 +797,12 @@ std::shared_ptr<const ShaderInterface> ShaderSource::reflection() const
    return result;
 }
 
+void ShaderSource::remember(const std::shared_ptr<const ShaderInterface> &reflection) const
+{
+   std::shared_ptr<const ShaderInterface> known;
+   std::atomic_compare_exchange_strong(&m_reflection, &known, reflection);
+}
+
 std::unique_ptr<dxbc_spv::ir::Builder> ShaderSource::convert(ShaderInterface *reflection) const
 {
    using namespace dxbc_spv;
@@ -743,18 +829,7 @@ std::unique_ptr<dxbc_spv::ir::Builder> ShaderSource::convert(ShaderInterface *re
       result.inputs = std::make_shared<const ir::IoMap>(ir::IoMap::forInputs(*builder));
       result.outputs = std::make_shared<const ir::IoMap>(ir::IoMap::forOutputs(*builder, 0));
       result.outputIdentity = shader_link_identity(*result.outputs);
-      if (m_stage == ShaderStage::Vertex) {
-         static const char *const names[]{"position", "weight", "blend", "normal", "psize", "texcoord", "tangent",
-            "binormal", "tessfactor", "position_t", "color", "fog", "depth", "sample"};
-         for (const auto &input : *result.inputs) {
-            if (input.getType() == ir::IoEntryType::eBuiltIn) continue;
-            const auto semantic = result.inputs->getSemanticForEntry(input);
-            uint32_t usage = 0;
-            while (usage < std::size(names) && semantic.name != names[usage]) ++usage;
-            if (usage == std::size(names) || input.getLocationIndex() >= 16 || result.attributeCount == 16) return {};
-            result.attributes[result.attributeCount++] = {usage, semantic.index, input.getLocationIndex()};
-         }
-      }
+      if (m_stage == ShaderStage::Vertex && !find_attributes(result)) return {};
       std::shared_ptr<const ShaderInterface> metadata = std::make_shared<const ShaderInterface>(std::move(result));
       std::atomic_compare_exchange_strong(&m_reflection, &known, metadata);
       known = std::atomic_load(&m_reflection);

@@ -8,7 +8,8 @@ namespace tgd3d {
 
 /* v2 wire header. The tail contains one kind per used SRV, followed by
  * (type, slot, kind) triples in the original descriptor-layout order.
- * `samples` has the bits of Shader::sampleKey, shifted down by 32. */
+ * `samples` has the bits of Shader::sampleKey, shifted down by 32.
+ * Last comes what a Direct3D 9 shader takes and gives, reflection_bytes(). */
 struct GraphicsShaderRecord {
    uint64_t uavMask, uavBufferMask, tessIoMask;
    cache_key binaryKey;
@@ -25,6 +26,7 @@ struct GraphicsShaderShortcut {
    GraphicsShaderRecord record;
    uint8_t srvKind[D3D_SRV_SLOTS];
    std::vector<ShaderBinding> bindings;
+   std::shared_ptr<const legacy9::ShaderInterface> legacy;
 };
 
 struct ShaderProgramRequest {

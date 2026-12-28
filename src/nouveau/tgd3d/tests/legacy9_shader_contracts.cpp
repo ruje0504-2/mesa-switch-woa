@@ -1342,6 +1342,70 @@ void takeover_controls() {
    require(taken > 50 && others > 50, "both kinds of pairs are among them");
 }
 
+// What the persistent cache keeps of an interface.
+void reflection_controls() {
+   const auto map_bytes = [](const std::shared_ptr<const ir::IoMap> &map) { return shader_link_identity(*map); };
+   uint32_t places = 0, refused = 0, changed = 0;
+   const auto check = [&](const std::shared_ptr<const ShaderSource> &source) {
+      const auto original = source->reflection();
+      const auto bytes = reflection_bytes(*original);
+      const auto read = [&](const std::vector<uint8_t> &data) { return reflection_from_bytes(source->stage(), data.data(), data.size()); };
+      const auto again = read(bytes);
+      require(!bytes.empty() && again && again->bufferBytes == original->bufferBytes && again->usedBytes == original->usedBytes &&
+         again->attributes == original->attributes && again->attributeCount == original->attributeCount &&
+         again->outputIdentity == original->outputIdentity && map_bytes(again->inputs) == map_bytes(original->inputs) &&
+         map_bytes(again->outputs) == map_bytes(original->outputs), "an interface comes back as it was");
+      for (const auto &maps : {std::make_pair(again->inputs, original->inputs), std::make_pair(again->outputs, original->outputs)})
+         for (const auto &entry : *maps.second)
+            require(maps.first->getLocationForSemantic(maps.second->getSemanticForEntry(entry)) ==
+               maps.second->getLocationForSemantic(maps.second->getSemanticForEntry(entry)), "its semantics lead to the same places");
+      // Nothing comes back from a part of the bytes, and from others only what gives these.
+      for (size_t size = 0; size < bytes.size(); ++size)
+         require(!read(std::vector<uint8_t>(bytes.begin(), bytes.begin() + size)), "incomplete bytes");
+      for (size_t i = 0; i < bytes.size(); ++i) for (uint32_t change : {0x01u, 0x20u, 0x80u, 0xffu}) {
+         auto other = bytes;
+         other[i] ^= change;
+         const auto result = read(other);
+         ++places;
+         if (!result) { ++refused; continue; }
+         ++changed;
+         require(reflection_bytes(*result) == other && result->attributeCount <= result->attributes.size(), "changed bytes give what they say");
+         for (uint32_t slot = 0; slot < shader_buffer_count; ++slot)
+            require(result->usedBytes[slot] <= result->bufferBytes[slot] && result->bufferBytes[slot] <= 65536, "within the buffers");
+         for (uint32_t a = 0; a < result->attributeCount; ++a)
+            require(result->attributes[a].usage < 14 && result->attributes[a].location < 16, "within the attributes");
+         for (const auto &map : {result->inputs, result->outputs})
+            for (const auto &entry : *map) require(entry.getType() <= ir::IoEntryType::eBuiltIn, "a kind of entry which there is");
+      }
+      return original;
+   };
+   for (const auto &f : fixtures) check(snapshot(f));
+   const auto vertex = snapshot(fixture("vs_3_0_custom"));
+   const auto producer = check(vertex);
+   for (bool lines : {false, true}) check(ShaderSource::link_pixel(snapshot(fixture("ps_3_0_custom")), producer->outputs, lines));
+   check(ShaderSource::line_geometry(vertex));
+   require(refused > places / 4 && changed > places / 16, "both kinds of changes are among them");
+
+   // More attributes than a declaration can have.
+   ShaderInterface many = *producer;
+   auto inputs = std::make_shared<ir::IoMap>();
+   for (uint32_t i = 0; i < 17; ++i)
+      inputs->add(ir::IoLocation(ir::IoEntryType::ePerVertex, i % 16, 1u << i / 16), {"texcoord", i});
+   many.inputs = inputs;
+   const auto bytes = reflection_bytes(many);
+   require(!bytes.empty() && !reflection_from_bytes(ShaderStage::Vertex, bytes.data(), bytes.size()) &&
+      reflection_from_bytes(ShaderStage::Pixel, bytes.data(), bytes.size()), "seventeen attributes");
+
+   // An interface which bytes cannot tell is not kept.
+   ShaderInterface none, twice;
+   require(reflection_bytes(none).empty(), "an interface without maps");
+   auto map = std::make_shared<ir::IoMap>();
+   for (uint32_t mask : {1u, 3u}) map->add(ir::IoLocation(ir::IoEntryType::ePerVertex, 2, mask), {"texcoord", mask});
+   twice.inputs = twice.outputs = map;
+   twice.outputIdentity = shader_link_identity(*map);
+   require(reflection_bytes(twice).empty(), "two entries at the same place");
+}
+
 void predicate_controls(const char *out) {
    for (uint32_t major : {2u,3u}) for (auto stage : {ShaderStage::Vertex, ShaderStage::Pixel}) {
       for (uint32_t opcode : {1u,0x28u,0x1au,0x60u}) {
@@ -1509,6 +1573,7 @@ void legacy9_shader_contracts() {
    vertex_input_controls(nullptr);
    link_controls(nullptr);
    takeover_controls();
+   reflection_controls();
    sampler_controls();
    sampler_state_controls();
    buffer_controls();
@@ -1532,6 +1597,7 @@ int main(int argc, char **argv) {
    vertex_input_controls(out);
    link_controls(out);
    takeover_controls();
+   reflection_controls();
    sampler_controls();
    sampler_state_controls();
    buffer_controls();
