@@ -439,7 +439,22 @@ static void dxgi_linear_destination_contract()
  * those run backwards, and not before the GPU is said to be done with them: a
  * missing barrier shows in the bytes, and so does what the CPU writes early. */
 struct Span { const std::vector<uint8_t> *memory; size_t begin, end; };
-struct Move { const std::vector<uint8_t> *from; std::vector<uint8_t> *to; size_t source, target, bytes; };
+struct Move {
+   const std::vector<uint8_t> *from;
+   std::vector<uint8_t> *to;
+   size_t source, target, bytes;
+
+   Move(const std::vector<uint8_t> *src, std::vector<uint8_t> *dst, VkDeviceSize srcOffset,
+        VkDeviceSize dstOffset, VkDeviceSize length) : from(src), to(dst)
+   {
+      // Validate in device units before converting to a possibly 32-bit host index.
+      CHECK(srcOffset <= src->size() && length <= src->size() - srcOffset);
+      CHECK(dstOffset <= dst->size() && length <= dst->size() - dstOffset);
+      source = static_cast<size_t>(srcOffset);
+      target = static_cast<size_t>(dstOffset);
+      bytes = static_cast<size_t>(length);
+   }
+};
 constexpr uint16_t UNKNOWN = 0xffff;
 static bool same(const uint8_t *bytes, const std::vector<uint16_t> &want)
 {
