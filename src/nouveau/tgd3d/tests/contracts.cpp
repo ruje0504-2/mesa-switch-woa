@@ -2833,7 +2833,7 @@ static void direct_binding_contract()
        * waits if that is also the target of the pass before. */
       {
          CHECK(SUCCEEDED(flush(&dev, false)));
-         uint32_t seed = legacy ? 7 : 5, seen[NVK_TGD3D_MAX_HANDLES], reads = 0, feedback = 0, switches = 0;
+         uint32_t seed = legacy ? 7 : 5, seen[NVK_TGD3D_MAX_HANDLES], reads = 0, feedback = 0, switches = 0, direct = 0;
          auto pick = [&](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
          Shader both; both.dev = &dev; both.stage = STAGE_PS; both.variants.push_back({0, handle<VkShaderEXT>(606)});
          both.samplerMask = 0xf; both.srvMask[0] = 0x3ff; // Every slot, half of them as arrays.
@@ -2856,6 +2856,13 @@ static void direct_binding_contract()
             case 6: { D3D10DDI_HSAMPLER s{pick(3) ? &samplers[pick(2)] : nullptr}; table.pfnPsSetSamplers({&dev}, pick(4), 1, &s); break; }
             case 7: if (!pick(6)) retarget(targets[pick(2)]); break;
             case 8: if (!pick(30)) CHECK(SUCCEEDED(flush(&dev, false))); break;
+            case 9: case 10: {
+               const UINT slot = pick(10), n = pick(4); View *view = pick(5) ? &views[pick(4)] : nullptr;
+               const size_t before = handleWrites.size();
+               texture_replace(&dev, STAGE_PS, slot, view, n, pick(3) ? &samplers[pick(2)] : nullptr);
+               direct += handleWrites.size() != before;
+               break;
+            }
             default: break;
             }
             if (!pick(3)) continue;
@@ -2883,10 +2890,84 @@ static void direct_binding_contract()
             CHECK(dev.stats.renderPasses == before + (samplesTarget || !open)); feedback += samplesTarget && open;
             CHECK(dev.passReady == !samplesTarget && FAILED(dev.lost) == false);
          }
-         CHECK(reads > 20000 && feedback > 300 && switches > 2000);
+         CHECK(reads > 20000 && feedback > 300 && switches > 2000 && direct > 500);
          for (UINT i = 0; i < 4; ++i) { D3D10DDI_HSAMPLER none{}; table.pfnPsSetSamplers({&dev}, i, 1, &none); }
          for (UINT i = 0; i < 10; ++i) srv(i, nullptr);
          retarget(&rtv); shader(&ps); CHECK(draw() && draw() && wrote({}));
+      }
+      /* Direct3D 9 binds a texture and its sampler for a shader which is bound
+       * already. In a ready pass both handles are in the command buffer at
+       * once and leave nothing to the draw. */
+      {
+         Sampler wrap{&dev, handle<VkSampler>(13), 13u << 20};
+         auto id = [](const View &v) { return uint32_t(uintptr_t(v.res->storage.image)); };
+         auto quiet = [&] { return clean() && draw() && wrote({}) && dev.passReady; };
+         auto known = [&](UINT slot, View *v) { srv(slot, v); CHECK(draw()); srv(slot, nullptr); CHECK(draw()); };
+         auto replace = [&](UINT slot, View *v, UINT n, Sampler *wanted) {
+            handleWrites.clear();
+            if (v) v->res->storage.lastUse = 0;
+            texture_replace(&dev, STAGE_PS, slot, v, n, wanted);
+            CHECK(dev.stage[STAGE_PS].srv[slot] == v && dev.stage[STAGE_PS].sampler[n] == wanted);
+         };
+         const uint32_t later = dirty_textures(STAGE_PS) | DIRTY_TEXEL_BUFFERS;
+         known(1, &views[0]); CHECK(quiet());
+         replace(1, &views[0], 2, &wrap);
+         CHECK(wrote({{first + 17, {id(views[0])}}, {first + 13, {13u << 20}}}) && images[0].storage.lastUse == dev.recordingSeq() && quiet());
+         replace(1, &views[0], 2, &wrap); CHECK(wrote({}) && quiet()); // Nothing is new.
+         replace(1, nullptr, 2, nullptr); CHECK(wrote({{first + 17, {0}}, {first + 13, {0x55u << 20}}}) && quiet());
+         replace(1, &views[0], 2, nullptr); CHECK(wrote({{first + 17, {id(views[0])}}}) && quiet());
+         replace(1, &views[0], 2, &wrap); CHECK(wrote({{first + 13, {13u << 20}}}) && quiet());
+         /* Slots that the shader does not read are for the next one that does. */
+         replace(2, &views[1], 1, &wrap); CHECK(wrote({}) && quiet());
+         shader(&more); CHECK(draw() && wrote({{first + 14, {13u << 20}}, {first + 18, {id(views[1])}}}));
+         shader(&ps); CHECK(draw() && wrote({}) && clean());
+         /* The command buffer has the texture as the shader declares it. */
+         replace(1, nullptr, 2, &wrap); shader(&arrays); CHECK(draw());
+         replace(0, &views[0], 2, &wrap); CHECK(wrote({}) && only(later) && draw() && wrote({{first + 16, {id(views[0]) + 0x1000}}}));
+         replace(0, nullptr, 2, &wrap); CHECK(wrote({{first + 16, {0}}}) && quiet());
+         replace(0, &views[0], 2, &wrap); CHECK(wrote({{first + 16, {id(views[0]) + 0x1000}}}) && quiet());
+         shader(&ps); CHECK(draw() && wrote({{first + 16, {id(views[0])}}}));
+         replace(0, nullptr, 2, &wrap); replace(0, &views[0], 2, &wrap); CHECK(wrote({{first + 16, {id(views[0])}}}) && quiet());
+         shader(&arrays); CHECK(draw() && wrote({{first + 16, {id(views[0]) + 0x1000}}})); shader(&ps); known(0, &views[0]);
+         /* What takes more than the handle is left to the draw. */
+         replace(1, &views[3], 2, &wrap); CHECK(wrote({}) && only(later) && draw() && wrote({}) && clean()); // Never fits.
+         auto &storage = images[0].storage;
+         auto left = [&](auto set, auto restore) {
+            set(); replace(1, &views[0], 2, nullptr);
+            CHECK(only(later) && wrote({{first + 13, {0x55u << 20}}})); restore();
+            CHECK(draw() && wrote({{first + 17, {id(views[0])}}}) && storage.lastUse == dev.recordingSeq());
+            replace(1, nullptr, 2, &wrap); CHECK(wrote({{first + 17, {0}}, {first + 13, {13u << 20}}}) && draw());
+         };
+         left([&] { views[0].handle = 0; }, [] {});
+         left([&] { storage.image = handle<VkImage>(0x99); }, [&] { storage.image = handle<VkImage>(0x80); });
+         left([&] { storage.layoutReady = false; }, [&] { storage.layoutReady = true; });
+         left([&] { storage.externalShared = true; }, [&] { storage.externalShared = false; });
+         left([&] { dev.residencyChanged = true; }, [&] { dev.residencyChanged = false; });
+         View depth; image(images[0], depth, id(views[0]), ViewType::DSV);
+         left([&] { dev.dsv = &depth; }, [&] { dev.dsv = nullptr; });
+         const uint64_t begun = dev.stats.renderPasses;
+         left([&] { storage.writeSerial = dev.barrierSerial + 1; dev.writeSerial = storage.writeSerial; }, [] {});
+         CHECK(dev.stats.renderPasses == begun + 1 && storage.writeSerial <= dev.barrierSerial);
+         /* So is everything without a ready pass, a shader or a device. */
+         auto both = [&] {
+            CHECK(wrote({}) && draw() && wrote({{first + 13, {0x55u << 20}}, {first + 17, {id(views[0])}}}));
+            replace(1, nullptr, 2, &wrap); CHECK(draw());
+         };
+         end_rendering(&dev); replace(1, &views[0], 2, nullptr); CHECK(only(later | DIRTY_BLEND) || only(later)); both();
+         shader(nullptr); CHECK(draw()); replace(1, &views[0], 2, nullptr); CHECK(clean()); shader(&ps); both();
+         dev.lost = DXGI_ERROR_DEVICE_REMOVED; replace(1, &views[0], 2, nullptr); CHECK(only(later) && wrote({})); dev.lost = S_OK; both();
+         CHECK(SUCCEEDED(flush(&dev, false))); replace(1, &views[0], 2, nullptr); CHECK(wrote({}) && !storage.lastUse && draw());
+         CHECK(dev.handles[first + 17] == id(views[0]) && dev.handles[first + 13] == 0x55u << 20 && storage.lastUse == dev.recordingSeq());
+         if (!legacy) { // This slot has no handle.
+            replace(40, &views[0], 2, nullptr); CHECK(wrote({}) && clean() && (dev.stage[STAGE_PS].srvDirty[1] & 1u << 8));
+            srv(40, nullptr); const int sets = descriptorSets;
+            ps.srvMask[1] = 1u << 8; ps.srvKind[40] = 5; ps.srvs_known(); shader(nullptr); shader(&ps); CHECK(draw() && descriptorSets == sets + 1 && quiet());
+            replace(40, &views[0], 2, nullptr); CHECK(wrote({}) && only(later) && draw() && wrote({}) && descriptorSets == sets + 2 && quiet());
+            CHECK(indirectWrites.size() == 1 && storage.lastUse == dev.recordingSeq());
+            srv(40, nullptr); CHECK(draw()); ps.srvMask[1] = 0; ps.srvs_known(); shader(nullptr); shader(&ps); CHECK(draw());
+         }
+         for (UINT i = 0; i < 3; ++i) replace(i, nullptr, i, nullptr);
+         CHECK(draw() && draw() && wrote({}));
       }
       /* A draw without its textures must not happen. It reports that once,
        * and the only way a draw may: the device is gone. */

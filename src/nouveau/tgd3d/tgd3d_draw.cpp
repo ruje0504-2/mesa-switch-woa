@@ -420,6 +420,56 @@ static bool bind_textures_direct(Device *dev, VkCommandBuffer cmd)
    return true;
 }
 
+/* Binds a texture and a sampler that the shader of the next draw reads. When
+ * Direct3D 9 gets here, that shader is bound already, and nothing but the draw
+ * follows. So in a pass that is ready this does what bind_changed_slots() would
+ * find to do for them, unless that is more than to write two handles. */
+void texture_replace(Device *dev, uint32_t s, uint32_t slot, View *view, uint32_t samplerSlot, Sampler *sampler)
+{
+   StageBindings &stage = dev->stage[s];
+   const Shader *shader = stage.shader;
+   const uint32_t word = slot / 32, bit = 1u << (slot % 32);
+   const bool ready = dev->passReady && slot < dev->directSrvs && SUCCEEDED(dev->lost) && shader;
+   auto set = [dev](uint32_t n, uint32_t handle) {
+      if (dev->handles[n] == handle)
+         return;
+      dev->handles[n] = handle;
+      dev->vk.Binding.set_handles(dev->cmd, n, 1, &handle);
+   };
+   if (stage.srv[slot] != view || (stage.srvDirty[word] & bit)) {
+      stage.srv[slot] = view;
+      Resource *res = view ? view->res : nullptr;
+      if (ready && (shader->srvMask[word] & bit) &&
+          (!view || (view->handle && view->handleKind == shader->srvKind[slot] && view->handleImage == res->storage.image &&
+                     res->storage.layoutReady && !res->storage.externalShared && !dev->residencyChanged &&
+                     res->storage.writeSerial <= dev->barrierSerial && !(dev->dsv && dev->dsv->res == res)))) {
+         if (view)
+            image_read(dev, res->storage);
+         stage.srvKind[slot] = shader->srvKind[slot];
+         stage.srvFlat[word] = (stage.srvFlat[word] & ~bit) | (shader->srvFlat[word] & bit);
+         stage.srvDirty[word] &= ~bit;
+         stage.srvChecked[word] |= bit;
+         set(direct_srv_binding(dev, s, slot), view ? view->handle : 0);
+      } else {
+         stage.srvDirty[word] |= bit;
+         if (shader && (shader->srvMask[word] & bit))
+            dev->dirty |= dirty_textures(s) | DIRTY_TEXEL_BUFFERS;
+      }
+   }
+   const uint32_t samplerBit = 1u << samplerSlot;
+   if (stage.sampler[samplerSlot] != sampler || (stage.samplerDirty & samplerBit)) {
+      stage.sampler[samplerSlot] = sampler;
+      if (ready && (shader->samplerMask & samplerBit)) {
+         stage.samplerDirty &= ~samplerBit;
+         set(direct_sampler_binding(dev, s, samplerSlot), sampler ? sampler->handle : dev->defaultSamplerHandle);
+      } else {
+         stage.samplerDirty |= samplerBit;
+         if (shader && (shader->samplerMask & samplerBit))
+            dev->dirty |= dirty_textures(s);
+      }
+   }
+}
+
 static bool bind_textures(Device *dev, VkCommandBuffer cmd)
 {
    if (!(dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))

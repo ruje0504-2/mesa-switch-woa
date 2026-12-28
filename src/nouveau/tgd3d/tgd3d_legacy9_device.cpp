@@ -1317,6 +1317,7 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    shader_fill_table(&legacy->graphics, CommonDdi::Locked);
    query_fill_table(&legacy->graphics, CommonDdi::Locked);
    legacy->replaceConstants = constants_replace;
+   legacy->replaceTexture = texture_replace;
    auto *table=args->pDeviceFuncs;
    std::memset(table, 0, offsetof(D3DDDI_DEVICEFUNCS, pfnTrimResidencySet) + sizeof(table->pfnTrimResidencySet));
    install_resource_functions(table);

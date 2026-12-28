@@ -1166,6 +1166,15 @@ static HRESULT texture_sampler(LegacyDevice *dev, SamplingState &s, Surface *tex
       }
       s.dirty = false;
    }
+   if (dev->replaceTexture) {
+      auto *view = static_cast<View *>(srv.pDrvPrivate);
+      if (!dynamic) {
+         dev->replaceTexture(dev->slot.state, stage, shader_texture_slot(index, dimension), view, index, s.sampler);
+      } else for (UINT i = 0; i < 3; ++i) {
+         dev->replaceTexture(dev->slot.state, stage, shader_texture_slot(index, i), i == dimension ? view : nullptr, index, s.sampler);
+      }
+      return S_OK;
+   }
    D3D10DDI_HSAMPLER sampler{s.sampler};
    const auto resources = stage == STAGE_VS ? table.pfnVsSetShaderResources : table.pfnPsSetShaderResources;
    const auto samplers = stage == STAGE_VS ? table.pfnVsSetSamplers : table.pfnPsSetSamplers;

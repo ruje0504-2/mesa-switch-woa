@@ -1283,6 +1283,7 @@ void destroy_shader_programs(Device *dev); /* only after the existing idle proof
 /* tgd3d_draw.cpp */
 void draw_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::Runtime);
 HRESULT constants_replace(Device *dev, uint32_t stage, uint32_t slot, Resource *res, const void *data, uint32_t bytes);
+void texture_replace(Device *dev, uint32_t stage, uint32_t slot, View *view, uint32_t samplerSlot, Sampler *sampler);
 void APIENTRY DrawIndirect11(D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE args, UINT offset);
 void APIENTRY DrawIndexedIndirect11(D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE args, UINT offset);
 HRESULT device_layouts_create(Device *dev);
