@@ -39,7 +39,7 @@ struct State {
    std::map<uintptr_t, std::vector<BYTE>> pooled; // memory of the driver itself, not the runtime's
    UINT pooledAllocations = 0;
    bool failPooled = false;
-   UINT nextAllocation = 0x500, nextMemory = 0x100, nextBuffer = 0x700;
+   UINT nextAllocation = 0x500, nextMemory = 0x100, nextBuffer = 0x700, nextView = 0x900;
    UINT offers = 0, reclaims = 0, deallocations = 0, pagingWaits = 0, renderWaits = 0;
    UINT locks = 0, unlocks = 0, unmaps = 0, kinds = 0, errors = 0;
    UINT residents = 0, evictions = 0;
@@ -595,6 +595,46 @@ static void buffer_rename_contracts()
    for (auto *res : {a, b, c, d}) table.pfnDestroyResource({&dev}, {res});
    CHECK(s.allocations.empty() && s.memory.empty() && s.pooled.size() == dev.chunks.size() && dev.idleSlabBytes == dev.slabBytes);
    CHECK(trim_memory(&dev) == S_OK && s.pooled.empty() && s.buffers.empty() && !dev.slabBytes && dev.chunks.empty());
+   // A view can skip a generation while the buffer is used only as vertex data.
+   // Have Vulkan recycle the original VkBuffer value at the same byte offset.
+   adapter.vk.caps.uniformTexelAlignment = 4;
+   adapter.vk.caps.maxTexelBufferElements = 65536;
+   adapter.vk.vk.GetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties *p) VKAPI_CALL {
+      p->bufferFeatures = VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+   };
+   dev.vk.CreateBufferView = [](VkDevice, const VkBufferViewCreateInfo *, const VkAllocationCallbacks *, VkBufferView *v) VKAPI_CALL {
+      *v = h<VkBufferView>(++s.nextView); return VK_SUCCESS;
+   };
+   dev.vk.Binding.owner = dev.vkdev;
+   dev.vk.Binding.get_buffer_address = [](VkBuffer) VKAPI_CALL { return uint64_t(s.nextMemory) << 20; };
+   dev.vk.Binding.get_texel_buffer_handle = [](VkBufferView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+   dev.directSrvs = 32;
+   desc.BindFlags |= D3D10_DDI_BIND_SHADER_RESOURCE;
+   create(a, 256 * 1024);
+   alignas(View) BYTE viewBytes[sizeof(View)];
+   auto *view = reinterpret_cast<View *>(viewBytes);
+   create_buffer_srv11(&dev, a, view, 0, 32, DXGI_FORMAT_R32_UINT, 0);
+   CHECK(!s.errors && a->views == view);
+   const VkBuffer original = a->slice.buffer();
+   const uint64_t address = a->slice.address();
+   uint32_t first = 0;
+   CHECK(view_get_handle(view, 0, &first));
+   CHECK(first && !a->slice.offset);
+   a->sliceLastUse = ++dev.submitted;
+   CHECK(map(a, true) && a->slice.buffer() != original);
+   s.render = dev.submitted; retire(&dev);
+   CHECK(!s.buffers.count(uintptr_t(original)));
+   s.nextBuffer = UINT(uintptr_t(original)) - 1;
+   a->sliceLastUse = ++dev.submitted;
+   CHECK(map(a, true) && a->slice.buffer() == original && !a->slice.offset);
+   CHECK(a->slice.address() != address);
+   uint32_t second = 0;
+   CHECK(view_get_handle(view, 0, &second));
+   CHECK(second && second != first);
+   table.pfnDestroyShaderResourceView({&dev}, {view});
+   table.pfnDestroyResource({&dev}, {a});
+   s.render = dev.submitted;
+   CHECK(trim_memory(&dev) == S_OK && s.pooled.empty() && s.buffers.empty() && dev.chunks.empty());
    CHECK(!s.errors && !s.renderWaits);
    cmd_destroy(&dev); runtime_device_destroy(&dev);
    std::puts("PASS: renamed buffers keep bytes in use until real completion, reuse slots without allocation, share slabs, survive address reuse, pool exhaustion and remap failure, and offer/reclaim/prioritize without touching other owners (CPU control)");
@@ -1035,7 +1075,7 @@ void offer_contracts()
    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
    table.pfnCreateResource({&dev}, &desc, {a}, {h<HANDLE>(1)});
    table.pfnCreateResource({&dev}, &desc, {b}, {h<HANDLE>(2)});
-   CHECK(!s.errors && a->slice.chunk != b->slice.chunk && 
+   CHECK(!s.errors && a->slice.chunk != b->slice.chunk &&
          a->slice.chunk->kind == ChunkKind::Dedicated && b->slice.chunk->kind == ChunkKind::Dedicated);
    CHECK(a->slice.chunk->runtime && !std::memcmp(a->slice.cpu(), initial, sizeof(initial)));
    const UINT aHandle = runtime_allocation(resource_runtime(a)), bHandle = runtime_allocation(resource_runtime(b));
