@@ -1427,13 +1427,17 @@ static bool draw_valid(const Device *dev, DrawOutput *output)
  * open for it. */
 static bool enter_pass(Device *dev, const DrawOutput &output)
 {
-   flush_pending_clears(dev, dev->dsv ? dev->dsv : dev->rtv[0]);
    ImageStorage *writes[D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT + 1 + D3D_UAV_SLOTS];
    UINT count = 0;
    for (UINT i = 0; i < D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
       if (dev->rtv[i]) writes[count++] = &dev->rtv[i]->res->storage;
    if (dev->dsv) writes[count++] = &dev->dsv->res->storage;
    const UINT attachments = count;
+   /* With nothing to draw into nothing is recorded. No resource may be noted
+    * as used then: that would be until a submission which might never come. */
+   if (!attachments && !output && !dev->rendering)
+      return false;
+   flush_pending_clears(dev, dev->dsv ? dev->dsv : dev->rtv[0]);
    for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
       const View *v = dev->graphicsUav[__builtin_ctzll(mask)];
       if (v && v->res->kind == ResKind::Image) writes[count++] = &v->res->storage;

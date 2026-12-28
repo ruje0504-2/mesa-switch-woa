@@ -808,6 +808,8 @@ HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason)
       HRESULT hr = flush(dev, false);
       if (FAILED(hr))
          return hr;
+      /* Without any work in the recording there was nothing to submit. */
+      seq = std::min(seq, dev->submitted);
    }
    HRESULT hr = wait_cpu(dev, seq, reason);
    if (FAILED(hr))
