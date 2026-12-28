@@ -1235,6 +1235,7 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       if (busy && sequence_done(dev->slot.state, buffer->common()->sliceLastUse)) {
          upload.idle();
          busy = false;
+         *use = BufferUse::Again;
       }
       if (busy && copyable && upload.prefer_copy(end - first)) {
          *use = BufferUse::Copy;
@@ -1250,7 +1251,7 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       if (!map.pData) return E_OUTOFMEMORY;
       if (busy) {
          upload.replaced();
-         *use = BufferUse::Replaced;
+         *use = BufferUse::Again;
       }
       const BYTE *store = buffer->bufferData();
       upload.missing(first, end, [&](UINT from, UINT to) {

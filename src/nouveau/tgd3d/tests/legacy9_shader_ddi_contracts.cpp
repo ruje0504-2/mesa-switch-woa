@@ -1190,6 +1190,170 @@ void native_buffer_reuse()
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 }
 
+// Draws read their vertices when the GPU gets to them, and until then nobody
+// may change what they were given. Up to three streams, often of the same
+// buffer, which is written in every way between the draws.
+void native_buffer_streams(uint32_t seed)
+{
+   constexpr UINT size = 4096;
+   static constexpr UINT sizes[]{12, 8, 16};
+   struct Read { uint64_t seq; const Resource *buffer; size_t at; std::vector<BYTE> bytes; };
+   static struct {
+      std::vector<Read> reads;                   // Of draws which the GPU has yet to make.
+      std::array<std::vector<BYTE>, 3> vertices; // What the next draw gets from each stream.
+      UINT draws;
+      void check(const Resource *buffer) const {
+         const auto &bytes = nativeIo->memory.at(const_cast<Resource *>(buffer));
+         for (const Read &r : reads)
+            if (r.buffer == buffer) CHECK(!std::memcmp(bytes.data() + r.at, r.bytes.data(), r.bytes.size()));
+      }
+   } gpu;
+   gpu = {};
+   NativeFixture f;
+   auto &t = f.table;
+   HANDLE device = &f.legacy;
+   const uint64_t completedBefore = completed;
+   completed = 0;
+   f.adapter.vk.caps.maxPointSize = 64;
+   f.adapter.vk.caps.pointClippingUserOnly = true;
+   f.legacy.graphics.pfnDynamicIABufferMapDiscard = [](D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT sub, D3D10_DDI_MAP mode,
+                                                       UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *out) APIENTRY {
+      gpu.check(R(r)); // The draws so far keep the old storage.
+      gpu.reads.erase(std::remove_if(gpu.reads.begin(), gpu.reads.end(), [&](const Read &read) { return read.buffer == R(r); }),
+                      gpu.reads.end());
+      cpu_map(h, r, sub, mode, flags, out);
+   };
+   f.legacy.graphics.pfnDynamicIABufferUnmap = [](D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT sub) APIENTRY {
+      unmap_buffer(h, r, sub);
+      gpu.check(R(r));
+   };
+   static const auto fetch = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base, bool indexed) {
+      auto *d = D(h);
+      CHECK(d->inputLayout && d->inputLayout->count == 3);
+      for (UINT i = 0; i < 3; ++i) {
+         const auto &element = d->inputLayout->elements[i];
+         const auto &vb = d->vb[element.InputSlot];
+         CHECK(element.InputSlot == i && vb.buffer && gpu.vertices[i].size() == count * sizes[i]);
+         vb.buffer->sliceLastUse = d->recordingSeq();
+         const auto &bytes = nativeIo->memory.at(vb.buffer);
+         for (UINT k = 0; k < count; ++k) {
+            UINT16 index = 0;
+            if (indexed) std::memcpy(&index, nativeIo->memory.at(d->indexBuffer).data() + d->indexOffset + 2 * (start + k), 2);
+            const size_t at = vb.offset + size_t(indexed ? int64_t(index) + base : start + k) * vb.stride + element.AlignedByteOffset;
+            const BYTE *want = gpu.vertices[i].data() + k * sizes[i];
+            CHECK(at + sizes[i] <= bytes.size() && !std::memcmp(bytes.data() + at, want, sizes[i]));
+            gpu.reads.push_back({d->recordingSeq(), vb.buffer, at, {want, want + sizes[i]}});
+         }
+      }
+      if (indexed) d->indexBuffer->sliceLastUse = d->recordingSeq();
+      ++gpu.draws;
+   };
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE h, UINT count, UINT start) APIENTRY { fetch(h, count, start, 0, false); };
+   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
+      fetch(h, count, start, base, true);
+   };
+   const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000005, 0x900f0001,
+      0x0200001f, 0x80010005, 0x900f0002, 0x02000001, 0xc00f0000, 0x90e40000,
+      0x03000002, 0xe00f0000, 0x90e40001, 0x90e40002, 0xffff};
+   const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+   D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+   D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+   CHECK(t.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && t.pfnCreatePixelShader(device, &p, ps) == S_OK);
+   CHECK(t.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK && t.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
+   const D3DDDIVERTEXELEMENT elements[]{
+      {0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+      {1, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
+      {2, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1}};
+   D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+   decl.NumVertexElements = 3;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &decl, elements) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+
+   const auto pick = [&](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
+   struct { Surface *surface; std::vector<BYTE> bytes; std::vector<std::pair<UINT, UINT>> promised; } buffers[2];
+   const auto fill = [&](BYTE *at, UINT bytes) { while (bytes--) *at++ = BYTE(1 + pick(0x90)); }; // Neither marker.
+   for (auto &b : buffers) {
+      b.bytes.resize(size);
+      fill(b.bytes.data(), size);
+      b.surface = native_buffer(f, b.bytes.data(), size);
+   }
+   std::array<UINT16, 256> numbers;
+   for (UINT i = 0; i < numbers.size(); ++i) numbers[i] = UINT16(i);
+   auto *indices = native_buffer(f, numbers.data(), sizeof(numbers), false, 2);
+   const D3DDDIARG_SETINDICES bound{indices, 2};
+   CHECK(t.pfnSetIndices(device, &bound) == S_OK);
+   struct { UINT buffer, offset, stride; } streams[3];
+   const auto bind = [&](UINT i) {
+      streams[i] = {pick(3) == 0, 4 * pick(256), 4 * (sizes[i] / 4 + pick(4))};
+      const D3DDDIARG_SETSTREAMSOURCE args{i, buffers[streams[i].buffer].surface, streams[i].offset, streams[i].stride};
+      CHECK(t.pfnSetStreamSource(device, &args) == S_OK);
+   };
+   for (UINT i = 0; i < 3; ++i) bind(i);
+   UINT together = 0;
+   for (UINT step = 0; step < 6000; ++step) {
+      const UINT what = pick(20);
+      if (what < 3) bind(what);
+      else if (what < 9) {
+         auto &b = buffers[pick(4) == 0];
+         const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1), kind = pick(5);
+         D3DDDIARG_LOCK lock{};
+         lock.hResource = b.surface;
+         lock.Flags.RangeValid = 1;
+         lock.Range.Offset = first;
+         lock.Range.Size = bytes;
+         lock.Flags.NoOverwrite = kind < 2;
+         lock.Flags.Discard = kind == 2;
+         CHECK(t.pfnLock(device, &lock) == S_OK && !std::memcmp(lock.pSurfData, &b.bytes[first], bytes));
+         if (kind >= 2) b.promised.clear();
+         const bool used = std::any_of(b.promised.begin(), b.promised.end(),
+                                       [&](const auto &r) { return r.first < first + bytes && first < r.second; });
+         if (!used) { // Otherwise the promise allows nothing but the same bytes.
+            fill(&b.bytes[first], bytes);
+            std::memcpy(lock.pSurfData, &b.bytes[first], bytes);
+         }
+         const D3DDDIARG_UNLOCK unlock{b.surface};
+         CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+      } else if (what == 9) {
+         if (pick(2)) ++f.device.submitted; // The GPU has some or all of it behind it.
+         completed = f.device.submitted - pick(UINT(f.device.submitted - completed) + 1);
+         gpu.reads.erase(std::remove_if(gpu.reads.begin(), gpu.reads.end(), [](const Read &r) { return r.seq <= completed; }),
+                         gpu.reads.end());
+      } else {
+         const bool points = pick(3) == 0, indexed = !points && pick(2); // Points take the long way.
+         const UINT primitives = 1 + pick(5), count = points ? primitives : 3 * primitives;
+         const auto type = points ? D3DPT_POINTLIST : D3DPT_TRIANGLELIST;
+         UINT room = UINT_MAX;
+         for (UINT i = 0; i < 3; ++i) room = std::min(room, (size - streams[i].offset - sizes[i]) / streams[i].stride + 1);
+         const UINT first = pick(room - count + 1);
+         for (UINT i = 0; i < 3; ++i) {
+            auto &b = buffers[streams[i].buffer];
+            const UINT from = streams[i].offset + first * streams[i].stride, last = from + (count - 1) * streams[i].stride;
+            gpu.vertices[i].clear();
+            for (UINT at = from; at <= last; at += streams[i].stride)
+               gpu.vertices[i].insert(gpu.vertices[i].end(), &b.bytes[at], &b.bytes[at] + sizes[i]);
+            b.promised.emplace_back(from, last + sizes[i]);
+            together += i && streams[i].buffer == streams[0].buffer;
+         }
+         const UINT draws = gpu.draws;
+         if (indexed) {
+            const UINT start = pick(UINT(numbers.size()) - count + 1);
+            const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{type, INT(first) - INT(start), start, count, start, primitives};
+            CHECK(t.pfnDrawIndexedPrimitive(device, &args) == S_OK);
+         } else {
+            D3DDDIARG_DRAWPRIMITIVE args{};
+            args.PrimitiveType = type;
+            args.PrimitiveCount = primitives;
+            args.VStart = first;
+            CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK);
+         }
+         CHECK(gpu.draws == draws + 1);
+      }
+   }
+   CHECK(gpu.draws > 2500 && together > 2500);
+   CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100);
+   completed = completedBefore;
+   f.device.submitted = 0;
+}
+
 void native_draw_controls()
 {
    NativeFixture f;
@@ -5990,6 +6154,7 @@ void legacy9_shader_ddi_contracts()
    for (UINT seed = 0; seed < 8; ++seed) native_shader_switches(seed);
    native_resident_buffers();
    native_buffer_reuse();
+   for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed);
    shader_storage_rebind();
    native_index_windows(true);
    native_index_residency();

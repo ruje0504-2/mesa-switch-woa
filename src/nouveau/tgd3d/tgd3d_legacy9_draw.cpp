@@ -1752,8 +1752,8 @@ static bool draw_in_place(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT pr
       if (FAILED(hr)) { *result = hr; return true; }
       if (use == BufferUse::Copy) return false;
       if (vertices->bufferUpload.settled()) s.writtenStreams &= ~(1u << slot);
-      // New storage lacks what other streams read from the same buffer.
-      mask = use == BufferUse::Replaced ? s.writtenStreams : mask & (mask - 1);
+      // Other streams may read from the same buffer.
+      mask = use == BufferUse::Again ? s.writtenStreams & ~(1u << slot) : mask & (mask - 1);
    }
    if (indexed && !buffer->bufferUpload.settled()) {
       const UINT first = start * buffer->indexSize, end = first + count * buffer->indexSize;
@@ -1935,8 +1935,8 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       narrow_window();
    }
    // Bring the GPU buffers up to date before anything is reserved or bound.
-   // New storage lacks what another stream of this draw reads from the same
-   // buffer, so look at all streams again after a replacement.
+   // Another stream of this draw may read from a buffer which forgets what it
+   // was asked for, so look at all streams again then.
    for (bool again = true; again;) {
       again = false;
       for (uint32_t mask = streamMask; mask; mask &= mask - 1) {
@@ -1951,7 +1951,7 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
          if (FAILED(hr)) return hr;
          source.resident = use != BufferUse::Copy;
          if (!source.resident) dev->vertexStreams[slot]->bufferUpload.copied(bytes);
-         again |= use == BufferUse::Replaced;
+         again |= use == BufferUse::Again;
       }
    }
    if (indexed && residentIndices) {
