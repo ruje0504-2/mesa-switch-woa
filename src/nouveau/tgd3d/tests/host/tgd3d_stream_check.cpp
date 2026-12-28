@@ -1164,14 +1164,15 @@ Check::clear()
       const bool stencil = t.desc.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
       d3d_->ddi.pfnClearDepthStencilView(d3d_->h, t.zeta[flags].handle, D3D10_DDI_CLEAR_DEPTH | (stencil ? D3D10_DDI_CLEAR_STENCIL : 0),
                                          depth, UINT8(serial_));
-      if (!(flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH)) {
+      const bool clears_depth = !(flags & D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH);
+      const bool clears_stencil = stencil && !(flags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL);
+      if (!clears_depth && !clears_stencil)
+         return;
+      if (clears_depth)
          memcpy(&t.clear[0], &depth, 4);
-         t.cleared = true;
-      }
-      if (stencil && !(flags & D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL)) {
+      if (clears_stencil)
          t.clear[1] = serial_ & 0xff;
-         t.cleared = true;
-      }
+      t.cleared = true;
       use(&t, "a cleared target");
    }
 }
@@ -1721,7 +1722,10 @@ Check::step()
       what = "a buffer update";
       BufferRef *b = nullptr;
       const unsigned slot = pick(4);
-      if (chance(60)) b = now_.stage[stage].cb[slot].buffer;
+      if (chance(10)) {
+         for (const SrvSlot &v : now_.stage[stage].srv)
+            if (v.buffer && (!b || chance(50))) b = v.buffer->buffer;
+      } else if (chance(60)) b = now_.stage[stage].cb[slot].buffer;
       else if (chance(50)) b = now_.vb[slot].buffer;
       else b = now_.ib;
       if (!b) b = chance(60) ? any(constants_) : chance(50) ? any(vertices_) : any(tables_);

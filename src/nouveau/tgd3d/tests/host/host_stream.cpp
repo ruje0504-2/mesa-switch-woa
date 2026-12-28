@@ -4,6 +4,7 @@
 #include "nouveau/vulkan/tests/host/stream_shim.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 
@@ -556,17 +557,28 @@ StreamCheck::compare_passes()
 int
 StreamCheck::main(int argc, char **argv, const Create &create)
 {
-   if (argc < 3) {
-      fprintf(stderr, "usage: %s <driver> <log> [seeds] [operations] [without-queries] [bind:N|constant:N|state:N]\n",
+   const auto positive = [](const char *s, unsigned &value) {
+      const char *end = s + strlen(s);
+      const auto result = std::from_chars(s, end, value);
+      return result.ec == std::errc{} && result.ptr == end && value != 0;
+   };
+   unsigned first = 1, last = 10, operations = 1000;
+   if (argc < 3 || (argc > 3 && !positive(argv[3], last)) || (argc > 4 && !positive(argv[4], operations))) {
+      fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [bind:N|constant:N|state:N]\n",
               argv[0]);
       return 2;
    }
-   const unsigned seeds = argc > 3 ? atoi(argv[3]) : 10, operations = argc > 4 ? atoi(argv[4]) : 1000;
    StreamFault fault;
-   bool queries = true;
+   bool queries = true, have_first = false;
    for (int i = 5; i < argc; i++) {
       if (!strcmp(argv[i], "without-queries")) {
          queries = false;
+      } else if (!strncmp(argv[i], "from:", 5)) {
+         if (have_first || !positive(argv[i] + 5, first) || first > last) {
+            fprintf(stderr, "expected one starting seed in [1, %u], got %s\n", last, argv[i]);
+            return 2;
+         }
+         have_first = true;
       } else if (!fault.parse(argv[i])) {
          fprintf(stderr, "unknown fault %s\n", argv[i]);
          return 2;
@@ -580,8 +592,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    Adapter adapter;
    const auto check = create(argv[2], fault);
    check->with_queries_ = queries;
-   for (unsigned seed = 1; seed <= seeds && !check->failed(); seed++)
-      check->run(adapter, seed, operations);
+   for (uint64_t seed = first; seed <= last && !check->failed(); seed++)
+      check->run(adapter, unsigned(seed), operations);
 
    const StreamCounters &t = check->total_;
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64

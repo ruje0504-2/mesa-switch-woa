@@ -1428,9 +1428,8 @@ Check9::draw()
    else draw_buffers(type, primitives, count);
 }
 
-/* One buffer holds vertices which stay and, behind them, vertices which the
- * application rewrites before every draw without any promise. Each draw reads
- * both parts. */
+/* Two streams in one buffer. Before every draw the application rewrites a part
+ * of one of them without any promise, mostly of the second. */
 void
 Check9::series()
 {
@@ -1444,10 +1443,10 @@ Check9::series()
    }
    if (available() < 100) return;
    for (unsigned n = 5 + pick(20); n && !failed(); n--) {
-      const UINT size = std::min<UINT>(b.data.size() - half, 4 * (100 + pick(2000)));
-      auto *mapped = static_cast<uint8_t *>(d3d_->lock(b.handle, half, size, Device9::Plain));
-      fill(b.data, half, size, 0);
-      memcpy(mapped, &b.data[half], size);
+      const UINT first = chance(80) ? half : 0, size = std::min<UINT>(half, 4 * (100 + pick(2000)));
+      auto *mapped = static_cast<uint8_t *>(d3d_->lock(b.handle, first, size, Device9::Plain));
+      fill(b.data, first, size, 0);
+      memcpy(mapped, &b.data[first], size);
       d3d_->unlock(b.handle);
       b.referred.clear();
       seen.moved++;
