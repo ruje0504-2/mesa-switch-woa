@@ -5023,11 +5023,6 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
         CHECK(!s.Engine.CompletionSignal.Header.SignalState);
     }
 
-    /* A register which does not answer holds no event. */
-    completion_clock+=INTERRUPT_CLOCK_HZ;s.Gpu[0x2100/4]=MAXULONG;saved=s;
-    CHECK(!completion_interrupt(&s) && !isr->CompletionPending && !memcmp(s.Gpu,saved.Gpu,sizeof(s.Gpu)) &&
-          isr->UnclaimedCount==saved.Engine.FaultIsr.UnclaimedCount+1 && completion_open(&s));
-
     /* A line which stays asserted without an event, or whose event does not go
      * away, closes the route and leaves the other one alone. Rare ones do not,
      * nor do events in between. */
@@ -5061,12 +5056,13 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
               !isr->CompletionPending && s.Lic[24/4]==(T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u));
     }
 
-    /* If the last strike loses PFIFO on either read, retire the LIC
+    /* If the first or last strike loses PFIFO on either read, retire the LIC
      * route without another MMIO access to the unresponsive GPU. */
-    for(UINT ack=0;ack<2;++ack) {
+    for(UINT kind=0;kind<4;++kind) {
+        const UINT ack=kind&1u;
         completion_registers(&s);completion_select(&s);completion_clock+=INTERRUPT_CLOCK_HZ;
         CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s));
-        for(UINT i=1;i<TG_GPU_COMPLETION_STRIKES;++i) {
+        for(UINT i=1;kind>=2 && i<TG_GPU_COMPLETION_STRIKES;++i) {
             completion_clock+=10;
             CHECK(!completion_interrupt(&s) && completion_open(&s));
         }
@@ -5074,9 +5070,14 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
         s.Gpu[0x2100/4]=ack?0x80000000u:MAXULONG;
         TgTestLostEventRead=TgTestGpuReprobed=FALSE;
         TgTestLoseOnAck=(BOOLEAN)ack;
+        const LONG unclaimed=isr->UnclaimedCount;
+        saved=s;
         CHECK(completion_interrupt(&s)==(ack!=0));
+        CHECK(isr->CompletionPending==(LONG)ack && isr->UnclaimedCount==unclaimed+(ack?0:1));
+        if(!ack)CHECK(!memcmp(s.Gpu,saved.Gpu,sizeof(s.Gpu)));
         CHECK(TgTestLostEventRead && !TgTestGpuReprobed && isr->Completion==TgGpuCompletionStorm);
-        CHECK(!(s.Lic[12/4]&T214_GPU_LIC_NONSTALL) && s.Gpu[0x144/4]==1);
+        CHECK((s.Lic[12/4]&(T214_GPU_LIC_NONSTALL|T214_GPU_LIC_STALL))==T214_GPU_LIC_STALL &&
+              s.Gpu[0x144/4]==1 && s.Gpu[0x140/4]==1);
         TgTestLostEventRead=TgTestLoseOnAck=FALSE;
         s.Gpu[0x2100/4]=0;
         CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore);
