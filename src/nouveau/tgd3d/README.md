@@ -194,6 +194,9 @@ GPU或其他进程到达那里。所以它们不占用runtime allocation和VkBuf
 Offer后内容保留但禁止使用，Reclaim报告未丢弃；Trim不涉及它；最后一个使用者归还时立即释放。NV12只能
 与NV12互相拷贝。以上由契约测试核对（包括在Wine中运行的Windows程序），读取快多少尚未在设备上测量。
 
+每个解码器保留一块与内核驱动交换帧的内存（`decode_packet()`）：码流直接在其中拼接，图像在同一处返回，再写入
+纹理。首帧之后不再为解码分配或清零内存；没有送达的请求不会被当作结果读取。
+
 ## 与配套 NVK 的直接绑定
 
 `createDevice`向同一版本的NVK查询私有绑定接口（`nvk_tgd3d_binding_query`）。NVK核对版本和结构

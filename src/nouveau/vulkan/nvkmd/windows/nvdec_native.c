@@ -37,37 +37,53 @@ LONG tg_nvdec_native_open(struct tg_nvdec_native *c, const struct tg_gpu_adapter
    }
    return status;
 }
-LONG tg_nvdec_native_call(struct tg_nvdec_native *c,uint32_t command,
-   const void *input,uint32_t input_size,void *output,uint32_t output_size)
+static LONG call_allowed(const struct tg_nvdec_native *c,uint32_t command,uint32_t payload)
 {
-   uint32_t payload=input_size>output_size?input_size:output_size;
-   if (!c || !c->adapter || !c->device || (input_size && !input) || (output_size && !output) ||
-       payload>TG_NVDEC_ESCAPE_MAX_PAYLOAD || command<TG_NVDEC_ESCAPE_LOAD || command>TG_NVDEC_ESCAPE_CLOSE)
+   if (!c || !c->adapter || !c->device || payload>TG_NVDEC_ESCAPE_MAX_PAYLOAD ||
+       command<TG_NVDEC_ESCAPE_LOAD || command>TG_NVDEC_ESCAPE_CLOSE)
       return STATUS_INVALID_PARAMETER;
    if (command==TG_NVDEC_ESCAPE_LOAD ? c->session!=0 : c->session==0) return STATUS_INVALID_HANDLE;
-   struct tg_nvdec_escape *h=calloc(1,sizeof(*h)+payload);
-   if (!h) return STATUS_NO_MEMORY;
+   return STATUS_SUCCESS;
+}
+LONG tg_nvdec_native_exchange(struct tg_nvdec_native *c,uint32_t command,
+   struct tg_nvdec_escape *h,uint32_t input_size,uint32_t output_size,BOOL *answered)
+{
+   const uint32_t payload=input_size>output_size?input_size:output_size;
+   *answered=FALSE;
+   LONG status=h?call_allowed(c,command,payload):STATUS_INVALID_PARAMETER;
+   if (status!=STATUS_SUCCESS) return status;
    *h=(struct tg_nvdec_escape){TG_NVDEC_ESCAPE_MAGIC,TG_NVDEC_ESCAPE_VERSION,
       (uint32_t)sizeof(*h)+payload,command,input_size,output_size,0,0,c->session};
-   if (input_size) memcpy(h+1,input,input_size);
    D3DKMT_ESCAPE e={.hAdapter=c->adapter,.hDevice=c->device,.Type=D3DKMT_ESCAPE_DRIVERPRIVATE,
       .Flags={.HardwareAccess=1},.pPrivateDriverData=h,.PrivateDriverDataSize=h->size};
    TRACE("NVDEC_CALL Escape command=%u session=%llu\n",command,(unsigned long long)c->session);
-   LONG status=D3DKMTEscape(&e);
+   status=D3DKMTEscape(&e);
    TRACE("NVDEC_RETURN Escape command=%u delivery=0x%08lx result=0x%08lx\n",command,(unsigned long)status,(unsigned long)(uint32_t)h->result);
-   if (status==STATUS_SUCCESS) {
-      if (h->magic!=TG_NVDEC_ESCAPE_MAGIC || h->version!=TG_NVDEC_ESCAPE_VERSION ||
-          h->size!=sizeof(*h)+payload || h->command!=command || h->reserved ||
-          h->input_bytes!=input_size || h->output_bytes!=output_size || h->result>0 ||
-          (command==TG_NVDEC_ESCAPE_LOAD && h->result==0 && !h->session) ||
-          (command==TG_NVDEC_ESCAPE_CLOSE && h->result==0 && h->session) ||
-          (command!=TG_NVDEC_ESCAPE_LOAD && !(command==TG_NVDEC_ESCAPE_CLOSE && h->result==0) && h->session!=c->session))
-         status=STATUS_DEVICE_PROTOCOL_ERROR;
-      else {
-         c->session=h->session; status=h->result;
-         if (output_size) memcpy(output,h+1,output_size);
-      }
-   }
+   if (status!=STATUS_SUCCESS) return status;
+   if (h->magic!=TG_NVDEC_ESCAPE_MAGIC || h->version!=TG_NVDEC_ESCAPE_VERSION ||
+       h->size!=sizeof(*h)+payload || h->command!=command || h->reserved ||
+       h->input_bytes!=input_size || h->output_bytes!=output_size || h->result>0 ||
+       (command==TG_NVDEC_ESCAPE_LOAD && h->result==0 && !h->session) ||
+       (command==TG_NVDEC_ESCAPE_CLOSE && h->result==0 && h->session) ||
+       (command!=TG_NVDEC_ESCAPE_LOAD && !(command==TG_NVDEC_ESCAPE_CLOSE && h->result==0) && h->session!=c->session))
+      return STATUS_DEVICE_PROTOCOL_ERROR;
+   c->session=h->session;
+   *answered=TRUE;
+   return h->result;
+}
+LONG tg_nvdec_native_call(struct tg_nvdec_native *c,uint32_t command,
+   const void *input,uint32_t input_size,void *output,uint32_t output_size)
+{
+   const uint32_t payload=input_size>output_size?input_size:output_size;
+   if ((input_size && !input) || (output_size && !output)) return STATUS_INVALID_PARAMETER;
+   LONG status=call_allowed(c,command,payload);
+   if (status!=STATUS_SUCCESS) return status;
+   struct tg_nvdec_escape *h=calloc(1,sizeof(*h)+payload);
+   if (!h) return STATUS_NO_MEMORY;
+   if (input_size) memcpy(h+1,input,input_size);
+   BOOL answered;
+   status=tg_nvdec_native_exchange(c,command,h,input_size,output_size,&answered);
+   if (answered && output_size) memcpy(output,h+1,output_size);
    free(h);
    return status;
 }
