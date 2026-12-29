@@ -73,6 +73,15 @@ static uint32_t slab_slot_size(unsigned index)
 
 static_assert(sizeof(Device::slabs) / sizeof(SlabClass) == 36); // Through 256 KiB.
 
+/* The slot which begins at `offset`. Every rename of a small buffer asks for
+ * it, and a division is slow, above all in emulated programs. This is exact:
+ * the inverse is less than one too large, so the product less than `offset`,
+ * and that does not reach the next multiple of 2^32. */
+static Retirement *slot_at(const Chunk *slab, VkDeviceSize offset)
+{
+   return &slab->slots[uint32_t(uint64_t(uint32_t(offset)) * slab->slotInverse >> 32)];
+}
+
 static bool slab_full(const Chunk *slab)
 {
    return !slab->freeSlots && slab->used + slab->slotSize > slab->size;
@@ -238,6 +247,7 @@ static HRESULT slab_create(Device *dev, unsigned index, Chunk **out)
       break;
    }
    (*out)->slotSize = slot;
+   (*out)->slotInverse = uint32_t(((uint64_t(1) << 32) + slot - 1) / slot);
    (*out)->slabClass = uint8_t(index);
    ++slabs.count;
    dev->slabBytes += (*out)->charge;
@@ -506,7 +516,7 @@ bool slab_exchange(Device *dev, Slice *slice, uint64_t lastUse)
    SlabClass &slabs = dev->slabs[old->slabClass];
    Chunk *slab = slabs.partial.first;
    if (!slab) return false;
-   Retirement *slot = &old->slots[uint32_t(slice->offset) / old->slotSize];
+   Retirement *slot = slot_at(old, slice->offset);
    slice->offset = slab_take(slabs, slab);
    slice->chunk = slab;
    retire_after(dev, lastUse, slot, old);
@@ -566,7 +576,7 @@ void slice_release(Device *dev, Slice slice, uint64_t lastUse)
        FAILED(runtime_make_resident(dev, chunk->runtime)))
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
    if (chunk->kind == ChunkKind::Slab) {
-      Retirement *slot = &chunk->slots[uint32_t(slice.offset) / chunk->slotSize];
+      Retirement *slot = slot_at(chunk, slice.offset);
       if (lastUse && !sequence_done(dev, lastUse)) retire_after(dev, lastUse, slot, chunk);
       else slab_free(dev, chunk, slot);
       return;

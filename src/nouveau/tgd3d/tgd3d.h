@@ -154,6 +154,7 @@ struct Chunk {
    ChunkKind kind = ChunkKind::Linear;
    uint8_t slabClass = 0;
    uint32_t slotSize = 0;
+   uint32_t slotInverse = 0;   /* 2^32 / slotSize, rounded up: see slot_at() */
    std::unique_ptr<Retirement[]> slots;
    Retirement *freeSlots = nullptr; /* below `used` */
    uint64_t idleSince = 0;     /* submission after which a slab had no live slot */
