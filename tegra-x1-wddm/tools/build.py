@@ -114,6 +114,11 @@ subprocess.run([args.cc,"-std=c11","-O2","-Wall","-Wextra","-Werror",
                 *[f"-I{p}" for p in mesa_includes],*map(str,command_stream),
                 str(root / "tests/test_command_stream.c"),"-o",str(stream_test)],check=True)
 subprocess.run([str(stream_test.resolve())],check=True)
+checks_test=args.out / "test-command-checks"
+subprocess.run([args.cc,"-std=c11","-O2","-Wall","-Wextra","-Werror",
+                *[f"-I{p}" for p in mesa_includes],*map(str,command_stream),
+                str(root / "tests/test_command_checks.c"),"-o",str(checks_test)],check=True)
+subprocess.run([str(checks_test.resolve())],check=True)
 present_test=args.out / "test-present-blit"
 subprocess.run([args.cc,"-std=c11","-O2","-Wall","-Wextra","-Werror",
                 *[f"-I{p}" for p in mesa_includes],*map(str,command_stream),

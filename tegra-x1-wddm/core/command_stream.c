@@ -62,8 +62,8 @@ static bool packet_last_method(uint32_t op, uint32_t method, uint32_t count, uin
     return true;
 }
 
-bool tg_gpu_command_range_allowed(const struct tg_gpu_command_va *va, uint64_t address,
-                                  uint64_t bytes, uint64_t *max_end)
+static inline bool range_allowed(const struct tg_gpu_command_va *va, uint64_t address,
+                                 uint64_t bytes, uint64_t *max_end)
 {
     const uint64_t limit = va ? va->limit : TG_GPU_VA_LIMIT;
     if (!address || !bytes || address >= limit || bytes > limit - address)
@@ -77,26 +77,63 @@ bool tg_gpu_command_range_allowed(const struct tg_gpu_command_va *va, uint64_t a
     return true;
 }
 
+bool tg_gpu_command_range_allowed(const struct tg_gpu_command_va *va, uint64_t address,
+                                  uint64_t bytes, uint64_t *max_end)
+{
+    return range_allowed(va, address, bytes, max_end);
+}
+
 static bool word_span(const struct tg_gpu_command_va *va, uint32_t hi, uint32_t lo,
                       uint64_t bytes, uint32_t alignment, uint64_t *max_end)
 {
     return hi <= UINT8_MAX && !(lo & (alignment - 1)) &&
-           tg_gpu_command_range_allowed(va, ((uint64_t)hi << 32) | lo, bytes, max_end);
+           range_allowed(va, ((uint64_t)hi << 32) | lo, bytes, max_end);
 }
+
+/* Pages found mapped while checking a stream, each with the kind of access. */
+#define KNOWN_PAGES 64u
 
 struct tg_gpu_checked_ranges {
     const struct tg_gpu_command_va *va;
     uint64_t *max_end;
     tg_gpu_command_range_check check;
     void *data;
+    uint32_t *known_pages;
 };
+
+/* A stream binds many ranges of the same few pages, and to look one up means
+ * to read uncached page tables. They stay as they are until the stream has
+ * been checked, and an entry is for a whole page, so once is enough.
+ */
+static bool range_mapped(const struct tg_gpu_checked_ranges *ranges, uint64_t base, uint64_t end,
+                         enum tg_gpu_pitch_access access)
+{
+    uint32_t *const known = ranges->known_pages;
+    const uint64_t first = base >> TG_GPU_PAGE_SHIFT;
+    const uint64_t pages = ((end - 1) >> TG_GPU_PAGE_SHIFT) - first + 1;
+    if (!known || pages > KNOWN_PAGES / 2)
+        return ranges->check(ranges->data, base, end, access);
+
+    /* The range is below TG_GPU_VA_LIMIT, so this fits. Zero is no page. */
+    const uint32_t key = (uint32_t)(first << 2 | access) + 1;
+    uint32_t i = 0;
+    while (i < pages && known[(first + i) % KNOWN_PAGES] == key + i * 4)
+        i++;
+    if (i == pages)
+        return true;
+    if (!ranges->check(ranges->data, base, end, access))
+        return false;
+    for (; i < pages; i++)
+        known[(first + i) % KNOWN_PAGES] = key + i * 4;
+    return true;
+}
 
 static bool checked_word_span(const struct tg_gpu_checked_ranges *ranges, uint32_t hi, uint32_t lo,
                               uint64_t bytes, uint32_t alignment, enum tg_gpu_pitch_access access)
 {
     const uint64_t base = ((uint64_t)hi << 32) | lo;
     return word_span(ranges->va, hi, lo, bytes, alignment, ranges->max_end) &&
-           (!ranges->check || ranges->check(ranges->data, base, base + bytes, access));
+           (!ranges->check || range_mapped(ranges, base, base + bytes, access));
 }
 
 static bool halfturn(const uint32_t *words, size_t count, const struct tg_gpu_checked_ranges *ranges)
@@ -564,11 +601,18 @@ static bool program_offset(uint32_t offset, uint32_t header_bytes)
 #define QMD_GET(field) NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, field)
 static bool qmd_constant_buffers(const uint32_t *qmd, const struct tg_gpu_checked_ranges *ranges)
 {
-    for (unsigned i = 0; i < 8; i++) {
-        const uint32_t lo = QMD_GET(CONSTANT_BUFFER_ADDR_LOWER(i));
-        const uint32_t hi = QMD_GET(CONSTANT_BUFFER_ADDR_UPPER(i));
-        const uint32_t bytes = QMD_GET(CONSTANT_BUFFER_SIZE(i));
-        if (QMD_GET(CONSTANT_BUFFER_VALID(i))) {
+    /* The slots follow each other at two words. With the fields of the first
+     * one in each of them no position has to be computed.
+     */
+    const uint32_t valid = qmd[DRF_LW_IDX(qmd, NVB1C0_QMDV00_06_CONSTANT_BUFFER_VALID(0))];
+    _Static_assert(DRF_LO(DRF_MW(NVB1C0_QMDV00_06_CONSTANT_BUFFER_VALID(7))) % 32 == 7 &&
+                   DRF_LO(DRF_MW(NVB1C0_QMDV00_06_CONSTANT_BUFFER_ADDR_LOWER(1))) -
+                   DRF_LO(DRF_MW(NVB1C0_QMDV00_06_CONSTANT_BUFFER_ADDR_LOWER(0))) == 64, "constant buffers of a QMD");
+    for (unsigned i = 0; i < 8; i++, qmd += 2) {
+        const uint32_t lo = QMD_GET(CONSTANT_BUFFER_ADDR_LOWER(0));
+        const uint32_t hi = QMD_GET(CONSTANT_BUFFER_ADDR_UPPER(0));
+        const uint32_t bytes = QMD_GET(CONSTANT_BUFFER_SIZE(0));
+        if (valid & (1u << i)) {
             if (bytes > 65536 || bytes % 256 ||
                 !checked_word_span(ranges, hi, lo, bytes, 256, TG_GPU_PITCH_READ))
                 return false;
@@ -604,10 +648,11 @@ static bool qmd_0_6(const uint32_t *qmd, const struct tg_gpu_checked_ranges *ran
         [QMD_WORD(REGISTER_COUNT)] = QMD_MASK(REGISTER_COUNT),
         [QMD_WORD(SASS_VERSION)] = QMD_MASK(SASS_VERSION) | QMD_MASK(SHADER_LOCAL_MEMORY_CRS_SIZE),
     };
-    for (size_t i = 0; i < TG_GPU_QMD_WORDS; i++) {
-        if (qmd[i] & ~allowed[i])
-            return false;
-    }
+    uint32_t others = 0;
+    for (size_t i = 0; i < TG_GPU_QMD_WORDS; i++)
+        others |= qmd[i] & ~allowed[i];
+    if (others)
+        return false;
     const uint32_t x = QMD_GET(CTA_THREAD_DIMENSION0), y = QMD_GET(CTA_THREAD_DIMENSION1);
     const uint32_t z = QMD_GET(CTA_THREAD_DIMENSION2), shared = QMD_GET(SHARED_MEMORY_SIZE);
     const uint32_t slm = QMD_GET(SHADER_LOCAL_MEMORY_LOW_SIZE);
@@ -840,9 +885,44 @@ static size_t direct_cbuf_binding(const uint32_t *args, size_t remaining,
     return next;
 }
 
-static bool mme_call_allowed(uint32_t op, uint32_t method, uint32_t count,
-                             const uint32_t *args, const struct tg_gpu_command_va *va,
-                             bool zero_addr_ready, uint64_t *max_end)
+static bool cb0_load(uint32_t op, uint32_t method, uint32_t count, const uint32_t *args)
+{
+    return op == NVB06F_DMA_ONEINCR_OPCODE_VALUE && method == NVB197_LOAD_CONSTANT_BUFFER_OFFSET &&
+           count >= 2 && !(args[0] & 3) && args[0] < TG_GPU_NVK_DRAW_CB0_BYTES &&
+           count - 1 <= (TG_GPU_NVK_DRAW_CB0_BYTES - args[0]) / 4;
+}
+
+/* What is not set up earlier in the stream has to be there from preceding ones. */
+static inline void require_mme(struct tg_gpu_command_info *stream)
+{
+    stream->requires_mme |= !stream->uploads_mme;
+}
+
+static inline void require_cb0(struct tg_gpu_command_info *stream)
+{
+    stream->requires_cb0 |= !stream->cb0_end;
+}
+
+static inline void draw_call(struct tg_gpu_command_info *stream, bool *host_wfi)
+{
+    require_mme(stream);
+    require_cb0(stream);
+    require_program(stream, TG_GPU_PROGRAM_3D);
+    require_texture_pools(stream, TG_GPU_PROGRAM_3D);
+    *host_wfi = false;
+}
+
+static inline void select_cb0_call(struct tg_gpu_command_info *stream, uint64_t cb0_setup_end)
+{
+    require_mme(stream);
+    if (cb0_setup_end)
+        stream->cb0_end = cb0_setup_end;
+    require_cb0(stream);
+}
+
+static bool mme_call(uint32_t op, uint32_t method, uint32_t count, const uint32_t *args,
+                     const struct tg_gpu_command_va *va, bool zero_addr_ready, uint64_t cb0_setup_end,
+                     bool *host_wfi, struct tg_gpu_command_info *stream)
 {
     const uint32_t base = NVB197_CALL_MME_MACRO(0);
     if (op != NVB06F_DMA_ONEINCR_OPCODE_VALUE || method < base)
@@ -853,27 +933,53 @@ static bool mme_call_allowed(uint32_t op, uint32_t method, uint32_t count,
         return false;
 
     switch (slot) {
+    case NVK_MME_DRAW:
+    case NVK_MME_DRAW_INDEXED:
+        draw_call(stream, host_wfi);
+        return true;
     case NVK_MME_SELECT_CB0:
-        return !args[0];
+        if (args[0])
+            return false;
+        select_cb0_call(stream, cb0_setup_end);
+        return true;
+    case NVK_MME_BIND_VB:
+        if (args[0] >= 32 || !input_binding_range(args + 1, va, zero_addr_ready, &stream->va_end))
+            return false;
+        break;
+    case NVK_MME_BIND_IB:
+        if (!input_binding_range(args, va, zero_addr_ready, &stream->va_end))
+            return false;
+        break;
     case NVK_MME_CLEAR: {
         const uint32_t base_layer = NVVAL_GET(args[0], NVB197, CLEAR_SURFACE, RT_ARRAY_INDEX);
         const uint32_t max_layers = 2048;
-        return base_layer < max_layers && args[1] && args[1] <= max_layers - base_layer;
+        if (base_layer >= max_layers || !args[1] || args[1] > max_layers - base_layer)
+            return false;
+        *host_wfi = false;
+        break;
     }
-    case NVK_MME_BIND_IB:
-        return input_binding_range(args, va, zero_addr_ready, max_end);
-    case NVK_MME_BIND_VB:
-        return args[0] < 32 && input_binding_range(args + 1, va, zero_addr_ready, max_end);
+    case NVK_MME_SET_ANTI_ALIAS:
+        require_cb0(stream);
+        break;
     case NVK_MME_SET_WRITE_MASK:
-        return args[0] <= 8;
+        if (args[0] > 8)
+            return false;
+        break;
     case NVK_MME_SET_VIEWPORT_MIN_MAX_Z:
-        return args[0] < 16;
+        if (args[0] >= 16)
+            return false;
+        break;
     case NVK_MME_WRITE_CS_INVOCATIONS:
         /* This macro writes two adjacent one-word reports. */
-        return word_span(va, args[0], args[1], 8, 4, max_end);
+        if (!word_span(va, args[0], args[1], 8, 4, &stream->va_end))
+            return false;
+        *host_wfi = false;
+        break;
     default:
-        return true;
+        break;
     }
+    require_mme(stream);
+    return true;
 }
 
 #define TG_GPU_NVK_CS_GROUP_COUNT_OFFSET 12u
@@ -1020,6 +1126,272 @@ static bool dispatch_indirect_suffix(const uint32_t *words, uint32_t *staging,
 
 static bool graphics_draw_packet(uint32_t first, uint32_t last);
 
+/* A recorded frame consists of thousands of packets of a few kinds. They are
+ * decided about first, without asking all the other checks whether they have
+ * to do with the packet. This only ever accepts. What it says nothing about
+ * takes the long way, and what it accepts would come out of that with the same
+ * result. tests/test_command_checks.c compares both for every method; for this
+ * it builds the file once more with TG_GPU_COMPLETE_CHECKS, which leaves the
+ * long way alone.
+ */
+#ifndef TG_GPU_COMPLETE_CHECKS
+
+/* The checks which look at a method of the 3D engine. A packet for others
+ * passes whatever it writes.
+ */
+#define INSPECTED 0x40u /* inspect() */
+#define MAPPED    0x80u /* check_packet_range() */
+/* The one in charge if it has to do with a complete packet from here on */
+enum method_kind {
+    ANY_KIND, MACRO_CALL, CB0_LOAD, PROGRAM, PROGRAM_CONTROL, SHADOW_CONTROL,
+    COLOR_TARGET, DEPTH_TARGET, DEPTH_SELECT, REPORT,
+    METHOD_KIND = 0x3f,
+};
+#define MOST_METHODS 32u /* in a packet which is decided about first */
+
+static const uint8_t looked_at[0x4000 / 4 + MOST_METHODS + 8] = {
+#define SPAN(first, last) [(first) / 4 ... (last) / 4]
+#define ONE(method) [(method) / 4]
+#define STREAM_OUT_BUFFER(i) \
+    SPAN(NVB197_SET_STREAM_OUT_BUFFER_ENABLE(i), NVB197_SET_STREAM_OUT_BUFFER_SIZE(i)) = INSPECTED | MAPPED
+#define COLOR_TARGET_SETUP(i) \
+    ONE(NVB197_SET_COLOR_TARGET_A(i)) = INSPECTED | COLOR_TARGET, \
+    SPAN(NVB197_SET_COLOR_TARGET_B(i), NVB197_SET_COLOR_TARGET_LAYER(i)) = INSPECTED
+#define VERTEX_STREAM(i) \
+    SPAN(NVB197_SET_VERTEX_STREAM_A_LOCATION_A(i), NVB197_SET_VERTEX_STREAM_A_LOCATION_B(i)) = INSPECTED, \
+    SPAN(NVB197_SET_VERTEX_STREAM_B_LOCATION_A(i), NVB197_SET_VERTEX_STREAM_B_LOCATION_B(i)) = INSPECTED
+#define PIPELINE_STAGE(i) \
+    ONE(NVB197_SET_PIPELINE_SHADER(i)) = MAPPED | PROGRAM_CONTROL, \
+    ONE(NVB197_SET_PIPELINE_PROGRAM(i)) = INSPECTED | MAPPED | PROGRAM
+#define CBUF_GROUP(i) ONE(NVB197_BIND_GROUP_CONSTANT_BUFFER(i)) = INSPECTED
+
+    SPAN(0, 0xfc) = INSPECTED, /* The host's methods */
+    SPAN(NVB197_LOAD_MME_INSTRUCTION_RAM_POINTER, NVB197_LOAD_MME_START_ADDRESS_RAM) = INSPECTED,
+    ONE(NVB197_SET_MME_SHADOW_RAM_CONTROL) = MAPPED | SHADOW_CONTROL,
+    SPAN(NVB197_SET_GLOBAL_RENDER_ENABLE_A, NVB197_SET_GLOBAL_RENDER_ENABLE_C) = INSPECTED | MAPPED,
+    ONE(NVB197_LINE_LENGTH_IN) = INSPECTED | MAPPED,
+    SPAN(NVB197_LINE_COUNT, NVB197_LOAD_INLINE_DATA) = INSPECTED,
+    SPAN(NVB197_SET_I2M_SEMAPHORE_A, NVB197_SET_I2M_SEMAPHORE_C) = INSPECTED,
+    ONE(NVB197_DRAW_ZERO_INDEX) = INSPECTED | MAPPED,
+    STREAM_OUT_BUFFER(0), STREAM_OUT_BUFFER(1), STREAM_OUT_BUFFER(2), STREAM_OUT_BUFFER(3),
+    SPAN(NVB197_SET_SHADER_LOCAL_MEMORY_A, NVB197_SET_SHADER_LOCAL_MEMORY_E) = INSPECTED,
+    COLOR_TARGET_SETUP(0), COLOR_TARGET_SETUP(1), COLOR_TARGET_SETUP(2), COLOR_TARGET_SETUP(3),
+    COLOR_TARGET_SETUP(4), COLOR_TARGET_SETUP(5), COLOR_TARGET_SETUP(6), COLOR_TARGET_SETUP(7),
+    ONE(NVB197_DRAW_VERTEX_ARRAY) = INSPECTED | MAPPED,
+    SPAN(NVB197_SET_VERTEX_STREAM_SUBSTITUTE_A, NVB197_SET_VERTEX_STREAM_SUBSTITUTE_B) = INSPECTED,
+    ONE(NVB197_SET_ZT_A) = INSPECTED | DEPTH_TARGET,
+    SPAN(NVB197_SET_ZT_B, NVB197_SET_ZT_ARRAY_PITCH) = INSPECTED,
+    ONE(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST) = INSPECTED | MAPPED,
+    ONE(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_SUBSEQUENT) = INSPECTED | MAPPED,
+    SPAN(NVB197_SET_ZT_SIZE_A, NVB197_SET_ZT_SIZE_C) = INSPECTED,
+    ONE(NVB197_DRAW_AUTO) = INSPECTED | MAPPED,
+    ONE(NVB197_DRAW_INLINE_INDEX4X8) = INSPECTED | MAPPED,
+    ONE(NVB197_SET_ZT_SELECT) = INSPECTED | DEPTH_SELECT,
+    SPAN(NVB197_SET_TEX_SAMPLER_POOL_A, NVB197_SET_TEX_SAMPLER_POOL_C) = INSPECTED | MAPPED,
+    SPAN(NVB197_SET_TEX_HEADER_POOL_A, NVB197_SET_TEX_HEADER_POOL_C) = INSPECTED | MAPPED,
+    ONE(NVB197_DRAW_INLINE_INDEX) = INSPECTED | MAPPED,
+    ONE(NVB197_DRAW_INLINE_INDEX2X16) = INSPECTED | MAPPED,
+    SPAN(NVB197_SET_PROGRAM_REGION_A, NVB197_SET_PROGRAM_REGION_B) = INSPECTED | MAPPED,
+    ONE(NVB197_SET_ZT_LAYER) = INSPECTED,
+    SPAN(NVB197_SET_INDEX_BUFFER_A, NVB197_SET_INDEX_BUFFER_E) = INSPECTED,
+    SPAN(NVB197_DRAW_INDEX_BUFFER, NVB197_DRAW_INDEX_BUFFER8_BEGIN_END_INSTANCE_SUBSEQUENT) = INSPECTED | MAPPED,
+    ONE(NVB197_SET_REPORT_SEMAPHORE_A) = INSPECTED | REPORT,
+    SPAN(NVB197_SET_REPORT_SEMAPHORE_B, NVB197_SET_REPORT_SEMAPHORE_D) = INSPECTED,
+    VERTEX_STREAM(0), VERTEX_STREAM(1), VERTEX_STREAM(2), VERTEX_STREAM(3),
+    VERTEX_STREAM(4), VERTEX_STREAM(5), VERTEX_STREAM(6), VERTEX_STREAM(7),
+    VERTEX_STREAM(8), VERTEX_STREAM(9), VERTEX_STREAM(10), VERTEX_STREAM(11),
+    VERTEX_STREAM(12), VERTEX_STREAM(13), VERTEX_STREAM(14), VERTEX_STREAM(15),
+    SPAN(NVB197_SET_VERTEX_STREAM_LIMIT_A_A(0), NVB197_SET_VERTEX_STREAM_LIMIT_B_B(15)) = INSPECTED,
+    PIPELINE_STAGE(0), PIPELINE_STAGE(1), PIPELINE_STAGE(2),
+    PIPELINE_STAGE(3), PIPELINE_STAGE(4), PIPELINE_STAGE(5),
+    ONE(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A) = INSPECTED | MAPPED,
+    SPAN(NVB197_SET_CONSTANT_BUFFER_SELECTOR_B, NVB197_SET_CONSTANT_BUFFER_SELECTOR_C) = INSPECTED,
+    ONE(NVB197_LOAD_CONSTANT_BUFFER_OFFSET) = INSPECTED | CB0_LOAD,
+    SPAN(NVB197_LOAD_CONSTANT_BUFFER(0), NVB197_BIND_GROUP_RESERVED_A(0) - 4) = INSPECTED,
+    CBUF_GROUP(0), CBUF_GROUP(1), CBUF_GROUP(2), CBUF_GROUP(3), CBUF_GROUP(4),
+    SPAN(TG_GPU_NVK_MME_CB0_ADDR_HI, TG_GPU_NVK_MME_CB0_ADDR_LO) = INSPECTED,
+    SPAN(TG_GPU_NVK_MME_ZERO_ADDR_HI, TG_GPU_NVK_MME_ZERO_ADDR_LO) = INSPECTED,
+    SPAN(NVB197_CALL_MME_MACRO(0), NVB197_CALL_MME_MACRO(NVK_MME_DRAW) - 4) = INSPECTED | MACRO_CALL,
+    SPAN(NVB197_CALL_MME_MACRO(NVK_MME_DRAW), NVB197_CALL_MME_MACRO(NVK_MME_XFB_DRAW_INDIRECT)) = INSPECTED | MAPPED,
+    SPAN(NVB197_CALL_MME_MACRO(NVK_MME_XFB_DRAW_INDIRECT) + 4, 0x3ffc) = INSPECTED | MACRO_CALL,
+    SPAN(0x4000, 0x4000 + (MOST_METHODS + 7) * 4) = INSPECTED | MAPPED, /* There are no more. */
+#undef SPAN
+#undef ONE
+#undef STREAM_OUT_BUFFER
+#undef COLOR_TARGET_SETUP
+#undef VERTEX_STREAM
+#undef PIPELINE_STAGE
+#undef CBUF_GROUP
+};
+
+/* The headers with which nearly every draw and every binding begin */
+#define MACRO_HEADER(slot, words) \
+    (NVDEF(NVB06F, DMA_ONEINCR, OPCODE, VALUE) | NVVAL(NVB06F, DMA_ONEINCR, COUNT, words) | \
+     NVVAL(NVB06F, DMA_ONEINCR, ADDRESS, NVB197_CALL_MME_MACRO(slot) >> 2))
+#define DRAW_HEADER         MACRO_HEADER(NVK_MME_DRAW, 5)
+#define DRAW_INDEXED_HEADER MACRO_HEADER(NVK_MME_DRAW_INDEXED, 6)
+#define CBUF_SELECTOR_HEADER \
+    (NVDEF(NVB06F, DMA_INCR, OPCODE, VALUE) | NVVAL(NVB06F, DMA_INCR, COUNT, 3) | \
+     NVVAL(NVB06F, DMA_INCR, ADDRESS, NVB197_SET_CONSTANT_BUFFER_SELECTOR_A >> 2))
+
+static inline size_t packet_words(uint32_t header)
+{
+    return 1 + (size_t)NVVAL_GET(header, NVB06F, DMA_INCR, COUNT);
+}
+
+/* Whether a constant buffer is bound as NVK does it: the selector with size and
+ * address, group and slot as immediate data, and SELECT_CB0. Its address is
+ * valid but not looked up. direct_cbuf_binding() accepts the same and a bit more.
+ */
+#define USUAL_BINDING_WORDS 7u
+static inline bool usual_cbuf_binding(const uint32_t *args, size_t remaining,
+                                      const struct tg_gpu_checked_ranges *ranges, uint64_t *address)
+{
+    const uint32_t base = NVB197_BIND_GROUP_CONSTANT_BUFFER(0) >> 2;
+    const uint32_t stride = (NVB197_BIND_GROUP_CONSTANT_BUFFER(1) - NVB197_BIND_GROUP_CONSTANT_BUFFER(0)) >> 2;
+    const uint32_t fields = DRF_SMASK(NVB06F_DMA_IMMD_DATA) | DRF_SMASK(NVB06F_DMA_IMMD_ADDRESS);
+    if (remaining < USUAL_BINDING_WORDS)
+        return false;
+    const uint32_t bytes = args[0], hi = args[1], lo = args[2], bind = args[3];
+    const uint32_t group = NVVAL_GET(bind, NVB06F, DMA_IMMD, ADDRESS) - base;
+    if (bytes > 65536 || ((bytes | lo) & 255) || hi > UINT8_MAX ||
+        (bind & ~fields) != NVDEF(NVB06F, DMA_IMMD, OPCODE, VALUE) || group % stride || group > 4 * stride ||
+        !cbuf_binding_value(NVVAL_GET(bind, NVB06F, DMA_IMMD, DATA), true) ||
+        args[4] != MACRO_HEADER(NVK_MME_SELECT_CB0, 1) || args[5])
+        return false;
+    *address = ((uint64_t)hi << 32) | lo;
+    return range_allowed(ranges->va, *address, bytes, ranges->max_end);
+}
+
+struct usual_packet {
+    uint32_t op, method, count;
+    uint32_t methods; /* How many it writes to */
+    size_t words;     /* Its size with the header */
+    enum method_kind kind;
+};
+
+/* Take apart a packet for the 3D engine, unless there is something unusual
+ * about it. Without a check which looks at one of its methods it has passed.
+ */
+static inline bool usual_packet(uint32_t header, size_t remaining, uint32_t check,
+                                struct usual_packet *packet, bool *passed)
+{
+    const uint32_t count = NVVAL_GET(header, NVB06F, DMA_INCR, COUNT);
+    if (header & (DRF_SMASK(NVB06F_DMA_INCR_SUBCHANNEL) | (1u << 12)))
+        return false;
+    packet->op = NVVAL_GET(header, NVB06F, DMA_INCR, OPCODE);
+    packet->method = NVVAL_GET(header, NVB06F, DMA_INCR, ADDRESS) * 4;
+    packet->count = count;
+    packet->words = packet_words(header);
+    switch (packet->op) {
+    case NVB06F_DMA_INCR_OPCODE_VALUE:
+        packet->methods = count;
+        break;
+    case NVB06F_DMA_ONEINCR_OPCODE_VALUE:
+        packet->methods = count < 2 ? count : 2;
+        break;
+    case NVB06F_DMA_NONINCR_OPCODE_VALUE:
+        packet->methods = count != 0;
+        break;
+    case NVB06F_DMA_IMMD_OPCODE_VALUE:
+        packet->methods = 1;
+        packet->words = 1;
+        break;
+    default:
+        return false;
+    }
+    if (!packet->methods || packet->methods > MOST_METHODS || packet->words > remaining)
+        return false;
+
+    const uint8_t *at = looked_at + packet->method / 4;
+    uint64_t eight, found = 0;
+    uint32_t left = packet->methods;
+    packet->kind = *at & METHOD_KIND;
+    for (; left > 8; left -= 8, at += 8) {
+        __builtin_memcpy(&eight, at, sizeof(eight));
+        found |= eight;
+    }
+    __builtin_memcpy(&eight, at, sizeof(eight));
+    found |= eight << (64 - left * 8);
+    *passed = !(found & (check * UINT64_C(0x0101010101010101)));
+    return true;
+}
+
+/* Whether a packet writes one value, and which. */
+static inline bool single_value(const struct usual_packet *packet, const uint32_t *args, uint32_t *value)
+{
+    *value = packet->op == NVB06F_DMA_IMMD_OPCODE_VALUE ? packet->count : args[0];
+    return packet->op == NVB06F_DMA_IMMD_OPCODE_VALUE ||
+           (packet->op == NVB06F_DMA_INCR_OPCODE_VALUE && packet->count == 1);
+}
+
+/* How many words inspect() can accept at once, or zero. */
+static inline size_t inspect_usual(const uint32_t *words, size_t remaining,
+                                   const struct tg_gpu_checked_ranges *ranges, bool zero_addr_ready,
+                                   uint64_t cb0_setup_end, bool *host_wfi, struct tg_gpu_command_info *stream)
+{
+    const struct tg_gpu_command_va *const va = ranges->va;
+    const uint32_t header = words[0];
+    const uint32_t *const args = words + 1;
+    struct usual_packet packet;
+    uint64_t address;
+    uint32_t value;
+    bool passed;
+    switch (header) {
+    case DRAW_HEADER:
+    case DRAW_INDEXED_HEADER:
+        if (packet_words(header) > remaining)
+            return 0;
+        draw_call(stream, host_wfi);
+        return packet_words(header);
+    case CBUF_SELECTOR_HEADER:
+        if (!usual_cbuf_binding(args, remaining, ranges, &address))
+            return 0;
+        select_cb0_call(stream, cb0_setup_end);
+        return USUAL_BINDING_WORDS;
+    default:
+        break;
+    }
+    if (!usual_packet(header, remaining, INSPECTED, &packet, &passed))
+        return 0;
+    if (passed)
+        return packet.words;
+
+    const bool incrementing = packet.op == NVB06F_DMA_INCR_OPCODE_VALUE;
+    switch (packet.kind) {
+    case MACRO_CALL:
+        return mme_call(packet.op, packet.method, packet.count, args, va, zero_addr_ready,
+                        cb0_setup_end, host_wfi, stream) ? packet.words : 0;
+    case CB0_LOAD:
+        if (!cb0_load(packet.op, packet.method, packet.count, args))
+            return 0;
+        require_cb0(stream);
+        return packet.words;
+    case PROGRAM:
+        if (!single_value(&packet, args, &value) || !program_offset(value, B197_PROGRAM_HEADER_BYTES))
+            return 0;
+        require_program(stream, TG_GPU_PROGRAM_3D);
+        return packet.words;
+    case COLOR_TARGET:
+        return incrementing && packet.count == 9 && color_target(args, va, &stream->va_end) ? packet.words : 0;
+    case DEPTH_TARGET: {
+        const size_t used = incrementing && packet.count == 5 ?
+            depth_target(args, remaining - 1, va, &stream->va_end) : 0;
+        return used ? 1 + used : 0;
+    }
+    case DEPTH_SELECT:
+        return single_value(&packet, args, &value) && !value ? packet.words : 0;
+    case REPORT:
+        if (!incrementing || packet.count != 4 || !engine_report(TG_GPU_PROGRAM_3D, args, va, &stream->va_end))
+            return 0;
+        *host_wfi = false;
+        return packet.words;
+    default:
+        return 0;
+    }
+}
+#endif
+
 static bool inspect(const uint32_t *words, uint32_t *staging, size_t bytes,
                     const struct tg_gpu_submit_indirect *indirect,
                     const struct tg_gpu_command_va *va, struct tg_gpu_command_info *info)
@@ -1051,6 +1423,14 @@ static bool inspect(const uint32_t *words, uint32_t *staging, size_t bytes,
             return false;
     }
     for(size_t n=0;n<prefix_words;) {
+#ifndef TG_GPU_COMPLETE_CHECKS
+        const size_t usual = inspect_usual(words + n, prefix_words - n, &ranges, zero_addr_ready,
+                                           cb0_setup_end, &host_wfi, &stream);
+        if (usual) {
+            n += usual;
+            continue;
+        }
+#endif
         const size_t start = n;
         uint32_t header=words[n++],op=NVVAL_GET(header,NVB06F,DMA_INCR,OPCODE);
         uint32_t method=NVVAL_GET(header,NVB06F,DMA_INCR,ADDRESS)*4;
@@ -1275,11 +1655,9 @@ static bool inspect(const uint32_t *words, uint32_t *staging, size_t bytes,
                     n += used;
                     continue;
                 }
-                if (op != NVB06F_DMA_ONEINCR_OPCODE_VALUE || method != NVB197_LOAD_CONSTANT_BUFFER_OFFSET ||
-                    count < 2 || (words[n] & 3) || words[n] >= TG_GPU_NVK_DRAW_CB0_BYTES ||
-                    count - 1 > (TG_GPU_NVK_DRAW_CB0_BYTES - words[n]) / 4)
+                if (!cb0_load(op, method, count, words + n))
                     return false;
-                stream.requires_cb0 |= !stream.cb0_end;
+                require_cb0(&stream);
             }
             const uint32_t group = cbuf_group_in_span(method, last);
             if (group) {
@@ -1321,22 +1699,9 @@ static bool inspect(const uint32_t *words, uint32_t *staging, size_t bytes,
             continue;
         }
         if (subchannel == 0 && last >= NVB197_CALL_MME_MACRO(0)) {
-            if (!mme_call_allowed(op, method, count, words + n, va, zero_addr_ready, &stream.va_end))
+            if (!mme_call(op, method, count, words + n, va, zero_addr_ready, cb0_setup_end,
+                          &host_wfi, &stream))
                 return false;
-            const uint32_t slot = (method - NVB197_CALL_MME_MACRO(0)) / 8;
-            if (slot == NVK_MME_SELECT_CB0 && cb0_setup_end)
-                stream.cb0_end = cb0_setup_end;
-            if (slot == NVK_MME_SELECT_CB0 || slot == NVK_MME_SET_ANTI_ALIAS ||
-                slot == NVK_MME_DRAW || slot == NVK_MME_DRAW_INDEXED)
-                stream.requires_cb0 |= !stream.cb0_end;
-            if (slot == NVK_MME_DRAW || slot == NVK_MME_DRAW_INDEXED) {
-                require_program(&stream, TG_GPU_PROGRAM_3D);
-                require_texture_pools(&stream, TG_GPU_PROGRAM_3D);
-            }
-            if (slot == NVK_MME_CLEAR || slot == NVK_MME_DRAW ||
-                slot == NVK_MME_DRAW_INDEXED || slot == NVK_MME_WRITE_CS_INVOCATIONS)
-                host_wfi = false;
-            stream.requires_mme |= !stream.uploads_mme;
         }
         if (subchannel == 4) {
             if (method == NVB06F_SET_OBJECT)
@@ -1406,14 +1771,14 @@ bool tg_gpu_prepare_indirect_command_stream(uint32_t *words, size_t bytes,
 }
 
 static bool shader_entry_mapped(uint64_t program_end, uint32_t offset, uint32_t header_bytes,
-                                tg_gpu_command_range_check check, void *data)
+                                const struct tg_gpu_checked_ranges *ranges)
 {
     if (program_end <= PROGRAM_REGION_BYTES || program_end > TG_GPU_VA_LIMIT ||
         !program_offset(offset, header_bytes))
         return false;
     const uint64_t base = program_end - PROGRAM_REGION_BYTES + offset;
-    return check(data, base, base + header_bytes + PROGRAM_FETCH_ALIGN + PROGRAM_PREFETCH_GUARD,
-                 TG_GPU_PITCH_READ_ONLY);
+    return range_mapped(ranges, base, base + header_bytes + PROGRAM_FETCH_ALIGN + PROGRAM_PREFETCH_GUARD,
+                        TG_GPU_PITCH_READ_ONLY);
 }
 
 /* The last value written to a method in this packet. IMMD stores its value
@@ -1458,13 +1823,13 @@ static bool graphics_program_tracking(const struct tg_gpu_program_state *state)
            state->shadow_mode == NVB197_SET_MME_SHADOW_RAM_CONTROL_MODE_METHOD_TRACK_WITH_FILTER;
 }
 
-static bool check_enabled_graphics_programs(const struct tg_gpu_program_state *state,
-                                            tg_gpu_command_range_check check, void *data)
+static bool check_enabled_graphics_programs(const struct tg_gpu_program_state *state, uint32_t stages,
+                                            const struct tg_gpu_checked_ranges *ranges)
 {
     for (unsigned stage = 0; stage < TG_GPU_GRAPHICS_PROGRAMS; ++stage) {
-        if ((state->graphics_enabled & (1u << stage)) &&
+        if ((state->graphics_enabled & stages & (1u << stage)) &&
             !shader_entry_mapped(state->end[TG_GPU_PROGRAM_3D], state->graphics_offset[stage],
-                                 B197_PROGRAM_HEADER_BYTES, check, data))
+                                 B197_PROGRAM_HEADER_BYTES, ranges))
             return false;
     }
     return true;
@@ -1473,7 +1838,7 @@ static bool check_enabled_graphics_programs(const struct tg_gpu_program_state *s
 static bool check_graphics_programs(struct tg_gpu_program_state *state,
                                     const uint32_t *args, uint32_t op, uint32_t count,
                                     uint32_t first, uint32_t last,
-                                    tg_gpu_command_range_check check, void *data)
+                                    const struct tg_gpu_checked_ranges *ranges)
 {
     const uint32_t shadow = NVB197_SET_MME_SHADOW_RAM_CONTROL;
     if (first <= shadow && last >= shadow) {
@@ -1481,7 +1846,7 @@ static bool check_graphics_programs(struct tg_gpu_program_state *state,
         state->shadow_mode = NVVAL_GET(value, NVB197, SET_MME_SHADOW_RAM_CONTROL, MODE);
     }
     if (graphics_draw_packet(first, last) &&
-        !check_enabled_graphics_programs(state, check, data))
+        !check_enabled_graphics_programs(state, ~0u, ranges))
         return false;
     if (last < NVB197_SET_PIPELINE_SHADER(0) ||
         first > NVB197_SET_PIPELINE_PROGRAM(TG_GPU_GRAPHICS_PROGRAMS - 1))
@@ -1508,13 +1873,92 @@ static bool check_graphics_programs(struct tg_gpu_program_state *state,
     return true;
 }
 
+#ifndef TG_GPU_COMPLETE_CHECKS
+/* The same for check_packet_range(). False if something is not mapped. The
+ * enabled programs are looked up for a draw only if they are among the new ones.
+ */
+static inline bool check_usual(const uint32_t *words, size_t remaining, struct tg_gpu_program_state *state,
+                               const struct tg_gpu_checked_ranges *ranges, uint32_t *new_programs, size_t *accepted)
+{
+    const uint32_t header = words[0];
+    const uint32_t *const args = words + 1;
+    struct usual_packet packet;
+    uint64_t address;
+    uint32_t value;
+    bool passed;
+    *accepted = 0;
+    switch (header) {
+    case DRAW_HEADER:
+    case DRAW_INDEXED_HEADER:
+        if (packet_words(header) > remaining)
+            return true;
+        if (state->graphics_enabled & *new_programs) {
+            if (!check_enabled_graphics_programs(state, *new_programs, ranges))
+                return false;
+            *new_programs &= ~state->graphics_enabled;
+        }
+        *accepted = packet_words(header);
+        return true;
+    case CBUF_SELECTOR_HEADER:
+        if (!usual_cbuf_binding(args, remaining, ranges, &address))
+            return true;
+        *accepted = USUAL_BINDING_WORDS;
+        return range_mapped(ranges, address, address + args[0], TG_GPU_PITCH_READ);
+    default:
+        break;
+    }
+    if (!usual_packet(header, remaining, MAPPED, &packet, &passed))
+        return true;
+    if (passed) {
+        *accepted = packet.words;
+        return true;
+    }
+    if (!single_value(&packet, args, &value))
+        return true;
+    if (packet.kind == SHADOW_CONTROL) {
+        state->shadow_mode = NVVAL_GET(value, NVB197, SET_MME_SHADOW_RAM_CONTROL, MODE);
+        *accepted = packet.words;
+        return true;
+    }
+    if ((packet.kind != PROGRAM && packet.kind != PROGRAM_CONTROL) || !graphics_program_tracking(state))
+        return true;
+    const uint32_t stage = (packet.method - NVB197_SET_PIPELINE_SHADER(0)) /
+                           (NVB197_SET_PIPELINE_SHADER(1) - NVB197_SET_PIPELINE_SHADER(0));
+    if (packet.kind == PROGRAM_CONTROL) {
+        const uint32_t enabled = NVVAL_GET(value, NVB197, SET_PIPELINE_SHADER, ENABLE);
+        state->graphics_enabled = (state->graphics_enabled & ~(1u << stage)) | (enabled << stage);
+    } else {
+        if (state->graphics_offset[stage] != value)
+            *new_programs |= 1u << stage;
+        state->graphics_offset[stage] = value;
+    }
+    *accepted = packet.words;
+    return true;
+}
+#endif
+
 static bool check_packet_range(const uint32_t *words, size_t start_word, size_t end_word,
                                const struct tg_gpu_submit_indirect *indirect,
                                struct tg_gpu_program_state *state,
                                const struct tg_gpu_checked_ranges *ranges,
                                uint32_t *indirect_slot_out)
 {
+#ifndef TG_GPU_COMPLETE_CHECKS
+    uint32_t new_programs = ~0u; /* Stages whose program was not looked up yet */
+#endif
     for (size_t n = start_word; n < end_word;) {
+#ifndef TG_GPU_COMPLETE_CHECKS
+        size_t usual;
+        if (!check_usual(words + n, end_word - n, state, ranges, &new_programs, &usual))
+            return false;
+        if (usual) {
+            n += usual;
+            continue;
+        }
+        /* The other engines cannot change the programs of this one. */
+        if (NVVAL_GET(words[n], NVB06F, DMA_INCR, SUBCHANNEL) == TG_GPU_PROGRAM_3D)
+            new_programs = ~0u;
+#endif
         const uint32_t header = words[n++];
         if (header == NVB06F_DMA_NOP)
             continue;
@@ -1544,7 +1988,7 @@ static bool check_packet_range(const uint32_t *words, size_t start_word, size_t 
                 if ((slot == NVK_MME_DRAW_INDIRECT ||
                      slot == NVK_MME_DRAW_INDEXED_INDIRECT ||
                      slot == NVK_MME_XFB_DRAW_INDIRECT) &&
-                    !check_enabled_graphics_programs(state, ranges->check, ranges->data))
+                    !check_enabled_graphics_programs(state, ~0u, ranges))
                     return false;
                 *indirect_slot_out = slot;
                 return true;
@@ -1606,16 +2050,14 @@ static bool check_packet_range(const uint32_t *words, size_t start_word, size_t 
             }
         }
         if (subchannel == TG_GPU_PROGRAM_3D &&
-            !check_graphics_programs(state, words + n, op, count, method, last,
-                                     ranges->check, ranges->data))
+            !check_graphics_programs(state, words + n, op, count, method, last, ranges))
             return false;
         if (subchannel == TG_GPU_PROGRAM_COMPUTE && method == NVB1C0_NO_OPERATION &&
             op == NVB06F_DMA_NONINCR_OPCODE_VALUE && count == TG_GPU_QMD_RECORD_WORDS) {
             /* Admission moved the QMD within its immutable NO_OPERATION payload. */
             const uint32_t *qmd = words + qmd_aligned_word(n);
             const uint32_t offset = NVVAL_MW_GET(qmd, NVB1C0, QMDV00_06, PROGRAM_OFFSET);
-            if (!shader_entry_mapped(state->end[TG_GPU_PROGRAM_COMPUTE], offset, 0,
-                                     ranges->check, ranges->data) ||
+            if (!shader_entry_mapped(state->end[TG_GPU_PROGRAM_COMPUTE], offset, 0, ranges) ||
                 !qmd_constant_buffers(qmd, ranges))
                 return false;
         }
@@ -1635,7 +2077,14 @@ bool tg_gpu_check_stream_mappings(const uint32_t *words, size_t bytes,
         return false;
     struct tg_gpu_program_state state = *programs;
     uint64_t max_end = 0;
-    const struct tg_gpu_checked_ranges ranges = {.max_end = &max_end, .check = check, .data = data};
+#ifndef TG_GPU_COMPLETE_CHECKS
+    uint32_t known_pages[KNOWN_PAGES] = {0};
+#else
+    uint32_t *const known_pages = NULL;
+#endif
+    const struct tg_gpu_checked_ranges ranges = {
+        .max_end = &max_end, .check = check, .data = data, .known_pages = known_pages,
+    };
     const size_t word_count = bytes / sizeof(*words);
     if (!indirect) {
         if (!check_packet_range(words, 0, word_count, NULL, &state, &ranges, NULL))
