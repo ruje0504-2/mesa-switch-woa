@@ -2670,7 +2670,14 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
         {1,FALSE,160,FALSE},{1,TRUE,TG_GPU_COMMAND_CAPTURE_BYTES,FALSE},{1,TRUE,8,FALSE},{2,FALSE,0,FALSE},
         {1,FALSE,16,FALSE},{2,FALSE,0,FALSE},{0,TRUE,8192,FALSE},{2,FALSE,0,FALSE},
         {2,FALSE,0,FALSE},{3,FALSE,8,FALSE},{3,FALSE,64,FALSE},{1,FALSE,8,FALSE},
-        {1,FALSE,40,TRUE},{1,TRUE,520,FALSE}};
+        {1,FALSE,40,TRUE},{1,TRUE,520,FALSE},{1,FALSE,40,TRUE}};
+    static const enum tg_gpu_completion_route routes[]={
+        TgGpuCompletionOff,TgGpuCompletionOpen,TgGpuCompletionNoSource,TgGpuCompletionRefused,
+        TgGpuCompletionStorm,TgGpuCompletionOff,TgGpuCompletionOpen,TgGpuCompletionOff,
+        TgGpuCompletionOpen,TgGpuCompletionRefused,TgGpuCompletionStorm,TgGpuCompletionOpen,
+        TgGpuCompletionNoSource,TgGpuCompletionStorm,TgGpuCompletionOff,TgGpuCompletionOpen,
+        TgGpuCompletionOpen,TgGpuCompletionNoSource,TgGpuCompletionOff};
+    _Static_assert(RTL_NUMBER_OF(routes)==RTL_NUMBER_OF(turns),"route for every submission");
     const UINT64 mark=UINT64_C(1)<<62;
     DXGKARG_CREATEPROCESS process[3]={{.hDxgkProcess=(HANDLE)100},{.hDxgkProcess=(HANDLE)100},
         {.hDxgkProcess=(HANDLE)100,.Flags.SystemProcess=1}};
@@ -2733,8 +2740,8 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
         TG_GPU_CONTEXT *context=c[turns[turn].context];
         /* Only an open completion route asks for the interrupt, and forgets
          * the one of an earlier packet. */
-        e.FaultIsr.Completion=turn%5;e.CompletionSignal.Header.SignalState=1;
-        const bool notify=turn%5==TgGpuCompletionOpen;
+        e.FaultIsr.Completion=routes[turn];e.CompletionSignal.Header.SignalState=1;
+        const bool notify=routes[turn]==TgGpuCompletionOpen;
         const UINT calls=prepare_calls,notifies=prepare_notifies;
         TG_GPU_CONTEXT_WORK paging={.Engine=&e,.Paging=TRUE,.SubmissionFence=400+turn,.CompletionFence=400+turn};
         const TG_GPU_CONTEXT_WORK *w=&q.Current;UINT32 encoded[TG_GPU_PAGING_DMA_MAX_WORDS];
@@ -5017,8 +5024,9 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
     }
     for(UINT i=0;i<5*TG_GPU_COMPLETION_STRIKES;++i) {
         completion_clock+=INTERRUPT_CLOCK_HZ/TG_GPU_COMPLETION_STRIKES_PER_SECOND;
-        s.Gpu[0x2100/4]=i%(TG_GPU_COMPLETION_STRIKES-1)?0:0x80000000u;
-        CHECK(completion_interrupt(&s)==(i%(TG_GPU_COMPLETION_STRIKES-1)==0) && completion_open(&s));
+        const UINT run=i%TG_GPU_COMPLETION_STRIKES;
+        s.Gpu[0x2100/4]=run?0:0x80000000u;
+        CHECK(completion_interrupt(&s)==(run==0) && completion_open(&s) && isr->CompletionStrikes==(LONG)run);
     }
     for(UINT kind=0;kind<2;++kind) {
         completion_registers(&s);completion_select(&s);completion_clock+=INTERRUPT_CLOCK_HZ;
@@ -5029,7 +5037,10 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
             CHECK(completion_interrupt(&s)==(kind!=0) && completion_open(&s) && isr->CompletionPending==(LONG)kind);
         }
         completion_clock+=10;
+        s.Lic[0]|=T214_GPU_LIC_NONSTALL;
+        TgTestDropNextFirClear=TRUE;
         CHECK(completion_interrupt(&s)==(kind!=0) && completion_closed(&s,TgGpuCompletionStorm));
+        CHECK(!TgTestDropNextFirClear && !(s.Lic[0]&T214_GPU_LIC_NONSTALL));
         CHECK(isr->Armed && !isr->Faulted && s.Gpu[0x140/4]==1 && (s.Lic[12/4]&T214_GPU_LIC_STALL));
         CHECK(!completion_interrupt(&s) && completion_closed(&s,TgGpuCompletionStorm));
         CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && completion_closed(&s,TgGpuCompletionOff) &&
@@ -5066,6 +5077,21 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
     TgTestFaultLic(s.Lic,FALSE,FALSE);TgTestStuckRegister=NULL;
     CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && !isr->GpuRegs && !s.Gpu[0x144/4]);
 
+    /* After a failed shutdown, retry the old gate on the next live arm
+     * even if completion is now disabled or PFIFO has no usable source. */
+    for(UINT missing=0;missing<2;++missing) {
+        completion_registers(&s);completion_select(&s);isr->CompletionWanted=TRUE;
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s));
+        TgTestStuckRegister=&s.Gpu[0x144/4];
+        CHECK(completion_disarm(&s,TRUE)==STATUS_UNSUCCESSFUL && isr->PendingRestore);
+        TgTestStuckRegister=NULL;isr->CompletionWanted=(BOOLEAN)missing;
+        if(missing)s.Gpu[0x2528/4]=0;
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed &&
+            completion_closed(&s,missing?TgGpuCompletionNoSource:TgGpuCompletionOff));
+        CHECK(s.Gpu[0x140/4]==1 && (s.Lic[12/4]&T214_GPU_LIC_STALL));
+        CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore);
+    }
+    isr->CompletionWanted=FALSE;
     /* An epoch without the route gives back nothing of its line. */
     completion_registers(&s);
     CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_closed(&s,TgGpuCompletionOff));
