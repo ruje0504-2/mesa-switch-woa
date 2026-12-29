@@ -264,6 +264,7 @@ private:
    const Pipeline *pipeline_ = nullptr;
    StageShaders stages_ = {};
    VkPrimitiveTopology topology_ = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; /* set by a command, as the others here */
+   VkPolygonMode polygon_ = VK_POLYGON_MODE_FILL;
    VkLineRasterizationModeEXT line_mode_ = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
    bool alpha_to_coverage_ = false, alpha_to_one_ = false;
    uint32_t viewports_ = 0, scissors_ = 0, samples_ = 0;

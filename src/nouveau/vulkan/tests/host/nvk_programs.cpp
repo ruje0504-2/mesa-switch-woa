@@ -692,7 +692,6 @@ StateCommands::begin(VkCommandBuffer cmd)
    unused_.reset();
    if (!pick(3)) {
       unused_[pick(2) ? STATE_DEPTH_CLAMP_ENABLE_EXT : STATE_DEPTH_CLIP_ENABLE_EXT] = pick(3);
-      unused_[STATE_ALPHA_TO_ONE_ENABLE_EXT] = pick(3);
       unused_[STATE_SAMPLE_LOCATIONS_ENABLE_EXT] = pick(3);
       unused_[STATE_COLOR_WRITE_ENABLE_EXT] = pick(3);
    }
@@ -756,15 +755,20 @@ StateCommands::match_lines()
       return;
    const VkPrimitiveTopology topology = !pipeline_ || dynamic(STATE_PRIMITIVE_TOPOLOGY) ?
       topology_ : topology_for(stages_, pipeline_->state.topology);
-   if (topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST && topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
+   /* Our tessellation and geometry shaders both emit triangles. Polygon
+    * mode can turn those into lines, or even turn direct lines into points. */
+   const VkPolygonMode polygon = !pipeline_ || dynamic(STATE_POLYGON_MODE_EXT) ?
+      polygon_ : pipeline_->state.polygon;
+   if (polygon == VK_POLYGON_MODE_POINT || topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+       (polygon != VK_POLYGON_MODE_LINE && topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
+        topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP))
       return;
 
-   /* Shader objects may leave alpha-to-one unused. Consult the command
-    * buffer only for values supplied dynamically. */
-   const bool coverage = dynamic(STATE_ALPHA_TO_COVERAGE_ENABLE_EXT) ?
-      alpha_to_coverage_ : pipeline_ && pipeline_->state.alpha_to_coverage;
-   const bool one = dynamic(STATE_ALPHA_TO_ONE_ENABLE_EXT) ?
-      alpha_to_one_ : pipeline_ && pipeline_->state.alpha_to_one;
+   /* Shader objects always set both enables, including after a pipeline. */
+   const bool coverage = !pipeline_ || dynamic(STATE_ALPHA_TO_COVERAGE_ENABLE_EXT) ?
+      alpha_to_coverage_ : pipeline_->state.alpha_to_coverage;
+   const bool one = !pipeline_ || dynamic(STATE_ALPHA_TO_ONE_ENABLE_EXT) ?
+      alpha_to_one_ : pipeline_->state.alpha_to_one;
    if (coverage || one || (pipeline_ && pipeline_->state.sample_shading)) {
       line_mode_ = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT;
       vk_->CmdSetLineRasterizationModeEXT(cmd_, line_mode_);
@@ -889,7 +893,10 @@ StateCommands::set(unsigned state, const GraphicsState &from)
    case STATE_RASTERIZER_DISCARD_ENABLE: vk_->CmdSetRasterizerDiscardEnable(cmd_, from.discard); break;
    case STATE_CULL_MODE: vk_->CmdSetCullMode(cmd_, from.cull); break;
    case STATE_FRONT_FACE: vk_->CmdSetFrontFace(cmd_, from.front_face); break;
-   case STATE_POLYGON_MODE_EXT: vk_->CmdSetPolygonModeEXT(cmd_, from.polygon); break;
+   case STATE_POLYGON_MODE_EXT:
+      polygon_ = from.polygon;
+      vk_->CmdSetPolygonModeEXT(cmd_, polygon_);
+      break;
    case STATE_DEPTH_BIAS_ENABLE: vk_->CmdSetDepthBiasEnable(cmd_, from.depth_bias); break;
    case STATE_DEPTH_BIAS: vk_->CmdSetDepthBias(cmd_, from.bias, from.bias_clamp, from.bias_slope); break;
    case STATE_DEPTH_CLAMP_ENABLE_EXT: vk_->CmdSetDepthClampEnableEXT(cmd_, from.depth_clamp); break;

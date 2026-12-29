@@ -1843,7 +1843,12 @@ Check::step()
          bind_pipeline();
       } else {
          const unsigned stage = op == 8 ? STAGE_VERTEX : STAGE_FRAGMENT;
-         now_.stages[stage] = programs_->shader(now_.mode, stage, rng_);
+         const StageShader *shader = programs_->shader(now_.mode, stage, rng_);
+         /* Keep the same Xfb stage order as in the pipeline generator. */
+         if (stage == STAGE_VERTEX && (shader->flags & WRITES_XFB) &&
+             (now_.stages[STAGE_CONTROL] || now_.stages[STAGE_GEOMETRY]))
+            break;
+         now_.stages[stage] = shader;
          bind_stages(1 << stage);
       }
       break;
@@ -1868,7 +1873,7 @@ Check::step()
          state_.change();
       break;
    case 22: /* tessellation and geometry shaders come and go */
-      if (now_.pipeline)
+      if (now_.pipeline || (now_.stages[STAGE_VERTEX]->flags & WRITES_XFB))
          break;
       if (pick(2)) {
          const bool on = !now_.stages[STAGE_CONTROL];
