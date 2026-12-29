@@ -628,7 +628,7 @@ static void rare(void)
 }
 
 static void unbind(void) { put(IMMD(0, NVB197_BIND_GROUP_CONSTANT_BUFFER(below(5)), below(16) << 4)); }
-static void wait(void) { put(IMMD(0, NVB06F_WFI, below(2))); }
+static void wait_for_idle(void) { put(IMMD(0, NVB06F_WFI, below(2))); }
 static void dispatch(void) { qmd_packet(1 + below(32), 1 + below(32)); }
 
 static void invalidate(void)
@@ -640,7 +640,7 @@ static void invalidate(void)
 /* The first ones are more frequent. */
 static void (*const kinds[])(void) = {
     draw, constant_buffer, program, macro, state, unbind, root_constants, color_target_or_none, depth_target_or_none,
-    wait, report, dispatch, invalidate, tables, program_memory, shader_memory, copy_engine, inline_data, stream_out,
+    wait_for_idle, report, dispatch, invalidate, tables, program_memory, shader_memory, copy_engine, inline_data, stream_out,
     render_enable, rare,
 };
 enum { KINDS = sizeof(kinds) / sizeof(*kinds) };
