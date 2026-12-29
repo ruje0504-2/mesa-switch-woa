@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "source": "63169f178de99c3f046d73f5056e976d43543268",
+  "component": "app/tg_nvk_x64.dll",
+  "target": "arm64ec",
+  "builder": "src/nouveau/vulkan/nvkmd/windows/build_icd.py",
+  "source_arch": "arm64ec",
+  "unsigned_sha256": "ca7fbd856e10092194522da13fe423d9d80c4541e6f4acf8bc4af83b28aa240b",
+  "signed_sha256": "053fe7ccf3f99f2e01e154d95867890448adaaa1c02a371abf0d867873af581c",
+  "previous_signed_sha256": "8f09309309307aef5b3bb73afd94aa820588e52e99ecfe1542b3d2113607576e",
+  "preserve_hashes": {
+    "tegragpurender.sys": "1f1c0b8c4d4c2c56cb389c1aeb26197735222f683d44fc22cd043fca1c92c31a",
+    "TegraGpuD3DVk.dll": "b7004fe6f02f0cdcd2dcd359f9289d1d0067db5b9287f3285a0da0300ba42f5e",
+    "libvulkan_nouveau.dll": "3ca2d9eb0fdfd6aff8a7b667cb364f605629cb3e97dd7a4fe9ac924b10a6a8ab",
+    "tg_d3d_arm64.dll": "b7004fe6f02f0cdcd2dcd359f9289d1d0067db5b9287f3285a0da0300ba42f5e",
+    "tg_d3d_x64.dll": "b7004fe6f02f0cdcd2dcd359f9289d1d0067db5b9287f3285a0da0300ba42f5e",
+    "tg_nvk_arm64.dll": "42266b853470f545ca45c680a4205c0900e07c9562ec767798d61a76894f179f",
+    "private-x86/TegraGpuD3DVk.dll": "d9577f07ea1908ad82098e2eb6e228d3722d846c2ee5cc6fad2c4a50b36e43c0",
+    "private-x86/libvulkan_nouveau.dll": "8e18bc6fe9775b0c22f4798b52bdd25f1bf49ee74d99f0ac738ef1effc5e90ce",
+    "nv_acr_ucode_prod.bin": "f948c259ca1c9fc8aad3013fe67372243be025b2790016f0ad9e60f7f4534841"
+  },
+  "unchanged_kmd_commit": "63d65a6bf6fcf56dd2405daff6b0ae3e39b709ac",
+  "unchanged_arm64_and_x86_nvk_commit": "63d65a6bf6fcf56dd2405daff6b0ae3e39b709ac"
+}
