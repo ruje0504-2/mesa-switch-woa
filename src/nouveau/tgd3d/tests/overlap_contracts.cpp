@@ -585,7 +585,7 @@ static void init_rows(Device &dev, Adapter &adapter)
    };
    dev.vk.CmdCopyBuffer = [](VkCommandBuffer, VkBuffer src, VkBuffer dst, UINT count, const VkBufferCopy *r) VKAPI_CALL {
       CHECK(count == 1);
-      Command c; c.moves.push_back({&bytes_of(src), &bytes_of(dst), r->srcOffset, r->dstOffset, r->size});
+      Command c; c.moves.push_back({&bytes_of(src), &bytes_of(dst), size_t(r->srcOffset), size_t(r->dstOffset), size_t(r->size)});
       c.reads = read_by(c, false); c.writes = written_by(c, false);
       CHECK(notes(target(), dst, c.writes) && (uploading ? !source().object : notes(source(), src, c.reads)));
       CHECK(!meet(c.reads, c.writes)); copied(std::move(c));
@@ -672,7 +672,7 @@ static void draw_reads(Device &dev, Resource &r, const std::vector<uint16_t> &wa
       c.moves.push_back({&object<Image>(r.storage.image)->memory(), &c.seen->got, 0, 0, want.size()});
    } else {
       barrier_for_read(&dev, dev.bufferWriteSerial); buffer_use(&dev, &r);
-      c.moves.push_back({&bytes_of(r.slice.buffer()), &c.seen->got, r.slice.offset, 0, want.size()});
+      c.moves.push_back({&bytes_of(r.slice.buffer()), &c.seen->got, size_t(r.slice.offset), 0, want.size()});
    }
    CHECK(cmd_draw(&dev)); otherWork = true; record(std::move(c)); pass = true;
 }
@@ -686,7 +686,7 @@ static void draw_writes(Device &dev, Resource &r, std::vector<uint16_t> &want, u
       c.moves.push_back({&c.seen->got, &object<Image>(r.storage.image)->memory(), 0, 0, want.size()});
    } else {
       buffer_use(&dev, &r, true); buffer_written(&dev);
-      c.moves.push_back({&c.seen->got, &bytes_of(r.slice.buffer()), 0, r.slice.offset, want.size()});
+      c.moves.push_back({&c.seen->got, &bytes_of(r.slice.buffer()), 0, size_t(r.slice.offset), want.size()});
    }
    CHECK(cmd_draw(&dev)); otherWork = true; record(std::move(c));
 }
