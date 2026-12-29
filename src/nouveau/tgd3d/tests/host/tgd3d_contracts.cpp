@@ -20,6 +20,7 @@
 #include "host_support.h"
 #include <charconv>
 #include <filesystem>
+#include <thread>
 #include <unistd.h>
 
 /* Referenced by the renamed main() only. */
@@ -100,9 +101,11 @@ static void host_windows_contract()
    WCHAR wide[3]{};
    char bytes[3]{};
    CHECK(MultiByteToWideChar(CP_UTF8, 0, "xy", -1, nullptr, 0) == 3);
+   SetLastError(ERROR_SUCCESS);
    CHECK(!MultiByteToWideChar(CP_UTF8, 0, "xy", -1, wide, 2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
    CHECK(MultiByteToWideChar(CP_UTF8, 0, "xy", -1, wide, 3) == 3);
    CHECK(WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr) == 3);
+   SetLastError(ERROR_SUCCESS);
    CHECK(!WideCharToMultiByte(CP_UTF8, 0, wide, -1, bytes, 2, nullptr, nullptr) &&
          GetLastError() == ERROR_INSUFFICIENT_BUFFER);
    CHECK(WideCharToMultiByte(CP_UTF8, 0, wide, -1, bytes, 3, nullptr, nullptr) == 3 && !strcmp(bytes, "xy"));
@@ -110,6 +113,17 @@ static void host_windows_contract()
    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
    CHECK(event && SetEvent(event));
    CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0 && WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+   DWORD first = WAIT_TIMEOUT, second = WAIT_TIMEOUT;
+   std::thread signal([&] { CHECK(SetEvent(event)); });
+   CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+   signal.join();
+   CHECK(SetEvent(event));
+   std::thread a_wait([&] { first = WaitForSingleObject(event, 0); });
+   std::thread b_wait([&] { second = WaitForSingleObject(event, 0); });
+   a_wait.join();
+   b_wait.join();
+   CHECK((first == WAIT_OBJECT_0 && second == WAIT_TIMEOUT) ||
+         (second == WAIT_OBJECT_0 && first == WAIT_TIMEOUT));
    CHECK(CloseHandle(event));
 }
 

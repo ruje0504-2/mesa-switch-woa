@@ -36,7 +36,18 @@ PFN_vkQueueSubmit2 driver_submit;
 
 std::vector<Fence *> fences;
 
-struct RenderWork { std::vector<std::pair<Fence *, uint64_t>> waits, signals; uint64_t number = 0; };
+struct RenderWork {
+   std::vector<std::pair<Fence *, uint64_t>> waits, signals;
+   uint64_t number = 0;
+
+   bool can_signal(Fence *f, uint64_t value) const
+   {
+      // Signals in one batch are unordered, even through different imports.
+      for (const auto &other : signals)
+         if (other.first == f) return false;
+      return value > f->queued;
+   }
+};
 struct RuntimeWork { Fence *fence; uint64_t value; bool wait; };
 std::deque<RenderWork> render_queue;
 std::deque<RuntimeWork> runtime_queue;
@@ -136,7 +147,7 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
    for (uint32_t i = 0; i < info->signalSemaphoreInfoCount; i++) {
       const auto &s = info->pSignalSemaphoreInfos[i];
       Fence *f = S(s.semaphore)->fence;
-      HOST_CHECK(s.value > f->queued);
+      HOST_CHECK(work.can_signal(f, s.value));
       work.signals.push_back({f, s.value});
    }
    VkSubmitInfo2 plain = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};

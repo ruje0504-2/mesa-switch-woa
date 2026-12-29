@@ -93,7 +93,12 @@ def main():
     host = {}
     programs = {}
     for n in args.programs:
-        parts = CONTRACTS if n == 'contracts' else {'host': AROUND + EXTRA[n], 'driver': [], 'tests': []}
+        if n == 'contracts':
+            parts = CONTRACTS
+        elif n == 'shim_contracts':
+            parts = {'host': ['windows', 'absent', 'runtime'], 'driver': [], 'tests': []}
+        else:
+            parts = {'host': AROUND + EXTRA[n], 'driver': [], 'tests': []}
         objs = [compile_one(here / f'tgd3d_{n}.cpp')]
         for f in parts['host']:
             if f not in host:
