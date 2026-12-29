@@ -2664,10 +2664,12 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
     static _Alignas(PAGE_SIZE) UCHAR dma[128],instance[PAGE_SIZE],expected[TG_GPU_COMMAND_BYTES];
     static struct {struct tg_gpu_submit_request Header;UINT Words[TG_GPU_COMMAND_CAPTURE_BYTES/4];} packet;
     /* 0 and 3 belong to the first process, 1 to the second, 2 to the system. */
-    static const struct {UCHAR context;BOOLEAN qmd;UINT bytes;} turns[]={
-        {0,FALSE,4096},{0,FALSE,40},{3,TRUE,520},{0,FALSE,80},{1,FALSE,160},{1,TRUE,TG_GPU_COMMAND_CAPTURE_BYTES},
-        {1,TRUE,8},{2,FALSE,0},{1,FALSE,16},{2,FALSE,0},{0,TRUE,8192},{2,FALSE,0},{2,FALSE,0},{3,FALSE,8},{3,FALSE,64},
-        {1,FALSE,8}};
+    static const struct {UCHAR context;BOOLEAN qmd;UINT bytes;BOOLEAN restart;} turns[]={
+        {0,FALSE,4096,FALSE},{0,FALSE,40,FALSE},{3,TRUE,520,FALSE},{0,FALSE,80,FALSE},
+        {1,FALSE,160,FALSE},{1,TRUE,TG_GPU_COMMAND_CAPTURE_BYTES,FALSE},{1,TRUE,8,FALSE},{2,FALSE,0,FALSE},
+        {1,FALSE,16,FALSE},{2,FALSE,0,FALSE},{0,TRUE,8192,FALSE},{2,FALSE,0,FALSE},
+        {2,FALSE,0,FALSE},{3,FALSE,8,FALSE},{3,FALSE,64,FALSE},{1,FALSE,8,FALSE},
+        {1,FALSE,40,TRUE},{1,TRUE,520,FALSE}};
     const UINT64 mark=UINT64_C(1)<<62;
     DXGKARG_CREATEPROCESS process[3]={{.hDxgkProcess=(HANDLE)100},{.hDxgkProcess=(HANDLE)100},
         {.hDxgkProcess=(HANDLE)100,.Flags.SystemProcess=1}};
@@ -2705,7 +2707,29 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
     /* Fresh memory is zero, but nothing is known about it yet. */
     memset(memory,0xee,TG_GPU_COMMAND_BYTES);memset(known,0xee,TG_GPU_COMMAND_QMD_BYTES);
     for(UINT turn=0;turn<sizeof(turns)/sizeof(turns[0]);++turn) {
-        const UINT user=turns[turn].context%3;TG_GPU_CONTEXT *context=c[turns[turn].context];
+        const UINT user=turns[turn].context%3;
+        if(turns[turn].restart) {
+            /* Reuse the same slot and runtime process handle. The previous
+             * work has retired, but the command memory is still allocated. */
+            CHECK(user==1 && mirror_user==user);
+            const UINT64 previous=((TG_GPU_PROCESS *)process[user].hKmdProcess)->Serial;
+            CHECK(e.CommandMemory.qmd_process==previous);
+            CHECK(TgGpuDdiDestroyContext(c[user])==STATUS_SUCCESS);
+            CHECK(!((TG_GPU_PROCESS *)process[user].hKmdProcess)->Internal.GraphicsPhysical);
+            CHECK(TgGpuDdiDestroyDevice(device[user].hDevice)==STATUS_SUCCESS);
+            CHECK(TgGpuDdiDestroyProcess(&e,process[user].hKmdProcess)==STATUS_SUCCESS);
+            process[user]=(DXGKARG_CREATEPROCESS){.hDxgkProcess=(HANDLE)100};
+            CHECK(TgGpuDdiCreateProcess(&e,&process[user])==STATUS_SUCCESS);
+            CHECK(((TG_GPU_PROCESS *)process[user].hKmdProcess)->Serial>previous);
+            device[user]=(DXGKARG_CREATEDEVICE){.hKmdProcess=process[user].hKmdProcess};
+            CHECK(TgGpuDdiCreateDevice(&e,&device[user])==STATUS_SUCCESS);
+            DXGKARG_CREATECONTEXT create={.EngineAffinity=1,.Flags.VirtualAddressing=1};
+            CHECK(TgGpuDdiCreateContext(device[user].hDevice,&create)==STATUS_SUCCESS);
+            c[user]=create.hContext;root.hContext=c[user];TgGpuDdiSetRootPageTable(&e,&root);
+            CHECK(c[user]->Root.Valid);
+            mapped[user]=NULL;mirror_user=3;
+        }
+        TG_GPU_CONTEXT *context=c[turns[turn].context];
         /* Only an open completion route asks for the interrupt, and forgets
          * the one of an earlier packet. */
         e.FaultIsr.Completion=turn%5;e.CompletionSignal.Header.SignalState=1;
@@ -2785,7 +2809,7 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
     }
     CHECK(TgGpuStopWorkQueue(&q)==STATUS_SUCCESS);e.HardwareOwner=NULL;
     /* A process which starts later is none of the earlier ones. */
-    const UINT64 last=((TG_GPU_PROCESS *)process[2].hKmdProcess)->Serial;
+    const UINT64 last=e.ProcessSerial;
     CHECK(TgGpuDdiDestroyContext(c[3])==STATUS_SUCCESS);
     for(UINT i=0;i<3;++i) {
         CHECK(TgGpuDdiDestroyContext(c[i])==STATUS_SUCCESS && TgGpuDdiDestroyDevice(device[i].hDevice)==STATUS_SUCCESS);
