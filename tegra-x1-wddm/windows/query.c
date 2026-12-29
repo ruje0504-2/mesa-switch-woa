@@ -49,6 +49,7 @@ static ULONG flip_independent=1;
 static ULONG max_queued_flip_on_vsync=1;
 static ULONG hw_queue_packet_cap=1;
 static ULONG completion_interrupt;
+static ULONG cached_staging;
 
 void TgGpuReadSchedulingPolicy(void)
 {
@@ -73,6 +74,10 @@ void TgGpuReadSchedulingPolicy(void)
         {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
          .Name=L"CompletionInterrupt",.EntryContext=&completion_interrupt,
          .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
+         .DefaultData=&off,.DefaultLength=sizeof(off)},
+        {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
+         .Name=L"CachedStaging",.EntryContext=&cached_staging,
+         .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
          .DefaultData=&off,.DefaultLength=sizeof(off)}, {0}};
     (VOID)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
                                   settings,NULL,NULL);
@@ -81,6 +86,11 @@ void TgGpuReadSchedulingPolicy(void)
 BOOLEAN TgGpuCompletionInterruptPolicy(void)
 {
     return completion_interrupt!=0;
+}
+
+BOOLEAN TgGpuCachedStagingPolicy(void)
+{
+    return cached_staging!=0;
 }
 
 /* RtlQueryRegistryValues expands REG_MULTI_SZ into individual REG_SZ
