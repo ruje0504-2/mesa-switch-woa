@@ -216,7 +216,7 @@ static VOID open_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile
      * or change the stall route which arm_sync has just verified. */
     const ULONG current_class = reg_read(lic, LIC_CLASS_OFFSET);
     if (current_class == MAXULONG || (current_class & T214_GPU_LIC_STALL)) {
-        close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+        close_completion(isr, NULL, lic, TgGpuCompletionRefused);
         return;
     }
     isr->CompletionClass = TRUE;
@@ -515,6 +515,13 @@ static BOOLEAN completion_irq(TG_GPU_FAULT_ISR *isr, const DXGKRNL_INTERFACE *dx
         (VOID)InterlockedIncrement(&isr->UnclaimedCount);
     }
 
+    /* An unreadable PFIFO cannot acknowledge the line. Mask it at the
+     * LIC immediately and leave GPU cleanup to powered disarm. */
+    if (last_fifo == MAXULONG) {
+        close_completion(isr, NULL, lic, TgGpuCompletionStorm);
+        return event;
+    }
+
     /* A line that stays asserted would keep this processor here forever. */
     LARGE_INTEGER frequency;
     const LONG64 now = KeQueryPerformanceCounter(&frequency).QuadPart;
@@ -522,7 +529,7 @@ static BOOLEAN completion_irq(TG_GPU_FAULT_ISR *isr, const DXGKRNL_INTERFACE *dx
     if (now - last > frequency.QuadPart / TG_GPU_COMPLETION_STRIKES_PER_SECOND)
         InterlockedExchange(&isr->CompletionStrikes, 0);
     if (InterlockedIncrement(&isr->CompletionStrikes) >= TG_GPU_COMPLETION_STRIKES)
-        close_completion(isr, last_fifo == MAXULONG ? NULL : gpu, lic, TgGpuCompletionStorm);
+        close_completion(isr, gpu, lic, TgGpuCompletionStorm);
     return event;
 }
 
