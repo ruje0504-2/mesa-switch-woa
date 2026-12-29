@@ -127,6 +127,38 @@ HANDLE Device9::texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT forma
    return d.hResource;
 }
 
+HANDLE Device9::target_texture(UINT width, UINT height, D3DDDIFORMAT format)
+{
+   D3DDDI_SURFACEINFO info = {width, height, 1};
+   D3DDDIARG_CREATERESOURCE2 d = {};
+   d.Format = format;
+   d.Pool = D3DDDIPOOL_VIDEOMEMORY;
+   d.pSurfList = &info;
+   d.SurfCount = d.MipLevels = 1;
+   d.Flags.Texture = d.Flags.RenderTarget = 1;
+   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(target texture)");
+   return d.hResource;
+}
+
+HANDLE Device9::system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, void *data)
+{
+   std::vector<D3DDDI_SURFACEINFO> info;
+   auto *at = static_cast<uint8_t *>(data);
+   for (UINT l = 0; l < levels; l++) {
+      const UINT w = std::max(1u, width >> l), h = std::max(1u, height >> l);
+      info.push_back({w, h, 1, at, w * 4, 0});
+      at += size_t(w) * h * 4;
+   }
+   D3DDDIARG_CREATERESOURCE2 d = {};
+   d.Format = format;
+   d.Pool = D3DDDIPOOL_SYSTEMMEM;
+   d.pSurfList = info.data();
+   d.SurfCount = d.MipLevels = levels;
+   d.Flags.Texture = 1;
+   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(system texture)");
+   return d.hResource;
+}
+
 HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
 {
    D3DDDI_SURFACEINFO info = {bytes, 1, 1, data, bytes, bytes};
@@ -232,6 +264,38 @@ void Device9::clear(UINT color, bool depth)
 {
    const D3DDDIARG_CLEAR d = {D3DCLEAR_TARGET | (depth ? D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL : 0u) | 8u, color, 1.0f, 0};
    check(ddi.pfnClear(handle, &d, 0, nullptr), "Clear");
+}
+void Device9::fill(HANDLE surface, const RECT &rect, UINT color)
+{
+   const D3DDDIARG_COLORFILL d = {surface, 0, rect, color};
+   check(ddi.pfnColorFill(handle, &d), "ColorFill");
+}
+void Device9::stretch(HANDLE to, HANDLE from, const RECT &rect)
+{
+   D3DDDIARG_BLT d = {};
+   d.hSrcResource = from;
+   d.hDstResource = to;
+   d.SrcRect = d.DstRect = rect;
+   check(ddi.pfnBlt(handle, &d), "Blt");
+}
+void Device9::update_texture(HANDLE to, HANDLE from, const RECT &rect)
+{
+   D3DDDIARG_TEXBLT1 d = {};
+   d.hDstResource = to;
+   d.hSrcResource = from;
+   d.SrcRect = rect;
+   d.DstPoint = {rect.left, rect.top};
+   check(ddi.pfnTexBlt1(handle, &d), "TexBlt1");
+}
+void *Device9::lock_texture(HANDLE texture, const RECT &rect, UINT *pitch)
+{
+   D3DDDIARG_LOCK d = {};
+   d.hResource = texture;
+   d.Area = rect;
+   d.Flags.AreaValid = d.Flags.WriteOnly = 1;
+   check(ddi.pfnLock(handle, &d), "Lock(texture)");
+   *pitch = d.Pitch;
+   return d.pSurfData;
 }
 
 HANDLE Device9::occlusion_query()
