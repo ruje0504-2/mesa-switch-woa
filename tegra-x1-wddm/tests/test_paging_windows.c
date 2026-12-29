@@ -401,6 +401,7 @@ static BOOLEAN bad_alias_page;
 static BOOLEAN fail_allocate, fail_free;
 static UINT allocate_calls, free_calls;
 static UINT transient_left,delay_calls;
+static BOOLEAN allow_write_combined=TRUE,refuse_write_combined,write_combined_tables;
 static NTSTATUS transient_status=STATUS_NO_MEMORY,delay_status=STATUS_SUCCESS;
 static NTSTATUS NTAPI AllocationDelay(KPROCESSOR_MODE mode,BOOLEAN alertable,PLARGE_INTEGER delay)
 {
@@ -432,13 +433,19 @@ static NTSTATUS NTAPI Allocate(HANDLE Device, DXGKARGCB_ALLOCATECONTIGUOUSMEMORY
         Args->NumberOfBytes == TG_GPU_DIRECT_FLIP_SEGMENT_BYTES));
     CHECK(Args->LowestAcceptableAddress.QuadPart == 0x80000000 &&
           Args->HighestAcceptableAddress.QuadPart == 0xffffffff);
-    CHECK(Args->CacheType == DXGK_MEMORY_CACHING_TYPE_NON_CACHED &&
-          Args->BoundaryAddressMultiple.QuadPart == 0);
+    CHECK(Args->BoundaryAddressMultiple.QuadPart == 0);
+    if (Args->CacheType == DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED) {
+        /* The display reads the other one; the CPU has little to do with it. */
+        CHECK(allow_write_combined && Args->NumberOfBytes == sizeof(segment_bytes));
+        if (refuse_write_combined) return STATUS_NOT_SUPPORTED;
+    } else CHECK(Args->CacheType == DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
     /* This paging fixture owns the 16MiB fallback. The context fixture tests
      * the full 200MiB reservation and its DirectFlip/budget descriptors. */
     if(Args->NumberOfBytes == TG_GPU_DIRECT_FLIP_SEGMENT_BYTES)return STATUS_NO_MEMORY;
     if (fail_allocate) return STATUS_INSUFFICIENT_RESOURCES;
     if(transient_left){--transient_left;return transient_status;}
+    if(Args->NumberOfBytes==sizeof(segment_bytes))
+        write_combined_tables=Args->CacheType==DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED;
     Args->hMemoryHandle = Args->NumberOfBytes==sizeof(scanout_bytes)?(HANDLE)3:(HANDLE)2;
     Args->pMemory = Args->NumberOfBytes==sizeof(scanout_bytes)?scanout_bytes:segment_bytes;
     return STATUS_SUCCESS;
@@ -538,9 +545,13 @@ static void TestSegment(void)
     CHECK(NT_SUCCESS(TgGpuDestroyTableSegment(&dxgk,&segment)) && free_calls == 2);
 }
 
-static void TestSegmentRetries(void)
+/* Calls: how many a failing attempt to get page tables takes. */
+static void TestSegmentRetries(const UINT Calls)
 {
     DXGKRNL_INTERFACE dxgk={0};TG_GPU_TABLE_SEGMENT segment={0};
+    const BOOLEAN combined=allow_write_combined && !refuse_write_combined;
+    /* A refused type costs a call, but no transient failure. */
+    const UINT transient=combined?2:1,refused=Calls-transient;
     dxgk.DeviceHandle=(HANDLE)1;dxgk.Version=DXGKDDI_INTERFACE_VERSION_WDDM2_4;
     dxgk.DxgkCbAllocateContiguousMemory=Allocate;dxgk.DxgkCbFreeContiguousMemory=Free;
     /* Page-table retries and scanout retries after the full pool is exhausted. */
@@ -548,12 +559,15 @@ static void TestSegmentRetries(void)
         for(UINT failures=0;failures<=4;++failures) {
             if(scanout)CHECK(TgGpuCreateTableSegment(&dxgk,1,sizeof(segment_bytes),&segment)==STATUS_SUCCESS);
             transient_status=error?STATUS_INSUFFICIENT_RESOURCES:STATUS_NO_MEMORY;
-            transient_left=failures;allocate_calls=delay_calls=0;
+            transient_left=failures*(scanout?1:transient);allocate_calls=delay_calls=0;
             NTSTATUS status=scanout?TgGpuCreateScanoutSegment(&dxgk,&segment):
                 TgGpuCreateTableSegment(&dxgk,1,sizeof(segment_bytes),&segment);
             CHECK(status==(failures==4?transient_status:STATUS_SUCCESS));
-            CHECK(allocate_calls==(scanout?4:0)+(failures==4?4:failures+1) &&
+            CHECK(allocate_calls==(scanout ? 4+(failures==4?4:failures+1) :
+                    Calls*failures+(failures==4 ? 0 : 1+refused)) &&
                 delay_calls==(scanout?3:0)+(failures==4?3:failures));
+            if(scanout || failures!=4)CHECK(write_combined_tables==combined);
+            CHECK(TgGpuWriteCombinedMemoryRoute()==(combined ? 1u : allow_write_combined ? 2u : 0u));
             TG_GPU_PRIVATE_MEMORY *memory=scanout?&segment.Scanout:&segment.Memory;
             if(failures==4)CHECK(!memory->Handle && !memory->Bytes && !memory->CpuAddress);
             else {
@@ -569,11 +583,23 @@ static void TestSegmentRetries(void)
     /* Permanent errors and failed waits must not spin or lose ownership. */
     transient_status=STATUS_NOT_SUPPORTED;transient_left=4;allocate_calls=delay_calls=0;
     CHECK(TgGpuCreateTableSegment(&dxgk,1,sizeof(segment_bytes),&segment)==STATUS_NOT_SUPPORTED);
-    CHECK(allocate_calls==1 && !delay_calls && !segment.Memory.Handle);
+    CHECK(allocate_calls==Calls && !delay_calls && !segment.Memory.Handle);
     transient_status=STATUS_NO_MEMORY;transient_left=4;allocate_calls=delay_calls=0;delay_status=STATUS_UNSUCCESSFUL;
     CHECK(TgGpuCreateTableSegment(&dxgk,1,sizeof(segment_bytes),&segment)==STATUS_UNSUCCESSFUL);
-    CHECK(allocate_calls==1 && delay_calls==1 && !segment.Memory.Handle);
+    CHECK(allocate_calls==Calls && delay_calls==1 && !segment.Memory.Handle);
     transient_left=0;delay_status=STATUS_SUCCESS;
+    /* What is not to be had in one kind may be there in the other. */
+    if(combined) {
+        CHECK(TgGpuWriteCombinedMemoryRoute()==1);
+        transient_left=1;allocate_calls=delay_calls=0;
+        CHECK(TgGpuCreateTableSegment(&dxgk,1,sizeof(segment_bytes),&segment)==STATUS_SUCCESS);
+        CHECK(allocate_calls==2 && !delay_calls && !write_combined_tables && TgGpuWriteCombinedMemoryRoute()==2);
+        CHECK(TgGpuDestroyTableSegment(&dxgk,&segment)==STATUS_SUCCESS);
+        /* That one refusal is remembered. */
+        CHECK(TgGpuCreateTableSegment(&dxgk,1,sizeof(segment_bytes),&segment)==STATUS_SUCCESS);
+        CHECK(allocate_calls==3 && write_combined_tables && TgGpuWriteCombinedMemoryRoute()==2);
+        CHECK(TgGpuDestroyTableSegment(&dxgk,&segment)==STATUS_SUCCESS);
+    }
 }
 
 struct tlb_model {
@@ -952,7 +978,15 @@ void start(void)
     TestNvdecResources();
     TestDisplayFlip();
     TestSegment();
-    TestSegmentRetries();
+    TestSegmentRetries(2);
+    refuse_write_combined = TRUE;
+    TgGpuAllowWriteCombinedMemory(TRUE); /* starts anew */
+    TestSegmentRetries(2);
+    refuse_write_combined = allow_write_combined = FALSE;
+    TgGpuAllowWriteCombinedMemory(FALSE);
+    TestSegmentRetries(1);
+    allow_write_combined = TRUE;
+    TgGpuAllowWriteCombinedMemory(TRUE);
     TestRoot();
     TestPitchMappings();
     TestPagingBuffer();

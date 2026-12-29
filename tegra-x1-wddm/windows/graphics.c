@@ -30,7 +30,7 @@ NTSTATUS TgGpuCreateGraphicsTemplate(const DXGKRNL_INTERFACE *dxgk,
        work->bytes<TG_GPU_GR_GOLD_OFFSET+s->context_bytes)return STATUS_INVALID_PARAMETER;
     source=(const UCHAR *)work->cpu+TG_GPU_GR_GOLD_OFFSET;
     if(*(const UINT32 *)(source+0xfc)!=0x600dc0de)return STATUS_DEVICE_DATA_ERROR;
-    status=TgGpuAllocatePrivateMemory(dxgk,TG_GPU_GR_IMAGE_MAX_BYTES,0x80000000,0xffffffff,&out->Memory);
+    status=TgGpuAllocateCommandMemory(dxgk,TG_GPU_GR_IMAGE_MAX_BYTES,0x80000000,0xffffffff,&out->Memory);
     if(!NT_SUCCESS(status))return status;
     RtlCopyMemory(out->Memory.CpuAddress,source,s->context_bytes);
     out->ImageBytes=s->context_bytes;TgGpuDataSyncBarrier();return STATUS_SUCCESS;

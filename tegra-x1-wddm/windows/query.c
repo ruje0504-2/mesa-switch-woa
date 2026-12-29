@@ -50,6 +50,7 @@ static ULONG max_queued_flip_on_vsync=1;
 static ULONG hw_queue_packet_cap=1;
 static ULONG completion_interrupt;
 static ULONG cached_staging;
+static ULONG write_combined_memory=1;
 
 void TgGpuReadSchedulingPolicy(void)
 {
@@ -78,9 +79,14 @@ void TgGpuReadSchedulingPolicy(void)
         {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
          .Name=L"CachedStaging",.EntryContext=&cached_staging,
          .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
-         .DefaultData=&off,.DefaultLength=sizeof(off)}, {0}};
+         .DefaultData=&off,.DefaultLength=sizeof(off)},
+        {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
+         .Name=L"WriteCombinedMemory",.EntryContext=&write_combined_memory,
+         .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
+         .DefaultData=&on,.DefaultLength=sizeof(on)}, {0}};
     (VOID)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
                                   settings,NULL,NULL);
+    TgGpuAllowWriteCombinedMemory(write_combined_memory!=0);
 }
 
 BOOLEAN TgGpuCompletionInterruptPolicy(void)
