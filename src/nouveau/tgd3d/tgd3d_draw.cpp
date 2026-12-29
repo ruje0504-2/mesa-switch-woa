@@ -470,12 +470,12 @@ void texture_replace(Device *dev, uint32_t s, uint32_t slot, View *view, uint32_
    }
 }
 
-static bool bind_textures(Device *dev, VkCommandBuffer cmd)
+/* The two ways below through descriptor sets are for other Vulkan drivers.
+ * They stay out of prepare_draw() with their large arrays: with more than a
+ * page on its stack every call of it on Windows first touches these pages. */
+[[gnu::noinline]]
+static bool bind_texture_sets(Device *dev, VkCommandBuffer cmd)
 {
-   if (!(dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
-      return true;
-   if (dev->directSrvs)
-      return bind_textures_direct(dev, cmd);
    bool any = false, any_buffers = false;
    for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       const Shader *shader = dev->stage[s].shader;
@@ -600,6 +600,13 @@ static bool bind_textures(Device *dev, VkCommandBuffer cmd)
    return true;
 }
 
+static inline bool bind_textures(Device *dev, VkCommandBuffer cmd)
+{
+   if (!(dev->dirty & (DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
+      return true;
+   return dev->directSrvs ? bind_textures_direct(dev, cmd) : bind_texture_sets(dev, cmd);
+}
+
 /* A slot keeps its buffer until the end of the command buffer, whichever
  * shaders get bound, and all slots are dirty in a new one. So the first draw
  * which reads a slot is the only one that has to set it and to extend the
@@ -683,12 +690,9 @@ HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res,
    return S_OK;
 }
 
-static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
+[[gnu::noinline]]
+static bool bind_constant_buffer_set(Device *dev, VkCommandBuffer cmd)
 {
-   if (dev->vk.Binding.owner) {
-      set_constant_buffers_direct(dev, cmd);
-      return true;
-   }
    bool dirty = false;
    for (UINT s = 0; s < GRAPHICS_STAGE_COUNT; ++s) {
       auto &stage = dev->stage[s];
@@ -741,6 +745,14 @@ static bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
    dev->vk.UpdateDescriptorSets(dev->vkdev, count, writes, 0, nullptr);
    dev->vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dev->pipelineLayout,
                                  SET_CB, 1, &set, 0, nullptr);
+   return true;
+}
+
+static inline bool bind_constant_buffers(Device *dev, VkCommandBuffer cmd)
+{
+   if (!dev->vk.Binding.owner)
+      return bind_constant_buffer_set(dev, cmd);
+   set_constant_buffers_direct(dev, cmd);
    return true;
 }
 
