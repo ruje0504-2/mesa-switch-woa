@@ -171,7 +171,7 @@ static void test_submission(void)
         uint32_t gp_put = 0;
         assert(tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 24,
-            0x30000000, 40, 0, 0x55aa1234, &gp_put));
+            0x30000000, 40, 0, 0x55aa1234, &gp_put, NULL));
         assert(gp_put == 3);
         assert(command[0] == 0x20000000 && command[1] == 0x1800);
         assert(command[2] == 0x30000000 && command[3] == 0x80002800);
@@ -180,7 +180,7 @@ static void test_submission(void)
 
         assert(tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 48,
-            0x31000000, 12, 16, 0x66bb5678, &gp_put));
+            0x31000000, 12, 16, 0x66bb5678, &gp_put, NULL));
         assert(gp_put == 4);
         assert(command[0] == 0x20000000 && command[1] == 0x1000);
         assert(command[2] == 0x31000000 && command[3] == 0x80000c00);
@@ -189,10 +189,10 @@ static void test_submission(void)
 
         assert(!tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 48,
-            0x31000000, 12, 48, 0x1, &gp_put));
+            0x31000000, 12, 48, 0x1, &gp_put, NULL));
         assert(!tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 24,
-            0x30000002, 40, 0, 0x1, &gp_put));
+            0x30000002, 40, 0, 0x1, &gp_put, NULL));
     }
 }
 
@@ -249,7 +249,7 @@ static void test_submission_staging(void)
             memcpy(expected, actual, sizeof(actual));
             stage_payload_full_clear(reference, payload, bytes, has_qmd);
             assert(tg_gpu_stage_submission_payload(commands, TG_GPU_COMMAND_BYTES,
-                                                   payload, bytes, has_qmd));
+                                                   payload, bytes, has_qmd, NULL, 7));
             assert(memcmp(actual, expected, sizeof(actual)) == 0);
             assert(memcmp(instance, saved_instance, sizeof(instance)) == 0);
             assert(memcmp(snapshot, saved_snapshot, sizeof(snapshot)) == 0);
@@ -266,7 +266,7 @@ static void test_submission_staging(void)
             memcpy(expected, actual, sizeof(actual));
             stage_payload_full_clear(reference, adjacent[i], 4, mode != 0);
             assert(tg_gpu_stage_submission_payload(commands, TG_GPU_COMMAND_BYTES + GUARD_SUFFIX,
-                                                   adjacent[i], 4, mode != 0));
+                                                   adjacent[i], 4, mode != 0, NULL, 7));
             assert(memcmp(actual, expected, sizeof(actual)) == 0);
             ++valid_cases;
         }
@@ -305,8 +305,12 @@ static void test_submission_staging(void)
     memcpy(expected, actual, sizeof(actual));
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         for (unsigned mode = 0; mode < 2; ++mode) {
+            struct tg_gpu_command_memory memory = {.qmd_process = 7, .capture_clear = 8, .control_clear = true};
             assert(!tg_gpu_stage_submission_payload(bad[i].commands, bad[i].command_bytes,
-                bad[i].payload, bad[i].payload_bytes, mode != 0));
+                bad[i].payload, bad[i].payload_bytes, mode != 0, mode ? &memory : NULL, 9));
+            assert(!tg_gpu_stage_driver_packet(bad[i].commands, bad[i].command_bytes,
+                bad[i].payload, bad[i].payload_bytes, mode ? &memory : NULL));
+            assert(memory.qmd_process == 7 && memory.capture_clear == 8 && memory.control_clear);
             assert(memcmp(actual, expected, sizeof(actual)) == 0);
             assert(memcmp(instance, saved_instance, sizeof(instance)) == 0);
             assert(memcmp(snapshot, saved_snapshot, sizeof(snapshot)) == 0);
@@ -315,6 +319,110 @@ static void test_submission_staging(void)
     }
     printf("Submission staging: %zu equivalent images, %zu rejected cases (host only).\n",
            valid_cases, rejected_cases);
+}
+
+static uint32_t draw(uint32_t *state, uint32_t n)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return (uint32_t)(((uint64_t)*state * n) >> 32);
+}
+
+/* One sequence of submissions with a record of what the memory holds, and the
+ * same one without. Before each start both images must be equal to the last
+ * byte, although the host has written its progress into USERD and programs
+ * have written anything into the QMD mirror. Only there may a process find
+ * something else than zeros and its own packet: what it has left itself. */
+static void test_submission_memory(void)
+{
+    enum { STEPS = 6000, CONTROL = TG_GPU_COMMAND_CAPTURE / 4, QMD = TG_GPU_COMMAND_QMD_BYTES / 4 };
+    static _Alignas(4096) uint32_t kept[TG_GPU_COMMAND_BYTES / 4], anew[TG_GPU_COMMAND_BYTES / 4];
+    static _Alignas(4096) uint32_t kept_instance[4096 / 4], instance[4096 / 4];
+    static uint32_t payload[TG_GPU_COMMAND_CAPTURE_BYTES / 4], mirror[QMD];
+    static const uint32_t edges[] = {4, 8, 40, 256, 4092, 4096, 4100, 32768, 65532, 65536};
+    struct tg_gpu_command_memory memory = {0};
+    uint32_t state = 0x2f6b1d53, changes = 0, own = 0;
+    uint64_t process = 1, last = 0;
+
+    memset(kept, 0xa5, sizeof(kept));
+    memset(anew, 0x5a, sizeof(anew));
+    memset(mirror, 0xa5, sizeof(mirror));
+    for (uint32_t step = 1; step <= STEPS; ++step) {
+        const uint32_t bytes = draw(&state, 3) ? 4 + 4 * draw(&state, 600) :
+            edges[draw(&state, sizeof(edges) / sizeof(edges[0]))];
+        const uint32_t indirect = bytes >= 12 ? draw(&state, 3) : 0;
+        const uint64_t va = draw(&state, 2) ? 0x8000000 : 0x4000000;
+        const bool has_qmd = draw(&state, 3) == 0, driver = draw(&state, 6) == 0;
+        uint32_t put = 0, put_anew = 0;
+
+        if (draw(&state, 40) == 0) {
+            /* Something else has used the memory. */
+            memset(&memory, 0, sizeof(memory));
+            memset(kept, (int)step, sizeof(kept));
+            memset(mirror, (int)step, sizeof(mirror));
+            last = 0;
+        }
+        if (draw(&state, 3) == 0)
+            process = draw(&state, 4); /* 0: a process without a number */
+        for (uint32_t i = 0; i < bytes / 4; ++i)
+            payload[i] = step * 0x9e3779b9u + i * 0x01000193u;
+        if (draw(&state, 25) == 0) {
+            const struct tg_gpu_command_memory before = memory;
+            memcpy(anew, kept, sizeof(kept));
+            assert(!tg_gpu_prepare_indirect_submission(kept, sizeof(kept), 0xc0000000, va, kept_instance,
+                sizeof(kept_instance), 0xc0040000, va + TG_GPU_COMMAND_CAPTURE, bytes, 0, 0, 4, step, NULL, &memory));
+            assert(!memcmp(anew, kept, sizeof(kept)) && !memcmp(&before, &memory, sizeof(memory)));
+        }
+        for (unsigned pass = 0; pass < 2; ++pass)
+            assert(tg_gpu_prepare_indirect_submission(pass ? anew : kept, TG_GPU_COMMAND_BYTES, 0xc0000000, va,
+                pass ? instance : kept_instance, 4096, 0xc0040000, va + TG_GPU_COMMAND_CAPTURE, bytes,
+                indirect ? 0x30000000 : 0, indirect ? 16 : 0, indirect == 2 ? 8 : 0, step,
+                pass ? &put_anew : &put, pass ? NULL : &memory));
+        assert(put == 2 + indirect && put == put_anew);
+        if (driver) {
+            assert(tg_gpu_stage_driver_packet(kept, sizeof(kept), payload, bytes, &memory));
+            assert(tg_gpu_stage_driver_packet(anew, sizeof(anew), payload, bytes, NULL));
+        } else {
+            assert(tg_gpu_stage_submission_payload(kept, sizeof(kept), payload, bytes, has_qmd, &memory, process));
+            assert(tg_gpu_stage_submission_payload(anew, sizeof(anew), payload, bytes, has_qmd, NULL, process));
+            if (process && process == last)
+                ++own;
+            else {
+                memset(mirror, 0, sizeof(mirror));
+                ++changes;
+            }
+            if (has_qmd)
+                memcpy(mirror, payload, bytes);
+            last = process;
+        }
+        assert(!memcmp(kept, anew, TG_GPU_COMMAND_QMD));
+        assert(!memcmp(kept + TG_GPU_COMMAND_QMD / 4, mirror, sizeof(mirror)));
+        assert(!memcmp(kept_instance, instance, sizeof(instance)));
+
+        for (uint32_t i = draw(&state, 12); i; --i)
+            kept[TG_GPU_COMMAND_USERD / 4 + draw(&state, 1024)] = draw(&state, UINT32_MAX);
+        for (uint32_t i = driver ? 0 : draw(&state, 40); i; --i) {
+            const uint32_t at = draw(&state, QMD);
+            kept[TG_GPU_COMMAND_QMD / 4 + at] = mirror[at] = draw(&state, UINT32_MAX);
+        }
+    }
+    assert(changes > STEPS / 8 && own > STEPS / 8);
+
+    /* What nothing can have changed is really left alone: a mark set behind
+     * the driver's back is still there, wherever a record allows it. */
+    memset(&memory, 0, sizeof(memory));
+    for (uint32_t step = 0; step < 2; ++step) {
+        assert(tg_gpu_prepare_indirect_submission(kept, sizeof(kept), 0xc0000000, 0x4000000, kept_instance,
+            sizeof(kept_instance), 0xc0040000, 0x4000000 + TG_GPU_COMMAND_CAPTURE, 4096, 0, 0, 0, 1, NULL, &memory));
+        assert(tg_gpu_stage_submission_payload(kept, sizeof(kept), payload, 4096, false, &memory, 5));
+        const uint32_t places[] = {8, TG_GPU_COMMAND_PUSH / 4 + 4, TG_GPU_COMMAND_RUNLIST / 4 + 4, CONTROL + 1024,
+                                   TG_GPU_COMMAND_QMD / 4 - 1, TG_GPU_COMMAND_QMD / 4, TG_GPU_COMMAND_BYTES / 4 - 1};
+        for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); ++i) {
+            assert(kept[places[i]] == (step ? 0xfeedbeef : 0));
+            kept[places[i]] = 0xfeedbeef;
+        }
+    }
+    printf("Submission memory: %u equal images, %u times another process, %u times the same one.\n",
+           (unsigned)STEPS, changes, own);
 }
 
 int main(void)
@@ -376,6 +484,7 @@ int main(void)
     test_private_channel();
     test_submission();
     test_submission_staging();
+    test_submission_memory();
     test_execute_init();
     test_boot_bar1();
     puts("GM20B format tests passed (host only; no GPU execution).");

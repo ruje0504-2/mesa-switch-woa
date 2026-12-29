@@ -233,6 +233,7 @@ static void TestReset(void)
         CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_SUCCESS);
         lost.GraphicsGeneration=1;lost.Root.Valid=TRUE;InsertTailList(&engine.Contexts,&lost.Link);
         engine.LastCompletedFence=7;engine.Marker=2;memset(commands,0xa5,sizeof(commands));
+        engine.CommandMemory=(struct tg_gpu_command_memory){.qmd_process=3,.capture_clear=64,.control_clear=true};
         if(failure==1)fail_join=TRUE;
         if(failure==2)fail_queue=TRUE;
         if(failure==3)model.fail_drain=TRUE;
@@ -280,6 +281,8 @@ static void TestReset(void)
         CHECK(!engine.Resetting && !engine.RecoveryPending && hardware.Ready && worker.Thread && queue.Engine==&engine);
         CHECK(engine.GraphicsGeneration>=2 && lost.GraphicsGeneration!=engine.GraphicsGeneration && !lost.Root.Valid);
         CHECK(engine.LastCompletedFence==7 && engine.Marker==2 && commands[0]==0 && !gate_depth);
+        CHECK(!engine.CommandMemory.qmd_process && !engine.CommandMemory.capture_clear &&
+            !engine.CommandMemory.control_clear);
         CHECK(TgGpuResetBackend(&engine,&queue,&hardware,&worker)==STATUS_SUCCESS);
         CHECK(TgGpuStopHardware(&hardware)==STATUS_SUCCESS);RemoveEntryList(&lost.Link);Finish();
     }

@@ -537,7 +537,8 @@ NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *q,const struct tg_gpu_power_io
              * serialized execution slot can publish captured USER words. */
             TgGpuDataSyncBarrier();
             if(!tg_gpu_stage_submission_payload(q->Engine->Commands.CpuAddress,
-                q->Engine->Commands.Bytes,snapshot->Words,snapshot->Bytes,snapshot->Info.has_qmd)) {
+                q->Engine->Commands.Bytes,snapshot->Words,snapshot->Bytes,snapshot->Info.has_qmd,
+                &q->Engine->CommandMemory,w->Context->Device->Process->Serial)) {
                 status=STATUS_INVALID_PARAMETER;goto done;
             }
             TgGpuDataSyncBarrier();++q->Engine->SnapshotUploads;q->Engine->SnapshotBytes+=snapshot->Bytes;

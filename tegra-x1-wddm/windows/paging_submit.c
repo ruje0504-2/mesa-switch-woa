@@ -58,10 +58,10 @@ static NTSTATUS start_dma(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w,
     status = TgGpuPrepareContextWork(e,w);
     if (status != STATUS_SUCCESS) return status;
 
-    UCHAR *staging = (UCHAR *)e->Commands.CpuAddress + TG_GPU_COMMAND_CAPTURE;
     TgGpuDataSyncBarrier();
-    RtlZeroMemory(staging,TG_GPU_COMMAND_CAPTURE_BYTES);
-    RtlCopyMemory(staging,packet,w->DmaBytes);
+    if (!tg_gpu_stage_driver_packet(e->Commands.CpuAddress,e->Commands.Bytes,
+                                    packet,w->DmaBytes,&e->CommandMemory))
+        return STATUS_INVALID_PARAMETER;
     TgGpuDataSyncBarrier();
     return TgGpuSubmitContextWork(e,w,io,power);
 }

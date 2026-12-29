@@ -10,6 +10,7 @@
 #include "../windows/reset_backend.h"
 #include "../windows/present.h"
 #include "../core/present_blit.h"
+#include "../core/paging_dma.h"
 #include "../platform/t214_resources.h"
 #include "../core/nvk_mme_programs.h"
 #include "nouveau/headers/nvidia/classes/clb197.h"
@@ -53,7 +54,7 @@ static UINT prepare_probe_calls;
 bool TestPrepareIndirect(void *commands,size_t bytes,uint64_t physical,uint64_t va,
     void *instance,size_t instance_bytes,uint64_t instance_physical,
     uint64_t app_va,uint32_t app_bytes,uint64_t indirect_va,uint32_t indirect_bytes,
-    uint32_t suffix_offset,uint32_t fence_value,uint32_t *gp_put)
+    uint32_t suffix_offset,uint32_t fence_value,uint32_t *gp_put,struct tg_gpu_command_memory *memory)
 {
     CHECK(level==PASSIVE_LEVEL);
     if(prepare_probe_engine) {
@@ -76,7 +77,7 @@ bool TestPrepareIndirect(void *commands,size_t bytes,uint64_t physical,uint64_t 
         ++prepare_probe_calls;
     }
     return tg_gpu_prepare_indirect_submission(commands,bytes,physical,va,instance,instance_bytes,
-        instance_physical,app_va,app_bytes,indirect_va,indirect_bytes,suffix_offset,fence_value,gp_put);
+        instance_physical,app_va,app_bytes,indirect_va,indirect_bytes,suffix_offset,fence_value,gp_put,memory);
 }
 static POBJECT_TYPE context_file_type=(POBJECT_TYPE)(ULONG_PTR)0x46494c45u;
 POBJECT_TYPE *IoFileObjectType=&context_file_type;
@@ -306,7 +307,10 @@ NTSTATUS (NTAPI *const __imp_IoUnregisterPlugPlayNotificationEx)(PVOID)=ContextU
 /* Real WDK types and backend code, with explicit OS/GPU substitutes. Nothing
  * here allocates through live Dxgkrnl or proves physical GPU completion.
  */
-static _Alignas(PAGE_SIZE) UCHAR pools[64][TG_GPU_SUBMIT_MAX_BYTES+PAGE_SIZE], memory[64][TG_GPU_TABLE_BYTES];
+static _Alignas(PAGE_SIZE) UCHAR pools[64][TG_GPU_SUBMIT_MAX_BYTES+PAGE_SIZE];
+/* The command memory is larger than a table; no allocation may reach into the next one. */
+static _Alignas(PAGE_SIZE) UCHAR memory[64][2*TG_GPU_TABLE_BYTES];
+C_ASSERT(TG_GPU_COMMAND_BYTES<=sizeof(memory[0]));
 static _Alignas(PAGE_SIZE) UCHAR graphics_memory[4][TG_GPU_CONTEXT_PRIVATE_BYTES];
 static BOOLEAN graphics_used[4];
 static BOOLEAN pool_used[64], memory_used[64], fail_pool, fail_allocate, fail_free;
@@ -2628,6 +2632,144 @@ static __declspec(noinline) VOID TestPagingCompletionEvidence(const DXGKRNL_INTE
     CHECK(ddi.DxgkDdiDestroyContext(c)==STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiDestroyDevice(device.hDevice)==STATUS_SUCCESS);
     CHECK(ddi.DxgkDdiDestroyProcess(&e,process.hKmdProcess)==STATUS_SUCCESS);
+    CHECK(TgGpuStopContextEngine(&e)==STATUS_SUCCESS && PoolsInUse()==pools);
+    for(UINT i=0;i<64;++i)CHECK(!pool_used[i] && !memory_used[i]);
+    for(UINT i=0;i<4;++i)CHECK(!graphics_used[i]);
+}
+
+/* All contexts share one command memory, and submissions do not clear again
+ * what is clear. Through the real queue two processes and paging take turns
+ * there. What the GPU is given must equal, to the last byte, what the core
+ * functions write when nothing is known; only in the writable mirror may a
+ * process find what its own work has left there, and nobody else's. */
+static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk)
+{
+    static TG_GPU_CONTEXT_ENGINE e;static TG_GPU_WORK_QUEUE q;static TG_GPU_HARDWARE owner;
+    static TG_GPU_TABLE_SEGMENT tables={.Memory={(HANDLE)99,paging_tables,{.QuadPart=0x94000000},sizeof(paging_tables)},.SegmentId=1};
+    static _Alignas(PAGE_SIZE) UCHAR dma[128],instance[PAGE_SIZE],expected[TG_GPU_COMMAND_BYTES];
+    static struct {struct tg_gpu_submit_request Header;UINT Words[TG_GPU_COMMAND_CAPTURE_BYTES/4];} packet;
+    /* 0 and 3 belong to the first process, 1 to the second, 2 to the system. */
+    static const struct {UCHAR context;BOOLEAN qmd;UINT bytes;} turns[]={
+        {0,FALSE,4096},{0,FALSE,40},{3,TRUE,520},{0,FALSE,80},{1,FALSE,160},{1,TRUE,TG_GPU_COMMAND_CAPTURE_BYTES},
+        {1,TRUE,8},{2,FALSE,0},{1,FALSE,16},{2,FALSE,0},{0,TRUE,8192},{2,FALSE,0},{2,FALSE,0},{3,FALSE,8},{3,FALSE,64},
+        {1,FALSE,8}};
+    const UINT64 mark=UINT64_C(1)<<62;
+    DXGKARG_CREATEPROCESS process[3]={{.hDxgkProcess=(HANDLE)100},{.hDxgkProcess=(HANDLE)100},
+        {.hDxgkProcess=(HANDLE)100,.Flags.SystemProcess=1}};
+    DXGKARG_CREATEDEVICE device[3]={0};TG_GPU_CONTEXT *c[4],*mapped[3]={0};
+    DXGKARG_SETROOTPAGETABLE root={.Address={1,0,0},.NumEntries=TG_GPU_TABLE_ENTRIES};
+    struct tg_gpu_power power={.owned=true,.ready=true,.stage=TG_GPU_STAGE_READY};
+    struct tg_gpu_power_io io={&hw,Read,Write,ReadPmic,WritePmic,Delay,NULL};
+    UINT pools=PoolsInUse(),seed=1,mirror_user=3;
+    memset(&e,0,sizeof(e));memset(&q,0,sizeof(q));memset(paging_tables,0,sizeof(paging_tables));
+    TgGpuInitializeContextLifetime(&e);
+    CHECK(TgGpuInitializeContextEngine(&e,dxgk,&tables)==STATUS_SUCCESS);TestGraphicsTemplate(&e);
+    for(UINT i=0;i<4;++i) {
+        DXGKARG_CREATECONTEXT create={.EngineAffinity=1,.Flags.VirtualAddressing=1};
+        create.Flags.SystemContext=i==2;
+        if(i<3) {
+            CHECK(TgGpuDdiCreateProcess(&e,&process[i])==STATUS_SUCCESS);device[i].hKmdProcess=process[i].hKmdProcess;
+            CHECK(TgGpuDdiCreateDevice(&e,&device[i])==STATUS_SUCCESS);
+        }
+        CHECK(TgGpuDdiCreateContext(device[i%3].hDevice,&create)==STATUS_SUCCESS);
+        c[i]=create.hContext;root.hContext=c[i];TgGpuDdiSetRootPageTable(&e,&root);CHECK(c[i]->Root.Valid);
+        if(i==3)break;
+        /* A number identifies one process for good; 0 stands for none. */
+        const UINT64 serial=((TG_GPU_PROCESS *)process[i].hKmdProcess)->Serial;
+        CHECK(serial);
+        for(UINT j=0;j<i;++j)CHECK(serial!=((TG_GPU_PROCESS *)process[j].hKmdProcess)->Serial);
+    }
+    CHECK(TgGpuInitializeWorkQueue(&q,&e)==STATUS_SUCCESS);
+    memset(&hw,0,sizeof(hw));hw.mc=0x100;hw.pb=hw.map=hw.sched=1;hw.expected_root=0x940000;
+    hw.cpu_fence=(UINT32 *)((UCHAR *)e.Commands.CpuAddress+TG_GPU_COMMAND_FENCE);
+    owner.Engine=&e;owner.Ready=TRUE;owner.Power=power;e.HardwareOwner=&owner;
+    e.UserdBar1Ready=TRUE;e.UserdBar1Offset=0x13000;
+    UCHAR *memory=e.Commands.CpuAddress,*mirror=memory+TG_GPU_COMMAND_QMD,*known=expected+TG_GPU_COMMAND_QMD;
+    const UINT64 physical=(UINT64)e.Commands.SystemPhysicalAddress.QuadPart;
+    /* Fresh memory is zero, but nothing is known about it yet. */
+    memset(memory,0xee,TG_GPU_COMMAND_BYTES);memset(known,0xee,TG_GPU_COMMAND_QMD_BYTES);
+    for(UINT turn=0;turn<sizeof(turns)/sizeof(turns[0]);++turn) {
+        const UINT user=turns[turn].context%3;TG_GPU_CONTEXT *context=c[turns[turn].context];
+        TG_GPU_CONTEXT_WORK paging={.Engine=&e,.Paging=TRUE,.SubmissionFence=400+turn,.CompletionFence=400+turn};
+        const TG_GPU_CONTEXT_WORK *w=&q.Current;UINT32 encoded[TG_GPU_PAGING_DMA_MAX_WORDS];
+        const void *words=packet.Words;UINT bytes=turns[turn].bytes,gp_put=0;
+        if(user==2) {
+            /* The operating system fills memory: the driver's own packet. */
+            TG_GPU_QUEUE_ENTRY private={0};
+            DXGKARG_BUILDPAGINGBUFFER build={.Operation=DXGK_OPERATION_VIRTUAL_FILL,.hSystemContext=context,
+                .pDmaBuffer=dma,.DmaSize=sizeof(dma),.DmaBufferGpuVirtualAddress=0x200000,
+                .pDmaBufferPrivateData=&private,.DmaBufferPrivateDataSize=sizeof(private)};
+            build.FillVirtual.DestinationVirtualAddress=0x30000+turn*0x1000;build.FillVirtual.FillSizeInBytes=16;
+            CHECK(TgGpuDdiBuildPagingBuffer(&e,&build)==STATUS_SUCCESS);
+            paging.PagingBytes=(UINT)(sizeof(dma)-build.DmaSize);
+            CHECK(TgGpuCapturePagingContext(&e,context,&paging,NULL)==STATUS_SUCCESS);
+            CHECK(TgGpuExecutePagingWork(&e,&paging,dma,paging.PagingBytes,&io,&power)==STATUS_PENDING);
+            const struct tg_gpu_paging_dma fill={.destination=0x30000+turn*0x1000,.bytes=16,.fill=true};
+            w=&paging;bytes=tg_gpu_encode_paging_dma(encoded,&fill)*sizeof(encoded[0]);words=encoded;
+        } else {
+            for(UINT i=0;i<bytes/4;i+=2) {
+                packet.Words[i]=0x20010000|(NVB197_SET_LINE_WIDTH_FLOAT>>2);
+                packet.Words[i+1]=seed*0x9e3779b9u;++seed;
+            }
+            const UINT size=sizeof(packet.Header)+bytes;
+            packet.Header=(struct tg_gpu_submit_request){TG_GPU_SUBMIT_ABI,size,bytes,0};
+            DXGKARG_SUBMITCOMMANDVIRTUAL submit={.hContext=context,.DmaBufferVirtualAddress=0x10000,.DmaBufferSize=bytes,
+                .pDmaBufferPrivateData=&packet,.DmaBufferPrivateDataSize=sizeof(packet),
+                .DmaBufferUmdPrivateDataSize=size,.SubmissionFenceId=400+turn};
+            CHECK(TgGpuDdiSubmitCommandVirtual(&e,&submit)==STATUS_SUCCESS && !IsListEmpty(&q.Pending));
+            /* These packets launch nothing; pretend that one of them does. */
+            CONTAINING_RECORD(q.Pending.Flink,TG_GPU_QUEUE_ENTRY,Link)->Snapshot->Info.has_qmd=turns[turn].qmd;
+            CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_PENDING);
+        }
+        CHECK(w->Submitted && w->DmaBytes==bytes && w->Expected);
+        CHECK(tg_gpu_prepare_indirect_submission(expected,sizeof(expected),physical,w->InternalVa,instance,sizeof(instance),
+            0x90000000,w->DmaAddress,w->DmaBytes,0,0,0,w->Expected,&gp_put,NULL) && gp_put==w->GpPut);
+        if(user==2) {
+            CHECK(tg_gpu_stage_driver_packet(expected,sizeof(expected),words,bytes,NULL));
+        } else {
+            if(user!=mirror_user)memset(known,0,TG_GPU_COMMAND_QMD_BYTES);
+            if(turns[turn].qmd)RtlCopyMemory(known,words,bytes);
+            mirror_user=user;
+            memset(expected+TG_GPU_COMMAND_CAPTURE,0,TG_GPU_COMMAND_CAPTURE_BYTES);
+            RtlCopyMemory(expected+TG_GPU_COMMAND_CAPTURE,words,bytes);
+        }
+        CHECK(!memcmp(memory,expected,TG_GPU_COMMAND_BYTES) && e.CommandMemory.control_clear);
+        /* The process has the image of the running context mapped, and what is
+         * mapped already is not written again: the mark would disappear. */
+        volatile UINT64 *image=(volatile UINT64 *)context->Device->Process->Internal.Leaf.CpuAddress+
+            TG_GPU_CONTEXT_GR_VA_OFFSET/PAGE_SIZE;
+        for(UINT i=0;i<TG_GPU_CONTEXT_GR_BYTES/PAGE_SIZE;++i) {
+            UINT64 entry;
+            CHECK(tg_gpu_pte_4k((UINT64)context->Instance.SystemPhysicalAddress.QuadPart+TG_GPU_CONTEXT_GR_OFFSET+
+                (UINT64)i*PAGE_SIZE,i*PAGE_SIZE>=TG_GPU_CONTEXT_ACCESS_OFFSET,true,&entry));
+            CHECK(image[i]==(entry|2|(!i && mapped[user]==context?mark:0)));
+        }
+        image[0]|=mark;mapped[user]=context;
+        /* The host keeps its progress in USERD, and the work of a process can
+         * write anywhere in the mirror. */
+        for(UINT i=0;i<64;++i)((UINT32 *)(memory+TG_GPU_COMMAND_USERD))[(i*5+turn)%128]^=user==2?0:0x01010101u*i;
+        *hw.cpu_fence=~w->Expected;
+        for(UINT i=turn;user!=2 && i<TG_GPU_COMMAND_QMD_BYTES/4;i+=61)
+            ((UINT32 *)mirror)[i]=((UINT32 *)known)[i]=0xabcd0000u+turn*256+user;
+        hw.gpu_fence=w->Expected;expected_fence=expected_driver_fence=400+turn;
+        if(user==2) {
+            CHECK(TgGpuExecutePagingWork(&e,&paging,dma,paging.PagingBytes,&io,&power)==STATUS_SUCCESS);
+            CHECK(TgGpuCancelContextNotification(&e,&paging)==STATUS_SUCCESS);
+        } else
+            CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_SUCCESS && !q.Current.Engine);
+        CHECK(!context->References && !e.Active);
+    }
+    CHECK(TgGpuStopWorkQueue(&q)==STATUS_SUCCESS);e.HardwareOwner=NULL;
+    /* A process which starts later is none of the earlier ones. */
+    const UINT64 last=((TG_GPU_PROCESS *)process[2].hKmdProcess)->Serial;
+    CHECK(TgGpuDdiDestroyContext(c[3])==STATUS_SUCCESS);
+    for(UINT i=0;i<3;++i) {
+        CHECK(TgGpuDdiDestroyContext(c[i])==STATUS_SUCCESS && TgGpuDdiDestroyDevice(device[i].hDevice)==STATUS_SUCCESS);
+        CHECK(TgGpuDdiDestroyProcess(&e,process[i].hKmdProcess)==STATUS_SUCCESS);
+    }
+    CHECK(TgGpuDdiCreateProcess(&e,&process[0])==STATUS_SUCCESS);
+    CHECK(((TG_GPU_PROCESS *)process[0].hKmdProcess)->Serial>last);
+    CHECK(TgGpuDdiDestroyProcess(&e,process[0].hKmdProcess)==STATUS_SUCCESS);
     CHECK(TgGpuStopContextEngine(&e)==STATUS_SUCCESS && PoolsInUse()==pools);
     for(UINT i=0;i<64;++i)CHECK(!pool_used[i] && !memory_used[i]);
     for(UINT i=0;i<4;++i)CHECK(!graphics_used[i]);
@@ -5846,6 +5988,7 @@ void start(void)
     TestPagingDispatch(&dxgk);
     TestPreemption(&dxgk);
     TestQueuedProgramState(&dxgk);
+    TestCommandMemory(&dxgk);
     TestFaultIsr(&dxgk,&tables);
     trace_engine=NULL;TestSubmitGateFailure(&dxgk);
     WriteFile(GetStdHandle((ULONG)-11),pass,sizeof(pass)-1,&written,NULL);ExitProcess(0);

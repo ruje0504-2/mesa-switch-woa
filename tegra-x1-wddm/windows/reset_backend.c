@@ -227,6 +227,7 @@ NTSTATUS TgGpuRestartBackendEx(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_WORK_QUEUE *q,
     /* Isolation and detached queue/worker are prerequisites for reusing the
      * private command backing. This never initializes an expected fence. */
     RtlZeroMemory(e->Commands.CpuAddress,e->Commands.Bytes);KeMemoryBarrier();
+    RtlZeroMemory(&e->CommandMemory,sizeof(e->CommandMemory));
     RtlZeroMemory(&e->Channel,sizeof(e->Channel));
     enum tg_gpu_restart_site site=TgGpuRestartStartHw;
     status=TgGpuStartHardware(h,e,&next_io,address,firmware);

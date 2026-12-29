@@ -131,6 +131,11 @@ static void arrange(enum load load,BOOLEAN paging_only)
     REQUIRE(TgGpuStartWorker(&a.Worker,&a.Queue,&a.Hardware)==STATUS_SUCCESS);
     a.Hardware.Dvfs.Configured=1;
     a.EngineReady=a.QueueReady=TRUE;a.State=TgGpuAdapterReady;
+    /* What earlier submissions have left behind, and what is known about it. */
+    memset(commands,0xa5,sizeof(commands));
+#ifdef TG_GPU_COMMAND_PAGE
+    e->CommandMemory=(struct tg_gpu_command_memory){.qmd_process=1,.capture_clear=64,.control_clear=true};
+#endif
     e->SubmittedFenceValid=TRUE;e->LastSubmittedFence=41;e->LastCompletedFence=e->EngineQueryFence=37;
     device=(TG_GPU_DEVICE){.Engine=e,.Process=&process};
     memset(&context,0,sizeof(context));
@@ -287,6 +292,16 @@ static void restart_once(NTSTATUS expected,int expected_site)
     CHECK(status==expected && site==expected_site);
     CHECK(a.Engine.DiagRestartStatus==(site?status:STATUS_SUCCESS));
     CHECK(!a.Queue.DispatchGate.depth && !model_spin_depth);
+    /* The command memory is cleared as a whole or left alone. */
+    const BOOLEAN cleared=!commands[0];
+    unsigned other=0;
+    for(unsigned i=0;i<sizeof(commands);++i)other+=commands[i]!=(cleared?0:0xa5);
+    CHECK(!other && (cleared || status!=STATUS_SUCCESS));
+#ifdef TG_GPU_COMMAND_PAGE
+    /* Once it is cleared, nothing that was known about it holds any more. */
+    CHECK(cleared?!a.Engine.CommandMemory.qmd_process && !a.Engine.CommandMemory.capture_clear &&
+        !a.Engine.CommandMemory.control_clear:a.Engine.CommandMemory.control_clear);
+#endif
     if(status==STATUS_SUCCESS) {
         CHECK(a.State==TgGpuAdapterReady && a.Hardware.Ready && !a.Hardware.Isolated);
         CHECK(a.Hardware.Power.owned && a.Hardware.Power.ready && !RELEASE_PENDING(a.Hardware.Power));

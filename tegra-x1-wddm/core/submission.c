@@ -9,40 +9,74 @@
 #include "nouveau/headers/nvidia/classes/clb06f.h"
 #include <string.h>
 
-bool tg_gpu_stage_submission_payload(void *commands, size_t command_bytes,
-    const void *payload, size_t payload_bytes, bool has_qmd)
+static bool valid_payload(const void *commands, size_t command_bytes,
+    const void *payload, size_t payload_bytes)
 {
     const uintptr_t command_address = (uintptr_t)commands;
     const uintptr_t payload_address = (uintptr_t)payload;
-    const size_t qmd_bytes = has_qmd ? payload_bytes : 0;
-    if (!commands || !payload || command_bytes < TG_GPU_COMMAND_BYTES ||
-        ((command_address | payload_address) & 3) || !payload_bytes || (payload_bytes & 3) ||
-        payload_bytes > TG_GPU_COMMAND_CAPTURE_BYTES || qmd_bytes > TG_GPU_COMMAND_QMD_BYTES ||
-        command_address > UINTPTR_MAX - TG_GPU_COMMAND_BYTES ||
-        payload_address > UINTPTR_MAX - payload_bytes ||
+    return commands && payload && command_bytes >= TG_GPU_COMMAND_BYTES &&
+        !((command_address | payload_address) & 3) && payload_bytes && !(payload_bytes & 3) &&
+        payload_bytes <= TG_GPU_COMMAND_CAPTURE_BYTES &&
+        command_address <= UINTPTR_MAX - TG_GPU_COMMAND_BYTES &&
+        payload_address <= UINTPTR_MAX - payload_bytes &&
         (payload_address >= command_address ?
-            payload_address - command_address < TG_GPU_COMMAND_BYTES :
-            command_address - payload_address < payload_bytes))
-        return false;
+            payload_address - command_address >= TG_GPU_COMMAND_BYTES :
+            command_address - payload_address >= payload_bytes);
+}
 
+static void stage_capture(void *commands, const void *payload, size_t bytes,
+                          struct tg_gpu_command_memory *memory)
+{
     uint8_t *capture = (uint8_t *)commands + TG_GPU_COMMAND_CAPTURE;
-    uint8_t *qmd = (uint8_t *)commands + TG_GPU_COMMAND_QMD;
+    const size_t clear = memory ? memory->capture_clear : 0;
+    const size_t used = clear < TG_GPU_COMMAND_CAPTURE_BYTES ? TG_GPU_COMMAND_CAPTURE_BYTES - clear : 0;
     /* The copied prefix completely replaces its old contents. Keep every
      * unused byte zero, without first zeroing bytes immediately overwritten. */
-    memset(capture + payload_bytes, 0, TG_GPU_COMMAND_CAPTURE_BYTES - payload_bytes);
-    memcpy(capture, payload, payload_bytes);
-    /* DFALCON may have changed the previous mirror. With no QMD, clear all
-     * of it; otherwise refresh the prefix from the immutable snapshot. */
-    memset(qmd + qmd_bytes, 0, TG_GPU_COMMAND_QMD_BYTES - qmd_bytes);
+    if (used > bytes)
+        memset(capture + bytes, 0, used - bytes);
+    memcpy(capture, payload, bytes);
+    if (memory)
+        memory->capture_clear = (uint32_t)(TG_GPU_COMMAND_CAPTURE_BYTES - bytes);
+}
+
+bool tg_gpu_stage_submission_payload(void *commands, size_t command_bytes,
+    const void *payload, size_t payload_bytes, bool has_qmd,
+    struct tg_gpu_command_memory *memory, uint64_t process)
+{
+    const size_t qmd_bytes = has_qmd ? payload_bytes : 0;
+    if (!valid_payload(commands, command_bytes, payload, payload_bytes) ||
+        qmd_bytes > TG_GPU_COMMAND_QMD_BYTES)
+        return false;
+
+    stage_capture(commands, payload, payload_bytes, memory);
+    /* DFALCON and any other work of the process may have changed the previous
+     * mirror. Another process must not see it; the same one gets a fresh copy
+     * of the immutable snapshot wherever its packet can have a QMD. */
+    uint8_t *qmd = (uint8_t *)commands + TG_GPU_COMMAND_QMD;
+    if (!memory || !process || memory->qmd_process != process) {
+        memset(qmd + qmd_bytes, 0, TG_GPU_COMMAND_QMD_BYTES - qmd_bytes);
+        if (memory)
+            memory->qmd_process = process;
+    }
     if (has_qmd)
         memcpy(qmd, payload, payload_bytes);
+    return true;
+}
+
+bool tg_gpu_stage_driver_packet(void *commands, size_t command_bytes,
+    const void *packet, size_t packet_bytes, struct tg_gpu_command_memory *memory)
+{
+    if (!valid_payload(commands, command_bytes, packet, packet_bytes))
+        return false;
+    stage_capture(commands, packet, packet_bytes, memory);
     return true;
 }
 
 bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t physical,
     uint64_t va, void *instance, size_t instance_bytes, uint64_t instance_physical,
     uint64_t app_va, uint32_t app_bytes, uint64_t indirect_va, uint32_t indirect_bytes,
-    uint32_t suffix_offset, uint32_t fence_value, uint32_t *gp_put_out)
+    uint32_t suffix_offset, uint32_t fence_value, uint32_t *gp_put_out,
+    struct tg_gpu_command_memory *memory)
 {
     struct tg_gpu_gpfifo_entry prefix, indirect, suffix, completion, *ring=commands;
     uint32_t *ramfc=instance, *push, *userd, *runlist, i, gp_put=0;
@@ -76,11 +110,19 @@ bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t p
      * Do not offer this privilege bit for an application-provided entry.
      */
     completion.high |= NVDEF(NVB06F,GP_ENTRY1,PRIV,KERNEL);
-    for (i=0;i<TG_GPU_COMMAND_CAPTURE/4;++i) ((uint32_t *)commands)[i]=0;
-    for (i=0;i<64;++i) ramfc[i]=0; /* preserve PDB/VA-limit at words 128..131 */
     push=(uint32_t *)((uint8_t *)commands+TG_GPU_COMMAND_PUSH);
     userd=(uint32_t *)((uint8_t *)commands+TG_GPU_COMMAND_USERD);
     runlist=(uint32_t *)((uint8_t *)commands+TG_GPU_COMMAND_RUNLIST);
+    if (memory && memory->control_clear) {
+        /* Of these pages the host writes only USERD. The packet and the
+         * runlist always have the same length, the ring does not. */
+        memset(userd,0,TG_GPU_COMMAND_PAGE);
+        memset(ring,0,4*sizeof(*ring));
+    } else {
+        memset(commands,0,TG_GPU_COMMAND_CAPTURE);
+        if (memory) memory->control_clear=true;
+    }
+    for (i=0;i<64;++i) ramfc[i]=0; /* preserve PDB/VA-limit at words 128..131 */
     ring[gp_put++]=prefix;
     if (indirect_bytes) {
         ring[gp_put++]=indirect;
@@ -123,5 +165,5 @@ bool tg_gpu_prepare_submission(void *commands, size_t bytes, uint64_t physical,
 {
     return tg_gpu_prepare_indirect_submission(commands, bytes, physical, va,
         instance, instance_bytes, instance_physical, app_va, app_bytes,
-        0, 0, 0, fence_value, NULL);
+        0, 0, 0, fence_value, NULL, NULL);
 }
