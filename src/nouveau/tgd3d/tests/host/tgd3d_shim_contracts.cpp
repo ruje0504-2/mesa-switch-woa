@@ -16,28 +16,47 @@ static void submit_contract()
 {
    using namespace host;
    driver_submit = submit;
-   VkSemaphore semaphore{};
-   HOST_CHECK(create_semaphore({}, nullptr, nullptr, &semaphore) == VK_SUCCESS);
-   Fence *f = S(semaphore)->fence;
-   f->value = f->queued = 2;
+   VkSemaphore first{}, second{}, alias{};
+   for (auto out : {&first, &second, &alias})
+      HOST_CHECK(create_semaphore({}, nullptr, nullptr, out) == VK_SUCCESS);
+   Fence *f = S(first)->fence, *g = S(second)->fence;
+   VkImportSemaphoreWin32HandleInfoKHR imported{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR};
+   imported.semaphore = alias;
+   imported.handle = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(f) | 1);
+   HOST_CHECK(import_semaphore({}, &imported) == VK_SUCCESS && S(alias)->fence == f);
+   VkSemaphoreSignalInfo initial{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+   initial.semaphore = first;
+   initial.value = 2;
+   HOST_CHECK(signal_semaphore({}, &initial) == VK_SUCCESS);
    RenderWork pending;
    HOST_CHECK(!pending.can_signal(f, 2) && pending.can_signal(f, 3));
    pending.signals.push_back({f, 3});
-   HOST_CHECK(!pending.can_signal(f, 4));
+   HOST_CHECK(!pending.can_signal(S(alias)->fence, 3) && !pending.can_signal(S(alias)->fence, 4));
+   HOST_CHECK(pending.can_signal(g, 3));
 
-   VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-   signal.semaphore = semaphore;
-   signal.value = 3;
-   signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   VkSemaphoreSubmitInfo signals[2]{};
+   for (auto &s : signals) {
+      s.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+      s.value = 3;
+      s.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   }
+   signals[0].semaphore = alias;
+   signals[1].semaphore = second;
    VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-   info.signalSemaphoreInfoCount = 1;
-   info.pSignalSemaphoreInfos = &signal;
+   info.signalSemaphoreInfoCount = 2;
+   info.pSignalSemaphoreInfos = signals;
+   config.latency = 1;
    HOST_CHECK(queue_submit2({}, 1, &info, {}) == VK_ERROR_OUT_OF_HOST_MEMORY);
-   HOST_CHECK(f->value == 2 && f->queued == 2 && !submissions && !outstanding_submissions());
+   HOST_CHECK(f->value == 2 && f->queued == 2 && !g->value && !g->queued);
+   HOST_CHECK(!submissions && !outstanding_submissions());
    HOST_CHECK(queue_submit2({}, 1, &info, {}) == VK_SUCCESS);
+   HOST_CHECK(submissions == 1 && outstanding_submissions() == 1);
+   HOST_CHECK(f->value == 2 && f->queued == 3 && !g->value && g->queued == 3);
    complete_submissions(0);
-   HOST_CHECK(f->value == 3 && f->queued == 3 && submissions == 1 && !outstanding_submissions());
-   destroy_semaphore({}, semaphore, nullptr);
+   HOST_CHECK(f->value == 3 && g->value == 3 && !outstanding_submissions());
+   destroy_semaphore({}, alias, nullptr);
+   destroy_semaphore({}, second, nullptr);
+   destroy_semaphore({}, first, nullptr);
 }
 
 static void residency_contract()
@@ -48,6 +67,7 @@ static void residency_contract()
    HOST_CHECK(runtime_private_create(&dev, {}, 4096, &resource) == S_OK);
    HOST_CHECK(runtime_offer(&dev, &resource, 1, D3DDDI_OFFER_PRIORITY{}) == S_OK);
    HOST_CHECK(runtime_make_resident(&dev, resource) == DXGI_ERROR_INVALID_CALL);
+   HOST_CHECK(host::runtime_backing(resource) == host::Backing::Offered);
    HOST_CHECK(runtime_reclaim(&dev, &resource, 1, nullptr) == S_OK);
    HOST_CHECK(host::runtime_backing(resource) == host::Backing::Evicted);
    HOST_CHECK(runtime_make_resident(&dev, resource) == S_OK);

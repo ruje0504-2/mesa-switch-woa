@@ -18,6 +18,7 @@
 #include "../contracts.cpp"
 #undef main
 #include "host_support.h"
+#include <atomic>
 #include <charconv>
 #include <filesystem>
 #include <thread>
@@ -113,17 +114,26 @@ static void host_windows_contract()
    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
    CHECK(event && SetEvent(event));
    CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0 && WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
-   DWORD first = WAIT_TIMEOUT, second = WAIT_TIMEOUT;
-   std::thread signal([&] { CHECK(SetEvent(event)); });
-   CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+   BOOL signaled = FALSE;
+   std::thread signal([&] { signaled = SetEvent(event); });
+   const DWORD wake = WaitForSingleObject(event, 5000);
    signal.join();
-   CHECK(SetEvent(event));
-   std::thread a_wait([&] { first = WaitForSingleObject(event, 0); });
-   std::thread b_wait([&] { second = WaitForSingleObject(event, 0); });
-   a_wait.join();
-   b_wait.join();
-   CHECK((first == WAIT_OBJECT_0 && second == WAIT_TIMEOUT) ||
-         (second == WAIT_OBJECT_0 && first == WAIT_TIMEOUT));
+   CHECK(signaled && wake == WAIT_OBJECT_0);
+   for (unsigned i = 0; i < 8; ++i) {
+      CHECK(SetEvent(event));
+      std::atomic<unsigned> ready{0};
+      DWORD result[2];
+      auto wait = [&](unsigned slot) {
+         ++ready;
+         while (ready.load() < 2) std::this_thread::yield();
+         result[slot] = WaitForSingleObject(event, 0);
+      };
+      std::thread first(wait, 0), second(wait, 1);
+      first.join();
+      second.join();
+      CHECK((result[0] == WAIT_OBJECT_0 && result[1] == WAIT_TIMEOUT) ||
+            (result[1] == WAIT_OBJECT_0 && result[0] == WAIT_TIMEOUT));
+   }
    CHECK(CloseHandle(event));
 }
 
