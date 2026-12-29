@@ -73,6 +73,26 @@ static void residency_contract()
    HOST_CHECK(runtime_make_resident(&dev, resource) == S_OK);
    HOST_CHECK(host::runtime_backing(resource) == host::Backing::Usable);
    HOST_CHECK(runtime_destroy(resource) == S_OK);
+
+#ifndef HOST_DRIVER_SCANS_RESIDENCY
+   // Discard a recording after residency failed. Destruction can remove
+   // entries in the middle and at the head of the pending list.
+   RuntimeResource *held[3]{};
+   for (auto &p : held) {
+      HOST_CHECK(runtime_private_create(&dev, {}, 4096, &p) == S_OK);
+      HOST_CHECK(runtime_offer(&dev, &p, 1, D3DDDI_OFFER_PRIORITY{}) == S_OK);
+      runtime_use(&dev, p);
+      runtime_use(&dev, p);
+   }
+   HOST_CHECK(prepare_resource_residency(&dev) == DXGI_ERROR_INVALID_CALL);
+   HOST_CHECK(runtime_destroy(held[1]) == S_OK);
+   HOST_CHECK(runtime_destroy(held[2]) == S_OK && dev.usedAbsent == held[0]);
+   HOST_CHECK(runtime_reclaim(&dev, held, 1, nullptr) == S_OK);
+   ResidencyRestore restore{};
+   HOST_CHECK(prepare_resource_residency(&dev, &restore) == S_OK);
+   HOST_CHECK(!dev.usedAbsent && restore.allocations == 1);
+   HOST_CHECK(runtime_destroy(held[0]) == S_OK);
+#endif
 }
 
 int main()

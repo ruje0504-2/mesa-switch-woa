@@ -10,7 +10,6 @@
 #include "host_support.h"
 
 #include <unordered_set>
-#include <utility>
 
 namespace host { RuntimeCounters runtime_counters; }
 using host::runtime_counters;
@@ -22,8 +21,8 @@ struct RuntimeResource {
    Device *dev = nullptr;
    D3D10DDI_HRTRESOURCE runtime = {};
    uint64_t size = 0;
-   bool resident = false, offered = false, used = false;
-   RuntimeResource *nextUsed = nullptr;
+   bool resident = false, offered = false;
+   RuntimeResource *nextUsed = nullptr, **usedLink = nullptr;
 };
 static std::unordered_set<const RuntimeResource *> alive;
 
@@ -56,10 +55,21 @@ HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource, uint6
    *out = p;
    return S_OK;
 }
+// A recording can be abandoned before residency is restored. Drop its
+// pending entries on destruction too, as in tgd3d_runtime.cpp.
+static void unlink_use(RuntimeResource *p)
+{
+   if (!p->usedLink) return;
+   *p->usedLink = p->nextUsed;
+   if (p->nextUsed) p->nextUsed->usedLink = p->usedLink;
+   p->nextUsed = nullptr;
+   p->usedLink = nullptr;
+}
 HRESULT runtime_destroy(RuntimeResource *p)
 {
    ++runtime_counters.destroyed;
-   HOST_CHECK(alive.erase(p) && !p->used);
+   HOST_CHECK(alive.erase(p));
+   unlink_use(p);
    delete p;
    return S_OK;
 }
@@ -87,9 +97,10 @@ HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining)
 #ifndef HOST_DRIVER_SCANS_RESIDENCY
 void runtime_use(Device *dev, RuntimeResource *p)
 {
-   if (!p || p->used || (p->resident && !p->offered)) return;
-   p->used = true;
+   if (!p || p->usedLink || (p->resident && !p->offered)) return;
    p->nextUsed = dev->usedAbsent;
+   if (p->nextUsed) p->nextUsed->usedLink = &p->nextUsed;
+   p->usedLink = &dev->usedAbsent;
    dev->usedAbsent = p;
 }
 HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore)
@@ -98,8 +109,7 @@ HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore)
    while (RuntimeResource *p = dev->usedAbsent) {
       if (HRESULT hr = runtime_make_resident(dev, p); FAILED(hr)) return hr;
       if (restore) ++restore->allocations;
-      dev->usedAbsent = std::exchange(p->nextUsed, nullptr);
-      p->used = false;
+      unlink_use(p);
    }
    return S_OK;
 }
