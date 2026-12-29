@@ -137,6 +137,41 @@ static void host_windows_contract()
    CHECK(CloseHandle(event));
 }
 
+/* Textures for video, when the system or the heap has no memory for them. */
+static void process_memory_failure_contract()
+{
+   static unsigned errors; static HRESULT reported;
+   errors = 0;
+   Adapter adapter; Device dev; dev.adapter = &adapter; dev.caps = &adapter.vk.caps; adapter.videoEnabled = true;
+   dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { reported = hr; ++errors; };
+   Slice slice;
+   for (int failing = 0; failing < 3; ++failing) { // the chunk, its place in the list, the memory
+      if (failing < 2) programFailNewAfter = failing; else host::refuse_memory = true;
+      const HRESULT hr = process_slice_alloc(&dev, 4096, &slice);
+      programFailNewAfter = -1; host::refuse_memory = false;
+      CHECK(hr == E_OUTOFMEMORY && !slice && dev.chunks.empty() && !errors);
+   }
+   for (const VkDeviceSize size : {VkDeviceSize(0), TG_GPU_MEMORY_BUDGET_BYTES + 1, ~VkDeviceSize(0)})
+      CHECK(process_slice_alloc(&dev, size, &slice) == E_INVALIDARG && !slice && dev.chunks.empty());
+   D3D10DDI_DEVICEFUNCS table = {}; resource_fill_table(&table);
+   D3D10DDI_MIPINFO mip = {1280, 720, 1, 1280, 720, 1};
+   D3D10DDIARG_CREATERESOURCE desc = {};
+   desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; desc.Format = DXGI_FORMAT_NV12;
+   desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1; desc.Usage = D3D10_DDI_USAGE_STAGING;
+   alignas(Resource) unsigned char storage[sizeof(Resource)];
+   host::refuse_memory = true;
+   table.pfnCreateResource({&dev}, &desc, {storage}, {});
+   host::refuse_memory = false;
+   CHECK(errors == 1 && reported == E_OUTOFMEMORY && SUCCEEDED(dev.lost) && !dev.resources && dev.chunks.empty());
+   table.pfnCreateResource({&dev}, &desc, {storage}, {});
+   CHECK(errors == 1 && dev.chunks.size() == 1);
+   table.pfnDestroyResource({&dev}, {storage});
+   CHECK(errors == 1 && dev.chunks.empty());
+   dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+   CHECK(process_slice_alloc(&dev, 4096, &slice) == DXGI_ERROR_DEVICE_REMOVED && !slice && dev.chunks.empty());
+   std::puts("PASS: a texture of the process which gets no memory leaves nothing behind and is reported");
+}
+
 struct Contract { const char *name; void (*run)(); };
 #define C(name) {#name, [] { name(); }}
 static const Contract contracts[] = {
@@ -160,7 +195,7 @@ static const Contract contracts[] = {
    C(created_variant_contract), {"created_variant_contract with a disk cache", [] { created_variant_contract(true); }},
    {"shader_contract", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_contract(g_PS, false, "tgd3d-ps.spv"); }},
    {"shader_cache_contracts", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_cache_contracts(false); }},
-   C(tess_shader_contract), C(host_windows_contract),
+   C(tess_shader_contract), C(host_windows_contract), C(process_memory_failure_contract),
 };
 #undef C
 

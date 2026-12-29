@@ -34,6 +34,8 @@ void trace_control(uint8_t level, uint64_t keyword);
 extern std::atomic<uint64_t> trace_enabled_queries, trace_writes, trace_events[128]; /* the last ones by number */
 /* What RtlDllShutdownInProgress() says. */
 extern bool exiting;
+/* The system has no memory to give to VirtualAlloc(). */
+extern bool refuse_memory;
 /* How many processors the process seems to have: HOST_PROCESSORS or one, with
  * which the driver has no threads of its own and does everything in order. */
 extern unsigned processors;

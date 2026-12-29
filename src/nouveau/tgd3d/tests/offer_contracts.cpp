@@ -667,6 +667,93 @@ static void buffer_rename_contracts()
    std::puts("PASS: renamed buffers keep bytes in use until real completion, reuse slots without allocation, share slabs, survive address reuse, pool exhaustion and remap failure, and offer/reclaim/prioritize without touching other owners (CPU control)");
 }
 
+/* Textures for video have neither an allocation of the runtime nor storage of
+ * Vulkan. Offering one discards nothing, but it cannot be used. Trimming
+ * leaves it alone. */
+static void process_memory_contract()
+{
+   Adapter adapter; Device dev; init(&dev, &adapter);
+   adapter.videoEnabled = true; adapter.videoFirmware.resize(128000);
+   dev.interfaceVersion = D3D11_1_DDI_INTERFACE_VERSION;
+   D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+   DXGI1_4_DDI_BASE_FUNCTIONS dxgi = {}; dxgi_fill_presentation14(&dxgi);
+   alignas(Resource) BYTE storage[3][sizeof(Resource)];
+   auto *video = reinterpret_cast<Resource *>(storage[0]), *output = reinterpret_cast<Resource *>(storage[1]);
+   auto *buffer = reinterpret_cast<Resource *>(storage[2]);
+   D3D10DDI_MIPINFO mip = {1280,720,1,1280,720,1};
+   D3D11DDIARG_CREATERESOURCE desc = {};
+   desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; desc.Format = DXGI_FORMAT_NV12;
+   desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+   desc.Usage = D3D10_DDI_USAGE_STAGING; desc.MapFlags = D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE;
+   table.pfnCreateResource({&dev}, &desc, {video}, {h<HANDLE>(1)});
+   desc.Usage = D3D10_DDI_USAGE_DEFAULT; desc.MapFlags = 0; desc.BindFlags = D3D11_DDI_BIND_DECODER; desc.ArraySize = 2;
+   table.pfnCreateResource({&dev}, &desc, {output}, {h<HANDLE>(2)});
+   CHECK(!s.errors && s.allocations.empty() && s.buffers.empty() && s.pooled.empty() && s.memory.empty());
+   mip = {256,1,1,256,1,1}; desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER; desc.Format = DXGI_FORMAT_UNKNOWN;
+   desc.Usage = D3D10_DDI_USAGE_DYNAMIC; desc.MapFlags = D3D10_DDI_CPU_ACCESS_WRITE; desc.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER;
+   desc.ArraySize = 1;
+   table.pfnCreateResource({&dev}, &desc, {buffer}, {h<HANDLE>(3)});
+   CHECK(!s.errors && s.allocations.size() == 1 && resource_runtime(buffer) && !resource_runtime(video) && !resource_runtime(output));
+   auto map = [&](D3D10_DDI_MAP type) {
+      D3D10DDI_MAPPED_SUBRESOURCE result = {&mip, 77, 77};
+      table.pfnStagingResourceMap({&dev}, {video}, 0, type, 0, &result);
+      CHECK(result.pData ? result.RowPitch == 1280 : !result.RowPitch && !result.DepthPitch);
+      return static_cast<BYTE *>(result.pData);
+   };
+   BYTE *const cpu = map(D3D10_DDI_MAP_WRITE); CHECK(cpu);
+   for (size_t i = 0; i < video->size; ++i) cpu[i] = BYTE(i * 7 + i / 1280);
+   const auto kept = [&] { for (size_t i = 0; i < video->size; ++i) if (cpu[i] != BYTE(i * 7 + i / 1280)) return false; return true; };
+   DXGI_DDI_HRESOURCE list[] = {(DXGI_DDI_HRESOURCE)video, (DXGI_DDI_HRESOURCE)buffer, (DXGI_DDI_HRESOURCE)output,
+                                (DXGI_DDI_HRESOURCE)video};
+   DXGI_DDI_ARG_OFFERRESOURCES offer = {(DXGI_DDI_HDEVICE)&dev, list, 4, D3DDDI_OFFER_PRIORITY_NORMAL};
+   CHECK(dxgi.pfnOfferResources(&offer) == E_INVALIDARG && !s.offers); // It is mapped,
+   table.pfnStagingResourceUnmap({&dev}, {video}, 0);
+   ++output->slice.chunk->videoWrites;
+   CHECK(dxgi.pfnOfferResources(&offer) == E_INVALIDARG && !s.offers); // or a decoder writes there.
+   --output->slice.chunk->videoWrites;
+   // Without private allocations of the runtime nothing can be offered at all.
+   dev.interfaceVersion = D3D10_0_DDI_INTERFACE_VERSION;
+   offer.Resources = 1; CHECK(dxgi.pfnOfferResources(&offer) == DXGI_ERROR_UNSUPPORTED && !resource_is_offered(video));
+   dev.interfaceVersion = D3D11_1_DDI_INTERFACE_VERSION;
+   // Nor can an image which has neither memory of the runtime nor of the process.
+   Resource bare; bare.dev = &dev; bare.kind = ResKind::Image;
+   DXGI_DDI_HRESOURCE only[] = {list[0], (DXGI_DDI_HRESOURCE)&bare}; offer.pResources = only; offer.Resources = 2;
+   CHECK(dxgi.pfnOfferResources(&offer) == DXGI_ERROR_UNSUPPORTED && !resource_is_offered(video) && !s.offers);
+   offer.pResources = list; offer.Resources = 4;
+   CHECK(dxgi.pfnOfferResources(&offer) == S_OK && s.offers == 1);
+   CHECK(resource_is_offered(video) && resource_is_offered(output) && resource_is_offered(buffer));
+   CHECK(!map(D3D10_DDI_MAP_READ) && s.errors == 1 && SUCCEEDED(dev.lost));
+   table.pfnResourceCopyRegion({&dev}, {video}, 0, 0, 0, 0, {output}, 0, nullptr, 0);
+   CHECK(s.errors == 2 && FAILED(dev.lost) && kept()); // All that a copy may report is removal.
+   dev.lost = S_OK; s.errors = 0;
+   BOOL discarded[4] = {77,77,77,77}; s.discard = runtime_allocation(resource_runtime(buffer));
+   s.render = ++dev.submitted; // The substitute discards only after some work was completed.
+   DXGI_DDI_ARG_RECLAIMRESOURCES reclaim = {(DXGI_DDI_HDEVICE)&dev, list, discarded, 4};
+   CHECK(dxgi.pfnReclaimResources(&reclaim) == S_OK && s.reclaims == 1);
+   CHECK(!discarded[0] && discarded[1] == TRUE && !discarded[2] && !discarded[3]);
+   CHECK(!resource_is_offered(video) && !resource_is_offered(output) && !resource_is_offered(buffer));
+   CHECK(map(D3D10_DDI_MAP_READ) == cpu && kept()); table.pfnStagingResourceUnmap({&dev}, {video}, 0);
+   // Neither residency nor priority of an allocation is there to ask about.
+   dev.kt.pfnSetPriorityCb = [](HANDLE, D3DDDICB_SETPRIORITY *) APIENTRY -> HRESULT { return E_FAIL; };
+   dev.kt.pfnQueryResidencyCb = [](HANDLE, const D3DDDICB_QUERYRESIDENCY *) APIENTRY -> HRESULT { return E_FAIL; };
+   DXGI_DDI_ARG_SETRESOURCEPRIORITY priority = {};
+   priority.hDevice = (DXGI_DDI_HDEVICE)&dev; priority.hResource = list[0]; priority.Priority = 0x78000000;
+   CHECK(dxgi.pfnSetResourcePriority(&priority) == S_OK);
+   DXGI_DDI_RESIDENCY residency = DXGI_DDI_RESIDENCY_EVICTED_TO_DISK;
+   DXGI_DDI_ARG_QUERYRESOURCERESIDENCY query = {(DXGI_DDI_HDEVICE)&dev, list, &residency, 1};
+   CHECK(dxgi.pfnQueryResourceResidency(&query) == S_OK && residency == DXGI_DDI_RESIDENCY_FULLY_RESIDENT);
+   // Trimming evicts the buffer and nothing else.
+   DXGI_DDI_ARG_TRIMRESIDENCYSET trim = {};
+   trim.hDevice = (DXGI_DDI_HDEVICE)&dev; trim.TrimFlags.TrimToBudget = 1; trim.NumBytesToTrim = 1 << 30;
+   CHECK(dxgi.pfnTrimResidencySet(&trim) == S_OK && s.evictions == 1 && dev.chunks.size() == 3);
+   CHECK(map(D3D10_DDI_MAP_READ) == cpu && kept()); table.pfnStagingResourceUnmap({&dev}, {video}, 0);
+   for (auto *res : {video, output, buffer}) table.pfnDestroyResource({&dev}, {res});
+   s.render = dev.submitted; CHECK(trim_memory(&dev) == S_OK);
+   CHECK(dev.chunks.empty() && s.allocations.empty() && s.memory.empty() && s.buffers.empty() && !s.errors && !s.renderWaits);
+   cmd_destroy(&dev); runtime_device_destroy(&dev);
+   std::puts("PASS: textures for video take no allocation, keep their contents through Offer, Reclaim and Trim, and cannot be used meanwhile (CPU control)");
+}
+
 /* Random sizes, lifetimes and completions against a model of who owns what.
  * More submissions in flight than there are lists for them must only delay a
  * release. */
@@ -1173,6 +1260,7 @@ void offer_contracts()
    trim_contracts();
    residency_use_contracts();
    budget_failure_contracts();
+   process_memory_contract();
    buffer_rename_contracts();
    for (UINT inFlight : {8u, 200u}) buffer_pool_contents_contract(inFlight);
    buffer_pool_limits_contracts();

@@ -184,6 +184,9 @@ static void WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv->notify_all();
 static void SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD) { cv->wait(*cs); }
 static void AcquireSRWLockExclusive(SRWLOCK *m) { m->lock(); }
 static void ReleaseSRWLockExclusive(SRWLOCK *m) { m->unlock(); }
+constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_RELEASE = 0x8000, PAGE_READWRITE = 4;
+static void *VirtualAlloc(void *, SIZE_T size, DWORD, DWORD) { return std::calloc(1, size); }
+static BOOL VirtualFree(void *p, SIZE_T, DWORD) { std::free(p); return 1; }
 static DWORD GetCurrentThreadId() {
    return static_cast<DWORD>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 }

@@ -200,19 +200,18 @@ void video_adapter_init(Adapter *adapter)
     adapter->videoEnabled = true;
 }
 
-static bool resource_cpu(Resource *res, uint32_t offset, uint32_t size,
-                         const uint8_t **out, uint32_t *stride)
+static HRESULT decoder_input(Resource *res, uint32_t offset, uint32_t size, const uint8_t **out)
 {
-    if (!res || !res->slice || res->bufferMapped || res->kind != ResKind::Buffer ||
-        res->bind != D3D11_DDI_BIND_DECODER)
-        return false;
-    if (offset > res->size || size > res->size - offset)
-        return false;
-    if (FAILED(wait_sequence(res->dev, res->sliceLastWrite, TGD3D_WAIT_READBACK)) ||
-        FAILED(slice_map(res->dev, res->slice))) return false;
+    if (!res->slice || res->bufferMapped || res->kind != ResKind::Buffer ||
+        res->bind != D3D11_DDI_BIND_DECODER || offset > res->size || size > res->size - offset)
+        return E_INVALIDARG;
+    /* Process memory has no runtime allocation to check in slice_map(). */
+    if (resource_is_offered(res)) return DXGI_ERROR_INVALID_CALL;
+    HRESULT hr = wait_sequence(res->dev, res->sliceLastWrite, TGD3D_WAIT_READBACK);
+    if (SUCCEEDED(hr)) hr = slice_map(res->dev, res->slice);
+    if (FAILED(hr)) return hr;
     *out = res->slice.cpu() + offset;
-    *stride = 0;
-    return true;
+    return S_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -330,6 +329,7 @@ static HRESULT APIENTRY VideoDecoderBeginFrame(D3D10DDI_HDEVICE hDevice,
         (res->height != dec->desc.SampleHeight && res->height != dec->aligned_height) ||
         view->mip || view->array_size != 1 || view->first_array >= res->layout.size() ||
         !(res->bind & D3D11_DDI_BIND_DECODER)) return E_INVALIDARG;
+    if (resource_is_offered(res)) return DXGI_ERROR_INVALID_CALL;
     for (const auto &map : res->maps) if (map.mapped) return E_INVALIDARG;
     HRESULT hr = wait_sequence(dec->dev, res->sliceLastUse > res->sliceLastWrite ?
         res->sliceLastUse : res->sliceLastWrite, TGD3D_WAIT_READBACK);
@@ -370,10 +370,10 @@ static HRESULT collect_buffers(
             return E_INVALIDARG;
         Resource *res = R(b->hResource);
         const uint8_t *p = nullptr;
-        uint32_t stride = 0;
-
-        if (!res || res->dev != dec->dev || !resource_cpu(res, b->DataOffset, b->DataSize, &p, &stride))
-            return FAILED(dec->dev->lost) ? dec->dev->lost : E_INVALIDARG;
+        if (FAILED(dec->dev->lost)) return dec->dev->lost;
+        if (!res || res->dev != dec->dev) return E_INVALIDARG;
+        HRESULT hr = decoder_input(res, b->DataOffset, b->DataSize, &p);
+        if (FAILED(hr)) return hr;
         switch (b->BufferType) {
         case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS:
             /* The mapper consumes only the prefix and rejects slice groups.
@@ -611,6 +611,7 @@ HRESULT video_clear_output_view(Device *dev, void *handle, const FLOAT color[4],
     if (res->dev != dev || res->format != DXGI_FORMAT_NV12 || res->kind != ResKind::Staging ||
         !res->slice || index >= res->layout.size() || index >= res->maps.size())
         return E_INVALIDARG;
+    if (resource_is_offered(res)) return DXGI_ERROR_INVALID_CALL;
     const SubLayout &l = res->layout[index];
     if (!l.width || !l.height || ((l.width | l.height) & 1u) || l.rowPitch < l.width ||
         uint64_t(l.height) + l.height / 2 > l.depthPitch / l.rowPitch ||
