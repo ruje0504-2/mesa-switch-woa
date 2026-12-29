@@ -195,6 +195,7 @@ HRESULT bind_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage stage, ui
 }
 
 // Has the GPU see the first `used` bytes in a buffer of the stage.
+[[gnu::always_inline]]
 inline HRESULT upload_buffer(LegacyDevice *dev, ShaderState &state, ShaderStage stage, uint32_t slot, Parameters &p,
                              const void *data, UINT bytes, uint32_t used)
 {
@@ -359,8 +360,8 @@ inline HRESULT upload_missing(LegacyDevice *dev, ShaderState &state, uint32_t st
    return missing ? upload_slots(dev, state, ShaderStage(stage), object, fixed, missing) : S_OK;
 }
 
-template<ShaderStage stage>
-inline HRESULT upload_bank(LegacyDevice *dev, ShaderState &state, uint32_t bank)
+[[gnu::always_inline]]
+inline HRESULT upload_bank(LegacyDevice *dev, ShaderState &state, ShaderStage stage, uint32_t bank)
 {
    const auto *reflection = state.drawn[uint32_t(stage)]->reflection();
    auto &p = state.parameters[uint32_t(stage)][bank];
@@ -369,20 +370,28 @@ inline HRESULT upload_bank(LegacyDevice *dev, ShaderState &state, uint32_t bank)
                         reflection->bufferBytes[bank], reflection->usedBytes[bank]);
 }
 
-// The same after a complete upload for this shader if only registers changed.
+[[gnu::noinline]]
+HRESULT upload_banks(LegacyDevice *dev, ShaderState &state, ShaderStage stage, uint32_t banks)
+{
+   for (; banks; banks &= banks - 1) {
+      const HRESULT hr = upload_bank(dev, state, stage, __builtin_ctz(banks));
+      if (FAILED(hr)) return hr;
+   }
+   return S_OK;
+}
+
+// The same after a complete upload for this shader if only registers changed:
+// between most draws some of the vertex shader's floats.
 template<ShaderStage stage>
 [[gnu::noinline]] HRESULT upload_registers(LegacyDevice *dev, ShaderState &state)
 {
    uint32_t banks = changed_registers(state, uint32_t(stage), state.drawnFixed[uint32_t(stage)]) & state.reads[uint32_t(stage)];
    if (banks & float_bank) {
-      const HRESULT hr = upload_bank<stage>(dev, state, uint32_t(ShaderBuffer::Float));
+      const HRESULT hr = upload_bank(dev, state, stage, uint32_t(ShaderBuffer::Float));
       if (FAILED(hr)) return hr;
+      banks &= ~float_bank;
    }
-   for (banks &= ~float_bank; banks; banks &= banks - 1) {
-      const HRESULT hr = upload_bank<stage>(dev, state, __builtin_ctz(banks));
-      if (FAILED(hr)) return hr;
-   }
-   return S_OK;
+   return banks ? upload_banks(dev, state, stage, banks) : S_OK;
 }
 
 template<typename Args>
