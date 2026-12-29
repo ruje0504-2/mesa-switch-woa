@@ -933,8 +933,8 @@ uint32_t shader_compiler_threads(const Adapter *adapter, bool allowed)
 {
    using Threads = VulkanAdapter::ShaderThreads;
    const VulkanAdapter &vk = adapter->vk;
-   if (vk.shaderThreads == Threads::Never || (!allowed && vk.shaderThreads != Threads::Always) ||
-       !vk.shaderProgramInterning || !shader_build_id())
+   // The environment cannot grant permission withheld by the application.
+   if (!allowed || vk.shaderThreads == Threads::Never || !vk.shaderProgramInterning || !shader_build_id())
       return 0;
    DWORD_PTR process = 0, system = 0;
    if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process)
