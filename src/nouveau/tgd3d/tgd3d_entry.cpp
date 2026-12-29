@@ -141,13 +141,15 @@ UINT tgd3d::native_pipeline_levels(const Adapter *adapter)
    constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
       VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
       VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
-   /* Keep ordinary applications at FL11_0. The dedicated test launcher may
-    * opt its child process into FL11_1 with an exact value of "1"; this does
-    * not change modern DDI negotiation or bypass any backend capability. */
+   /* Offer FL11_1 to the desktop and applications when the backend
+    * qualifies. A process can still cap itself at FL11_0 with "0".
+    * Preserve the old conservative behavior for malformed overrides. */
    wchar_t featureLevel[2] = {};
-   const bool allow11_1 =
-      GetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", featureLevel, std::size(featureLevel)) == 1 &&
-      featureLevel[0] == L'1';
+   SetLastError(ERROR_SUCCESS);
+   const DWORD length = GetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", featureLevel,
+                                                std::size(featureLevel));
+   const bool allow11_1 = (!length && GetLastError() == ERROR_ENVVAR_NOT_FOUND) ||
+                          (length == 1 && featureLevel[0] == L'1');
    constexpr VkSampleCountFlags color_tir =
       VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT;
    constexpr VkSampleCountFlags msaa = VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;

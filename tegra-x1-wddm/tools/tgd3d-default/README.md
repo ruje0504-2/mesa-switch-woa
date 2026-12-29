@@ -101,3 +101,15 @@ LLVM-MinGW C++ 编译器，参数为 `-std=c++17 -D_WIN32_WINNT=0x0a00 -static -
 重建 x86 NVK 时也应包含 GM20B 时间戳支持。回归程序要求功能级别 11_0 和 tgd3d 的
 1 GHz 查询频率，并以主机性能计数器的提交前、回读后采样约束两次 GPU 计数的时间差。
 至少一组主机时间上下界之比须在 1.25 以内，超出时应先排除主机或 GPU 忙碌的影响。
+
+## Direct3D 11 feature levels
+
+On a qualifying NVK adapter, tgd3d offers FL 11_1 by default to desktop
+components and applications. The D3D runtime still chooses from the feature
+levels the client requests. A client requesting only 11_0 stays at 11_0.
+
+For a compatibility test, set `TGD3D_FL11_1_APPLICATION=0` in that process
+before opening the adapter. Remove the variable to restore the default.
+An explicit `1` also requests the default capability checks. Other values,
+including an empty string, keep the conservative 11_0 cap. DDI version
+negotiation and the kernel driver's WDDM version are unchanged.
