@@ -6,6 +6,7 @@
 #include "vk_device.h"
 #include "vk_common_entrypoints.h"
 #include "vk_graphics_state.h"
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -221,7 +222,15 @@ int main(void)
    bad=good; bad.depth_clip_enable=2; reject(dev,b,sizeof(bad),&bad);
    bad=good; bad.depth_bias_enable=2; reject(dev,b,sizeof(bad),&bad);
    bad=good; bad.depth_clamp_enable=2; reject(dev,b,sizeof(bad),&bad);
-   bad=good; bad.depth_bias=NAN; reject(dev,b,sizeof(bad),&bad);
+   const float refused[] = {NAN, -NAN, INFINITY, -INFINITY};
+   for (unsigned i=0;i<ARRAY_SIZE(refused);i++) {
+      bad=good; bad.depth_bias=refused[i]; reject(dev,b,sizeof(bad),&bad);
+      bad=good; bad.depth_bias_clamp=refused[i]; reject(dev,b,sizeof(bad),&bad);
+      bad=good; bad.slope_bias=refused[i]; reject(dev,b,sizeof(bad),&bad);
+   }
+   /* The largest finite values and the smallest one are none of those. */
+   bad=good; bad.depth_bias=-FLT_MAX; bad.depth_bias_clamp=FLT_MAX; bad.slope_bias=1e-45f;
+   CHECK(api.set_raster(api.owner,cb,sizeof(bad),&bad));
    reject(dev,b,sizeof(good)-1,&good);
    reject(dev,b,sizeof(good),NULL);
    reject(other,b,sizeof(good),&good);

@@ -3,7 +3,7 @@
 #include "vk_command_buffer.h"
 #include "vk_device.h"
 #include "vk_graphics_state.h"
-#include <math.h>
+#include "util/u_math.h"
 #include <string.h>
 
 VkBool32 VKAPI_CALL
@@ -27,7 +27,10 @@ nvk_tgd3d_set_raster_state(VkDevice owner, VkCommandBuffer command,
        (s->depth_clamp_enable && !dev->enabled_features.depthClamp) ||
        (s->polygon_mode == VK_POLYGON_MODE_LINE && !dev->enabled_features.fillModeNonSolid) ||
        (s->depth_bias_clamp != 0.0f && !dev->enabled_features.depthBiasClamp) ||
-       !isfinite(s->depth_bias) || !isfinite(s->depth_bias_clamp) || !isfinite(s->slope_bias))
+       /* isfinite() of the MinGW headers is x87 code in 32-bit programs, and
+        * those run emulated on ARM64. */
+       util_is_inf_or_nan(s->depth_bias) || util_is_inf_or_nan(s->depth_bias_clamp) ||
+       util_is_inf_or_nan(s->slope_bias))
       return VK_FALSE;
 
    /* Updating this fixed group uses the common setters' exact dirty rules
