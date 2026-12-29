@@ -30,6 +30,8 @@ struct Scene : Device9 {
    std::vector<uint16_t> batch_indices;
    unsigned ring_at = 0, index_at = 0, frame = 0, salt = SHADERS;
    HANDLE newest[2] = {};
+   HANDLE pictures[2], painted, video, system;   /* render targets to sample, a picture which the CPU changes */
+   std::vector<UINT> image = std::vector<UINT>(256 * 256 * 2, 0x80402010);
 
    explicit Scene(Adapter &adapter) : Device9(adapter)
    {
@@ -57,6 +59,10 @@ struct Scene : Device9 {
       }
       for (auto &row : queries)
          for (auto &q : row) q = occlusion_query();
+      for (auto &p : pictures) p = target_texture(640, 360, D3DDDIFMT_X8R8G8B8);
+      painted = texture(256, 256, 1, D3DDDIFMT_A8R8G8B8, image.data());
+      video = texture(256, 256, 9, D3DDDIFMT_A8R8G8B8, image.data());
+      system = system_texture(256, 256, 9, D3DDDIFMT_A8R8G8B8, image.data());
       batch.assign(BATCH, Vertex9{4, 5, 6, 0xff00ff00, 1, 1});
       for (unsigned i = 0; i < 36; i++) batch_indices.push_back(i % BATCH);
    }
@@ -242,6 +248,32 @@ const BenchCase<Scene> cases[] = {
        s.draw_mesh(); }, 1000, "a typical mixture"},
    {"9_target", [](Scene &s, unsigned i) {
        s.target(s.colors[i % TARGETS], s.depth); s.viewport(1280, 720); s.draw_mesh(); }, 200, "another render target"},
+   {"9_picture", [](Scene &s, unsigned i) {
+       s.target(s.pictures[i & 1], nullptr); s.viewport(640, 360); s.bind_texture(0, s.pictures[~i & 1]); s.draw_mesh(); }, 200,
+    "draw into a texture which the next draw samples, as post-processing does"},
+   {"9_clear", [](Scene &s, unsigned i) { s.clear(i, true); s.draw_mesh(); }, 200, "clear color and depth, then a draw"},
+   {"9_fill", [](Scene &s, unsigned i) {
+       const LONG x = i % 16 * 32; s.fill(s.colors[0], {x, 0, x + 32, 32}, i); s.draw_mesh(); }, 200, "fill a part of the target"},
+   {"9_copy", [](Scene &s, unsigned) { s.stretch(s.pictures[0], s.pictures[1], {0, 0, 640, 360}); s.draw_mesh(); }, 200,
+    "copy one render target to another"},
+   {"9_paint", [](Scene &s, unsigned i) {
+       const LONG x = i % 8 * 32, y = i / 8 % 8 * 32;
+       UINT pitch;
+       auto *to = static_cast<uint8_t *>(s.lock_texture(s.painted, {x, y, x + 32, y + 32}, &pitch));
+       for (unsigned row = 0; row < 32; row++) memcpy(to + row * pitch, s.image.data(), 32 * 4);
+       s.unlock(s.painted); s.bind_texture(0, s.painted); s.draw_mesh(); }, 200,
+    "change 32 x 32 texels of a texture and draw with it"},
+   {"9_update_texture", [](Scene &s, unsigned) {
+       s.update_texture(s.video, s.system, {0, 0, 256, 256}); s.bind_texture(0, s.video); s.draw_mesh(); }, 64,
+    "replace all nine levels of a texture and draw with it"},
+   {"9_points", [](Scene &s, unsigned) {
+       s.user_stream(0, s.batch.data(), sizeof(Vertex9));
+       const D3DDDIARG_DRAWPRIMITIVE2 d = {D3DPT_POINTLIST, 0, BATCH};
+       s.check(s.ddi.pfnDrawPrimitive2(s.handle, &d), "DrawPrimitive2"); }, 1000, "24 points from user memory"},
+   {"9_lines", [](Scene &s, unsigned) {
+       s.user_stream(0, s.batch.data(), sizeof(Vertex9));
+       const D3DDDIARG_DRAWPRIMITIVE2 d = {D3DPT_LINELIST, 0, BATCH / 2};
+       s.check(s.ddi.pfnDrawPrimitive2(s.handle, &d), "DrawPrimitive2"); }, 1000, "12 lines from user memory"},
    {"9_flush", [](Scene &s, unsigned i) { s.matrix(i); s.draw_mesh(); s.flush(); }, 100,
     "four constants, one draw, one submission"},
 };

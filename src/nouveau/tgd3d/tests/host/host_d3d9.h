@@ -44,6 +44,9 @@ public:
 
    HANDLE surface(UINT width, UINT height, D3DDDIFORMAT format, bool target);
    HANDLE texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, const void *data);
+   HANDLE target_texture(UINT width, UINT height, D3DDDIFORMAT format);
+   /* in memory of the application, all levels of 4-byte texels in one place */
+   HANDLE system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, void *data);
    HANDLE vertex_buffer(UINT bytes, bool dynamic, const void *data = nullptr);
    HANDLE index_buffer(UINT bytes, bool dynamic, const void *data = nullptr, UINT index_size = 2);
    HANDLE declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements);
@@ -63,6 +66,11 @@ public:
    void viewport(UINT width, UINT height, UINT x = 0, UINT y = 0);
    void scissor(LONG left, LONG top, LONG right, LONG bottom);
    void clear(UINT color, bool depth);
+   void fill(HANDLE surface, const RECT &rect, UINT color);
+   void stretch(HANDLE to, HANDLE from, const RECT &rect); /* without stretching */
+   void update_texture(HANDLE to, HANDLE from, const RECT &rect);
+   /* write only; the rows are `pitch` bytes apart */
+   void *lock_texture(HANDLE texture, const RECT &rect, UINT *pitch);
    HANDLE occlusion_query();
    void issue(HANDLE query, bool begin);
    bool result(HANDLE query, UINT *count); /* whether it is there */
