@@ -5,6 +5,7 @@
 #include "util/disk_cache.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -3008,6 +3010,21 @@ static void direct_binding_contract()
       srv(1, &views[1]);
       CHECK(draw() && wrote({{first + 13, {7u << 20, UINT32_MAX, 0x55u << 20, 0, 0x81}}, {first + 25, {0}}}));
       CHECK(draw() && wrote({}));                                       // nothing changed
+      // No index storage must mean no SRV reads, including lazy view creation.
+      CHECK(dev.passReady && (dev.dirty & DIRTY_INDEX_BUFFER) && !dev.indexBuffer);
+      srv(9, &views[2]);
+      directViewFails = true;
+      Resource noStorage; noStorage.dev = &dev; noStorage.kind = ResKind::Buffer; noStorage.size = 256;
+      for (Resource *r : std::array<Resource *, 2>{nullptr, &noStorage}) {
+         table.pfnIaSetIndexBuffer({&dev}, {r}, DXGI_FORMAT_R16_UINT, 0);
+         const auto dirty = dev.dirty;
+         table.pfnDrawIndexed({&dev}, 3, 0, 0);
+         CHECK(!setErrorCalls && SUCCEEDED(dev.lost) && !images[2].storage.lastUse && dev.dirty == dirty && wrote({}));
+      }
+      table.pfnIaSetIndexBuffer({&dev}, {}, DXGI_FORMAT_R16_UINT, 0);
+      directViewFails = false;
+      CHECK(draw() && wrote({{first + 25, {0x82}}}));
+      srv(9, nullptr); CHECK(draw() && wrote({{first + 25, {0}}}));
       srv(3, &views[2]); CHECK(clean() && draw() && wrote({}));      // no shader reads it
       srv(1, &views[1]); CHECK(clean());                                // the same view
       srv(9, &views[2]); CHECK(draw() && wrote({{first + 25, {0x82}}}));
@@ -3602,6 +3619,198 @@ static void repeated_draw_contract()
    cmd_destroy(&dev);
    std::puts("PASS: a repeated draw is one command and a changed state costs what depends on it; index, constant and texture bindings, "
              "ended passes, dependencies, feedback, stream output, no-ops, nothing to draw into, new recordings and device loss (CPU control)");
+}
+
+/* Nearly every mesh has vertex and index buffers of its own. A draw reads from
+ * those which are bound when it comes, wherever their contents are by then, and
+ * keeps their storage. It takes the commands for what is different and no
+ * more: with the paired NVK, where such a draw has a way of its own, and
+ * without. */
+static void input_buffers_contract()
+{
+   struct Stream {
+      VkBuffer buffer; VkDeviceSize offset, size, stride;
+      bool operator==(const Stream &o) const { return buffer == o.buffer && offset == o.offset && size == o.size && stride == o.stride; }
+   };
+   struct Indices {
+      VkBuffer buffer; VkDeviceSize offset; VkIndexType type;
+      bool operator==(const Indices &o) const { return buffer == o.buffer && offset == o.offset && type == o.type; }
+   };
+   static Stream streams[16]; static Indices indices; // What the command buffer has.
+   const auto nothing = [] {
+      for (Stream &stream : streams) stream = {handle<VkBuffer>(0xbad), 1, 1, 1};
+      indices = {handle<VkBuffer>(0xbad), 1, VK_INDEX_TYPE_MAX_ENUM};
+   };
+   unsigned plain = 0, own = 0, refused = 0;
+   for (const bool direct : {true, false}) {
+      reset(); nothing(); Adapter adapter; Device dev; init_device(dev, &adapter);
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
+      TGD3D_VK_DEVICE_FUNCS(X)
+      TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+      dev.vk.CmdBindVertexBuffers2 = [](VkCommandBuffer, uint32_t first, uint32_t count, const VkBuffer *b, const VkDeviceSize *offsets,
+                                       const VkDeviceSize *sizes, const VkDeviceSize *strides) VKAPI_CALL {
+         CHECK(count && first + count <= std::size(streams));
+         for (uint32_t i = 0; i < count; ++i) streams[first + i] = {b[i], offsets[i], sizes[i], strides[i]};
+         commands.push_back("CmdBindVertexBuffers2");
+      };
+      dev.vk.CmdBindIndexBuffer = [](VkCommandBuffer, VkBuffer b, VkDeviceSize offset, VkIndexType type) VKAPI_CALL {
+         indices = {b, offset, type}; commands.push_back("CmdBindIndexBuffer");
+      };
+      dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *,
+                                           const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+         *out = handle<VkDescriptorSetLayout>(100 + layouts++); return VK_SUCCESS;
+      };
+      dev.framePools.push_back(handle<VkDescriptorPool>(200));
+      dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+         *out = handle<VkDescriptorSet>(300 + descriptorSets++); return VK_SUCCESS;
+      };
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL {
+         *out = handle<VkSampler>(0x55); return VK_SUCCESS;
+      };
+      if (direct) {
+         auto &binding = dev.vk.Binding;
+         binding.owner = dev.vkdev;
+         binding.set_handles = [](VkCommandBuffer, uint32_t, uint32_t, const uint32_t *) VKAPI_CALL { commands.push_back("set_handles"); };
+         binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL {
+            commands.push_back("set_constant_buffers");
+         };
+         binding.get_sampler_handle = [](VkSampler) VKAPI_CALL { return 1u << 20; };
+         binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+         binding.get_texel_buffer_handle = [](VkBufferView) VKAPI_CALL { return 2u; };
+      }
+      CHECK(device_layouts_create(&dev) == S_OK && bool(dev.directSrvs) == direct);
+      D3D10DDI_DEVICEFUNCS table = {};
+      draw_fill_table(&table); state_fill_table(&table); shader_fill_table(&table);
+      const D3D10DDI_HDEVICE h = {&dev};
+      Shader vs; Resource target; View rtv;
+      vs.dev = &dev; vs.stage = STAGE_VS; vs.cbMask = 1; vs.variants.push_back({0, handle<VkShaderEXT>(600)}); vs.srvs_known();
+      target.dev = &dev; target.kind = ResKind::Image; target.storage.image = handle<VkImage>(700); target.storage.layoutReady = true;
+      rtv.dev = &dev; rtv.res = &target; rtv.type = ViewType::RTV; rtv.width = rtv.height = 32; rtv.layers = 1;
+      rtv.cache[0] = {target.storage.image, handle<VkImageView>(701), false};
+      D3D10DDI_HRENDERTARGETVIEW targets{&rtv}; table.pfnSetRenderTargets(h, &targets, 1, 7, {});
+      const D3D10_DDI_VIEWPORT viewport{0, 0, 32, 32, 0, 1}; table.pfnSetViewports(h, 1, 15, &viewport);
+      table.pfnVsSetShader(h, {&vs});
+
+      Chunk chunks[2]; chunks[0].buffer = handle<VkBuffer>(500); chunks[1].buffer = handle<VkBuffer>(501);
+      Resource buffers[6], constants[2]; // The last one of these buffers has no storage.
+      for (unsigned i = 0; i < 6; ++i) {
+         buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 256;
+         if (i < 5) buffers[i].slice = {&chunks[i & 1], 4096u * i, 256};
+         buffers[i].bind = D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER;
+      }
+      for (unsigned i = 0; i < 2; ++i) {
+         constants[i].dev = &dev; constants[i].kind = ResKind::Buffer; constants[i].size = 256;
+         constants[i].slice = {&chunks[0], 65536 + 256u * i, 256}; constants[i].bind = D3D10_DDI_BIND_CONSTANT_BUFFER;
+      }
+      // Which streams a layout reads, no layout at all last.
+      constexpr uint32_t read[]{1, 3, 10, 0, 0};
+      ElementLayout inputs[4] = {};
+      for (unsigned i = 0; i < 4; ++i)
+         for (uint32_t mask = read[i]; mask; mask &= mask - 1) {
+            auto &element = inputs[i].elements[inputs[i].count++];
+            element.Format = DXGI_FORMAT_R32_FLOAT; element.InputSlot = __builtin_ctz(mask); element.InputRegister = inputs[i].count;
+         }
+
+      // What the application has bound.
+      struct { Resource *buffer; UINT stride, offset; } bound[4] = {};
+      struct { Resource *buffer; UINT offset; bool wide; } index = {};
+      unsigned layout = 4;
+      std::mt19937 random(direct ? 7 : 8);
+      const auto pick = [&](unsigned n) { return unsigned(random() % n); };
+      bool buffersOnly = false; // Since the last draw nothing else has changed.
+      for (unsigned step = 0; step < 20000; ++step) {
+         for (unsigned changes = pick(4); changes; --changes) {
+            Resource *any = pick(8) ? &buffers[pick(6)] : nullptr;
+            switch (pick(pick(3) ? 6 : 12)) {
+            case 0: case 1: case 2: {
+               const UINT first = pick(4), count = 1 + pick(4 - first);
+               D3D10DDI_HRESOURCE set[4]; UINT strides[4], offsets[4];
+               for (UINT i = 0; i < count; ++i) {
+                  if (i || !pick(3)) any = pick(8) ? &buffers[pick(6)] : nullptr;
+                  constexpr UINT places[]{0, 0, 16, 64, 255, 256, 300};
+                  bound[first + i] = {any, 4 * pick(4), places[pick(7)]};
+                  set[i] = {any}; strides[i] = bound[first + i].stride; offsets[i] = bound[first + i].offset;
+               }
+               table.pfnIaSetVertexBuffers(h, first, count, set, strides, offsets);
+               break;
+            }
+            case 3: case 4:
+               index = {any, 2 * pick(4), pick(2) != 0};
+               table.pfnIaSetIndexBuffer(h, {any}, index.wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, index.offset);
+               break;
+            case 5: { // Other storage, as after a discard.
+               Resource &renamed = buffers[pick(5)];
+               renamed.slice.chunk = &chunks[pick(2)]; renamed.slice.offset ^= 2048; renamed.sliceLastUse = 0;
+               dev.dirty |= DIRTY_VERTEX_BUFFERS | DIRTY_INDEX_BUFFER;
+               break;
+            }
+            case 6: case 7: {
+               const unsigned next = pick(5);
+               buffersOnly &= layout == next; layout = next;
+               table.pfnIaSetInputLayout(h, {next < 4 ? &inputs[next] : nullptr});
+               break;
+            }
+            case 8: {
+               D3D10DDI_HRESOURCE b{&constants[pick(2)]}; table.pfnVsSetConstantBuffers(h, 0, 1, &b); buffersOnly = false;
+               break;
+            }
+            case 9:
+               table.pfnIaSetTopology(h, pick(2) ? D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST : D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+               buffersOnly = false;
+               break;
+            case 10:
+               if (pick(4)) { end_rendering(&dev); } else { CHECK(SUCCEEDED(flush(&dev, false))); nothing(); }
+               buffersOnly = false;
+               break;
+            case 11: // As if it was destroyed.
+               if (!any) break;
+               resource_unbind(&dev, any);
+               for (auto &stream : bound) if (stream.buffer == any) stream.buffer = nullptr;
+               if (index.buffer == any) index.buffer = nullptr;
+               break;
+            }
+         }
+         const auto stream = [&](UINT slot) -> Stream {
+            const auto &b = bound[slot];
+            if (!b.buffer || !b.buffer->slice || b.offset >= 256) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE, b.stride};
+            return {b.buffer->slice.buffer(), b.buffer->slice.offset + b.offset, 256 - b.offset, b.stride};
+         };
+         const bool indexed = pick(2), ready = dev.passReady && buffersOnly;
+         bool changed = false;
+         for (uint32_t mask = read[layout]; mask; mask &= mask - 1) changed |= !(streams[__builtin_ctz(mask)] == stream(__builtin_ctz(mask)));
+         const bool possible = !indexed || (index.buffer && index.buffer->slice);
+         const Indices wanted = indexed && possible ? Indices{index.buffer->slice.buffer(), index.buffer->slice.offset + index.offset,
+            index.wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16} : indices;
+         const bool otherIndices = !(indices == wanted);
+         commands.clear();
+         const bool instanced = pick(2);
+         if (indexed) { if (instanced) table.pfnDrawIndexedInstanced(h, 3, 2, 0, 0, 0); else table.pfnDrawIndexed(h, 3, 0, 0); }
+         else if (instanced) table.pfnDrawInstanced(h, 3, 2, 0, 0); else table.pfnDraw(h, 3, 0);
+         const auto times = [&](const char *name) { return unsigned(std::count(commands.begin(), commands.end(), name)); };
+         const char *name = indexed ? "CmdDrawIndexed" : "CmdDraw";
+         if (!possible) {
+            CHECK(!times(name) && !setErrorCalls); ++refused;
+            continue; // What has changed waits for the next one.
+         }
+         CHECK(times(name) == 1 && commands.back() == name && !setErrorCalls);
+         CHECK(times("CmdBindVertexBuffers2") == changed && times("CmdBindIndexBuffer") == otherIndices && indices == wanted);
+         if (ready) CHECK(commands.size() == 1u + changed + otherIndices);
+         ++(ready && (changed || otherIndices) ? own : plain);
+         for (uint32_t mask = read[layout]; mask; mask &= mask - 1) {
+            const UINT slot = __builtin_ctz(mask);
+            CHECK(streams[slot] == stream(slot));
+            if (stream(slot).buffer) CHECK(bound[slot].buffer->sliceLastUse == dev.recordingSeq());
+         }
+         if (indexed) CHECK(index.buffer->sliceLastUse == dev.recordingSeq());
+         CHECK(!(dev.dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER))) && dev.passReady);
+         buffersOnly = true;
+      }
+      cmd_destroy(&dev);
+   }
+   CHECK(own > 5000 && plain > 5000 && refused > 1000);
+   std::printf("PASS: %u draws where only vertex and index buffers have changed take just their binding, %u others and %u without indices to read "
+               "leave none behind (CPU control)\n", own, plain, refused);
 }
 
 static VkResult drawFailure;
@@ -6187,7 +6396,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();
