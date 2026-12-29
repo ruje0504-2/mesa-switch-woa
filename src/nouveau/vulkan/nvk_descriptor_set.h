@@ -25,7 +25,7 @@ struct nvk_descriptor_pool_block {
    struct nvk_descriptor_pool_block *next;
    uint32_t size_B;
    uint32_t used_B;
-   alignas(16) char data[];
+   alignas(8) char data[]; /* as malloc() does it on any system */
 };
 
 struct nvk_descriptor_pool {
