@@ -23,7 +23,7 @@ static struct model {
     uint32_t *push;
     uint32_t push_bytes;
     unsigned writes, pmc_writes, host_writes, mbist_writes, global_clock_writes;
-    unsigned acquire_calls, release_calls, status_reads;
+    unsigned acquire_calls, release_calls, status_reads, delays;
     uint32_t drop_host_write;
     bool held, acquire_fail, release_fail, source_fail, gate_clear_fail;
     bool reset_fail, mc_hang, mc_pulse, submit_hang, get_reset_fail;
@@ -97,7 +97,7 @@ static void model_write(void *ctx, enum tg_nvdec_aperture ap, uint32_t off, uint
     }
 }
 
-static void model_delay(void *ctx, uint32_t us) { CHECK(ctx == &m && us <= 100u); }
+static void model_delay(void *ctx, uint32_t us) { CHECK(ctx == &m && us <= 100u); ++m.delays; }
 static bool acquire_clock(void *ctx)
 {
     CHECK(ctx == &m && !m.held); ++m.acquire_calls;
@@ -167,18 +167,18 @@ static void test_inherited_and_submit(void)
     const unsigned writes = m.writes;
     CHECK(start(&p) == TG_NVDEC_PLATFORM_OWNERSHIP && m.writes == writes && m.acquire_calls == 1);
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000,
-          push, 0x80000000, 16u * 1024u, 100, &expected, &observed) == TG_NVDEC_PLATFORM_OK);
+          push, 0x80000000, 16u * 1024u, NULL, NULL, 100, &expected, &observed) == TG_NVDEC_PLATFORM_OK);
     CHECK(expected == 1 && observed == 1 && push[0] == 0x3c00 && push[1] == 0x60000005);
     CHECK(m.host[(CH_BASE+0x20)/4] == 0x4004u);
     CHECK(push[3] == 0x20000000 && push[4096] == 0x50000000);
     m.submit_hang = true;
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000,
-          push, 0x80000000, 16u * 1024u, 2, &expected, &observed) == TG_NVDEC_PLATFORM_TIMEOUT);
+          push, 0x80000000, 16u * 1024u, NULL, NULL, 2, &expected, &observed) == TG_NVDEC_PLATFORM_TIMEOUT);
     CHECK(observed == 1 && m.host[(CH_BASE+0x24)/4] == 1);
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x190000000ULL,
-          push, 0x80000000, 16u * 1024u, 2, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
+          push, 0x80000000, 16u * 1024u, NULL, NULL, 2, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000,
-          push, 0x180000000ULL, 16u * 1024u, 2, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
+          push, 0x180000000ULL, 16u * 1024u, NULL, NULL, 2, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
     /* Independent clients changed unrelated bits after our snapshot. */
     m.car[0x298/4] |= 1u << 15; m.mc[0x970/4] |= 1u << 12;
     CHECK(tg_nvdec_platform_shutdown(&io, &p) == TG_NVDEC_PLATFORM_OK);
@@ -240,7 +240,7 @@ static void test_fresh_ring_readback_failure(void)
         m.get_reset_fail = fail == 0;
         m.drop_host_write = dropped[fail];
         CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000u,
-              push, 0x80000000u, 16u, 2, &expected, &observed) == TG_NVDEC_PLATFORM_SUBMIT);
+              push, 0x80000000u, 16u, NULL, NULL, 2, &expected, &observed) == TG_NVDEC_PLATFORM_SUBMIT);
         CHECK((m.host[(CH_BASE+0x24)/4] & 1u) && !m.host[(CH_BASE+0x18)/4]);
         CHECK(!m.host[SYNC_OFFSET/4] && expected == 123 && observed == 456);
         CHECK(p.active && p.host1x_lease && m.held && !m.release_calls);
@@ -263,13 +263,73 @@ static void test_push_address_boundary(void)
     /* The physical span may end exactly at2^32, but not cross it. END
      * itself is the small relative offset and must not wrap to zero. */
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000,
-          push, 0xffffffe0u, 32, 1, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
+          push, 0xffffffe0u, 32, NULL, NULL, 1, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000,
-          push, 0, 0xfffffffcu, 1, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
+          push, 0, 0xfffffffcu, NULL, NULL, 1, &expected, &observed) == TG_NVDEC_PLATFORM_ARGUMENT);
     CHECK(m.writes == writes && !expected && !observed);
     CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000,
-          push, 0xffffffe0u, 28, 1, &expected, &observed) == TG_NVDEC_PLATFORM_OK);
+          push, 0xffffffe0u, 28, NULL, NULL, 1, &expected, &observed) == TG_NVDEC_PLATFORM_OK);
     CHECK(m.host[(CH_BASE+0x14)/4] == 0xffffffe0u && m.host[(CH_BASE+0x20)/4] == 32u);
+    CHECK(tg_nvdec_platform_shutdown(&io, &p) == TG_NVDEC_PLATFORM_OK);
+    retained_boot_state();
+}
+/* The caller passes the time between two looks: the picture is finished in
+ * pause number `finish`. The first pause says that it took `first`, any other
+ * that it took `passed` microseconds. */
+static struct { unsigned calls, finish; uint32_t first, passed; } rest;
+static uint32_t model_pause(void *ctx)
+{
+    CHECK(ctx == &rest);
+    CHECK(!(m.host[(CH_BASE+0x24)/4] & 1u)); /* the channel goes on */
+    if (++rest.calls == rest.finish) ++m.host[SYNC_OFFSET/4];
+    return rest.calls == 1 ? rest.first : rest.passed;
+}
+static void test_pause_between_looks(void)
+{
+    static const struct {
+        unsigned finish; uint32_t first, passed, timeout_ms;
+        enum tg_nvdec_platform_result result; unsigned calls;
+    } cases[] = {
+        {3, 700, 700, 5, TG_NVDEC_PLATFORM_OK, 3},
+        /* What was finished meanwhile is finished, however long that took. */
+        {1, UINT32_MAX, 0, 1, TG_NVDEC_PLATFORM_OK, 1},
+        {4, 1000, 1000, 3, TG_NVDEC_PLATFORM_TIMEOUT, 3},
+        {3, 1000, 1000, 3, TG_NVDEC_PLATFORM_OK, 3},
+        {0, 999, 999, 3, TG_NVDEC_PLATFORM_TIMEOUT, 4},
+        {0, 2500000, 2500000, 5000, TG_NVDEC_PLATFORM_TIMEOUT, 2},
+        /* No sum of the pauses gets past the limit unnoticed. */
+        {2, UINT32_MAX, 0, 5000, TG_NVDEC_PLATFORM_TIMEOUT, 1},
+        {2, UINT32_MAX - 1, 0, 5000, TG_NVDEC_PLATFORM_TIMEOUT, 1},
+        {3, 7, UINT32_MAX, 5000, TG_NVDEC_PLATFORM_TIMEOUT, 2},
+        {3, 7, UINT32_MAX - 7, 5000, TG_NVDEC_PLATFORM_TIMEOUT, 2},
+        {0, 0, 0, 2, TG_NVDEC_PLATFORM_TIMEOUT, 2000},
+    };
+    struct tg_nvdec_platform p = {0};
+    uint32_t gather[8] = {0}, push[16] = {0}, expected, observed;
+    prepare(); m.push = push; m.push_bytes = sizeof(push);
+    CHECK(start(&p) == TG_NVDEC_PLATFORM_OK);
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        const uint32_t before = m.host[SYNC_OFFSET/4];
+        const unsigned delays = m.delays;
+        expected = observed = 0; m.submit_hang = true;
+        rest.calls = 0; rest.finish = cases[i].finish;
+        rest.first = cases[i].first; rest.passed = cases[i].passed;
+        CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000u, push, 0x80000000u, 16u,
+              model_pause, &rest, cases[i].timeout_ms, &expected, &observed) == cases[i].result);
+        CHECK(rest.calls == cases[i].calls && m.delays == delays);
+        CHECK(expected == before + 1u);
+        CHECK(observed == before + (cases[i].result == TG_NVDEC_PLATFORM_OK));
+        CHECK(m.host[(CH_BASE+0x24)/4] == 1u); /* stopped in either case */
+    }
+    /* Without it the CPU counts, ten microseconds at a time. */
+    const unsigned delays = m.delays;
+    CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000u, push, 0x80000000u, 16u,
+          NULL, &rest, 2, &expected, &observed) == TG_NVDEC_PLATFORM_TIMEOUT);
+    CHECK(m.delays == delays + 200u);
+    /* Finished at the first look: no pause at all. */
+    m.submit_hang = false; rest.calls = 0;
+    CHECK(tg_nvdec_host1x_submit(&io, &p, gather, 5, 0x90000000u, push, 0x80000000u, 16u,
+          model_pause, &rest, 2, &expected, &observed) == TG_NVDEC_PLATFORM_OK && !rest.calls);
     CHECK(tg_nvdec_platform_shutdown(&io, &p) == TG_NVDEC_PLATFORM_OK);
     retained_boot_state();
 }
@@ -362,6 +422,7 @@ int main(void)
 {
     test_inherited_and_submit();
     test_push_address_boundary();
+    test_pause_between_looks();
     test_fresh_ring_readback_failure();
     test_refuse_foreign_or_unknown_state();
     test_failed_cleanup_retains_ownership();

@@ -51,6 +51,7 @@ static ULONG hw_queue_packet_cap=1;
 static ULONG completion_interrupt;
 static ULONG cached_staging;
 static ULONG write_combined_memory=1;
+static ULONG decoder_rest=1;
 
 void TgGpuReadSchedulingPolicy(void)
 {
@@ -83,6 +84,10 @@ void TgGpuReadSchedulingPolicy(void)
         {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
          .Name=L"WriteCombinedMemory",.EntryContext=&write_combined_memory,
          .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
+         .DefaultData=&on,.DefaultLength=sizeof(on)},
+        {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
+         .Name=L"DecoderRest",.EntryContext=&decoder_rest,
+         .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
          .DefaultData=&on,.DefaultLength=sizeof(on)}, {0}};
     (VOID)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
                                   settings,NULL,NULL);
@@ -97,6 +102,11 @@ BOOLEAN TgGpuCompletionInterruptPolicy(void)
 BOOLEAN TgGpuCachedStagingPolicy(void)
 {
     return cached_staging!=0;
+}
+
+BOOLEAN TgGpuDecoderRestPolicy(void)
+{
+    return decoder_rest!=0;
 }
 
 /* RtlQueryRegistryValues expands REG_MULTI_SZ into individual REG_SZ
