@@ -812,7 +812,7 @@ static void program_threads_policy()
    adapter.vk.shaderThreads = Threads::Allowed;
    CHECK(shader_compiler_threads(&adapter, true) == limit && !shader_compiler_threads(&adapter, false));
    adapter.vk.shaderThreads = Threads::Always;
-   CHECK(shader_compiler_threads(&adapter, true) == limit && shader_compiler_threads(&adapter, false) == limit);
+   CHECK(shader_compiler_threads(&adapter, true) == limit && !shader_compiler_threads(&adapter, false));
    adapter.vk.shaderThreads = Threads::Never;
    CHECK(!shader_compiler_threads(&adapter, true));
    adapter.vk.shaderThreads = Threads::Allowed; adapter.vk.shaderProgramInterning = false;

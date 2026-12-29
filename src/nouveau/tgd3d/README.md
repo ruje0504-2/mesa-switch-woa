@@ -161,7 +161,8 @@ D3D10/11用`D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION`、D3D9用�
 禁止驱动建立线程，二者都遵守。微软文档另外建议窗口模式的D3D9程序不使用驱动的多处理器优化；创建设备时还不知道
 窗口模式，这里没有遵循：总工作量不变，线程只在编译期间存在。
 
-`TGD3D_SHADER_THREADS=0`不使用线程，`=1`忽略上面两个标志，均供对照。ETW事件`SHADER_PHASE`的阶段3是线程中的
+`TGD3D_SHADER_THREADS=0`关闭后台编译，`=1`和默认设置均只在应用允许时使用线程。
+ETW事件`SHADER_PHASE`的阶段3是线程中的
 编译，阶段4是绘制遇到尚未就绪的代码。主机测试见`tests/program_contracts.cpp`和`tests/host`的`with-threads`；
 尚未在Windows和实机上验证。
 
