@@ -71,8 +71,8 @@ void legacy9_blend_ddi_contracts()
       D3D10_DDI_MAP, UINT, D3D10DDI_MAPPED_SUBRESOURCE *mapped) APIENTRY { mapped->pData = mappedVertices; };
    graphics.pfnDynamicIABufferMapNoOverwrite = graphics.pfnDynamicIABufferMapDiscard;
    graphics.pfnDynamicConstantBufferMapDiscard = graphics.pfnDynamicIABufferMapDiscard;
-   graphics.pfnDraw = [](D3D10DDI_HDEVICE handle, UINT count, UINT first) APIENTRY {
-      CHECK(D(handle)->blend && count == 3 && first == 0);
+   graphics.pfnDraw = [](D3D10DDI_HDEVICE handle, UINT count, UINT) APIENTRY {
+      CHECK(D(handle)->blend && count == 3);
       ++drawCalls;
    };
    Surface target{};

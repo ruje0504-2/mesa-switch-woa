@@ -14,16 +14,22 @@ static WindowDraw windowDraw;
 static void window_dispatch(D3D10DDI_HDEVICE h, UINT count, UINT instances, UINT start, INT base, bool indexed)
 {
    const auto *d = D(h);
-   CHECK(d->ddiMutex.held() && !start && count == windowDraw.count && instances == windowDraw.instances);
-   CHECK(indexed == windowDraw.indexed && bool(d->indexBuffer) == indexed && base == windowDraw.base);
+   const auto &vb = d->vb[0];
+   CHECK(d->ddiMutex.held() && count == windowDraw.count && instances == windowDraw.instances);
+   CHECK(indexed == windowDraw.indexed && (!indexed || d->indexBuffer) && vb.buffer && vb.stride == 12);
+   // Vertices in the ring may count from its start: that many are in front.
+   const int64_t first = indexed ? int64_t(base) - windowDraw.base : int64_t(start);
+   CHECK(first >= 0 && (!first || !vb.offset));
+   base = windowDraw.base;
    ++windowDraw.draws;
    const UINT size = !indexed ? 0 : d->indexFormat == DXGI_FORMAT_R32_UINT ? 4 : 2;
    const BYTE *indices = nullptr;
    UINT vertices = count;
    if (indexed) {
       const auto &buffer = nativeIo->memory.at(d->indexBuffer);
-      CHECK(!(d->indexOffset & 15) && uint64_t(d->indexOffset) + uint64_t(count) * size <= buffer.size());
-      indices = buffer.data() + d->indexOffset;
+      const uint64_t at = uint64_t(d->indexOffset) + uint64_t(start) * size;
+      CHECK(!(at & 15) && at + uint64_t(count) * size <= buffer.size());
+      indices = buffer.data() + at;
       vertices = 0;
       for (UINT i = 0; i < count; ++i) {
          UINT value = 0;
@@ -33,15 +39,15 @@ static void window_dispatch(D3D10DDI_HDEVICE h, UINT count, UINT instances, UINT
          vertices = std::max(vertices, UINT(row + 1));
       }
    }
-   const auto &vb = d->vb[0];
-   CHECK(vb.buffer && vb.stride == 12 && d->inputLayout->elements[0].AlignedByteOffset == 0);
+   CHECK(d->inputLayout->elements[0].AlignedByteOffset == 0);
    const auto &bytes = nativeIo->memory.at(vb.buffer);
-   CHECK(uint64_t(vb.offset) + vertices * 12 <= bytes.size());
+   const uint64_t data = vb.offset + uint64_t(first) * 12;
+   CHECK(data + vertices * 12 <= bytes.size());
    if (!windowDraw.record || !windowDraw.capture) return;
    const uint32_t header[]{count, instances, size, uint32_t(base), vertices, d->topology == D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP};
    FILE *out = windowDraw.capture;
    CHECK(std::fwrite(header, sizeof(header), 1, out) == 1);
-   CHECK(std::fwrite(bytes.data() + vb.offset, 12, vertices, out) == vertices);
+   CHECK(std::fwrite(bytes.data() + data, 12, vertices, out) == vertices);
    if (indexed) CHECK(std::fwrite(indices, size, count, out) == count);
    for (UINT i = 0; i < instances; ++i) {
       float shift[2]{};
