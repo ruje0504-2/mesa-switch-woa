@@ -333,26 +333,24 @@ constexpr IndexValidation check_index_window(const IndexBounds &bounds, const In
            window.triangleStrip && index_strip_cut(bounds.high, window.size), bounds};
 }
 
-constexpr uint32_t index_batch_count = 256;
-
-// Validate exactly the bytes copied to the GPU. Upload mappings may be
-// write-combined, so the CPU only reads the source and the stack snapshot.
-inline IndexValidation copy_index_window(uint8_t *dst, const uint8_t *src, const IndexWindow &window) {
-   alignas(uint32_t) uint8_t block[index_batch_count * sizeof(uint32_t)];
-   IndexBounds bounds;
-   uint32_t count;
-   for (uint32_t first = 0; first < window.count; first += count) {
-      count = std::min(index_batch_count, window.count - first);
-      const size_t bytes = size_t(count) * window.size;
-      std::memcpy(block, src, bytes);
-      const auto part = index_bounds(block, count, window.size);
-      bounds = {std::min(bounds.low, part.low), std::max(bounds.high, part.high)};
-      if (!check_index_window(part, window).valid) break;
-      std::memcpy(dst, block, bytes);
-      src += bytes;
-      dst += bytes;
+// The bounds of what the GPU gets, even if the source changes meanwhile: every
+// index is loaded once. Upload mappings may be write-combined, so the CPU does
+// not read them.
+template<typename Index> inline IndexBounds copy_indices(uint8_t *dst, const uint8_t *src, uint32_t count) {
+   Index low = std::numeric_limits<Index>::max(), high = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      Index value;
+      std::memcpy(&value, src + size_t(i) * sizeof(value), sizeof(value));
+      std::memcpy(dst + size_t(i) * sizeof(value), &value, sizeof(value));
+      low = std::min(low, value);
+      high = std::max(high, value);
    }
-   return check_index_window(bounds, window);
+   return {low, high};
+}
+
+inline IndexValidation copy_index_window(uint8_t *dst, const uint8_t *src, const IndexWindow &window) {
+   return check_index_window(window.size == 2 ? copy_indices<uint16_t>(dst, src, window.count) :
+                                                copy_indices<uint32_t>(dst, src, window.count), window);
 }
 
 } // namespace tgd3d::legacy9

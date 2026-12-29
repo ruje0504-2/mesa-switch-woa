@@ -244,10 +244,9 @@ RECT clear_bounds(const LegacyDevice *dev)
    return bounds;
 }
 
-static DrawState *draw_state(LegacyDevice *dev)
+[[gnu::noinline]]
+static DrawState *create_draw_state(LegacyDevice *dev)
 {
-   if (dev->draw)
-      return dev->draw;
    dev->draw = new (std::nothrow) DrawState{};
    if (!dev->draw)
       return nullptr;
@@ -262,6 +261,8 @@ static DrawState *draw_state(LegacyDevice *dev)
    draw_target_changed(dev);
    return &s;
 }
+
+static inline DrawState *draw_state(LegacyDevice *dev) { return dev->draw ? dev->draw : create_draw_state(dev); }
 
 struct DeclarationFormat {
    DXGI_FORMAT dxgi;
@@ -1376,8 +1377,9 @@ static HRESULT upload_indices(LegacyDevice *dev, DrawState &s, const IndexSpan &
    const UINT bytes = count * indices.size; // count is bounded by max_primitives.
    // A small borrowed strip fits in one snapshot. A cut can gather without
    // allocating an IB; a clean snapshot stays valid across the Map callback.
-   alignas(UINT) BYTE stripSnapshot[index_batch_count * sizeof(UINT)];
-   const bool smallStrip = primitive == D3DPT_TRIANGLESTRIP && count <= index_batch_count &&
+   constexpr UINT snapshotCount = 256;
+   alignas(UINT) BYTE stripSnapshot[snapshotCount * sizeof(UINT)];
+   const bool smallStrip = primitive == D3DPT_TRIANGLESTRIP && count <= snapshotCount &&
       (!indices.buffer || indices.buffer->external || indices.buffer->locked);
    if (smallStrip) {
       std::memcpy(stripSnapshot, indices.data + size_t(indices.start), bytes);
@@ -1751,6 +1753,30 @@ constexpr bool within(UINT first, UINT count, UINT limit) { return count <= limi
 // return any HRESULT without ever asking submit_draw() to issue it again.
 constexpr DrawResult not_in_place{S_OK, 0};
 
+// Hands over whatever has changed but vertices and indices: STALE_SHADERS
+// first, since they decide about the streams, and what is left of the rest.
+[[gnu::always_inline]]
+static inline DrawResult switch_changed(LegacyDevice *dev, DrawState &s, uint32_t stale)
+{
+   dev->begin();
+   if (FAILED(dev->error)) return dev->error;
+   dev->stale = STALE_ALL; // Whatever a failure leaves behind.
+   return switch_state(dev, s, stale);
+}
+
+[[gnu::always_inline]]
+static inline HRESULT update_changed(LegacyDevice *dev, DrawState &s, uint32_t stale)
+{
+   dev->begin();
+   HRESULT hr = dev->error;
+   if (SUCCEEDED(hr) && (stale & STALE_STATE)) {
+      dev->stale = STALE_ALL;
+      hr = stale & STALE_STATE & ~STALE_REGISTERS ? update_state(dev, s, stale) : update_registers(dev, stale);
+      if (SUCCEEDED(hr)) dev->stale = stale & STALE_BUFFERS;
+   }
+   return hr;
+}
+
 // The usual draw of a game: triangles which the GPU fetches from buffers of
 // ours as the application bound them, after no more than STALE_PARTS and
 // STALE_SHADERS changed. If the draw is another one or may have to be refused
@@ -1778,12 +1804,9 @@ static DrawResult draw_in_place(LegacyDevice *dev, const Args &args)
    } else {
       vertexBase = args.VStart;
    }
-   if (stale & STALE_SHADERS) { // They decide about the streams.
+   if (stale & STALE_SHADERS) {
       if (indexed ? !range : s.indexedInstances != 0) return not_in_place; // Refused whatever they are.
-      dev->begin();
-      if (FAILED(dev->error)) return dev->error;
-      dev->stale = STALE_ALL; // Whatever a failure leaves behind.
-      const DrawResult switched = switch_state(dev, s, stale);
+      const DrawResult switched = switch_changed(dev, s, stale);
       if (FAILED(switched.value)) return switched;
       stale = dev->stale;
    }
@@ -1797,13 +1820,7 @@ static DrawResult draw_in_place(LegacyDevice *dev, const Args &args)
       if (bounds.low < minimum || bounds.high - minimum >= range || // Never within an empty range.
           (primitive == D3DPT_TRIANGLESTRIP && index_strip_cut(bounds.high, buffer->indexSize))) return not_in_place;
    }
-   dev->begin();
-   HRESULT hr = dev->error;
-   if (SUCCEEDED(hr) && (stale & STALE_STATE)) {
-      dev->stale = STALE_ALL; // Whatever a failure leaves behind.
-      hr = stale & STALE_STATE & ~STALE_REGISTERS ? update_state(dev, s, stale) : update_registers(dev, stale);
-      if (SUCCEEDED(hr)) dev->stale = stale &= STALE_BUFFERS;
-   }
+   HRESULT hr = update_changed(dev, s, stale);
    if (FAILED(hr)) return hr;
 
    for (uint32_t mask = s.writtenStreams; mask;) {
@@ -1848,6 +1865,116 @@ static DrawResult draw_in_place(LegacyDevice *dev, const Args &args)
       table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY(primitive));
    if (indexed) table.pfnDrawIndexed(h, count, start, INT(vertexBase));
    else table.pfnDraw(h, count, vertexBase);
+   return dev->error;
+}
+
+// Nearly always a few vertices. The call of memcpy() alone takes as long, and
+// an emulated program leaves the emulation for it.
+static inline void copy_vertices(BYTE *out, const BYTE *vertices, UINT bytes)
+{
+   if (bytes < 16 || bytes > 1024) {
+      std::memcpy(out, vertices, bytes);
+      return;
+   }
+   const UINT last = bytes - 16;
+   UINT at = 0;
+   for (; at + 64 <= last; at += 64) std::memcpy(out + at, vertices + at, 64);
+   for (; at < last; at += 16) std::memcpy(out + at, vertices + at, 16);
+   std::memcpy(out + last, vertices + last, 16);
+}
+
+// Has the common device read vertices of this size from the whole ring. If it
+// has this layout and the ring it also has whatever else belongs to them,
+// because bind_vertex_buffers() binds all of that together.
+static HRESULT bind_vertex_ring(LegacyDevice *dev, DrawState &s, UINT stride)
+{
+   NativeLayout &native = *s.native;
+   const VertexBinding ring{reinterpret_cast<Resource *>(s.vertexRing.vertices), stride, 0};
+   const Device &bound = *dev->slot.state;
+   if (bound.inputLayout == &native.layout && bound.vb[0] == ring) return S_OK;
+   D3D10DDI_HRESOURCE vertices[max_vertex_streams]{{ring.buffer}};
+   UINT strides[max_vertex_streams]{stride}, starts[max_vertex_streams]{};
+   return bind_vertex_buffers(dev, native, vertices, strides, starts);
+}
+
+constexpr UINT memory_draw_bytes = 64 * 1024;
+
+// Triangles whose vertices come from memory of the application, as those of
+// DrawPrimitiveUP() and DrawIndexedPrimitiveUP() do: long runs of small draws
+// for interfaces, text and particles. The ring takes them as elements of one
+// array, so that draws with vertices of the same size share its binding. Has
+// the conditions of draw_in_place() and answers not_in_place like it, also if
+// a ring is full or does not exist.
+template<bool indexed>
+[[gnu::noinline]]
+static DrawResult draw_from_memory(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, UINT firstVertex, UINT firstByte,
+                                   const BYTE *indices = nullptr, UINT indexSize = 0, UINT minimum = 0, UINT range = 0)
+{
+   uint32_t stale = dev->stale;
+   if (dev->vertexStreams[0] || (stale & ~(STALE_PARTS | STALE_SHADERS)) ||
+       UINT(primitive) - D3DPT_TRIANGLELIST > UINT(D3DPT_TRIANGLEFAN - D3DPT_TRIANGLELIST) || primitives - 1 >= max_primitives)
+      return not_in_place;
+   DrawState &s = *dev->draw;
+   const UINT count = primitive == D3DPT_TRIANGLELIST ? primitives * 3 : primitives + 2;
+   const UINT indexBytes = count * indexSize, indexEnd = s.indexCursor + ((indexBytes + 15u) & ~15u);
+   if constexpr (indexed) {
+      // An index of a strip may mean something else to the common device.
+      if (primitive == D3DPT_TRIANGLESTRIP || (indexSize != 2 && indexSize != 4) || !indices ||
+          indexBytes - 1 > UINTPTR_MAX - reinterpret_cast<uintptr_t>(indices) || !s.indexCursor || indexEnd > vertex_ring_bytes)
+         return not_in_place;
+   } else {
+      range = count;
+   }
+   if (s.indexedInstances || !s.ringCursor || range - 1 >= memory_draw_bytes / 4 || !within(minimum, range, max_vertex_index + 1) ||
+       firstVertex > max_vertex_index - minimum || firstByte > INT32_MAX) return not_in_place;
+   if (stale & STALE_SHADERS) {
+      const DrawResult switched = switch_changed(dev, s, stale);
+      if (FAILED(switched.value)) return switched;
+      stale = dev->stale;
+   }
+   const BYTE *vertices = s.streams[0].stream;
+   const UINT stride = s.streams[0].stride, extent = s.native->extent[0];
+   // What the shaders do not read goes along unless it is the larger part.
+   if (s.native->streamMask != 1 || !vertices || stride < extent || stride > 2 * extent || stride > 2048 || (stride & 3)) return not_in_place;
+   const UINT offset = (firstVertex + minimum) * stride + firstByte, first = (s.ringCursor + stride - 1) / stride;
+   UINT bytes = (range - 1) * stride + extent;
+   const uintptr_t room = UINTPTR_MAX - reinterpret_cast<uintptr_t>(vertices);
+   if (bytes > memory_draw_bytes || first * stride + bytes > vertex_ring_bytes || offset > room || bytes - 1 > room - offset) return not_in_place;
+
+   HRESULT hr = update_changed(dev, s, stale);
+   if (FAILED(hr)) return hr;
+   dev->stale |= indexed ? STALE_BUFFERS : STALE_STREAMS; // The bindings below are those of this draw.
+   auto &table = dev->graphics; const auto h = dev->handle();
+   D3D10DDI_MAPPED_SUBRESOURCE mapped{};
+   vertices += offset;
+   const UINT firstIndex = indexed ? s.indexCursor / 2 >> (indexSize == 4) : 0;
+   if constexpr (indexed) {
+      const D3D10DDI_HRESOURCE ring{s.indexRing.vertices};
+      table.pfnDynamicIABufferMapNoOverwrite(h, ring, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &mapped);
+      if (FAILED(dev->error)) return dev->error;
+      const auto window = copy_index_window(static_cast<BYTE *>(mapped.pData) + s.indexCursor, indices, {count, indexSize, minimum, range, false});
+      table.pfnDynamicIABufferUnmap(h, ring, 0);
+      if (FAILED(dev->error)) return dev->error;
+      s.indexCursor = indexEnd;
+      if (!window.valid) return E_INVALIDARG;
+      // Only the vertices which the indices refer to have to reach the GPU.
+      vertices += (window.bounds.low - minimum) * stride;
+      minimum = window.bounds.low;
+      bytes = (window.bounds.high - minimum) * stride + extent;
+      table.pfnIaSetIndexBuffer(h, ring, indexSize == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+   }
+   const D3D10DDI_HRESOURCE ring{s.vertexRing.vertices};
+   table.pfnDynamicIABufferMapNoOverwrite(h, ring, 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &mapped);
+   if (FAILED(dev->error)) return dev->error;
+   s.ringCursor = (first * stride + bytes + 15u) & ~15u;
+   copy_vertices(static_cast<BYTE *>(mapped.pData) + first * stride, vertices, bytes);
+   table.pfnDynamicIABufferUnmap(h, ring, 0);
+   hr = bind_vertex_ring(dev, s, stride);
+   if (FAILED(hr)) return hr;
+   if (UINT(dev->slot.state->topology) != UINT(primitive))
+      table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY(primitive));
+   if constexpr (indexed) table.pfnDrawIndexed(h, count, firstIndex, INT(first - minimum));
+   else table.pfnDraw(h, count, first);
    return dev->error;
 }
 
@@ -2221,7 +2348,9 @@ static HRESULT APIENTRY draw_primitive(HANDLE handle, const D3DDDIARG_DRAWPRIMIT
    if (!handle || !args)
       return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
-   const DrawResult result = draw_in_place(dev, *args);
+   DrawResult result = draw_in_place(dev, *args);
+   if (!result.line)
+      result = draw_from_memory<false>(dev, args->PrimitiveType, args->PrimitiveCount, args->VStart, 0);
    if (result.line)
       return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, false, result);
    return draw(dev, args->PrimitiveType, args->PrimitiveCount, args->VStart);
@@ -2232,7 +2361,16 @@ static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMI
    if (!handle || !args)
       return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
+   const DrawResult result = draw_from_memory<false>(dev, args->PrimitiveType, args->PrimitiveCount, 0, args->FirstVertexOffset);
+   if (result.line)
+      return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, false, result);
    return draw(dev, args->PrimitiveType, args->PrimitiveCount, 0, nullptr, args->FirstVertexOffset);
+}
+
+// Null if there is no such address.
+static const BYTE *memory_at(const void *data, uint64_t offset)
+{
+   return data && offset <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(data) ? static_cast<const BYTE *>(data) + size_t(offset) : nullptr;
 }
 
 [[gnu::noinline]]
@@ -2242,7 +2380,14 @@ static HRESULT submit_indexed(LegacyDevice *dev, const D3DDDIARG_DRAWINDEXEDPRIM
    if (!s || (!dev->indexStream && !s->userIndices)) return D3DERR_INVALIDCALL;
    Surface *buffer = dev->indexStream;
    if (buffer && buffer->locked && !buffer->allowLockedDraw) return D3DERR_INVALIDCALL;
-   IndexSpan indices{buffer ? buffer->bufferData() : s->userIndices, uint64_t(args->StartIndex) * s->indexSize,
+   const uint64_t start = uint64_t(args->StartIndex) * s->indexSize;
+   if (!buffer) {
+      const DrawResult result = draw_from_memory<true>(dev, args->PrimitiveType, args->PrimitiveCount, UINT(args->BaseVertexIndex), 0,
+                                                       memory_at(s->userIndices, start), s->indexSize, args->MinIndex, args->NumVertices);
+      if (result.line)
+         return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, true, result);
+   }
+   IndexSpan indices{buffer ? buffer->bufferData() : s->userIndices, start,
                      buffer ? buffer->width : UINT64_MAX, s->indexSize, args->MinIndex, args->NumVertices, buffer};
    return draw(dev, args->PrimitiveType, args->PrimitiveCount, args->BaseVertexIndex, &indices);
 }
@@ -2262,6 +2407,10 @@ static HRESULT APIENTRY draw_indexed2(HANDLE handle, const D3DDDIARG_DRAWINDEXED
 {
    if (!handle || !args) return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
+   const DrawResult result = draw_from_memory<true>(dev, args->PrimitiveType, args->PrimitiveCount, 0, UINT(args->BaseVertexOffset),
+                                                    memory_at(data, args->StartIndexOffset), size, args->MinIndex, args->NumVertices);
+   if (result.line)
+      return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, true, result);
    IndexSpan indices{static_cast<const BYTE *>(data), args->StartIndexOffset, UINT64_MAX,
                      size, args->MinIndex, args->NumVertices};
    return draw(dev, args->PrimitiveType, args->PrimitiveCount, 0, &indices, args->BaseVertexOffset);
