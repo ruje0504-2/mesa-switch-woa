@@ -929,6 +929,27 @@ static void buffer_pool_limits_contracts()
       runtime_device_destroy(&dev);
    }
    {
+      // Whatever its size, the slot which comes back is the one at that offset.
+      Adapter adapter; Device dev; init(&dev, &adapter); dev.resourceSliceReusePolicy = 1;
+      Resource res; res.dev = &dev; res.hRT.handle = h<HANDLE>(1); res.usage = D3D10_DDI_USAGE_DYNAMIC;
+      for (UINT index = 0; index < std::size(dev.slabs); ++index) {
+         const UINT slot = index < 4 ? (index + 1) * 256 : (index % 4 + 5) * 256 << (index / 4 - 1);
+         res.size = slot - 1;
+         std::vector<Slice> slices;
+         while (dev.slabs[index].count < 6) { // The fifth is as large as they get.
+            slices.emplace_back(); CHECK(rename(res, &slices.back()) == S_OK);
+         }
+         for (const auto &slice : slices) {
+            const Chunk *slab = slice.chunk; const bool last = slab->live == 1;
+            CHECK(slab->slotSize == slot && !(slice.offset % slot));
+            slice_release(&dev, slice, 0);
+            CHECK(last || slab->freeSlots == &slab->slots[slice.offset / slot]);
+         }
+         CHECK(trim_memory(&dev) == S_OK && dev.chunks.empty());
+      }
+      runtime_device_destroy(&dev);
+   }
+   {
       // The limits count what the memory really takes.
       Adapter adapter; Device dev; init(&dev, &adapter); dev.resourceSliceReusePolicy = 1;
       dev.vk.GetBufferMemoryRequirements = [](VkDevice, VkBuffer buffer, VkMemoryRequirements *req) VKAPI_CALL {
