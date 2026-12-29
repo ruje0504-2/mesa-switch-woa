@@ -834,7 +834,7 @@ static VkResult generate_shader(Device *dev, const VkShaderCreateInfoEXT &info, 
 
 /* Generates the code of a program which is not in the queue but counted in
  * ShaderCompiler::compiling. Without the lock: nobody else touches the job. */
-static void compile_program(Device *dev, ShaderProgram *program)
+static VkResult compile_program(Device *dev, ShaderProgram *program)
 {
    ShaderCompiler &compiler = dev->shaderCompiler;
    const ShaderJob &job = *program->job;
@@ -866,6 +866,7 @@ static void compile_program(Device *dev, ShaderProgram *program)
    program->job.reset();
    --compiler.compiling;
    WakeAllConditionVariable(&compiler.done);
+   return result;
 }
 
 static DWORD WINAPI shader_thread(void *context)
@@ -880,8 +881,8 @@ static DWORD WINAPI shader_thread(void *context)
          ReleaseSRWLockExclusive(&dev->shaderProgramsLock);
          const uint64_t phase = UINT64_C(3) << 32 | program->stage, identity = (uintptr_t)program;
          trace(TGD3D_TRACE_SHADER_PHASE, E_PENDING, phase, identity);
-         compile_program(dev, program);
-         trace(TGD3D_TRACE_SHADER_PHASE, S_OK, phase, identity);
+         const VkResult result = compile_program(dev, program);
+         trace(TGD3D_TRACE_SHADER_PHASE, shader_compile_status(result), phase, identity);
          AcquireSRWLockExclusive(&dev->shaderProgramsLock);
          continue;
       }

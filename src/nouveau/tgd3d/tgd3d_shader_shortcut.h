@@ -6,6 +6,14 @@
 
 namespace tgd3d {
 
+inline HRESULT shader_compile_status(VkResult result)
+{
+   return result == VK_SUCCESS ? S_OK :
+      result == VK_ERROR_DEVICE_LOST ? D3DDDIERR_DEVICEREMOVED :
+      result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ?
+         E_OUTOFMEMORY : E_FAIL;
+}
+
 /* v2 wire header. The tail contains one kind per used SRV, followed by
  * (type, slot, kind) triples in the original descriptor-layout order.
  * `samples` has the bits of Shader::sampleKey, shifted down by 32.
