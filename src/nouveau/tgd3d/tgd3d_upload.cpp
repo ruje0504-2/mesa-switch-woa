@@ -18,8 +18,8 @@
  *    may evict it or, once offered, discard its contents.
  *  - Process chunks are one slice, too, but no storage of Vulkan. What the
  *    driver maps of that is write-combined: writing is fast, while each read
- *    waits for the memory. Decoded video is written once by the CPU, then
- *    copied and read by it, and the GPU never sees it. */
+ *    waits for the memory. What a decoder is given and what it puts out is
+ *    written, copied and read by the CPU, and the GPU never sees it. */
 #include "tgd3d.h"
 
 #include <algorithm>

@@ -233,16 +233,31 @@ void decoder_input_buffers()
       D3D10DDI_HRESOURCE h = {storage};
       ddi.pfnCreateResource({&dev}, &desc, h, {(HANDLE)1});
       CHECK(!state.notifications);
-      D3D10DDI_MAPPED_SUBRESOURCE mapped = {};
-      ddi.pfnDynamicResourceMapDiscard({&dev}, h, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
-      CHECK(!state.notifications && mapped.pData && mapped.RowPitch == info.Size);
-      std::memset(mapped.pData, 0x19, info.Size);
-      ddi.pfnDynamicResourceUnmap({&dev}, h, 0);
+      /* The driver reads what the application puts in there, the GPU does
+       * not: memory of the process, which stays where it is. */
+      const Slice slice = reinterpret_cast<Resource *>(storage)->slice;
+      CHECK(slice.chunk->kind == ChunkKind::Process && !slice.buffer() && slice.size == info.Size && dev.chunks.size() == 1);
+      for (UINT frame = 0; frame < 3; ++frame) {
+         D3D10DDI_MAPPED_SUBRESOURCE mapped = {};
+         ddi.pfnDynamicResourceMapDiscard({&dev}, h, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+         CHECK(!state.notifications && mapped.pData == slice.cpu() && mapped.RowPitch == info.Size);
+         std::memset(mapped.pData, 0x19 + frame, info.Size);
+         ddi.pfnDynamicResourceUnmap({&dev}, h, 0);
+      }
+      /* No runtime copies from it or to it, for which Vulkan had no buffer. */
+      Chunk chunk; chunk.buffer = (VkBuffer)(uintptr_t)1; chunk.cpu = storage;
+      Resource other; other.dev = &dev; other.kind = ResKind::Buffer; other.size = info.Size;
+      other.slice = {&chunk, 0, info.Size};
+      ddi.pfnResourceCopy({&dev}, {&other}, h);
+      CHECK(state.notifications == 1 && state.error == E_INVALIDARG);
+      ddi.pfnResourceCopyRegion({&dev}, h, 0, 0, 0, 0, {&other}, 0, nullptr, 0);
+      CHECK(state.notifications == 2); state.notifications = 0; dev.lost = S_OK;
+      CHECK(static_cast<uint8_t *>(slice.cpu())[info.Size - 1] == 0x1b);
       ddi.pfnDestroyResource({&dev}, h);
-      CHECK(!state.notifications);
+      CHECK(!state.notifications && dev.chunks.empty());
    }
-   upload_destroy(&dev);
    CHECK(!state.buffers && !state.memories);
+   upload_destroy(&dev);
 }
 
 /* True once the memory is back at the system. */
