@@ -103,7 +103,8 @@ try {
         }
         $privateNames=@('private-x86/TegraGpuD3DVk.dll','private-x86/libvulkan_nouveau.dll')
         $x86Selection=$policy.WowD3D11
-        if($x86Selection -and $x86Selection.directory -ieq $Directory -and !$m.private_x86){
+        $wowD3D11=$x86Selection -and (Test-SwitchWowSelection $Directory $x86Selection)
+        if($wowD3D11 -and !$m.private_x86){
             throw 'Selected D3D11 registration requires a tracked private x86 package'
         }
         if($m.private_x86){
@@ -123,8 +124,9 @@ try {
             if($approved.schema -eq 1 -and $approved.none_accepted -is [bool] -and $approved.none_accepted -and !$approved.components){$approved=$null}
             else{Assert-SwitchAcceptedBaseline $approved}
             $previousApproved=$approved
-            if($Mode -eq 'Restore' -and (!$approved -or $approved.directory -ne $Directory)){
-                $approved=Read-SwitchPolicyJson (Get-SwitchRollbackPath $policyRoot $Directory)
+            $sameRegistration=$approved -and (Test-SwitchWowD3D11 $approved) -eq $wowD3D11
+            if($Mode -eq 'Restore' -and (!$sameRegistration -or $approved.directory -ne $Directory)){
+                $approved=Read-SwitchPolicyJson (Get-SwitchRollbackPath $policyRoot $Directory $wowD3D11)
                 Assert-SwitchAcceptedBaseline $approved
             }
             if($slots[1] -ne (Join-Path (Join-Path $Directory 'app') 'TegraGpuD3DVk.dll') -or $icd -ne (Join-Path (Join-Path $Directory 'app') 'nvk_windows_icd.json')){throw 'Registration points outside the selected graphics package'}
@@ -134,7 +136,10 @@ try {
                 if($m.private_x86 -and !$live.PSObject.Properties[$privateNames[0]]){throw 'Previously accepted profile does not cover the active private x86 implementation'}
                 Assert-SwitchPrivateX86Registration $Directory $live $slots $wowPresent $wowSlots $wowKind $x86Selection
                 if(!(Test-SwitchSameProfile $approved.components $live)){throw 'Previously accepted graphics package bytes changed'}
-                if($Mode -eq 'Restore' -or [string]::IsNullOrWhiteSpace($Qualification)){$approval='RestoreAccepted'}
+                if($Mode -eq 'Restore' -or [string]::IsNullOrWhiteSpace($Qualification)){
+                    if((Test-SwitchWowD3D11 $approved) -ne $wowD3D11){throw 'WOW registration requires a new qualification'}
+                    $approval='RestoreAccepted'
+                }
             }
             if($approval -ne 'RestoreAccepted'){
                 if($Mode -eq 'Restore'){throw 'Recovery is restricted to the exact accepted package'}
@@ -153,6 +158,7 @@ try {
                 Assert-SwitchCaseFiles $e.Data $Qualification
                 $activation=$e.Data
                 $mark=Read-SwitchPolicyJson (Join-Path $policyRoot 'active-trial.json')
+                Assert-SwitchWowTrial $mark $e.Data $live $wowD3D11
                 if ($mark.first_record -ne $e.Data.system_log.first_record) {
                     $selectedProfile=Read-SwitchPolicyJson (Get-SwitchPolicyFile $policy 'graphics-baseline.json')
                     $last=(Get-WinEvent -LogName System -MaxEvents 1 -ErrorAction Stop).RecordId
@@ -180,9 +186,10 @@ try {
     }
     if($persistent){
         Initialize-SwitchGrantRename
-        if($previousApproved -and $previousApproved.directory -ne $Directory){Save-SwitchRollbackProfile $policyRoot $previousApproved}
+        if($previousApproved -and (!$sameRegistration -or $previousApproved.directory -ne $Directory)){Save-SwitchRollbackProfile $policyRoot $previousApproved}
         if($approval -eq 'QualifiedPromotion'){
             $nextAccepted=[pscustomobject]@{schema=1;source_commit=$e.Data.source_commit;directory=$Directory;components=$live;qualification=$e.Sha256;qualification_sha256=$e.Sha256;boot_record=$activation.trial.boot_record;qualification_boot_record=$e.Data.trial.boot_record}
+            if($wowD3D11){$nextAccepted|Add-Member -NotePropertyName wow_d3d11 -NotePropertyValue $true}
         }else{$nextAccepted=$approved}
     }
     $renew=Get-ScheduledTask SwitchGpuRenewVerifiedBoot -ErrorAction SilentlyContinue
@@ -204,7 +211,7 @@ try {
             # Only the fully populated, renamed key authorizes a boot.
             Publish-SwitchPreparedGrant $svc $policyRoot $nextAccepted "$k/$u/$i" $policy.Revision
         }else{
-            if($policy){Save-SwitchTrialBookmark $policyRoot $Directory $trialProfile}
+            if($policy){Save-SwitchTrialBookmark $policyRoot $Directory $trialProfile $wowD3D11}
             $data=[byte[]]::new(4096);$data[0]=1
             $f=[IO.FileStream]::new($permit,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,
                 [IO.FileShare]::Read,4096,[IO.FileOptions]::WriteThrough)

@@ -41,7 +41,7 @@ static bool run(HWND window)
     swap.OutputWindow = window;
     swap.Windowed = TRUE;
     swap.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
     ComPtr<IDXGISwapChain> chain;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -56,7 +56,7 @@ static bool run(HWND window)
         return false;
     std::printf("client=%u feature=%x adapter=%08x:%08x\n", unsigned(sizeof(void *) * 8),
                 static_cast<unsigned>(level), desc.VendorId, desc.DeviceId);
-    if (desc.VendorId != 0x414f5753 || desc.DeviceId != 0x31304630) return false;
+    if (level != D3D_FEATURE_LEVEL_11_0 || desc.VendorId != 0x414f5753 || desc.DeviceId != 0x31304630) return false;
 
     ComPtr<ID3D11Texture2D> color, copy;
     ComPtr<ID3D11RenderTargetView> view;
@@ -78,9 +78,15 @@ static bool run(HWND window)
     td.BindFlags = td.MiscFlags = 0;
     if (!check("staging", dev->CreateTexture2D(&td, nullptr, &copy), dev.Get())) return false;
 
+    LARGE_INTEGER freq, previousStart = {}, previousEnd = {};
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
+    bool measured = false;
     UINT64 previous = 0;
     for (unsigned i = 0; i < 3; i++) {
         const float rgba[] = {1.0f, float(i & 1), 0.0f, 1.0f};
+        if (i) Sleep(400);
+        LARGE_INTEGER start, finish;
+        if (!QueryPerformanceCounter(&start)) return false;
         ctx->Begin(clock.Get());
         ctx->End(begin.Get());
         ctx->ClearRenderTargetView(view.Get(), rgba);
@@ -94,6 +100,7 @@ static bool run(HWND window)
         if (!check("clock", read_query(ctx.Get(), clock.Get(), &timing, sizeof(timing)), dev.Get()) ||
             !check("first", read_query(ctx.Get(), begin.Get(), &first, sizeof(first)), dev.Get()) ||
             !check("last", read_query(ctx.Get(), end.Get(), &last, sizeof(last)), dev.Get())) return false;
+        if (!QueryPerformanceCounter(&finish)) return false;
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         if (!check("map", ctx->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped), dev.Get())) return false;
         UINT pixel;
@@ -101,11 +108,24 @@ static bool run(HWND window)
         ctx->Unmap(copy.Get(), 0);
         std::printf("frame=%u hz=%llu disjoint=%u first=%llu last=%llu pixel=%08x\n",
                     i, timing.Frequency, unsigned(timing.Disjoint), first, last, pixel);
-        if (!timing.Frequency || timing.Disjoint || first <= previous || last <= first ||
+        if (timing.Frequency != 1000000000ULL || timing.Disjoint || first <= previous || last <= first ||
             pixel != ((i & 1) ? 0xff00ffffu : 0xff0000ffu)) return false;
+        // Both timestamps lie between submission and completed readback.
+        // Bound their separation without treating Sleep as a precise clock.
+        if (i) {
+            const double low = double(start.QuadPart - previousEnd.QuadPart) / freq.QuadPart;
+            const double high = double(finish.QuadPart - previousStart.QuadPart) / freq.QuadPart;
+            const double gpu = double(first - previous) / timing.Frequency;
+            std::printf("interval=%.6f host_bounds=%.6f..%.6f\n", gpu, low, high);
+            if (low <= 0 || high < low || gpu < 0.95 * low || gpu > 1.05 * high) return false;
+            if (high <= 1.25 * low) measured = true;
+        }
+        previousStart = start;
+        previousEnd = finish;
         previous = last;
     }
-    return true;
+    if (!measured) std::puts("Host clock bounds too wide to verify timestamp rate");
+    return measured;
 }
 
 int main()

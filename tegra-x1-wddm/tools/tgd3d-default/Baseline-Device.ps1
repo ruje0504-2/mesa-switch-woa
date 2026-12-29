@@ -8,14 +8,7 @@ function Get-SwitchPolicySnapshot([string]$Root) {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $revision) { throw 'Promotion policy manifest changed' }
     $manifest=[IO.File]::ReadAllText($path)|ConvertFrom-Json -ErrorAction Stop
     if ($manifest.schema -ne 1) { throw 'Unknown promotion policy bundle' }
-    $wow=$null
-    if ($manifest.PSObject.Properties['wow_d3d11']) {
-        $wow=$manifest.wow_d3d11
-        if ($wow -isnot [pscustomobject] -or $wow.directory -isnot [string] -or
-            [string]::IsNullOrWhiteSpace($wow.directory) -or $wow.components -isnot [pscustomobject]) {
-            throw 'Invalid private x86 D3D11 selection'
-        }
-    }
+    $wow=Get-SwitchWowSelection $manifest
     return [pscustomobject]@{Directory=$folder;Files=$manifest.files;Revision=$revision;WowD3D11=$wow}
 }
 
@@ -42,13 +35,71 @@ function Get-SwitchInstalledProfile([string]$Directory,[string[]]$Names,[switch]
     return [pscustomobject]$result
 }
 
+function Get-SwitchWowDirectory([string]$Directory) {
+    $path=$Directory.Replace([char]92,[IO.Path]::DirectorySeparatorChar)
+    if (![IO.Path]::IsPathRooted($path) -or ($env:OS -eq 'Windows_NT' -and $path -notmatch '^(?:[a-z]:[\\/]|\\\\)')) {
+        throw 'Invalid private x86 package directory'
+    }
+    return [IO.Path]::GetFullPath($path).TrimEnd([char]92,[char]47)
+}
+
+# Use the same validation before installing a bundle and when reading a snapshot.
+function Get-SwitchWowSelection($Manifest) {
+    if (!$Manifest.PSObject.Properties['wow_d3d11']) { return }
+    $wow=$Manifest.wow_d3d11
+    if ($wow -isnot [pscustomobject] -or $wow.directory -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($wow.directory) -or $wow.components -isnot [pscustomobject] -or
+        @($wow.components.PSObject.Properties).Count -ne 2) {
+        throw 'Invalid private x86 D3D11 selection'
+    }
+    foreach ($name in @('private-x86/TegraGpuD3DVk.dll','private-x86/libvulkan_nouveau.dll')) {
+        $entry=$wow.components.PSObject.Properties[$name]
+        if (!$entry -or $entry.Name -cne $name -or $entry.Value -isnot [string] -or $entry.Value -cnotmatch '^[0-9a-f]{64}\z') {
+            throw 'Invalid private x86 D3D11 component'
+        }
+    }
+    return [pscustomobject]@{directory=(Get-SwitchWowDirectory $wow.directory);components=$wow.components}
+}
+
+function Test-SwitchWowSelection([string]$Directory,$Selection) {
+    return $Selection -and [string]::Equals((Get-SwitchWowDirectory $Directory),
+        (Get-SwitchWowDirectory $Selection.directory),[StringComparison]::OrdinalIgnoreCase)
+}
+
+# Receipts and trial bookmarks predating this opt-in describe DX9 only.
+function Test-SwitchWowD3D11($Record) {
+    if (!$Record.PSObject.Properties['wow_d3d11']) { return $false }
+    if ($Record.wow_d3d11 -isnot [bool]) { throw 'Invalid WOW D3D11 receipt' }
+    return $Record.wow_d3d11
+}
+
+function Assert-SwitchWowTrial($Bookmark,$Evidence,$Profile,[bool]$Enabled) {
+    if ((Test-SwitchWowD3D11 $Bookmark) -ne $Enabled -or (Test-SwitchWowD3D11 $Evidence.trial) -ne $Enabled) {
+        throw 'WOW registration differs from the tested trial'
+    }
+    if (!$Enabled) { return }
+    # A slot change need not change either DLL. Check the actual x86 client
+    # even when the ordinary changed-component check sees identical bytes.
+    $umd='private-x86/TegraGpuD3DVk.dll'
+    $icd='private-x86/libvulkan_nouveau.dll'
+    foreach ($case in $Evidence.cases) {
+        if ($case.client_abi -cne 'x86' -or $case.graphics_api -cne 'D3D11' -or
+            $case.before_boot -ne $Evidence.trial.boot_record -or $case.after_boot -ne $case.before_boot) { continue }
+        if ($case.passed -isnot [bool] -or !$case.passed -or $case.output_verified -isnot [bool] -or
+            !$case.output_verified -or $case.normal_exit -isnot [bool] -or !$case.normal_exit) { continue }
+        if ($Profile.$umd -and $Profile.$icd -and $case.loaded_components.$umd -ceq $Profile.$umd -and
+            $case.loaded_components.$icd -ceq $Profile.$icd) { return }
+    }
+    throw 'Missing x86 D3D11 trial with both private components'
+}
+
 # A WOW REG_MULTI_SZ has one entry per Direct3D DDI in DX9, DX10, DX11
 # order, even when one DLL exports all three. A legacy package has DX9 only.
 function Get-SwitchPrivateX86DriverNames([string]$Directory,$Profile,$Selection) {
     $umd='private-x86/TegraGpuD3DVk.dll'
     $icd='private-x86/libvulkan_nouveau.dll'
     $count=1
-    if ($Selection -and $Selection.directory -ieq $Directory) {
+    if (Test-SwitchWowSelection $Directory $Selection) {
         foreach ($name in @($umd,$icd)) {
             $expected=$Selection.components.PSObject.Properties[$name].Value
             $actual=$Profile.PSObject.Properties[$name].Value
@@ -89,27 +140,30 @@ function Write-SwitchPolicyText([string]$Path,[string]$Text) {
     }
 }
 
-function Save-SwitchTrialBookmark([string]$PolicyRoot,[string]$Directory,$Profile) {
+function Save-SwitchTrialBookmark([string]$PolicyRoot,[string]$Directory,$Profile,[bool]$WowD3D11=$false) {
     $newest=Get-WinEvent -LogName System -MaxEvents 1 -ErrorAction Stop
     $boot=Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-General';Id=12} -MaxEvents 1 -ErrorAction Stop
     $r=[ordered]@{schema=1;directory=$Directory;components=$Profile;first_record=$newest.RecordId;prior_boot=$boot.RecordId}
+    if ($WowD3D11) { $r['wow_d3d11']=$true }
     Write-SwitchPolicyText (Join-Path $PolicyRoot 'active-trial.json') ($r|ConvertTo-Json -Depth 5)
 }
 
-function Get-SwitchRollbackPath([string]$PolicyRoot,[string]$Directory) {
+function Get-SwitchRollbackPath([string]$PolicyRoot,[string]$Directory,[bool]$WowD3D11=$false) {
     $bytes=[Text.Encoding]::UTF8.GetBytes($Directory.TrimEnd([char]92).ToUpperInvariant())
     $sha=[Security.Cryptography.SHA256]::Create()
     try{$key=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+    if ($WowD3D11) { $key+='-wow-d3d11' }
     return Join-Path (Join-Path $PolicyRoot 'accepted-history') ($key+'.json')
 }
 
 function Save-SwitchRollbackProfile([string]$PolicyRoot,$Baseline) {
     Assert-SwitchAcceptedBaseline $Baseline
-    $path=Get-SwitchRollbackPath $PolicyRoot $Baseline.directory
+    $path=Get-SwitchRollbackPath $PolicyRoot $Baseline.directory (Test-SwitchWowD3D11 $Baseline)
     $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     if([IO.File]::Exists($path)){
         $previous=Read-SwitchPolicyJson $path
-        if($previous.directory -ne $Baseline.directory -or !(Test-SwitchSameProfile $previous.components $Baseline.components)){throw 'Accepted recovery directory was reused with different bytes'}
+        if((Test-SwitchWowD3D11 $previous) -ne (Test-SwitchWowD3D11 $Baseline) -or
+            $previous.directory -ne $Baseline.directory -or !(Test-SwitchSameProfile $previous.components $Baseline.components)){throw 'Accepted recovery directory was reused with different bytes'}
         return
     }
     Write-SwitchPolicyText $path ($Baseline|ConvertTo-Json -Depth 6)

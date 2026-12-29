@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -13,34 +14,53 @@ from package_graphics_policy import wow_d3d11_selection, stage_graphics_policy
 
 
 class WowPolicy(unittest.TestCase):
+    def setUp(self):
+        self.pair = {"private-x86/TegraGpuD3DVk.dll": "a" * 64,
+                     "private-x86/libvulkan_nouveau.dll": "b" * 64}
+        self.profile = {"directory": r"C:\GPU\fixture", "components": self.pair.copy()}
+
     def test_selection_is_pinned_in_manifest(self):
-        source = ROOT / "tegra-x1-wddm/docs/graphics-baseline.json"
-        original = source.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
+            root = Path(tmp)
+            display = root / "tegra-x1-wddm"
+            (display / "docs").mkdir(parents=True)
+            (display / "docs/open-faults.json").write_text("{}")
+            scripts = display / "tools/tgd3d-default"
+            scripts.mkdir(parents=True)
+            for script in (ROOT / "tegra-x1-wddm/tools/tgd3d-default").glob("*.ps1"):
+                shutil.copyfile(script, scripts / script.name)
+            source = display / "docs/graphics-baseline.json"
+            self.profile["components"]["private-x86/other.dll"] = "c" * 64
+            source.write_text(json.dumps(self.profile))
+            original = source.read_bytes()
+            folder = root / "stage"
             baseline = folder / source.name
             manifest = folder / "graphics-policy-manifest.json"
-            old = stage_graphics_policy(ROOT, folder)
-            self.assertEqual(baseline.read_bytes(), original)
-            new = stage_graphics_policy(ROOT, folder, wow_d3d11=True)
+            old = stage_graphics_policy(root, folder)
+            self.assertNotIn("wow_d3d11", json.loads(manifest.read_bytes()))
+            new = stage_graphics_policy(root, folder, wow_d3d11=True)
             self.assertNotEqual(new, old)
             self.assertEqual(new, hashlib.sha256(manifest.read_bytes()).hexdigest())
-            self.assertEqual(json.loads(manifest.read_bytes())["files"][source.name],
-                             hashlib.sha256(baseline.read_bytes()).hexdigest())
+            data = json.loads(manifest.read_bytes())
+            self.assertEqual(data["files"][source.name], hashlib.sha256(original).hexdigest())
             self.assertEqual(baseline.read_bytes(), original)
-            selected = json.loads(original)
-            binding = json.loads(manifest.read_bytes())["wow_d3d11"]
-            self.assertEqual(binding["directory"], selected["directory"])
-            expected = {k: v for k, v in selected["components"].items() if k.startswith("private-x86/")}
-            self.assertEqual(binding["components"], expected)
-            self.assertEqual(stage_graphics_policy(ROOT, folder), old)
+            self.assertEqual(data["wow_d3d11"], {"directory": self.profile["directory"],
+                                                 "components": self.pair})
+            self.assertEqual(stage_graphics_policy(root, folder), old)
             self.assertEqual(source.read_bytes(), original)
 
     def test_incomplete_profile(self):
-        for name in ("TegraGpuD3DVk.dll", "libvulkan_nouveau.dll"):
-            profile = {"directory": "test", "components": {"private-x86/" + name: "a" * 64}}
+        for name in self.pair:
+            for invalid in (None, "A" * 64, "a" * 63):
+                with self.assertRaises(ValueError):
+                    wow_d3d11_selection(dict(self.profile, components={**self.pair, name: invalid}))
             with self.assertRaises(ValueError):
-                wow_d3d11_selection(profile)
+                wow_d3d11_selection(dict(self.profile, components={name: self.pair[name]}))
+        for directory in ("", " ", "relative", "C:relative", None):
+            with self.assertRaises(ValueError):
+                wow_d3d11_selection(dict(self.profile, directory=directory))
+        with self.assertRaises(ValueError):
+            wow_d3d11_selection({"directory": self.profile["directory"]})
 
 
 if __name__ == "__main__":
