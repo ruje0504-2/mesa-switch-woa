@@ -17,6 +17,13 @@
 
 namespace tgd3d {
 
+/* Threads which compile shaders: how many of them, for how many shaders at
+ * most, how large their stacks may get, and how often those who wait for them
+ * look whether they still exist. */
+static constexpr uint32_t MAX_SHADER_THREADS = 3, MAX_WAITING_SHADERS = 64;
+static constexpr SIZE_T SHADER_THREAD_STACK = 2u * 1024 * 1024;
+static constexpr DWORD SHADER_THREAD_POLL = 100;
+
 disk_cache *create_shader_cache(const VkPhysicalDeviceShaderObjectPropertiesEXT &properties)
 {
    char uuid[VK_UUID_SIZE * 2 + 1], driver[96];
@@ -69,6 +76,35 @@ static GraphicsShaderRecord reflection_record(const Shader &s)
    return r;
 }
 
+static constexpr unsigned maxBindings = D3D_CB_SLOTS + D3D_SAMPLER_SLOTS + D3D_SRV_SLOTS + 2 * D3D_UAV_SLOTS;
+static constexpr size_t maxRecordBytes = sizeof(GraphicsShaderRecord) + D3D_SRV_SLOTS + 3 * maxBindings;
+static constexpr size_t maxLegacyBytes = 16384;
+
+/* Keep the compact form inline, including if the optional D3D9 reflection
+ * cannot be allocated. A queued job owns both forms after the DDI returns. */
+struct ShaderCacheRecord {
+   uint8_t bytes[maxRecordBytes];
+   size_t length = 0;
+   std::vector<uint8_t> extended;
+
+   bool empty() const { return !length; }
+   const uint8_t *data() const { return extended.empty() ? bytes : extended.data(); }
+   size_t size() const { return extended.empty() ? length : extended.size(); }
+};
+
+/* What it takes to generate the code of a program. The shader which asked for
+ * it may be gone by then, so everything is in here or lives as long as the
+ * device. Belongs to whoever has taken it from the queue, else to the lock. */
+struct ShaderJob {
+   VkShaderCreateInfoEXT info;            /* of ShaderProgram::code[0] */
+   VkDescriptorSetLayout computeSet = VK_NULL_HANDLE;
+   bool cached = false;                   /* there is a cache, and `key` is that of the binary */
+   cache_key key, shortcut;
+   ShaderCacheRecord record;              /* goes with `shortcut` unless it is empty */
+   bool waiting = false;                  /* in the queue */
+   ShaderProgram *previous = nullptr, *next = nullptr;
+};
+
 struct ShaderProgram {
    std::vector<uint8_t> metadata, code[2]; /* 0 SPIR-V, 1 native binary */
    uint64_t hash[2] = {};
@@ -77,13 +113,36 @@ struct ShaderProgram {
    Stage stage = STAGE_VS;
    uint64_t sequence = 0;
    ShaderProgram *next = nullptr;
+   std::unique_ptr<ShaderJob> job;         /* until there is a shader, or `result` tells why not */
+   VkResult result = VK_SUCCESS;
 };
+
+/* One of the threads which compile may have been ended inside. */
+static void lock_programs(Device *dev)
+{
+   if (TryAcquireSRWLockExclusive(&dev->shaderProgramsLock)) return;
+   end_process_if_exiting();
+   AcquireSRWLockExclusive(&dev->shaderProgramsLock);
+}
 
 struct ProgramLock {
    Device *dev;
-   explicit ProgramLock(Device *d) : dev(d) { if (dev) AcquireSRWLockExclusive(&dev->shaderProgramsLock); }
+   explicit ProgramLock(Device *d) : dev(d) { if (dev) lock_programs(dev); }
    ~ProgramLock() { if (dev) ReleaseSRWLockExclusive(&dev->shaderProgramsLock); }
+   ProgramLock(const ProgramLock &) = delete;
+   ProgramLock &operator=(const ProgramLock &) = delete;
 };
+
+static uint64_t program_hash(const std::vector<uint8_t> &metadata, unsigned type, const void *data, size_t size)
+{
+   blake3_hasher h; blake3_hash digest;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, metadata.data(), metadata.size());
+   _mesa_blake3_update(&h, &type, sizeof(type));
+   _mesa_blake3_update(&h, data, size);
+   _mesa_blake3_final(&h, digest);
+   uint64_t result; memcpy(&result, digest, sizeof(result)); return result;
+}
 
 static void unindex_program(Device *dev, ShaderProgram *program)
 {
@@ -99,9 +158,31 @@ static void unindex_program(Device *dev, ShaderProgram *program)
 
 static void destroy_program(Device *dev, ShaderProgram *program)
 {
-   trace(TGD3D_TRACE_SHADER_PROGRAM, S_OK, UINT64_C(6) << 32 | program->stage, (uint64_t)program->shader);
-   dev->vk.DestroyShaderEXT(dev->vkdev, program->shader, nullptr);
+   if (program->shader) {
+      trace(TGD3D_TRACE_SHADER_PROGRAM, S_OK, UINT64_C(6) << 32 | program->stage, (uint64_t)program->shader);
+      dev->vk.DestroyShaderEXT(dev->vkdev, program->shader, nullptr);
+   }
    delete program;
+}
+
+static void enqueue_program(ShaderCompiler &compiler, ShaderProgram *program)
+{
+   ShaderJob &job = *program->job;
+   job.previous = compiler.last;
+   (job.previous ? job.previous->job->next : compiler.first) = program;
+   compiler.last = program;
+   job.waiting = true;
+   ++compiler.waiting;
+}
+
+static void dequeue_program(ShaderCompiler &compiler, ShaderProgram *program)
+{
+   ShaderJob &job = *program->job;
+   (job.previous ? job.previous->job->next : compiler.first) = job.next;
+   (job.next ? job.next->job->previous : compiler.last) = job.previous;
+   job.previous = job.next = nullptr;
+   job.waiting = false;
+   --compiler.waiting;
 }
 
 void release_shader_program(Device *dev, ShaderProgram *program, uint64_t sequence)
@@ -111,6 +192,12 @@ void release_shader_program(Device *dev, ShaderProgram *program, uint64_t sequen
    assert(program->references);
    if (--program->references) return;
    unindex_program(dev, program);
+   if (program->job ? program->job->waiting : !program->shader) {
+      // No command can have used it.
+      if (program->job) dequeue_program(dev->shaderCompiler, program);
+      destroy_program(dev, program);
+      return;
+   }
    // No allocation on last release, including under host OOM. This list is
    // drained only by retire()'s existing completed value, or final idle proof.
    program->next = dev->retiredShaderPrograms;
@@ -123,16 +210,32 @@ void retire_shader_programs(Device *dev, uint64_t completed)
    ProgramLock lock(dev);
    for (ShaderProgram **link = &dev->retiredShaderPrograms; *link;) {
       ShaderProgram *p = *link;
-      if (p->sequence > completed) { link = &p->next; continue; }
+      // A thread may still be compiling what nobody wants any more.
+      if (p->job || p->sequence > completed) { link = &p->next; continue; }
       *link = p->next;
       destroy_program(dev, p);
    }
 }
 
-void seal_shader_programs(Device *dev)
+bool seal_shader_programs(Device *dev)
 {
+   ShaderCompiler &compiler = dev->shaderCompiler;
    ProgramLock lock(dev);
    dev->shaderProgramsClosed = true;
+   while (ShaderProgram *program = compiler.first) {
+      dequeue_program(compiler, program);
+      program->job.reset();
+      program->result = VK_ERROR_DEVICE_LOST;
+   }
+   /* Threads without work leave by themselves. They only touch this structure,
+    * which stays as long as any of them, so nobody needs to wait for them: that
+    * could take the lock of the loader, which the caller may hold. */
+   WakeAllConditionVariable(&compiler.work);
+   while (compiler.compiling)
+      if (!SleepConditionVariableSRW(&compiler.done, &dev->shaderProgramsLock, SHADER_THREAD_POLL, 0) &&
+          process_is_exiting())
+         return false;
+   return true;
 }
 
 void destroy_shader_programs(Device *dev)
@@ -148,9 +251,12 @@ void destroy_shader_programs(Device *dev)
    }
 }
 
-/* The lock covers lookup, backend creation and publication. Another creator
- * can neither duplicate the import nor observe an object whose export may
- * still report device loss. There is no cross-device or zero-ref index. */
+static void encode_shader_record(ShaderCacheRecord &out, const GraphicsShaderShortcut *s, const cache_key binary);
+
+/* The lock covers lookup, import and publication. Another creator can neither
+ * duplicate the import nor observe an object whose export may still report
+ * device loss: it finds a program with a job and no handle. There is no
+ * cross-device or zero-ref index. */
 class ProgramTransaction {
    Device *dev;
    ShaderProgramRequest *request;
@@ -166,15 +272,6 @@ class ProgramTransaction {
       if (n) metadata.insert(metadata.end(), b, b + n);
    }
    template<typename T> void value(T v) { bytes(&v, sizeof(v)); }
-   uint64_t key(unsigned type, const void *data, size_t size) const {
-      blake3_hasher h; blake3_hash digest;
-      _mesa_blake3_init(&h);
-      _mesa_blake3_update(&h, metadata.data(), metadata.size());
-      _mesa_blake3_update(&h, &type, sizeof(type));
-      _mesa_blake3_update(&h, data, size);
-      _mesa_blake3_final(&h, digest);
-      uint64_t result; memcpy(&result, digest, sizeof(result)); return result;
-   }
 public:
    ProgramTransaction(Device *d, const VkShaderCreateInfoEXT &info, ShaderProgramRequest *r,
                       const GraphicsShaderShortcut *reflection = nullptr)
@@ -221,7 +318,7 @@ public:
    bool find(VkShaderCodeTypeEXT type, const void *data, size_t size, VkShaderEXT *out) {
       if (!enabled) return false;
       unsigned i = type == VK_SHADER_CODE_TYPE_BINARY_EXT;
-      hashes[i] = key(i, data, size);
+      hashes[i] = program_hash(metadata, i, data, size);
       auto range = dev->shaderPrograms.equal_range(hashes[i]);
       for (auto it = range.first; it != range.second; ++it) {
          ShaderProgram *p = it->second;
@@ -238,11 +335,28 @@ public:
       return false;
    }
    void forget_binary() { code[1].clear(); }
-   void exported(const void *data, size_t size) {
-      if (!enabled) return;
-      hashes[1] = key(1, data, size);
-      const auto *b = static_cast<const uint8_t *>(data);
-      code[1].assign(b, b + size);
+   /* Publishes the program and puts it into the queue: there is no code for it
+    * yet. Null if only its creator can use this shader. */
+   ShaderProgram *announce(const VkShaderCreateInfoEXT &info, const uint8_t *key,
+                           const GraphicsShaderShortcut *shortcut) {
+      if (!enabled || info.codeType != VK_SHADER_CODE_TYPE_SPIRV_EXT) return nullptr;
+      std::unique_ptr<ShaderProgram> p(new ShaderProgram);
+      p->job.reset(new ShaderJob);
+      ShaderJob &job = *p->job;
+      if (key) {
+         job.cached = true; memcpy(job.key, key, sizeof(job.key));
+         encode_shader_record(job.record, shortcut, key);
+         if (!job.record.empty()) memcpy(job.shortcut, shortcut->key, sizeof(job.shortcut));
+      }
+      p->metadata = std::move(metadata); p->stage = request->source->stage;
+      p->code[0] = std::move(code[0]); p->hash[0] = hashes[0];
+      job.info = info; job.info.pCode = p->code[0].data();
+      if (request->source->stage == STAGE_CS) { // see detach_shader_program()
+         job.computeSet = *info.pSetLayouts; job.info.pSetLayouts = &job.computeSet;
+      }
+      dev->shaderPrograms.emplace(p->hash[0], p.get());
+      enqueue_program(dev->shaderCompiler, p.get());
+      return *request->program = p.release();
    }
    void created(VkShaderCodeTypeEXT type, VkShaderEXT shader) {
       if (enabled) owned = shader;
@@ -250,9 +364,6 @@ public:
          trace(TGD3D_TRACE_SHADER_PROGRAM, S_OK,
                uint64_t(type == VK_SHADER_CODE_TYPE_BINARY_EXT ? 2 : 1) << 32 | request->source->stage,
                (uint64_t)shader);
-   }
-   void discard(VkShaderEXT shader) {
-      dev->vk.DestroyShaderEXT(dev->vkdev, shader, nullptr); owned = VK_NULL_HANDLE;
    }
    VkResult finish(VkShaderEXT *out) {
       if (!enabled || shared) return VK_SUCCESS;
@@ -323,9 +434,6 @@ static VkResult import_binary(Device *dev, const VkShaderCreateInfoEXT &info,
 
 using ResourceKind = dxbc_spv::ir::ResourceKind;
 using PrimitiveType = dxbc_spv::ir::PrimitiveType;
-static constexpr unsigned maxBindings = D3D_CB_SLOTS + D3D_SAMPLER_SLOTS + D3D_SRV_SLOTS + 2 * D3D_UAV_SLOTS;
-static constexpr size_t maxRecordBytes = sizeof(GraphicsShaderRecord) + D3D_SRV_SLOTS + 3 * maxBindings;
-static constexpr size_t maxLegacyBytes = 16384;
 
 VkResult create_compute_shader_layout(Device *dev, const std::vector<ShaderBinding> &bindings,
                                       VkDescriptorSetLayout &outSet, VkPipelineLayout &outLayout)
@@ -618,7 +726,9 @@ VkResult import_graphics_shader(GraphicsShaderShortcut &s, const VkShaderCreateI
    return result;
 }
 
-static void remember_graphics_shader(const GraphicsShaderShortcut *s, const cache_key binary)
+/* What lookup_graphics_shader() is to find for this shader once its code is in
+ * the cache. Empty if there is nothing to keep. */
+static void encode_shader_record(ShaderCacheRecord &out, const GraphicsShaderShortcut *s, const cache_key binary)
 {
    if (!s || !s->source) return;
    const Shader &shader = *s->source;
@@ -643,7 +753,7 @@ static void remember_graphics_shader(const GraphicsShaderShortcut *s, const cach
    r.bindingCount = shader.bindings.size();
    if (!valid_record(r, shader.srvKind, shader.bindings, shader)) return;
 
-   uint8_t bytes[maxRecordBytes];
+   uint8_t *const bytes = out.bytes;
    memcpy(bytes, &r, sizeof(r));
    uint8_t *p = bytes + sizeof(r);
    for (unsigned word = 0; word < 4; word++)
@@ -655,9 +765,8 @@ static void remember_graphics_shader(const GraphicsShaderShortcut *s, const cach
       *p++ = uint8_t(b.kind);
    }
 
-   // Keep the original stack-only record for non-legacy shaders and when
-   // the optional interface cannot be stored.
-   std::vector<uint8_t> extended;
+   out.length = size_t(p - bytes);
+   auto &extended = out.extended;
    if (shader.legacy) {
       if (const auto reflection = shader.legacy->known_reflection()) {
          try {
@@ -669,33 +778,213 @@ static void remember_graphics_shader(const GraphicsShaderShortcut *s, const cach
          }
       }
    }
-   auto *cache = shader.dev->adapter->vk.shaderCache;
-   if (extended.empty())
-      disk_cache_put(cache, s->key, bytes, size_t(p - bytes), nullptr);
-   else
-      disk_cache_put(cache, s->key, extended.data(), extended.size(), nullptr);
-   disk_cache_put_key(cache, s->key);
 }
 
-VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, VkShaderEXT *shader,
-                              const Shader *compute, const GraphicsShaderShortcut *shortcut,
-                              ShaderProgramRequest *request) try
+static void remember_graphics_shader(disk_cache *cache, const cache_key key, const ShaderCacheRecord &record)
 {
-   *shader = VK_NULL_HANDLE;
-   ProgramTransaction program(dev, info, request);
-   if (program.closed()) return VK_ERROR_DEVICE_LOST;
-   if (program.find(info.codeType, info.pCode, info.codeSize, shader)) return VK_SUCCESS;
-   disk_cache *cache = dev->adapter->vk.shaderCache;
-   if (!cache) {
-      VkResult result = dev->vk.CreateShadersEXT(dev->vkdev, 1, &info, nullptr, shader);
-      if (result != VK_SUCCESS) return result;
-      program.created(info.codeType, *shader);
-      return program.finish(shader);
-   }
+   if (record.empty()) return;
+   disk_cache_put(cache, key, record.data(), record.size(), nullptr);
+   disk_cache_put_key(cache, key);
+}
 
-   /* Hash SPIR-V after reflection/conversion so all float controls, IO
-    * classes, dual-source outputs and resource mappings enter the key.
-    * Layout handles are device-local and must never be hashed or persisted. */
+/* Compiles a shader. With a key the code goes into the cache, and the record of
+ * the shader with it. `native` gets a copy if there is memory for one. */
+static VkResult generate_shader(Device *dev, const VkShaderCreateInfoEXT &info, const uint8_t *key,
+                                const cache_key shortcut, const ShaderCacheRecord &record,
+                                VkShaderEXT *shader, std::vector<uint8_t> *native)
+{
+   const VkResult result = dev->vk.CreateShadersEXT(dev->vkdev, 1, &info, nullptr, shader);
+   if (result != VK_SUCCESS) {
+      *shader = VK_NULL_HANDLE;
+      return result;
+   }
+   if (!key) return result;
+   disk_cache *cache = dev->adapter->vk.shaderCache;
+   size_t size = 0;
+   VkResult exported = dev->vk.GetShaderBinaryDataEXT(dev->vkdev, *shader, &size, nullptr);
+   if (exported == VK_SUCCESS && size && size <= maxBinary) {
+      const size_t capacity = size;
+      std::unique_ptr<void, decltype(&_aligned_free)> binary(_aligned_malloc(capacity, 16), _aligned_free);
+      if (binary) {
+         exported = dev->vk.GetShaderBinaryDataEXT(dev->vkdev, *shader, &size, binary.get());
+         if (exported == VK_SUCCESS && size && size <= capacity) {
+            const auto *bytes = static_cast<const uint8_t *>(binary.get());
+            try {
+               if (native) native->assign(bytes, bytes + size);
+            } catch (const std::bad_alloc &) {
+               native->clear();
+            }
+            /* The cache copies the bytes before queueing its low-priority
+             * writer. Neither a VkDevice nor a runtime callback is retained. */
+            disk_cache_put(cache, key, binary.get(), size, nullptr);
+            remember_graphics_shader(cache, shortcut, record);
+            trace(TGD3D_TRACE_SHADER_CACHE, S_OK, 2, size);
+         }
+      }
+   }
+   if (exported == VK_ERROR_DEVICE_LOST) {
+      /* The new object has never been submitted. Cache export is optional,
+       * but discovering device loss must not turn into successful creation. */
+      dev->vk.DestroyShaderEXT(dev->vkdev, *shader, nullptr);
+      *shader = VK_NULL_HANDLE;
+      return exported;
+   }
+   return result;
+}
+
+/* Generates the code of a program which is not in the queue but counted in
+ * ShaderCompiler::compiling. Without the lock: nobody else touches the job. */
+static void compile_program(Device *dev, ShaderProgram *program)
+{
+   ShaderCompiler &compiler = dev->shaderCompiler;
+   const ShaderJob &job = *program->job;
+   VkShaderEXT shader = VK_NULL_HANDLE;
+   std::vector<uint8_t> native;
+   VkResult result = generate_shader(dev, job.info, job.cached ? job.key : nullptr, job.shortcut, job.record,
+                                     &shader, &native);
+   if (shader)
+      trace(TGD3D_TRACE_SHADER_PROGRAM, S_OK, UINT64_C(1) << 32 | program->stage, (uint64_t)shader);
+   else if (result == VK_SUCCESS)
+      result = VK_ERROR_UNKNOWN;
+   const uint64_t hash = native.empty() ? 0 : program_hash(program->metadata, 1, native.data(), native.size());
+
+   ProgramLock lock(dev);
+   program->shader = shader;
+   program->result = result;
+   if (!shader) {
+      // The next one who creates such a shader tries again.
+      unindex_program(dev, program);
+   } else if (program->references && !native.empty()) {
+      try {
+         dev->shaderPrograms.emplace(hash, program);
+         program->hash[1] = hash;
+         program->code[1] = std::move(native);
+      } catch (const std::bad_alloc &) {
+         // Then only its SPIR-V leads to it.
+      }
+   }
+   program->job.reset();
+   --compiler.compiling;
+   WakeAllConditionVariable(&compiler.done);
+}
+
+static DWORD WINAPI shader_thread(void *context)
+{
+   Device *dev = static_cast<Device *>(context);
+   ShaderCompiler &compiler = dev->shaderCompiler;
+   AcquireSRWLockExclusive(&dev->shaderProgramsLock);
+   for (;;) {
+      if (ShaderProgram *program = compiler.first) {
+         dequeue_program(compiler, program);
+         ++compiler.compiling;
+         ReleaseSRWLockExclusive(&dev->shaderProgramsLock);
+         const uint64_t phase = UINT64_C(3) << 32 | program->stage, identity = (uintptr_t)program;
+         trace(TGD3D_TRACE_SHADER_PHASE, E_PENDING, phase, identity);
+         compile_program(dev, program);
+         trace(TGD3D_TRACE_SHADER_PHASE, S_OK, phase, identity);
+         AcquireSRWLockExclusive(&dev->shaderProgramsLock);
+         continue;
+      }
+      if (dev->shaderProgramsClosed) break;
+      ++compiler.idle;
+      const bool woken = SleepConditionVariableSRW(&compiler.work, &dev->shaderProgramsLock, compiler.linger, 0);
+      --compiler.idle;
+      if (!woken && !compiler.first) break;
+   }
+   --compiler.threads;
+   ReleaseSRWLockExclusive(&dev->shaderProgramsLock);
+   if (InterlockedDecrement(&dev->ddiRefs) == 0)
+      delete dev;
+   FreeLibraryAndExitThread(reinterpret_cast<HMODULE>(&__ImageBase), 0);
+   return 0;
+}
+
+/* The thread keeps the device structure and this module until it has left them. */
+static void start_shader_thread(Device *dev)
+{
+   HMODULE module;
+   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&__ImageBase), &module))
+      return;
+   InterlockedIncrement(&dev->ddiRefs);
+   ++dev->shaderCompiler.threads;
+   if (const HANDLE thread = CreateThread(nullptr, SHADER_THREAD_STACK, shader_thread, dev,
+                                          STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) {
+      CloseHandle(thread);
+      return;
+   }
+   --dev->shaderCompiler.threads;
+   InterlockedDecrement(&dev->ddiRefs);
+   FreeLibrary(module);
+}
+
+/* Tells the threads of a program in the queue. False if whoever put it there
+ * had better compile it, because there is no thread or they are so far behind. */
+static bool leave_to_threads(Device *dev)
+{
+   ShaderCompiler &compiler = dev->shaderCompiler;
+   if (compiler.waiting > MAX_WAITING_SHADERS) return false;
+   if (compiler.idle < compiler.waiting && compiler.threads < compiler.limit) start_shader_thread(dev);
+   if (!compiler.threads) return false;
+   WakeConditionVariable(&compiler.work);
+   return true;
+}
+
+uint32_t shader_compiler_threads(const Adapter *adapter, bool allowed)
+{
+   using Threads = VulkanAdapter::ShaderThreads;
+   const VulkanAdapter &vk = adapter->vk;
+   if (vk.shaderThreads == Threads::Never || (!allowed && vk.shaderThreads != Threads::Always) ||
+       !vk.shaderProgramInterning || !shader_build_id())
+      return 0;
+   DWORD_PTR process = 0, system = 0;
+   if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || !process)
+      return 0;
+   // One processor is for the thread which creates the shaders.
+   return std::min<uint32_t>(__builtin_popcountll(process) - 1, MAX_SHADER_THREADS);
+}
+
+VkResult finish_shader_program(Device *dev, ShaderProgram *program, VkShaderEXT *shader)
+{
+   ShaderCompiler &compiler = dev->shaderCompiler;
+   *shader = VK_NULL_HANDLE;
+   lock_programs(dev);
+   VkResult result = VK_SUCCESS;
+   while (program->job && result == VK_SUCCESS) {
+      if (program->job->waiting) {
+         dequeue_program(compiler, program);
+         ++compiler.compiling;
+         ReleaseSRWLockExclusive(&dev->shaderProgramsLock);
+         compile_program(dev, program);
+         AcquireSRWLockExclusive(&dev->shaderProgramsLock);
+      } else if (!SleepConditionVariableSRW(&compiler.done, &dev->shaderProgramsLock, SHADER_THREAD_POLL, 0) &&
+                 process_is_exiting()) {
+         result = VK_ERROR_DEVICE_LOST; // its thread was ended in the middle of it
+      }
+   }
+   if (!program->job) {
+      result = program->result;
+      *shader = program->shader;
+   }
+   ReleaseSRWLockExclusive(&dev->shaderProgramsLock);
+   return result;
+}
+
+void detach_shader_program(Device *dev, ShaderProgram *program)
+{
+   {
+      ProgramLock lock(dev);
+      // Nobody else wants what is still in the queue: its release removes it.
+      if (!program->job || (program->job->waiting && program->references == 1)) return;
+   }
+   VkShaderEXT shader;
+   finish_shader_program(dev, program, &shader);
+}
+
+/* Hash SPIR-V after reflection/conversion so all float controls, IO
+ * classes, dual-source outputs and resource mappings enter the key.
+ * Layout handles are device-local and must never be hashed or persisted. */
+static void binary_cache_key(const Device *dev, const VkShaderCreateInfoEXT &info, const Shader *compute, cache_key key)
+{
    assert(info.codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT && !info.pNext &&
           !info.pSpecializationInfo && !info.pushConstantRangeCount &&
           info.setLayoutCount == (compute ? 1u : dev->caps->graphicsSetCount()) && !strcmp(info.pName, "main"));
@@ -721,48 +1010,58 @@ VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, Vk
    _mesa_blake3_update(&hash, info.pCode, info.codeSize);
    blake3_hash digest;
    _mesa_blake3_final(&hash, digest);
-   cache_key key;
-   disk_cache_compute_key(cache, digest, sizeof(digest), key);
+   disk_cache_compute_key(dev->adapter->vk.shaderCache, digest, sizeof(digest), key);
+}
 
-   VkResult cached = import_binary(dev, info, key, shader, program);
-   if (cached != VK_INCOMPATIBLE_SHADER_BINARY_EXT) {
-      if (cached == VK_SUCCESS) {
-         remember_graphics_shader(shortcut, key);
-         return program.finish(shader);
-      }
-      return cached;
-   }
-   trace(TGD3D_TRACE_SHADER_CACHE, S_OK, 0, 0);
-
-   VkResult result = dev->vk.CreateShadersEXT(dev->vkdev, 1, &info, nullptr, shader);
-   if (result != VK_SUCCESS)
-      return result;
-   program.created(info.codeType, *shader);
-   size_t size = 0;
-   VkResult exported = dev->vk.GetShaderBinaryDataEXT(dev->vkdev, *shader, &size, nullptr);
-   if (exported == VK_SUCCESS && size && size <= maxBinary) {
-      const size_t capacity = size;
-      std::unique_ptr<void, decltype(&_aligned_free)> binary(_aligned_malloc(capacity, 16), _aligned_free);
-      if (binary) {
-         exported = dev->vk.GetShaderBinaryDataEXT(dev->vkdev, *shader, &size, binary.get());
-         if (exported == VK_SUCCESS && size && size <= capacity) {
-            /* The cache copies the bytes before queueing its low-priority
-             * writer. Neither a VkDevice nor a runtime callback is retained. */
-            program.exported(binary.get(), size);
-            disk_cache_put(cache, key, binary.get(), size, nullptr);
-            remember_graphics_shader(shortcut, key);
-            trace(TGD3D_TRACE_SHADER_CACHE, S_OK, 2, size);
+VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, VkShaderEXT *shader,
+                              const Shader *compute, const GraphicsShaderShortcut *shortcut,
+                              ShaderProgramRequest *request) try
+{
+   *shader = VK_NULL_HANDLE;
+   ShaderProgram *pending;
+   {
+      ProgramTransaction program(dev, info, request);
+      if (program.closed()) return VK_ERROR_DEVICE_LOST;
+      if (program.find(info.codeType, info.pCode, info.codeSize, shader)) {
+         if (*shader || request->background) return VK_SUCCESS;
+         pending = *request->program;
+      } else {
+         disk_cache *cache = dev->adapter->vk.shaderCache;
+         cache_key key;
+         if (cache) {
+            binary_cache_key(dev, info, compute, key);
+            const VkResult cached = import_binary(dev, info, key, shader, program);
+            if (cached == VK_SUCCESS) {
+               if (shortcut) {
+                  ShaderCacheRecord record;
+                  encode_shader_record(record, shortcut, key);
+                  remember_graphics_shader(cache, shortcut->key, record);
+               }
+               return program.finish(shader);
+            }
+            if (cached != VK_INCOMPATIBLE_SHADER_BINARY_EXT) return cached;
+            trace(TGD3D_TRACE_SHADER_CACHE, S_OK, 0, 0);
          }
+         pending = program.announce(info, cache ? key : nullptr, shortcut);
+         if (!pending) {
+            ShaderCacheRecord record;
+            if (cache) encode_shader_record(record, shortcut, key);
+            const VkResult result = generate_shader(dev, info, cache ? key : nullptr, shortcut ? shortcut->key : nullptr,
+               record, shader, nullptr);
+            if (result != VK_SUCCESS) return result;
+            program.created(info.codeType, *shader);
+            return program.finish(shader);
+         }
+         if (request->background && leave_to_threads(dev)) return VK_SUCCESS;
       }
    }
-   if (exported == VK_ERROR_DEVICE_LOST) {
-      /* The new object has never been submitted. Cache export is optional,
-       * but discovering device loss must not turn into successful creation. */
-      program.discard(*shader);
-      *shader = VK_NULL_HANDLE;
-      return exported;
+   /* Not under the lock: compiling takes long, and the threads want to publish. */
+   const VkResult result = finish_shader_program(dev, pending, shader);
+   if (result != VK_SUCCESS) {
+      release_shader_program(dev, pending, 0);
+      *request->program = nullptr;
    }
-   return program.finish(shader);
+   return result;
 } catch (const std::bad_alloc &) {
    *shader = VK_NULL_HANDLE;
    return VK_ERROR_OUT_OF_HOST_MEMORY;

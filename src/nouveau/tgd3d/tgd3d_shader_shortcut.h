@@ -34,6 +34,9 @@ struct ShaderProgramRequest {
    uint64_t variant;
    const StreamOutput *capture;
    ShaderProgram **program;
+   /* The shader is not needed yet. Success without a handle then means that the
+    * program gets its code later, see finish_shader_program(). */
+   bool background = false;
 };
 
 VkResult create_compute_shader_layout(Device *dev, const std::vector<ShaderBinding> &bindings,

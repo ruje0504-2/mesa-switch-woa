@@ -1312,6 +1312,7 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    dev->adapter=adapter; dev->caps=&adapter->vk.caps; dev->nvk=adapter->vk.nvk;
    dev->hRTDevice={args->hDevice}; dev->hRTCoreLayer={legacy.get()}; dev->um.pfnSetErrorCb=set_error;
    dev->interfaceVersion=args->Interface;
+   dev->shaderCompiler.limit=shader_compiler_threads(adapter, args->Flags.AllowMultithreading);
    legacy->present=args->pCallbacks->pfnPresentCb;
    runtime_copy_callbacks(&dev->kt,args->pCallbacks);
    HRESULT hr=initialize_graphics_device(dev,dev->nvk,true);

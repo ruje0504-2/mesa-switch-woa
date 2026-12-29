@@ -240,8 +240,12 @@ enum : UINT { D3DDDI_SETMARKERMODE_CUSTOMDRIVEREVENTS = 1 };
 enum : UINT { D3DDDI_TRIM_MEMORY = 1 };
 struct D3DDDIARG_GETCAPS { UINT Type; void *pInfo; void *pData; UINT DataSize; };
 struct D3DDDI_DEVICEFUNCS;
+struct D3DDDI_CREATEDEVICEFLAGS {
+   union { struct { UINT AllowMultithreading : 1, AllowFlipBatching : 1, Reserved : 30; }; UINT Value; };
+};
 struct D3DDDIARG_CREATEDEVICE {
-   HANDLE hDevice; UINT Interface, Version; const D3DDDI_DEVICECALLBACKS *pCallbacks; D3DDDI_DEVICEFUNCS *pDeviceFuncs; UINT Flags;
+   HANDLE hDevice; UINT Interface, Version; const D3DDDI_DEVICECALLBACKS *pCallbacks; D3DDDI_DEVICEFUNCS *pDeviceFuncs;
+   D3DDDI_CREATEDEVICEFLAGS Flags;
 };
 using PFND3DDDI_PRESENTCB = HRESULT (APIENTRY *)(HANDLE, D3DDDICB_PRESENT *);
 inline BOOL IsRectEmpty(const RECT *r) { return r->left >= r->right || r->top >= r->bottom; }

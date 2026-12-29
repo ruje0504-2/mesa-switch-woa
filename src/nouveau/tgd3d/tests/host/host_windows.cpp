@@ -12,6 +12,7 @@
 #include <ctime>
 #include <linux/futex.h>
 #include <linux/membarrier.h>
+#include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
 #include <sys/mman.h>
@@ -23,7 +24,12 @@
 
 namespace host {
 uint64_t section_entries;
-uint64_t trace_enabled_queries, trace_writes;
+std::atomic<uint64_t> trace_enabled_queries, trace_writes, trace_events[128];
+bool exiting;
+unsigned processors = getenv("HOST_PROCESSORS") ? strtoul(getenv("HOST_PROCESSORS"), nullptr, 10) : 1;
+std::atomic<int> driver_threads, thread_handles, module_references, thread_budget{INT_MAX};
+std::atomic<unsigned> late_wakes;
+thread_local bool driver_thread;
 
 static PENABLECALLBACK trace_callback;
 static void *trace_context;
@@ -49,11 +55,12 @@ static uint64_t now_ns()
    return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
 
-/* Events and waitable timers. */
+/* Events, waitable timers, processes and threads. */
 struct Object {
    volatile uint32_t signaled = 0;
    uint64_t due = 0; /* timers: absolute nanoseconds, zero if not set */
    bool manual = false;
+   bool thread = false;
    DWORD status = 0; /* of a process which has ended */
 };
 
@@ -117,6 +124,11 @@ void AcquireSRWLockExclusive(SRWLOCK *l)
    for (uintptr_t free = 0; !__atomic_compare_exchange_n(word, &free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); free = 0)
       sched_yield();
 }
+BOOL TryAcquireSRWLockExclusive(SRWLOCK *l)
+{
+   uintptr_t free = 0;
+   return __atomic_compare_exchange_n(reinterpret_cast<uintptr_t *>(&l->Ptr), &free, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
 void ReleaseSRWLockExclusive(SRWLOCK *l)
 {
    __atomic_fetch_sub(reinterpret_cast<uintptr_t *>(&l->Ptr), 1, __ATOMIC_RELEASE);
@@ -136,26 +148,44 @@ void ReleaseSRWLockShared(SRWLOCK *l)
    __atomic_fetch_sub(reinterpret_cast<uintptr_t *>(&l->Ptr), 2, __ATOMIC_RELEASE);
 }
 
-BOOL SleepConditionVariableCS(CONDITION_VARIABLE *v, CRITICAL_SECTION *s, DWORD ms)
+/* `seen` has been read under the lock which the caller has left since. */
+static BOOL condition_changed(CONDITION_VARIABLE *v, uint32_t seen, DWORD ms)
 {
-   const uint32_t seen = __atomic_load_n(&v->Sequence, __ATOMIC_ACQUIRE);
-   HOST_CHECK(s->RecursionCount == 1);
-   LeaveCriticalSection(s);
    const uint64_t end = now_ns() + uint64_t(ms) * 1000000;
    bool woken = false;
    while (!(woken = __atomic_load_n(&v->Sequence, __ATOMIC_ACQUIRE) != seen) && (ms == INFINITE || now_ns() < end)) {
       const timespec slice = {0, 1000000};
       syscall(SYS_futex, &v->Sequence, FUTEX_WAIT_PRIVATE, seen, &slice, nullptr, 0);
    }
-   EnterCriticalSection(s);
    if (!woken) SetLastError(ERROR_TIMEOUT);
    return woken;
 }
-void WakeAllConditionVariable(CONDITION_VARIABLE *v)
+BOOL SleepConditionVariableCS(CONDITION_VARIABLE *v, CRITICAL_SECTION *s, DWORD ms)
+{
+   const uint32_t seen = __atomic_load_n(&v->Sequence, __ATOMIC_ACQUIRE);
+   HOST_CHECK(s->RecursionCount == 1);
+   LeaveCriticalSection(s);
+   const BOOL woken = condition_changed(v, seen, ms);
+   EnterCriticalSection(s);
+   return woken;
+}
+BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *v, SRWLOCK *l, DWORD ms, ULONG flags)
+{
+   const uint32_t seen = __atomic_load_n(&v->Sequence, __ATOMIC_ACQUIRE);
+   HOST_CHECK(!flags && __atomic_load_n(&l->Ptr, __ATOMIC_RELAXED) == reinterpret_cast<void *>(1));
+   ReleaseSRWLockExclusive(l);
+   BOOL woken = condition_changed(v, seen, ms);
+   if (woken && late_wakes) { --late_wakes; woken = FALSE; }
+   AcquireSRWLockExclusive(l);
+   return woken;
+}
+static void wake(CONDITION_VARIABLE *v, int count)
 {
    __atomic_fetch_add(&v->Sequence, 1, __ATOMIC_RELEASE);
-   syscall(SYS_futex, &v->Sequence, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+   syscall(SYS_futex, &v->Sequence, FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
 }
+void WakeConditionVariable(CONDITION_VARIABLE *v) { wake(v, 1); }
+void WakeAllConditionVariable(CONDITION_VARIABLE *v) { wake(v, INT_MAX); }
 
 void FlushProcessWriteBuffers()
 {
@@ -284,7 +314,11 @@ BOOL CloseHandle(HANDLE h)
 {
    last_closed = h;
    /* Shared fence handles are Fence pointers with the low bit set. */
-   if (h && !(reinterpret_cast<uintptr_t>(h) & 1)) delete static_cast<Object *>(h);
+   if (h && !(reinterpret_cast<uintptr_t>(h) & 1)) {
+      auto *object = static_cast<Object *>(h);
+      if (object->thread) --thread_handles;
+      delete object;
+   }
    return TRUE;
 }
 /* Only the state a test asks for: set, and closed. */
@@ -334,6 +368,43 @@ int CompareStringOrdinal(LPCWSTR a, int, LPCWSTR b, int, BOOL) { return wcscasec
 void Sleep(DWORD ms) { usleep(ms * 1000); }
 BOOL SwitchToThread() { sched_yield(); return TRUE; }
 
+BOOL GetProcessAffinityMask(HANDLE, uintptr_t *process, uintptr_t *system)
+{
+   *process = processors < 64 ? (uintptr_t(1) << processors) - 1 : ~uintptr_t(0);
+   *system = ~uintptr_t(0); /* the machine always has more */
+   return TRUE;
+}
+struct ThreadStart { LPTHREAD_START_ROUTINE routine; void *context; };
+static void *thread_main(void *arg)
+{
+   const ThreadStart start = *static_cast<ThreadStart *>(arg);
+   delete static_cast<ThreadStart *>(arg);
+   driver_thread = true;
+   start.routine(start.context);
+   HOST_CHECK(!"a thread of the driver has to leave through FreeLibraryAndExitThread()");
+   return nullptr;
+}
+HANDLE CreateThread(SECURITY_ATTRIBUTES *, SIZE_T stack, LPTHREAD_START_ROUTINE routine, void *context, DWORD flags, DWORD *id)
+{
+   HOST_CHECK(flags == STACK_SIZE_PARAM_IS_A_RESERVATION && !id);
+   if (thread_budget <= 0) return nullptr;
+   std::unique_ptr<ThreadStart> start(new (std::nothrow) ThreadStart{routine, context});
+   std::unique_ptr<Object> handle(new (std::nothrow) Object);
+   if (!start || !handle) return nullptr;
+   --thread_budget;
+   handle->thread = true;
+   ++thread_handles;
+   pthread_attr_t attributes;
+   pthread_attr_init(&attributes);
+   pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+   HOST_CHECK(!pthread_attr_setstacksize(&attributes, stack));
+   pthread_t thread;
+   ++driver_threads;
+   HOST_CHECK(!pthread_create(&thread, &attributes, thread_main, start.release()));
+   pthread_attr_destroy(&attributes);
+   return handle.release();
+}
+
 int MultiByteToWideChar(UINT, DWORD, LPCSTR in, int n, WCHAR *out, int size)
 {
    const int length = n < 0 ? (int)strlen(in) + 1 : n;
@@ -378,13 +449,19 @@ HostImage host_image = [] {
 }();
 
 static HINSTANCE module_id(intptr_t id) { return reinterpret_cast<HINSTANCE>(id); }
-enum { MODULE_SELF = 0x10000, MODULE_GDI32 = 0x20000, MODULE_VULKAN = 0x30000 };
+enum { MODULE_SELF = 0x10000, MODULE_GDI32 = 0x20000, MODULE_VULKAN = 0x30000, MODULE_NTDLL = 0x40000 };
 
 HMODULE GetModuleHandleW(LPCWSTR name)
 {
-   return !name ? module_id(MODULE_SELF) : !wcscmp(name, L"gdi32.dll") ? module_id(MODULE_GDI32) : nullptr;
+   return !name ? module_id(MODULE_SELF) : !wcscmp(name, L"gdi32.dll") ? module_id(MODULE_GDI32) :
+          !wcscmp(name, L"ntdll.dll") ? module_id(MODULE_NTDLL) : nullptr;
 }
-BOOL GetModuleHandleExW(DWORD, LPCWSTR, HMODULE *out) { *out = module_id(MODULE_SELF); return TRUE; }
+BOOL GetModuleHandleExW(DWORD flags, LPCWSTR, HMODULE *out)
+{
+   if (!(flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)) ++module_references;
+   *out = module_id(MODULE_SELF);
+   return TRUE;
+}
 DWORD GetModuleFileNameW(HMODULE, WCHAR *out, DWORD size)
 {
    static const wchar_t path[] = L"C:\\host\\tgd3d.dll";
@@ -398,7 +475,17 @@ HMODULE LoadLibraryExW(LPCWSTR name, HANDLE, DWORD)
    return !wcscmp(base ? base + 1 : name, L"libvulkan_nouveau.dll") ? module_id(MODULE_VULKAN) : nullptr;
 }
 HMODULE LoadLibraryW(LPCWSTR name) { return LoadLibraryExW(name, nullptr, 0); }
-BOOL FreeLibrary(HMODULE) { return TRUE; }
+BOOL FreeLibrary(HMODULE module)
+{
+   if (module == module_id(MODULE_SELF) || module == reinterpret_cast<HMODULE>(&host_image)) --module_references;
+   return TRUE;
+}
+void FreeLibraryAndExitThread(HMODULE module, DWORD)
+{
+   FreeLibrary(module);
+   --driver_threads;
+   pthread_exit(nullptr);
+}
 
 static NTSTATUS share_objects(UINT count, const UINT *objects, void *, DWORD, HANDLE *out)
 {
@@ -408,8 +495,11 @@ static NTSTATUS share_objects(UINT count, const UINT *objects, void *, DWORD, HA
    *out = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(fence) | 1);
    return 0;
 }
+static BOOLEAN shutdown_in_progress() { return exiting; }
 FARPROC GetProcAddress(HMODULE module, LPCSTR name)
 {
+   if (module == module_id(MODULE_NTDLL) && !strcmp(name, "RtlDllShutdownInProgress"))
+      return reinterpret_cast<FARPROC>(shutdown_in_progress);
    if (module == module_id(MODULE_VULKAN) && !strcmp(name, "vk_icdGetInstanceProcAddr"))
       return reinterpret_cast<FARPROC>(get_instance_proc_addr);
    if (module == module_id(MODULE_GDI32) && !strcmp(name, "D3DKMTShareObjects"))
@@ -448,4 +538,10 @@ uint8_t EventEnabled(REGHANDLE, const EVENT_DESCRIPTOR *d)
    ++trace_enabled_queries;
    return trace_on && (!d->Level || d->Level <= trace_level) && (!d->Keyword || (d->Keyword & trace_keyword));
 }
-ULONG EventWrite(REGHANDLE, const EVENT_DESCRIPTOR *, ULONG, EVENT_DATA_DESCRIPTOR *) { ++trace_writes; return 0; }
+ULONG EventWrite(REGHANDLE, const EVENT_DESCRIPTOR *d, ULONG, EVENT_DATA_DESCRIPTOR *)
+{
+   ++trace_writes;
+   HOST_CHECK(d->Id < ARRAYSIZE(trace_events));
+   ++trace_events[d->Id];
+   return 0;
+}

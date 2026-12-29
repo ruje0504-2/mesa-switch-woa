@@ -106,7 +106,10 @@ static void APIENTRY CheckMultisampleQualityLevels(D3D10DDI_HDEVICE h, DXGI_FORM
 
 static bool device_teardown(Device *dev)
 {
-   seal_shader_programs(dev);
+   if (!seal_shader_programs(dev)) {
+      trace_message("a shader compiler thread was ended; retaining device state for process cleanup");
+      return false;
+   }
    if (!video_device_destroy(dev)) {
       trace_message("video session cleanup failed; retaining device state for process cleanup");
       return false;
@@ -163,6 +166,19 @@ static bool device_teardown(Device *dev)
 static const auto process_exiting = reinterpret_cast<BOOLEAN (NTAPI *)()>(reinterpret_cast<void *>(
    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
 
+bool process_is_exiting()
+{
+   return process_exiting && process_exiting();
+}
+
+/* A thread which was ended inside a lock never comes out. The system ends a
+ * process that enters a critical section held by such a thread; so does this. */
+void end_process_if_exiting()
+{
+   if (process_is_exiting())
+      TerminateProcess(GetCurrentProcess(), 0xC000004Bu); /* STATUS_THREAD_IS_TERMINATING */
+}
+
 void ddi_lock_poll(unsigned polls)
 {
    if (polls < 64) {
@@ -170,10 +186,7 @@ void ddi_lock_poll(unsigned polls)
       return;
    }
    Sleep(1); /* that thread may have a lower priority */
-   /* A thread which was ended inside never comes out. The system ends a process
-    * that enters a critical section held by such a thread; so does this. */
-   if (process_exiting && process_exiting())
-      TerminateProcess(GetCurrentProcess(), 0xC000004Bu); /* STATUS_THREAD_IS_TERMINATING */
+   end_process_if_exiting();
 }
 
 void mark_amortized_processing(Device *dev)
@@ -433,6 +446,8 @@ HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVI
    dev->interfaceVersion = args->Interface;
    dev->caps = &adapter->vk.caps;
    dev->nvk = adapter->vk.nvk;
+   dev->shaderCompiler.limit = shader_compiler_threads(adapter,
+      !(args->Flags & D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION));
 
    const bool legacy_flip = dev->nvk && args->Interface == D3D10_0_7_DDI_INTERFACE_VERSION;
    // DDI 11.1 uses the device-context callback route already implemented by

@@ -330,7 +330,7 @@ const char *const object_names[OBJECT_KINDS] = {
 #undef X
    "Shader"
 };
-int64_t living[OBJECT_KINDS];
+std::atomic<int64_t> living[OBJECT_KINDS]; // shaders may come from threads of the driver
 
 template<unsigned kind, typename Create, typename Destroy> struct Object;
 template<unsigned kind, typename Info, typename Handle>
@@ -360,7 +360,10 @@ VkResult VKAPI_PTR create_shaders(VkDevice device, uint32_t count, const VkShade
    for (auto &info : kept)
       if (config.listings) info.flags |= VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
    const VkResult result = driver_create_shaders(device, count, kept.data(), a, out);
-   if (result == VK_SUCCESS) living[OBJECT_Shader] += count;
+   if (result == VK_SUCCESS) {
+      living[OBJECT_Shader] += count;
+      compiled[driver_thread] += count;
+   }
    return result;
 }
 void VKAPI_PTR destroy_shader(VkDevice device, VkShaderEXT shader, const VkAllocationCallbacks *a)
@@ -404,7 +407,7 @@ template<typename F> struct Counted;
 template<typename R, typename... A> struct Counted<R (VKAPI_PTR *)(A...)> {
    template<unsigned index> static R VKAPI_PTR call(A... args)
    {
-      ++counts[index].calls;
+      __atomic_fetch_add(&counts[index].calls, 1, __ATOMIC_RELAXED);
       return reinterpret_cast<R (VKAPI_PTR *)(A...)>(targets[index])(args...);
    }
 };
@@ -544,6 +547,9 @@ void vulkan_configure(const VulkanConfig &value)
    driver_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vk_icdGetInstanceProcAddr"));
    HOST_CHECK(driver_gipa);
 }
+
+void vulkan_latency(unsigned submissions) { config.latency = submissions; }
+std::atomic<uint64_t> compiled[2];
 
 PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance i, const char *name)
 {

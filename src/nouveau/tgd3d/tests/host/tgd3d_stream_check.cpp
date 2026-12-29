@@ -2015,7 +2015,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
       serial_ = extents_ = sampler_lods_ = 0;
       draws_expected_ = 0;
       {
-         Device11 device(adapter);
+         Device11 device(adapter, threads_allowed_);
          D3D d3d(device);
          device_ = &device;
          d3d_ = &d3d;

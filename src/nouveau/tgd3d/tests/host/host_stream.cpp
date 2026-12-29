@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -43,10 +44,7 @@ StreamCheck::~StreamCheck()
 void
 StreamCheck::set_latency(unsigned submissions)
 {
-   VulkanConfig config;
-   config.latency = submissions;
-   config.listings = config.objects = true;
-   vulkan_configure(config);
+   vulkan_latency(submissions);
 }
 
 void
@@ -665,6 +663,11 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    streams_ = 0;
    late_ = false;
    set_latency(0);
+   references_ = module_references;
+   by_threads_ = compiled[1];
+   /* Now and then the runtime forbids threads, or the system has none or one. */
+   threads_allowed_ = seed % 8 != 5;
+   thread_budget = seed % 4 ? INT_MAX : int(seed / 4 % 2);
 }
 
 void
@@ -674,6 +677,13 @@ StreamCheck::end_pass()
    pending_.clear();
    submitted_.clear();
    recorded_.clear();
+   /* Threads may leave later than their device. */
+   for (unsigned i = 0; driver_threads && i < 20000; i++) Sleep(1);
+   if (!failed() && (driver_threads || thread_handles || module_references != references_))
+      error("%d threads of the driver, %d handles of them and %d references to it are left", driver_threads.load(),
+            thread_handles.load(), module_references - references_);
+   if (!failed() && !threads_allowed_ && compiled[1] != by_threads_)
+      error("a device which may not have threads has used some");
    if (!failed() && runtime_counters.allocations != runtime_counters.destroyed)
       error("%" PRIu64 " runtime allocations leaked", runtime_counters.allocations - runtime_counters.destroyed);
    if (flushing_)
@@ -731,7 +741,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    };
    unsigned first = 1, last = 10, operations = 1000;
    if (argc < 3 || (argc > 3 && !positive(argv[3], last)) || (argc > 4 && !positive(argv[4], operations))) {
-      fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [bind:N|constant:N|state:N]\n",
+      fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [with-threads] "
+              "[bind:N|constant:N|state:N]\n",
               argv[0]);
       return 2;
    }
@@ -740,6 +751,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    for (int i = 5; i < argc; i++) {
       if (!strcmp(argv[i], "without-queries")) {
          queries = false;
+      } else if (!strcmp(argv[i], "with-threads")) {
+         processors = 4;
       } else if (!strncmp(argv[i], "from:", 5)) {
          if (have_first || !positive(argv[i] + 5, first) || first > last) {
             fprintf(stderr, "expected one starting seed in [1, %u], got %s\n", last, argv[i]);
@@ -754,7 +767,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
    VulkanConfig config;
    config.library = argv[1];
-   config.objects = true;
+   config.listings = config.objects = true;
    vulkan_configure(config);
    Adapter adapter;
    const auto check = create(argv[2], fault);
@@ -766,6 +779,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
           t.words, t.cbuf_binds, t.validated_bytes);
+   printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
+          compiled[1].load());
    check->report();
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check->fault_points_[StreamFault::BIND], check->fault_points_[StreamFault::CONSTANT],
