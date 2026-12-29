@@ -43,6 +43,7 @@ void *operator new[](std::size_t size, const std::nothrow_t &) noexcept {
 void operator delete(void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void *p) noexcept { std::free(p); }
+void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
 
 using tgd3d::legacy9::HandleIndex;
 using tgd3d::legacy9::find_linked;

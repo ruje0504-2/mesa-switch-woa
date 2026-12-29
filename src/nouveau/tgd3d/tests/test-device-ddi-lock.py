@@ -232,7 +232,8 @@ def model(directory, name, text):
     place = directory / name
     place.mkdir()
     (place / "device_ddi_mutex.inc").write_text(text)
-    return build(place, "model", tests / "ddi_lock_model.cpp", "-O2")
+    # Checked jumps, a default of some compilers, take another stack for an error.
+    return build(place, "model", tests / "ddi_lock_model.cpp", "-O2", "-U_FORTIFY_SOURCE")
 
 
 with tempfile.TemporaryDirectory(prefix="tgd3d-ddi-lock-") as temp:
