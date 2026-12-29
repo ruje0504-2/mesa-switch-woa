@@ -1010,10 +1010,11 @@ static HRESULT APIENTRY set_texture_state(HANDLE handle, const D3DDDIARG_TEXTURE
       const float number = sampler_float(value);
       if (!std::isfinite(number)) return E_INVALIDARG;
       const bool matrix = args->State <= D3DDDITSS_BUMPENVMAT11;
-      const UINT slot = 4 * ((matrix ? fixed_bump_register : fixed_luminance_register) + index) +
-         UINT(args->State - (matrix ? D3DDDITSS_BUMPENVMAT00 : D3DDDITSS_BUMPENVLSCALE));
-      if (s->fixedConstants[1][slot] != number) {
-         s->fixedConstants[1][slot] = number;
+      const UINT field = UINT(args->State - (matrix ? D3DDDITSS_BUMPENVMAT00 : D3DDDITSS_BUMPENVLSCALE));
+      if (dev->bump.set(index, matrix ? field : 4 + field, number)) {
+         // Pixel shaders of the application read the stages, generated ones constants.
+         buffer_changed(dev, ShaderStage::Pixel, ShaderBuffer::TextureStage);
+         s->fixedConstants[1][4 * ((matrix ? fixed_bump_register : fixed_luminance_register) + index) + field] = number;
          ++s->fixedShaders[1].constantVersion;
          generated_floats_changed(dev, ShaderStage::Pixel);
       }

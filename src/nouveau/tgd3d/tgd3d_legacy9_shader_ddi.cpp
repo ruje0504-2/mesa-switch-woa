@@ -260,11 +260,14 @@ HRESULT upload_slots(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
          if (bytes > state.constants.bytes(stage, bank)) return E_INVALIDARG;
          data = state.constants.data(stage, bank);
          collect_registers(state, stage, slot, p);
-      } else if (bank == ShaderBuffer::AlphaTest || bank == ShaderBuffer::Fog || bank == ShaderBuffer::Point || bank == ShaderBuffer::ClipPlanes) {
+      } else if (bank == ShaderBuffer::AlphaTest || bank == ShaderBuffer::Fog || bank == ShaderBuffer::Point || bank == ShaderBuffer::ClipPlanes ||
+                 bank == ShaderBuffer::TextureStage) {
          const bool alpha = bank == ShaderBuffer::AlphaTest;
          const bool point = bank == ShaderBuffer::Point;
          const bool clip = bank == ShaderBuffer::ClipPlanes;
-         const uint64_t version = clip ? dev->clip.version : point ? dev->points.version : alpha ? dev->fragment.alphaVersion : dev->fragment.fogVersion;
+         const bool bump = bank == ShaderBuffer::TextureStage;
+         const uint64_t version = clip ? dev->clip.version : point ? dev->points.version : bump ? dev->bump.version :
+            alpha ? dev->fragment.alphaVersion : dev->fragment.fogVersion;
          if (p.stateVersion != version) {
             const auto update = [&](const auto &words) {
                if (bytes != words.size() * sizeof(uint32_t)) return false;
@@ -275,7 +278,7 @@ HRESULT upload_slots(LegacyDevice *dev, ShaderState &state, ShaderStage stage, S
                return true;
             };
             const bool valid = clip ? update(dev->clip.words()) : point ? update(dev->points.words(stage == ShaderStage::Pixel, dev->slot.state->caps->maxPointSize)) :
-               alpha ? update(dev->fragment.alpha_words()) : update(dev->fragment.fog_words());
+               bump ? update(dev->bump.words()) : alpha ? update(dev->fragment.alpha_words()) : update(dev->fragment.fog_words());
             if (!valid) return E_INVALIDARG;
             p.stateVersion = version; // CPU snapshot; p.current retains any failed GPU upload.
          }

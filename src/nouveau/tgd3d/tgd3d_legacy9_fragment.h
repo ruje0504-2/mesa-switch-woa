@@ -74,4 +74,26 @@ struct FragmentParameters {
          bits(1.f / (fogEnd - fogStart)), bits(fogEnd), bits(fogDensity)};
    }
 };
+
+// What texbem, texbeml and bem take from the texture stages: BUMPENVMAT00, 01,
+// 10 and 11, BUMPENVLSCALE and BUMPENVLOFFSET of each.
+struct BumpParameters {
+   static constexpr uint32_t stages = 8, fields = 6;
+   static constexpr uint32_t compiledStages = 16; // In the compiler's private CBV.
+   std::array<float, stages * fields> values{};
+   uint64_t version = 1;
+
+   bool set(uint32_t stage, uint32_t field, float value) {
+      float &stored = values[stage * fields + field];
+      if (stored == value) return false;
+      stored = value;
+      ++version;
+      return true;
+   }
+   std::array<uint32_t, compiledStages * fields> words() const {
+      std::array<uint32_t, compiledStages * fields> result{};
+      std::memcpy(result.data(), values.data(), sizeof(values));
+      return result;
+   }
+};
 } // namespace tgd3d::legacy9
