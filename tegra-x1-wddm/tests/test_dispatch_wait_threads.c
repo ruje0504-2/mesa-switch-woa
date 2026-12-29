@@ -146,6 +146,10 @@ static NTSTATUS PsCreateSystemThread(PHANDLE out,ULONG access,POBJECT_ATTRIBUTES
     THREAD *t=calloc(1,sizeof(*t));assert(t);t->routine=routine;t->argument=argument;
     assert(!pthread_create(&t->thread,NULL,thread_main,t));*out=t;return STATUS_SUCCESS;
 }
+#define LOW_REALTIME_PRIORITY 16
+static PVOID KeGetCurrentThread(void){return &thread_exit;}
+static KPRIORITY KeSetPriorityThread(PVOID t,KPRIORITY priority)
+{assert(t==&thread_exit&&priority==LOW_REALTIME_PRIORITY);return 8;}
 static NTSTATUS PsTerminateSystemThread(NTSTATUS status){thread_exit=status;return STATUS_SUCCESS;}
 static NTSTATUS ZwWaitForSingleObject(HANDLE handle,BOOLEAN alertable,PLARGE_INTEGER timeout) {
     THREAD *t=handle;assert(!alertable&&timeout&&timeout->QuadPart==TG_GPU_WAIT_100NS);

@@ -14,6 +14,10 @@ static VOID run(PVOID context)
     BOOLEAN announced=FALSE; /* the completion interrupt ended the last pending interval */
     LONGLONG precise_due=-10000;
     TG_GPU_SUBMISSION_TIMING storage,*timing;
+    /* The GPU has nothing to do until this thread has seen the end of a packet
+     * and started the next one. With the priority of ordinary threads it can
+     * wait there for whole time slices of a game which keeps every core busy. */
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(),LOW_REALTIME_PRIORITY);
     timeout.QuadPart=-10000; /* dispatcher fallback and subsequent pending waits */
     for(;;) {
         timing=TgGpuBeginTiming(&storage,TgGpuTimingLoop);

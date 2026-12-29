@@ -19,7 +19,7 @@ static struct {
     PKSTART_ROUTINE routine;
     PVOID context;
     NTSTATUS create,join,close,exit_status,service[3],dvfs_status;
-    NTSTATUS waits[4];BOOLEAN timed[4],terminated;
+    NTSTATUS waits[4];BOOLEAN timed[4],terminated,raised;
     LONGLONG expected_timeout[4];
     BOOLEAN have_timer,armed;
     UINT arms,busy_arms,timer_allocs,timer_arms,timer_cancels,timer_deletes;
@@ -51,6 +51,13 @@ static NTSTATUS Terminate(NTSTATUS status)
 {CHECK(!model.terminated && model.timer_allocs==1 && !model.armed &&
        model.timer_deletes==(UINT)model.have_timer);
  model.terminated=TRUE;model.exit_status=status;return STATUS_SUCCESS;}
+/* The worker raises its own priority, once in its life. */
+static UCHAR thread_object;
+static PKTHREAD NTAPI CurrentThread(VOID){return (PKTHREAD)&thread_object;}
+static KPRIORITY NTAPI SetPriority(PKTHREAD thread,KPRIORITY priority)
+{CHECK(thread==CurrentThread() && priority==LOW_REALTIME_PRIORITY && !model.raised);model.raised=TRUE;return 8;}
+PKTHREAD (NTAPI * const __imp_KeGetCurrentThread)(VOID)=CurrentThread;
+KPRIORITY (NTAPI * const __imp_KeSetPriorityThread)(PKTHREAD,KPRIORITY)=SetPriority;
 static PEX_TIMER AllocateTimer(PEXT_CALLBACK callback,PVOID context,ULONG flags)
 {
     CHECK(!callback && !context && flags==EX_TIMER_HIGH_RESOLUTION && !model.timer_allocs);
@@ -124,6 +131,7 @@ static NTSTATUS RouteWait(ULONG count,PVOID objects[],PLARGE_INTEGER timeout,PKW
 static NTSTATUS NTAPI Wait(ULONG count,PVOID objects[],WAIT_TYPE type,KWAIT_REASON reason,
     KPROCESSOR_MODE mode,BOOLEAN alertable,PLARGE_INTEGER timeout,PKWAIT_BLOCK blocks)
 {
+    CHECK(model.raised);
     if(route.on) {
         CHECK(type==WaitAny && reason==Executive && mode==KernelMode && !alertable);
         return RouteWait(count,objects,timeout,blocks);

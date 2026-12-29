@@ -232,6 +232,10 @@ static NTSTATUS PsCreateSystemThread(PHANDLE out,ULONG access,POBJECT_ATTRIBUTES
     assert(access==SYNCHRONIZE && attributes->Attributes==OBJ_KERNEL_HANDLE && !process && !client);
     thread.routine=routine;thread.context=context;*out=&thread;return STATUS_SUCCESS;
 }
+#define LOW_REALTIME_PRIORITY 16
+static PVOID KeGetCurrentThread(void){return &thread;}
+static KPRIORITY KeSetPriorityThread(PVOID t,KPRIORITY priority)
+{assert(t==&thread && priority==LOW_REALTIME_PRIORITY);return 8;}
 static NTSTATUS PsTerminateSystemThread(NTSTATUS status)
 {assert(!actor && !spin_depth);thread.exited=TRUE;thread.status=status;thread.exited_at=now;return STATUS_SUCCESS;}
 /* The caller cannot block this thread: a join before the exit returns its
