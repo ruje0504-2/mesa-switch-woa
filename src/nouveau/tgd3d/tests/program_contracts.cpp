@@ -626,7 +626,7 @@ static unsigned program_threads()
    }
    {  // A compute shader can go while others still want its program, and its layout goes with it.
       Threads f(1);
-      VkDescriptorSetLayout layout = (VkDescriptorSetLayout)(uintptr_t)71; backend.layouts = {71};
+      VkDescriptorSetLayout layout = (VkDescriptorSetLayout)(uintptr_t)71; backend.layouts = {71, 72};
       f.source.stage = STAGE_CS; f.info.stage = VK_SHADER_STAGE_COMPUTE_BIT; f.info.nextStage = 0;
       f.info.setLayoutCount = 1; f.info.pSetLayouts = &layout;
       backend.gate(false);
@@ -636,8 +636,15 @@ static unsigned program_threads()
       layout = VK_NULL_HANDLE; // the caller's variable is gone
       detach_shader_program(&f.dev, p[1].program); // shared: compiled now, with the layout which still exists
       CHECK(backend.application_did == 1 && backend.layout == 71);
-      detach_shader_program(&f.dev, p[3].program); // not shared: its release drops it
+      detach_shader_program(&f.dev, p[3].program);
+      // Stop between detach and release with the only worker held at the gate.
+      // The job must already be gone, even for a late lookup of the same code.
+      f.state([](const ShaderCompiler &c) { CHECK(!c.waiting && !c.first && !c.last && c.compiling == 1); });
       CHECK(backend.application_did == 1);
+      layout = (VkDescriptorSetLayout)(uintptr_t)72;
+      CHECK(f.later(2, &again.program, &again.handle, false) == VK_SUCCESS && again.handle);
+      CHECK(again.program && again.program != p[3].program && backend.layout == 72);
+      f.release(again.program);
       std::thread opener([] { Sleep(20); backend.gate(true); });
       f.release(p[3].program); f.release(p[1].program);
       detach_shader_program(&f.dev, p[0].program); // a thread is using it: until it is done
@@ -645,7 +652,7 @@ static unsigned program_threads()
       opener.join();
       CHECK(finish_shader_program(&f.dev, p[2].program, &p[2].handle) == VK_SUCCESS && p[2].handle);
       f.release(p[2].program); f.release(p[0].program);
-      CHECK(backend.did() == 2); backend.layouts.clear();
+      CHECK(backend.did() == 3); backend.layouts.clear();
    }
    unsigned oomPoints = 0;
    for (int i = 0; i < 64; i++) {

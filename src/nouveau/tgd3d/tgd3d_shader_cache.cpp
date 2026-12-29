@@ -973,8 +973,16 @@ void detach_shader_program(Device *dev, ShaderProgram *program)
 {
    {
       ProgramLock lock(dev);
-      // Nobody else wants what is still in the queue: its release removes it.
-      if (!program->job || (program->job->waiting && program->references == 1)) return;
+      if (!program->job) return;
+      if (program->job->waiting && program->references == 1) {
+         // Cancel before unlocking. Neither a worker nor another creator may
+         // take the job with this layout between detach and the final release.
+         dequeue_program(dev->shaderCompiler, program);
+         unindex_program(dev, program);
+         program->job.reset();
+         program->result = VK_ERROR_UNKNOWN; // cancelled, only release remains
+         return;
+      }
    }
    VkShaderEXT shader;
    finish_shader_program(dev, program, &shader);
