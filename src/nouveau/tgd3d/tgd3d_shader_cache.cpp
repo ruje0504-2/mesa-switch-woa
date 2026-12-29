@@ -76,6 +76,22 @@ static GraphicsShaderRecord reflection_record(const Shader &s)
    return r;
 }
 
+static constexpr unsigned maxBindings = D3D_CB_SLOTS + D3D_SAMPLER_SLOTS + D3D_SRV_SLOTS + 2 * D3D_UAV_SLOTS;
+static constexpr size_t maxRecordBytes = sizeof(GraphicsShaderRecord) + D3D_SRV_SLOTS + 3 * maxBindings;
+static constexpr size_t maxLegacyBytes = 16384;
+
+/* Keep the compact form inline, including if the optional D3D9 reflection
+ * cannot be allocated. A queued job owns both forms after the DDI returns. */
+struct ShaderCacheRecord {
+   uint8_t bytes[maxRecordBytes];
+   size_t length = 0;
+   std::vector<uint8_t> extended;
+
+   bool empty() const { return !length; }
+   const uint8_t *data() const { return extended.empty() ? bytes : extended.data(); }
+   size_t size() const { return extended.empty() ? length : extended.size(); }
+};
+
 /* What it takes to generate the code of a program. The shader which asked for
  * it may be gone by then, so everything is in here or lives as long as the
  * device. Belongs to whoever has taken it from the queue, else to the lock. */
@@ -84,7 +100,7 @@ struct ShaderJob {
    VkDescriptorSetLayout computeSet = VK_NULL_HANDLE;
    bool cached = false;                   /* there is a cache, and `key` is that of the binary */
    cache_key key, shortcut;
-   std::vector<uint8_t> record;           /* goes with `shortcut` unless it is empty */
+   ShaderCacheRecord record;              /* goes with `shortcut` unless it is empty */
    bool waiting = false;                  /* in the queue */
    ShaderProgram *previous = nullptr, *next = nullptr;
 };
@@ -235,7 +251,7 @@ void destroy_shader_programs(Device *dev)
    }
 }
 
-static std::vector<uint8_t> shader_record(const GraphicsShaderShortcut *s, const cache_key binary);
+static void encode_shader_record(ShaderCacheRecord &out, const GraphicsShaderShortcut *s, const cache_key binary);
 
 /* The lock covers lookup, import and publication. Another creator can neither
  * duplicate the import nor observe an object whose export may still report
@@ -329,7 +345,7 @@ public:
       ShaderJob &job = *p->job;
       if (key) {
          job.cached = true; memcpy(job.key, key, sizeof(job.key));
-         job.record = shader_record(shortcut, key);
+         encode_shader_record(job.record, shortcut, key);
          if (!job.record.empty()) memcpy(job.shortcut, shortcut->key, sizeof(job.shortcut));
       }
       p->metadata = std::move(metadata); p->stage = request->source->stage;
@@ -418,9 +434,6 @@ static VkResult import_binary(Device *dev, const VkShaderCreateInfoEXT &info,
 
 using ResourceKind = dxbc_spv::ir::ResourceKind;
 using PrimitiveType = dxbc_spv::ir::PrimitiveType;
-static constexpr unsigned maxBindings = D3D_CB_SLOTS + D3D_SAMPLER_SLOTS + D3D_SRV_SLOTS + 2 * D3D_UAV_SLOTS;
-static constexpr size_t maxRecordBytes = sizeof(GraphicsShaderRecord) + D3D_SRV_SLOTS + 3 * maxBindings;
-static constexpr size_t maxLegacyBytes = 16384;
 
 VkResult create_compute_shader_layout(Device *dev, const std::vector<ShaderBinding> &bindings,
                                       VkDescriptorSetLayout &outSet, VkPipelineLayout &outLayout)
@@ -561,15 +574,16 @@ static bool valid_record(const GraphicsShaderRecord &r, const uint8_t *kinds,
 
 static bool decode_record(GraphicsShaderShortcut &s, const uint8_t *bytes, size_t size)
 {
-   s.legacy.reset();
    if (size < sizeof(s.record) || size > maxRecordBytes + maxLegacyBytes) return false;
    memcpy(&s.record, bytes, sizeof(s.record));
    const auto &r = s.record;
    unsigned kindCount = 0;
    for (uint32_t mask : r.srvMask) kindCount += __builtin_popcount(mask);
    const size_t tail = kindCount + 3u * r.bindingCount;
-   if (r.bindingCount > maxBindings || (s.source->legacy ? size < sizeof(r) + tail : size != sizeof(r) + tail))
+   if (r.bindingCount > maxBindings || size < sizeof(r) + tail)
       return false;
+   const size_t rest = size - sizeof(r) - tail;
+   if (rest && (!s.source->legacy || rest > maxLegacyBytes)) return false;
    const uint8_t *p = bytes + sizeof(r);
    memset(s.srvKind, 0, sizeof(s.srvKind));
    for (unsigned word = 0; word < 4; word++)
@@ -581,17 +595,19 @@ static bool decode_record(GraphicsShaderShortcut &s, const uint8_t *bytes, size_
       const auto type = static_cast<VkDescriptorType>(p[0]);
       s.bindings.push_back({binding_number(s.source->stage, type, p[1]), p[1], type, p[2]});
    }
-   if (const size_t rest = bytes + size - p) {
+   if (!valid_record(r, s.srvKind, s.bindings, *s.source)) return false;
+   if (rest) {
       s.legacy = legacy9::reflection_from_bytes(s.source->legacy->stage(), p, rest);
       if (!s.legacy) return false;
    }
-   return valid_record(r, s.srvKind, s.bindings, *s.source);
+   return true;
 }
 
 bool lookup_graphics_shader(Shader *shader, uint64_t variant, const StreamOutput *capture,
                             const std::vector<uint8_t> &container, GraphicsShaderShortcut &s)
 {
    s.source = nullptr;
+   s.legacy.reset();
    auto &vk = shader->dev->adapter->vk;
    // A null-geometry SO passthrough has no bytecode object of its own.
    if (!vk.graphicsShaderShortcut || !vk.shaderCache || shader->soPassthrough || shader->stage >= STAGE_COUNT)
@@ -712,13 +728,12 @@ VkResult import_graphics_shader(GraphicsShaderShortcut &s, const VkShaderCreateI
 
 /* What lookup_graphics_shader() is to find for this shader once its code is in
  * the cache. Empty if there is nothing to keep. */
-static std::vector<uint8_t> shader_record(const GraphicsShaderShortcut *s, const cache_key binary)
+static void encode_shader_record(ShaderCacheRecord &out, const GraphicsShaderShortcut *s, const cache_key binary)
 {
-   std::vector<uint8_t> bytes;
-   if (!s || !s->source) return bytes;
+   if (!s || !s->source) return;
    const Shader &shader = *s->source;
    if (!shader.reflected || shader.bindings.size() > maxBindings || shader.groupSize > 1024 ||
-       shader.inputControlPoints > 32 || shader.tessDomain > UINT8_MAX) return bytes;
+       shader.inputControlPoints > 32 || shader.tessDomain > UINT8_MAX) return;
    GraphicsShaderRecord r{};
    memcpy(r.binaryKey, binary, sizeof(r.binaryKey));
    r.stage = shader.stage;
@@ -736,27 +751,36 @@ static std::vector<uint8_t> shader_record(const GraphicsShaderShortcut *s, const
    r.tessDomain = shader.tessDomain;
    r.groupSize = shader.groupSize;
    r.bindingCount = shader.bindings.size();
-   if (!valid_record(r, shader.srvKind, shader.bindings, shader)) return bytes;
+   if (!valid_record(r, shader.srvKind, shader.bindings, shader)) return;
 
-   try {
-      bytes.resize(sizeof(r));
-      memcpy(bytes.data(), &r, sizeof(r));
-      for (unsigned word = 0; word < 4; word++)
-         for (uint32_t bits = r.srvMask[word]; bits; bits &= bits - 1)
-            bytes.push_back(shader.srvKind[word * 32 + __builtin_ctz(bits)]);
-      for (const auto &b : shader.bindings)
-         bytes.insert(bytes.end(), {uint8_t(b.type), uint8_t(b.slot), uint8_t(b.kind)});
-      // With it the first draw of a Direct3D 9 shader need not convert it again.
-      const auto reflection = shader.legacy ? shader.legacy->known_reflection() : nullptr;
-      const auto legacy = reflection ? legacy9::reflection_bytes(*reflection) : std::vector<uint8_t>();
-      if (legacy.size() <= maxLegacyBytes) bytes.insert(bytes.end(), legacy.begin(), legacy.end());
-   } catch (const std::bad_alloc &) {
-      bytes.clear(); // The record is optional.
+   uint8_t *const bytes = out.bytes;
+   memcpy(bytes, &r, sizeof(r));
+   uint8_t *p = bytes + sizeof(r);
+   for (unsigned word = 0; word < 4; word++)
+      for (uint32_t bits = r.srvMask[word]; bits; bits &= bits - 1)
+         *p++ = shader.srvKind[word * 32 + __builtin_ctz(bits)];
+   for (const auto &b : shader.bindings) {
+      *p++ = uint8_t(b.type);
+      *p++ = uint8_t(b.slot);
+      *p++ = uint8_t(b.kind);
    }
-   return bytes;
+
+   out.length = size_t(p - bytes);
+   auto &extended = out.extended;
+   if (shader.legacy) {
+      if (const auto reflection = shader.legacy->known_reflection()) {
+         try {
+            extended = legacy9::reflection_bytes(*reflection);
+            if (extended.size() > maxLegacyBytes) extended.clear();
+            if (!extended.empty()) extended.insert(extended.begin(), bytes, p);
+         } catch (const std::bad_alloc &) {
+            extended.clear();
+         }
+      }
+   }
 }
 
-static void remember_graphics_shader(disk_cache *cache, const cache_key key, const std::vector<uint8_t> &record)
+static void remember_graphics_shader(disk_cache *cache, const cache_key key, const ShaderCacheRecord &record)
 {
    if (record.empty()) return;
    disk_cache_put(cache, key, record.data(), record.size(), nullptr);
@@ -766,7 +790,7 @@ static void remember_graphics_shader(disk_cache *cache, const cache_key key, con
 /* Compiles a shader. With a key the code goes into the cache, and the record of
  * the shader with it. `native` gets a copy if there is memory for one. */
 static VkResult generate_shader(Device *dev, const VkShaderCreateInfoEXT &info, const uint8_t *key,
-                                const cache_key shortcut, const std::vector<uint8_t> &record,
+                                const cache_key shortcut, const ShaderCacheRecord &record,
                                 VkShaderEXT *shader, std::vector<uint8_t> *native)
 {
    const VkResult result = dev->vk.CreateShadersEXT(dev->vkdev, 1, &info, nullptr, shader);
@@ -1008,7 +1032,11 @@ VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, Vk
             binary_cache_key(dev, info, compute, key);
             const VkResult cached = import_binary(dev, info, key, shader, program);
             if (cached == VK_SUCCESS) {
-               if (shortcut) remember_graphics_shader(cache, shortcut->key, shader_record(shortcut, key));
+               if (shortcut) {
+                  ShaderCacheRecord record;
+                  encode_shader_record(record, shortcut, key);
+                  remember_graphics_shader(cache, shortcut->key, record);
+               }
                return program.finish(shader);
             }
             if (cached != VK_INCOMPATIBLE_SHADER_BINARY_EXT) return cached;
@@ -1016,8 +1044,10 @@ VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, Vk
          }
          pending = program.announce(info, cache ? key : nullptr, shortcut);
          if (!pending) {
+            ShaderCacheRecord record;
+            if (cache) encode_shader_record(record, shortcut, key);
             const VkResult result = generate_shader(dev, info, cache ? key : nullptr, shortcut ? shortcut->key : nullptr,
-               cache ? shader_record(shortcut, key) : std::vector<uint8_t>(), shader, nullptr);
+               record, shader, nullptr);
             if (result != VK_SUCCESS) return result;
             program.created(info.codeType, *shader);
             return program.finish(shader);
