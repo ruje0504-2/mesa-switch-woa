@@ -639,7 +639,12 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    model_->fault = flushing ? StreamFault{} : fault_;
    for (unsigned k = 0; k < StreamFault::KINDS; k++)
       model_->fault_points[k] = flushing ? 0 : fault_points_[k];
-   model_->on_draw = [this](const StreamDraw &d) { if (!failed() && !inside_) draw_seen(d); };
+   model_->on_draw = [this](const StreamDraw &d) {
+      if (failed() || inside_) return;
+      // A draw reading constants after an invalidation is newer than it.
+      ++clock_;
+      draw_seen(d);
+   };
    model_->on_clear = [this](uint32_t v) { if (!failed() && !inside_) clear_seen(v); };
    model_->on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
    model_->on_barrier = [this](uint32_t m, uint32_t v) { barrier_seen(m, v); };

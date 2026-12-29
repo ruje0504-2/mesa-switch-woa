@@ -101,7 +101,7 @@ struct State {
 /* What one draw should find                                            */
 
 struct ExpectAttribute {
-   unsigned location = 0, bytes = 0;
+   unsigned location = 0, bytes = 0, stream = 0, stride = 0;
    bool empty = false;      /* the declaration does not have it */
    bool instance = false;
    Store data;              /* of every vertex as drawn, or of every instance */
@@ -122,6 +122,7 @@ struct ExpectStage {
 struct ExpectDraw {
    unsigned number = 0, count = 0, instances = 1;
    std::vector<ExpectAttribute> attributes;
+   unsigned uploadStride[3] = {};
    ExpectStage stage[STAGE_PS + 1];
    uint64_t target = 0;
    UINT width = 0, height = 0;
@@ -176,10 +177,16 @@ private:
     * Direct3D 9 shaders cannot see their numbers. */
    bool comparable(uint32_t method) const override
    {
+      // A flush can make the original storage available instead of an
+      // upload of only the attributes used. Check stride with the data.
+      const uint32_t base = NVB197_SET_VERTEX_STREAM_A_FORMAT(0);
+      const uint32_t step = NVB197_SET_VERTEX_STREAM_A_FORMAT(1) - base;
+      if (method >= base && method <= NVB197_SET_VERTEX_STREAM_A_FORMAT(31) && (method - base) % step == 0)
+         return false;
       return method != NVB197_SET_VERTEX_ID_BASE && method != NVB197_SET_GLOBAL_BASE_VERTEX_INDEX &&
              method != NVB197_SET_INDEX_BUFFER_E && method != NVB197_SET_INDEX_BUFFER_F;
    }
-   void check_attribute(const StreamDraw &d, const ExpectAttribute &a);
+   void check_attribute(const StreamDraw &d, const ExpectAttribute &a, uint32_t &streams);
    void check_stage(const ExpectStage &e, unsigned stage);
 
    /* Objects */
@@ -268,7 +275,7 @@ Check9::clear_seen(uint32_t v)
 
 /* Follows one attribute of all vertices the way the vertex fetch unit does. */
 void
-Check9::check_attribute(const StreamDraw &d, const ExpectAttribute &a)
+Check9::check_attribute(const StreamDraw &d, const ExpectAttribute &a, uint32_t &streams)
 {
    const uint32_t attribute = reg(NVB197_SET_VERTEX_ATTRIBUTE_A(a.location));
    const unsigned stream = NVVAL_GET(attribute, NVB197, SET_VERTEX_ATTRIBUTE_A, STREAM);
@@ -290,10 +297,16 @@ Check9::check_attribute(const StreamDraw &d, const ExpectAttribute &a)
       return;
    }
    const uint64_t size = limit + 1 - begin;
-   const uint32_t divisor = reg(NVB197_SET_VERTEX_STREAM_INSTANCE_A(stream)) ?
-                               reg(NVB197_SET_VERTEX_STREAM_A_FREQUENCY(stream)) : 0;
-   if (a.instance != (divisor != 0)) {
-      error("attribute %u steps by %s", a.location, divisor ? "instance" : "vertex");
+   const unsigned upload = expected_.front().uploadStride[a.stream];
+   if (stride != a.stride && stride != upload) {
+      error("attribute %u: stride %u, expected original %u or uploaded %u", a.location, stride, a.stride, upload);
+      return;
+   }
+   streams |= 1u << stream;
+   const bool instanced = reg(NVB197_SET_VERTEX_STREAM_INSTANCE_A(stream)) != 0;
+   const uint32_t divisor = reg(NVB197_SET_VERTEX_STREAM_A_FREQUENCY(stream));
+   if (a.instance != instanced || (instanced && !divisor)) {
+      error("attribute %u steps by %s with frequency %u", a.location, instanced ? "instance" : "vertex", divisor);
       return;
    }
    const unsigned records = a.data.size() / a.bytes;
@@ -451,11 +464,25 @@ Check9::draw_seen(const StreamDraw &d)
    }
    const ExpectDraw &e = expected_.front();
    log("draw %u count %u instances %u topology %x\n", e.number, d.count, d.instances, d.topology);
-   if (d.count != e.count || d.instances != e.instances)
+   if (d.count != e.count || d.instances != e.instances) {
       error("%u vertices and %u instances, Direct3D drew %u and %u", d.count, d.instances, e.count, e.instances);
-   seen.indexed += d.indexed;
+      return;
+   }
+   if (d.indexed) {
+      const uint32_t format = reg(NVB197_SET_INDEX_BUFFER_E);
+      if (format != NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES &&
+          format != NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES) {
+         error("unexpected index format %u", format);
+         return;
+      }
+      const unsigned bytes = format == NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES ? 4 : 2;
+      const uint64_t first = model_->address3d(NVB197_SET_INDEX_BUFFER_A) + uint64_t(d.first) * bytes;
+      read_linear(first, uint64_t(d.count) * bytes, "index buffer");
+      seen.indexed++;
+   }
+   uint32_t streams = 0;
    for (const ExpectAttribute &a : e.attributes)
-      check_attribute(d, a);
+      check_attribute(d, a, streams);
    for (const unsigned s : {STAGE_VS, STAGE_GS, STAGE_PS}) {
       if (e.stage[s].present)
          check_stage(e.stage[s], s);
@@ -470,7 +497,7 @@ Check9::draw_seen(const StreamDraw &d)
    write_surface(target, "the render target");
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
-   state_seen(&d);
+   state_seen(&d, streams);
    expected_.pop_front();
    executed_++;
    seen.draws++;
@@ -1154,6 +1181,9 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
          continue;
       }
       a.bytes = bytes_of(element->Type);
+      a.stream = element->Stream;
+      a.stride = strides[a.stream];
+      e.uploadStride[a.stream] = std::max(e.uploadStride[a.stream], element->Offset + a.bytes);
       a.instance = d.instanced == int(element->Stream);
       const unsigned records = a.instance ? now_.instances : count;
       a.data.resize(size_t(a.bytes) * records);
