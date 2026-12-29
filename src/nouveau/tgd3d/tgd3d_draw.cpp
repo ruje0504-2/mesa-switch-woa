@@ -651,8 +651,9 @@ HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res,
 {
    const uint32_t room = (bytes + 255) & ~255u, bit = 1u << slot;
    Chunk *chunk = dev->currentChunk;
-   VkDeviceSize offset = chunk ? (chunk->used + 255) & ~VkDeviceSize(255) : 0;
-   if (chunk && offset + room <= chunk->size && SUCCEEDED(dev->lost)) {
+   /* No chunk is anywhere near 4 GiB; 32-bit programs notice the difference. */
+   uint32_t offset = chunk ? (uint32_t(chunk->used) + 255) & ~255u : 0;
+   if (chunk && offset + room <= uint32_t(chunk->size) && SUCCEEDED(dev->lost)) {
       chunk->used = offset + room;
       ++chunk->live;
       ++dev->frame.sliceAlloc;
@@ -661,7 +662,7 @@ HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res,
       const HRESULT hr = slice_alloc(dev, room, 256, &fresh);
       if (FAILED(hr)) { TG_ERROR(dev, hr); return hr; }
       chunk = fresh.chunk;
-      offset = fresh.offset;
+      offset = uint32_t(fresh.offset);
    }
    std::memcpy(chunk->cpu + offset, data, bytes);
 

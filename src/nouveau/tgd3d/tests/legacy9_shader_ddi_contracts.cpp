@@ -1124,14 +1124,22 @@ void native_buffer_reuse()
    // Discarding replaces the storage: only the drawn range is sent.
    write(5, Discard, true);
    const auto before = io.bufferUploadBytes;
+   UINT drawn = io.draws;
    io.failBufferUpload = true;
-   CHECK(draw(5) == E_OUTOFMEMORY && !io.bufferRenames);
+   CHECK(draw(5) == E_OUTOFMEMORY && !io.bufferRenames && io.draws == drawn);
    CHECK(draw(5) == S_OK && io.bufferRenames == 1 && io.bufferUploadBytes <= before + triangle);
    for (UINT i = 6; i < 20; ++i) {
       write(i, Promise);
       CHECK(draw(i) == S_OK && io.bufferRenames == 1);
    }
-   CHECK(io.bufferUploadBytes <= before + 15 * triangle);
+   // Every draw after a lock sends what it reads and may fail in that.
+   write(20, Promise);
+   write(21, Promise);
+   CHECK(draw(20) == S_OK);
+   drawn = io.draws;
+   io.failBufferUpload = true;
+   CHECK(draw(21) == E_OUTOFMEMORY && io.draws == drawn);
+   CHECK(draw(21) == S_OK && io.bufferRenames == 1 && io.bufferUploadBytes <= before + 17 * triangle);
    // Discarding for every draw must not take new storage of the full size each time.
    const UINT maps = io.vertexMaps, renames = io.bufferRenames;
    for (UINT i = 0; i < 100; ++i) {
@@ -1188,6 +1196,18 @@ void native_buffer_reuse()
    std::copy_n(&model[9 * 1], 9, io.expected.begin());
    const D3DDDIARG_DRAWINDEXEDPRIMITIVE second{D3DPT_TRIANGLELIST, 0, 0, UINT(numbers.size()), 3, 1};
    CHECK(t.pfnDrawIndexedPrimitive(device, &second) == S_OK && f.device.indexBuffer == R(indices->resource()));
+
+   // A successful status from a completed draw must never request a second draw.
+   const auto savedDraw = f.legacy.graphics.pfnDrawIndexed;
+   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE, UINT, UINT, INT) APIENTRY {
+      ++nativeIo->draws;
+      nativeIo->owner->error = HRESULT(2);
+   };
+   const UINT submitted = io.draws;
+   CHECK(t.pfnDrawIndexedPrimitive(device, &second) == HRESULT(2));
+   CHECK(io.draws == submitted + 1);
+   f.legacy.graphics.pfnDrawIndexed = savedDraw;
+
    D3DDDIARG_LOCK lock{indices};
    lock.Flags.WriteOnly = lock.Flags.RangeValid = 1;
    lock.Range.Offset = lock.Range.Size = 6;
@@ -1624,6 +1644,12 @@ void native_constant_ranges()
    CHECK(integers.size() == 256 && !std::memcmp(&integers[32], loop, 16) && integers[48] == 0xcd && integers[255] == 0xcd);
    CHECK(t.pfnSetVertexShaderConstI(device, &i3, loop) == S_OK);
    CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK && f.io.cbMapAttempts == maps + 1);
+   const INT longer[]{2, 1, 0, 3};
+   CHECK(t.pfnSetVertexShaderConstI(device, &i2, longer) == S_OK);
+   draws = f.io.draws;
+   f.io.failConstantMap = true;
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == E_OUTOFMEMORY && f.io.draws == draws && !f.io.failConstantMap);
+   CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK && !std::memcmp(&integers[32], longer, 16));
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 }
 
@@ -3946,6 +3972,52 @@ void native_diffuse_input()
    CHECK(t.pfnSetRenderState(dev,&dither)==S_OK && draw()==S_OK);
    dither.Value = 1;
    CHECK(t.pfnSetRenderState(dev,&dither)==D3DERR_NOTAVAILABLE && draw()==S_OK);
+}
+
+// A draw from the application's own buffers which fails on the way, because
+// the driver cannot supply what they lack, or at its end.
+void native_failed_draws()
+{
+   NativeFixture f;
+   auto &t = f.table;
+   HANDLE device = &f.legacy;
+   static HRESULT outcome;
+   outcome = S_OK;
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY {
+      ++nativeIo->draws;
+      nativeIo->owner->error = outcome;
+   };
+   const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x8000000a, 0x900f0001,
+      0x02000001, 0xc00f0000, 0x90e40000, 0x02000001, 0xd00f0000, 0x90e40001, 0xffff};
+   const UINT ps[]{0xffff0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0x800f0800, 0x90e40000, 0xffff};
+   D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+   D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+   CHECK(t.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && t.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK);
+   CHECK(t.pfnCreatePixelShader(device, &p, ps) == S_OK && t.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
+   const D3DDDIVERTEXELEMENT elements[]{{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+      {0, 12, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0}};
+   D3DDDIARG_CREATEVERTEXSHADERDECL colored{}, plain{};
+   colored.NumVertexElements = 2;
+   plain.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &colored, elements) == S_OK && t.pfnCreateVertexShaderDecl(device, &plain, elements) == S_OK);
+   const BYTE data[48]{};
+   auto *buffer = native_buffer(f, data, sizeof(data));
+   const D3DDDIARG_SETSTREAMSOURCE stream{0, buffer, 0, 16};
+   D3DDDIARG_DRAWPRIMITIVE triangle{};
+   triangle.PrimitiveType = D3DPT_TRIANGLELIST;
+   triangle.PrimitiveCount = 1;
+   const auto draw = [&] { return t.pfnDrawPrimitive(device, &triangle, nullptr); };
+   CHECK(t.pfnSetStreamSource(device, &stream) == S_OK && t.pfnSetVertexShaderDecl(device, colored.ShaderHandle) == S_OK);
+   CHECK(draw() == S_OK && draw() == S_OK && f.io.draws == 2 && !f.io.vertexMaps);
+   CHECK(t.pfnSetVertexShaderDecl(device, plain.ShaderHandle) == S_OK);
+   f.io.failBufferCreate = true;
+   CHECK(draw() == E_OUTOFMEMORY && !f.io.failBufferCreate && f.io.draws == 2);
+   CHECK(draw() == S_OK && white_diffuse_capacity(&f.legacy) == sizeof(DWORD) && f.io.draws == 3 && !f.io.vertexMaps);
+   outcome = E_OUTOFMEMORY;
+   CHECK(draw() == E_OUTOFMEMORY && f.io.draws == 4);
+   outcome = S_OK;
+   CHECK(draw() == S_OK && f.io.draws == 5 && !f.io.vertexMaps);
+   CHECK(t.pfnDestroyResource(device, buffer) == S_OK);
 }
 
 void native_missing_vertex_inputs()
@@ -6361,6 +6433,7 @@ void legacy9_shader_ddi_contracts()
    common_sampler_cube_mode();
    native_missing_vertex_inputs();
    native_diffuse_input();
+   native_failed_draws();
    native_vertex_formats();
    native_multiple_streams();
    native_small_topology(D3DPT_TRIANGLEFAN);

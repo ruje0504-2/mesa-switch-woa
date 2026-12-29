@@ -189,6 +189,7 @@ std::shared_ptr<const ShaderInterface> ShaderSource::reflection() const
    return m_reflection;
 }
 HRESULT prepare_texture(Surface *) { return S_OK; }
+HRESULT snapshot_target(Surface *) { std::abort(); }
 HRESULT texture_view(Surface *, bool, D3D10DDI_HSHADERRESOURCEVIEW *) { return S_OK; }
 HRESULT use_buffer(Surface *, UINT, UINT, bool, BufferUse *use) { *use = BufferUse::Ready; return S_OK; }
 }
