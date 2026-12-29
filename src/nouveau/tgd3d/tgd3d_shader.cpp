@@ -504,7 +504,10 @@ bool lower_stream_output(const Shader *shader, ir::Builder &builder, const Strea
    return lowered == components;
 }
 
-VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, ShaderProgram **program)
+/* `background`: nobody needs the shader yet. If there is a program but no
+ * handle, its code is still being generated; without both it is an error. */
+VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, ShaderProgram **program,
+                    bool background = false)
 {
    Device *dev = shader->dev;
    const VulkanCaps &caps = *dev->caps;
@@ -574,7 +577,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
       trace(TGD3D_TRACE_SHADER, hr,
             (uint64_t)shader->stage << 32 | (uint32_t)sourceTokens.size(),
             (end - begin) * 1000000 / (uint64_t)frequency.QuadPart);
-      if (result != VK_SUCCESS || !handle) {
+      if (result != VK_SUCCESS || (!handle && !*program)) {
          trace(TGD3D_TRACE_SHADER_BACKEND_ERROR, result,
                (uint64_t(shader->stage) << 32) | (uint32_t(binaryCache) << 16) |
                (uint32_t(handle != VK_NULL_HANDLE) << 8) | uint32_t(info.codeType), identity);
@@ -591,7 +594,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
    };
 
    GraphicsShaderShortcut shortcut;
-   ShaderProgramRequest request{shader, key, capture, program};
+   ShaderProgramRequest request{shader, key, capture, program, background};
    const bool observeLookup = dev->adapter->vk.graphicsShaderShortcut && trace_timing_enabled();
    const uint64_t lookupBegin = observeLookup ? qpc_now() : 0;
    if (lookup_graphics_shader(shader, key, capture, container, shortcut)) {
@@ -823,12 +826,12 @@ void create_shader(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER 
       if (passthrough) return;
       shader->variants.reserve(1);
       classes = declared_classes(*shader);
-      base = compile(shader, classes, shader->so.get(), &program);
+      base = compile(shader, classes, shader->so.get(), &program, true);
    } catch (const std::bad_alloc &) {
       shader_create_failed(shader, E_OUTOFMEMORY);
       return;
    }
-   if (!base) {
+   if (!base && !program) {
       shader_create_failed(shader, FAILED(shader->error) ? shader->error : E_FAIL);
       return;
    }
@@ -888,9 +891,11 @@ void APIENTRY DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER handle)
       }
    }
    for (const auto &variant : shader->variants) {
-      if (variant.program)
+      if (variant.program) {
+         if (!variant.shader && shader->computeSet)
+            detach_shader_program(dev, variant.program);
          release_shader_program(dev, variant.program, dev->lastSeq());
-      else
+      } else
          defer(dev, DeferredType::Shader, (uint64_t)variant.shader, dev->lastSeq());
    }
    defer(dev, DeferredType::PipelineLayout, (uint64_t)shader->computeLayout, dev->lastSeq());
@@ -980,8 +985,8 @@ HRESULT create_legacy9_shader(Device *dev, const std::shared_ptr<const legacy9::
    try {
       shader->variants.reserve(1);
       ShaderProgram *program = nullptr;
-      VkShaderEXT base = compile(shader, 0, nullptr, &program);
-      if (base) {
+      VkShaderEXT base = compile(shader, 0, nullptr, &program, true);
+      if (base || program) {
          shader->variants.push_back({0, base, {}, program});
          return S_OK;
       }
@@ -1029,14 +1034,37 @@ void APIENTRY CsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER handle)
    dev->stage[STAGE_CS].shader = shader;
 }
 
+/* The first use of a variant whose code was not there when its shader was
+ * created. If there never was any, it gives up its program. */
+[[gnu::noinline]]
+static bool finish_later_variant(Shader *shader, ShaderVariant &variant)
+{
+   Device *dev = shader->dev;
+   const uint64_t phase = (UINT64_C(4) << 32) | shader->stage;
+   trace(TGD3D_TRACE_SHADER_PHASE, E_PENDING, phase, (uintptr_t)shader);
+   const VkResult result = finish_shader_program(dev, variant.program, &variant.shader);
+   trace(TGD3D_TRACE_SHADER_PHASE, result == VK_SUCCESS ? S_OK : E_FAIL, phase, (uintptr_t)shader);
+   if (result == VK_SUCCESS)
+      return true;
+   release_shader_program(dev, variant.program, 0);
+   variant.program = nullptr;
+   return false;
+}
+
 VkShaderEXT shader_variant(Shader *shader, uint64_t key, const std::shared_ptr<const StreamOutput> &capture)
 {
    if (!shader || FAILED(shader->dev->lost) || FAILED(shader->error))
       return VK_NULL_HANDLE;
-   for (const auto &variant : shader->variants)
-      if (variant.key == key && (variant.capture == capture ||
-          (variant.capture && capture && *variant.capture == *capture)))
-         return variant.shader;
+   for (auto it = shader->variants.begin(); it != shader->variants.end(); ++it) {
+      if (it->key != key || !(it->capture == capture ||
+          (it->capture && capture && *it->capture == *capture))) continue;
+      if (it->shader || finish_later_variant(shader, *it))
+         return it->shader;
+      /* As if it had never been compiled in advance: once more, and whatever
+       * goes wrong then is reported like for any other variant. */
+      shader->variants.erase(it);
+      break;
+   }
    VkShaderEXT handle;
    ShaderProgram *program = nullptr;
    try {

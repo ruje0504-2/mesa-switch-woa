@@ -1079,7 +1079,8 @@ std::vector<uint8_t>
 Check9::machine_code(const Shader &shader)
 {
    Device *dev = state();
-   const VkShaderEXT handle = shader.variants.at(0).shader;
+   /* Its code may still be on its way. */
+   const VkShaderEXT handle = shader_variant(const_cast<Shader *>(&shader), shader.variants.at(0).key);
    size_t size = 0;
    std::vector<uint8_t> data;
    if (dev->vk.GetShaderBinaryDataEXT(dev->vkdev, handle, &size, nullptr) == VK_SUCCESS) data.resize(size);
@@ -1505,7 +1506,7 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
       serial_ = extents_ = 0;
       draws_expected_ = 0;
       {
-         Device9 device(adapter);
+         Device9 device(adapter, threads_allowed_);
          d3d_ = &device;
          now_ = {};
          create();

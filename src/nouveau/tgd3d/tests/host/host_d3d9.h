@@ -38,7 +38,7 @@ struct Vertex9 { float x, y, z; UINT color; float u, v; };
  * return an HRESULT. */
 class Device9 {
 public:
-   explicit Device9(Adapter &adapter);
+   explicit Device9(Adapter &adapter, bool threads = true); /* may the driver have some? */
    ~Device9();
    Device9(const Device9 &) = delete;
 

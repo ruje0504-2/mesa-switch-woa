@@ -658,6 +658,8 @@ struct SubmittedCommands {
 
 /* Waits a moment for the thread inside a DeviceDdiMutex, for the polls-th time. */
 void ddi_lock_poll(unsigned polls);
+bool process_is_exiting(); /* and has ended all other threads */
+void end_process_if_exiting(); /* for whoever waits for a lock which such a thread may have held */
 
 /* Trim notifications can enter from a runtime worker even for a device
  * created with SINGLETHREADED. Keep its cache/resource walk in the same
@@ -869,6 +871,20 @@ struct FrameStats {
    uint64_t backpressureNs = 0;
 };
 
+/* Threads which generate the code of shaders while the application creates the
+ * next ones. A draw which cannot wait for them takes a program from the queue
+ * and does it itself. Device::shaderProgramsLock guards everything here. */
+struct ShaderCompiler {
+   CONDITION_VARIABLE work = CONDITION_VARIABLE_INIT; /* something is in the queue, or the end */
+   CONDITION_VARIABLE done = CONDITION_VARIABLE_INIT; /* a program is finished */
+   ShaderProgram *first = nullptr, *last = nullptr;   /* the queue */
+   uint32_t waiting = 0;   /* in the queue */
+   uint32_t compiling = 0; /* taken from it by whomever */
+   uint32_t limit = 0;     /* on the threads; without any the application waits for its shaders */
+   uint32_t threads = 0, idle = 0;
+   uint32_t linger = 2000; /* milliseconds after which a thread without work leaves */
+};
+
 struct Device : DeviceSlot {
    Device();
    Device(const Device &) = delete;
@@ -908,6 +924,7 @@ struct Device : DeviceSlot {
    std::unordered_multimap<uint64_t, ShaderProgram *> shaderPrograms;
    ShaderProgram *retiredShaderPrograms = nullptr;
    bool shaderProgramsClosed = false;
+   ShaderCompiler shaderCompiler;
    RuntimeQueueState *runtimeQueue = nullptr;
    wsi_win32_runtime runtimeTransport = {};
    bool runtimeQueueAccepted = false;
@@ -1304,7 +1321,7 @@ VkShaderEXT shader_variant(Shader *shader, uint64_t key, const std::shared_ptr<c
 static inline VkShaderEXT first_shader_variant(Shader *shader, uint64_t key)
 {
    if (!shader->variants.empty() && shader->variants[0].key == key && !shader->variants[0].capture &&
-       SUCCEEDED(shader->error) && SUCCEEDED(shader->dev->lost))
+       shader->variants[0].shader && SUCCEEDED(shader->error) && SUCCEEDED(shader->dev->lost))
       return shader->variants[0].shader;
    return shader_variant(shader, key);
 }
@@ -1316,9 +1333,19 @@ struct GraphicsShaderShortcut;
 VkResult create_shader_cached(Device *dev, const VkShaderCreateInfoEXT &info, VkShaderEXT *shader,
                               const Shader *compute = nullptr, const GraphicsShaderShortcut *shortcut = nullptr,
                               ShaderProgramRequest *program = nullptr);
+/* How many threads may compile for a device; 0 if none can or shall. `allowed`
+ * tells whether application and runtime let the driver have threads. */
+uint32_t shader_compiler_threads(const Adapter *adapter, bool allowed);
+/* The handle of a program which has none yet. Compiles it unless a thread is
+ * already about to finish it. */
+VkResult finish_shader_program(Device *dev, ShaderProgram *program, VkShaderEXT *shader);
+/* Before the layouts go with which the program was created. */
+void detach_shader_program(Device *dev, ShaderProgram *program);
 void release_shader_program(Device *dev, ShaderProgram *program, uint64_t sequence);
 void retire_shader_programs(Device *dev, uint64_t completed);
-void seal_shader_programs(Device *dev);
+/* No thread is inside the Vulkan driver any more. False if one never comes out
+ * because the process is ending. */
+bool seal_shader_programs(Device *dev);
 void destroy_shader_programs(Device *dev); /* only after the existing idle proof */
 
 /* tgd3d_draw.cpp */

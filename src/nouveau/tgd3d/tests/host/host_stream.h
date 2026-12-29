@@ -68,7 +68,7 @@ public:
    bool failed() const { return !error_.empty(); }
 
    /* The program around it. Usage:
-    * <program> <driver> <log> [seeds] [operations] [without-queries] [bind:N|constant:N|state:N]
+    * <program> <driver> <log> [seeds] [operations] [without-queries] [with-threads] [bind:N|constant:N|state:N]
     * A driver may end a render pass for a query, or only for some. Drivers
     * whose logs shall be compared have to run without queries. */
    using Create = std::function<std::unique_ptr<StreamCheck>(const char *log, StreamFault fault)>;
@@ -129,6 +129,9 @@ protected:
    std::unique_ptr<StreamModel> model_;
    std::unique_ptr<StreamBindings> bindings_;
    bool with_queries_ = true;
+   bool threads_allowed_ = true;     /* to the driver, for this device */
+   int references_ = 0;              /* to the module before there is the device */
+   uint64_t by_threads_ = 0;         /* shaders compiled by then */
    bool late_ = false;               /* run submissions as late as possible */
    bool flushing_ = false;
    uint64_t clock_ = 1, idle_ = 1, constants_invalidated_ = 1, texels_invalidated_ = 1;

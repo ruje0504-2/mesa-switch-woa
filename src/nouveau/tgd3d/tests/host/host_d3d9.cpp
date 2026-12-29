@@ -80,7 +80,7 @@ void Device9::check(HRESULT hr, const char *what) const
    abort();
 }
 
-Device9::Device9(Adapter &adapter)
+Device9::Device9(Adapter &adapter, bool threads)
 {
    fill_callbacks(&callbacks);
    D3DDDIARG_CREATEDEVICE args = {};
@@ -89,6 +89,7 @@ Device9::Device9(Adapter &adapter)
    args.Version = D3D_UMD_INTERFACE_VERSION_WDDM2_0;
    args.pCallbacks = &callbacks;
    args.pDeviceFuncs = &ddi;
+   args.Flags.AllowMultithreading = threads;
    check(tgd3d::legacy9_create_device(&adapter.state, &args), "CreateDevice");
    handle = args.hDevice;
    initialize();
