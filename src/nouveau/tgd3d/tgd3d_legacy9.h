@@ -206,7 +206,7 @@ struct TextureLevel {
 
 struct Surface {
    LegacyDevice *owner;
-   Surface *next = nullptr;
+   Surface *next = nullptr, *previous = nullptr; // In LegacyDevice::surfaces.
    UINT width, height;
    UINT samples = 1;
    DXGI_FORMAT format;
@@ -263,9 +263,14 @@ inline Surface *find_surface(LegacyDevice *dev, HANDLE handle)
 
 inline void register_surface(LegacyDevice *dev, Surface *surface)
 {
-   surface->next = dev->surfaces;
-   dev->surfaces = surface;
+   link_first(dev->surfaces, surface);
    dev->surfaceIndex.insert(surface);
+}
+
+inline void unregister_surface(LegacyDevice *dev, Surface *surface)
+{
+   dev->surfaceIndex.erase(surface);
+   unlink_item(dev->surfaces, surface);
 }
 
 inline void LegacyDevice::bind_texture(UINT index, Surface *texture) {

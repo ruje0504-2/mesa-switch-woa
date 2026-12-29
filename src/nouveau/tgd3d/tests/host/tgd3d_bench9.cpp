@@ -9,6 +9,8 @@
 #include "host_bench.h"
 #include "host_d3d9.h"
 
+#include <deque>
+
 using namespace host;
 
 namespace {
@@ -32,6 +34,7 @@ struct Scene : Device9 {
    HANDLE newest[2] = {};
    HANDLE pictures[2], painted, video, system;   /* render targets to sample, a picture which the CPU changes */
    std::vector<UINT> image = std::vector<UINT>(256 * 256 * 2, 0x80402010);
+   std::deque<HANDLE> level;                     /* what an application loads and drops at once */
 
    explicit Scene(Adapter &adapter) : Device9(adapter)
    {
@@ -67,6 +70,7 @@ struct Scene : Device9 {
       for (unsigned i = 0; i < 36; i++) batch_indices.push_back(i % BATCH);
    }
 
+   void destroy(HANDLE resource) { check(ddi.pfnDestroyResource(handle, resource), "DestroyResource"); }
    void mesh(unsigned i)
    {
       stream(0, vertices[i % MESHES], 0, sizeof(Vertex9));
@@ -152,7 +156,11 @@ struct Scene : Device9 {
       draw_mesh();
    }
    void end() { flush(); }
-   void prepare(const char *) {}
+   void prepare(const char *name)
+   {
+      if (!strcmp(name, "9_new_texture_2000") && level.empty())
+         for (unsigned i = 0; i < 2000; i++) level.push_back(texture(4, 4, 1, D3DDDIFMT_A8R8G8B8, image.data()));
+   }
 };
 
 const BenchCase<Scene> cases[] = {
@@ -274,6 +282,12 @@ const BenchCase<Scene> cases[] = {
        s.user_stream(0, s.batch.data(), sizeof(Vertex9));
        const D3DDDIARG_DRAWPRIMITIVE2 d = {D3DPT_LINELIST, 0, BATCH / 2};
        s.check(s.ddi.pfnDrawPrimitive2(s.handle, &d), "DrawPrimitive2"); }, 1000, "12 lines from user memory"},
+   {"9_new_texture", [](Scene &s, unsigned) {
+       const HANDLE t = s.texture(64, 64, 1, D3DDDIFMT_A8R8G8B8, s.image.data());
+       s.bind_texture(0, t); s.draw_mesh(); s.destroy(t); }, 100, "create, use and destroy a texture"},
+   {"9_new_texture_2000", [](Scene &s, unsigned) {
+       s.level.push_back(s.texture(4, 4, 1, D3DDDIFMT_A8R8G8B8, s.image.data()));
+       s.destroy(s.level.front()); s.level.pop_front(); }, 100, "create a texture and destroy the oldest of 2000"},
    {"9_flush", [](Scene &s, unsigned i) { s.matrix(i); s.draw_mesh(); s.flush(); }, 100,
     "four constants, one draw, one submission"},
 };
