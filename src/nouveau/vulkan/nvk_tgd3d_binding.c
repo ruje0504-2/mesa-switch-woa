@@ -102,35 +102,19 @@ nvk_tgd3d_mark_constant_buffers(struct nvk_cmd_buffer *cmd, uint32_t count,
    push_set->size_B = sizeof(push_set->buffers);
 }
 
-static void VKAPI_CALL
-nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
-                               uint32_t count,
-                               const struct nvk_tgd3d_constant_buffer *buffers)
+/* The shaders of the next draw are those of the previous one, so what they
+ * find in their slots only depends on the buffers.  Most often nothing else
+ * changes between the two and the draw has nothing left to look at.
+ */
+static ALWAYS_INLINE void
+nvk_tgd3d_bind_constant_buffers(struct nvk_cmd_buffer *cmd, uint32_t count,
+                                const struct nvk_tgd3d_constant_buffer *buffers)
 {
-   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
    struct nvk_graphics_state *gfx = &cmd->state.gfx;
-   struct nvk_descriptor_state *desc = &gfx->descriptors;
    const struct nvk_physical_device *pdev =
       nvk_device_physical(nvk_cmd_buffer_device(cmd));
-
-   /* See nvk_shader::ubo_cbuf_slot */
-   assert(set == 0);
-
-   if (unlikely(desc->sets[0].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)) {
-      nvk_tgd3d_begin_constant_buffers(command, set, count, buffers);
-      return;
-   }
-   if (gfx->shaders_dirty || unlikely(count > NVK_TGD3D_MAX_BINDS)) {
-      nvk_tgd3d_mark_constant_buffers(cmd, count, buffers);
-      return;
-   }
-
-   /* The shaders of the next draw are those of the previous one, so what they
-    * find in their slots only depends on the buffers.  Most often nothing else
-    * changes between the two and the draw has nothing left to look at.
-    */
    struct nvk_push_descriptor_set *push_set =
-      nvk_cmd_push_descriptors(cmd, desc, 0);
+      nvk_cmd_push_descriptors(cmd, &gfx->descriptors, 0);
    struct nv_push push =
       nvk_cmd_buffer_push_begin(cmd, count * NVK_TGD3D_BIND_DW);
    struct nv_push *p = &push;
@@ -161,6 +145,27 @@ nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
 }
 
 static void VKAPI_CALL
+nvk_tgd3d_set_constant_buffers(VkCommandBuffer command, uint32_t set,
+                               uint32_t count,
+                               const struct nvk_tgd3d_constant_buffer *buffers)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
+   const struct nvk_graphics_state *gfx = &cmd->state.gfx;
+
+   /* See nvk_shader::ubo_cbuf_slot */
+   assert(set == 0);
+
+   if (unlikely(gfx->descriptors.sets[0].type != NVK_DESCRIPTOR_SET_TYPE_PUSH))
+      nvk_tgd3d_begin_constant_buffers(command, set, count, buffers);
+   else if (gfx->shaders_dirty || unlikely(count > NVK_TGD3D_MAX_BINDS))
+      nvk_tgd3d_mark_constant_buffers(cmd, count, buffers);
+   else if (count == 1) /* The registers of a Direct3D 9 shader, mostly. */
+      nvk_tgd3d_bind_constant_buffers(cmd, 1, buffers);
+   else
+      nvk_tgd3d_bind_constant_buffers(cmd, count, buffers);
+}
+
+static void VKAPI_CALL
 nvk_tgd3d_set_handles(VkCommandBuffer command, uint32_t first, uint32_t count,
                       const uint32_t *handles)
 {
@@ -176,7 +181,10 @@ nvk_tgd3d_set_handles(VkCommandBuffer command, uint32_t first, uint32_t count,
    P_1INC(p, NV9097, LOAD_CONSTANT_BUFFER_OFFSET);
    P_NV9097_LOAD_CONSTANT_BUFFER_OFFSET(p,
       nvk_root_descriptor_offset(dynamic_buffers) + first * sizeof(uint32_t));
-   P_INLINE_ARRAY(p, handles, count);
+   if (count == 1) /* Another texture for one stage: no call of memcpy(). */
+      P_INLINE_DATA(p, handles[0]);
+   else
+      P_INLINE_ARRAY(p, handles, count);
    nvk_cmd_buffer_push_commit(cmd, p);
 }
 
