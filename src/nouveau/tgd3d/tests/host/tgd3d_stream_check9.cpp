@@ -101,7 +101,8 @@ struct State {
 /* What one draw should find                                            */
 
 struct ExpectAttribute {
-   unsigned location = 0, bytes = 0, stream = 0, stride = 0;
+   static constexpr unsigned synthetic = ~0u;
+   unsigned location = 0, bytes = 0, stream = synthetic, stride = 0;
    bool empty = false;      /* the declaration does not have it */
    bool instance = false;
    Store data;              /* of every vertex as drawn, or of every instance */
@@ -297,7 +298,8 @@ Check9::check_attribute(const StreamDraw &d, const ExpectAttribute &a, uint32_t 
       return;
    }
    const uint64_t size = limit + 1 - begin;
-   const unsigned upload = expected_.front().uploadStride[a.stream];
+   // A synthesized white diffuse color is a single constant vertex.
+   const unsigned upload = a.stream == ExpectAttribute::synthetic ? 0 : expected_.front().uploadStride[a.stream];
    if (stride != a.stride && stride != upload) {
       error("attribute %u: stride %u, expected original %u or uploaded %u", a.location, stride, a.stride, upload);
       return;
