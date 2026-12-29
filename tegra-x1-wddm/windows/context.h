@@ -26,6 +26,7 @@ struct _TG_GPU_PROCESS {
     UINT PagingReferences;
     DXGK_CREATEPROCESSFLAGS Flags;
     TG_GPU_INTERNAL_VA Internal;
+    UINT64 Serial; /* never used again for another process of this start */
     BOOLEAN Closing;
 };
 struct _TG_GPU_DEVICE {
@@ -81,8 +82,11 @@ struct _TG_GPU_CONTEXT_ENGINE {
     PVOID VideoOwner;
     NTSTATUS (*VideoCloseDevice)(PVOID Owner, TG_GPU_DEVICE *Device);
     TG_GPU_PRIVATE_MEMORY Commands;
+    /* What Commands holds; used only by the owner of the execution slot. */
+    struct tg_gpu_command_memory CommandMemory;
     TG_GPU_GRAPHICS_TEMPLATE Graphics;
     UINT GraphicsGeneration,ContextSerial;
+    UINT64 ProcessSerial;
     /* The cold backend must map Commands' USERD page into its retained BAR1
      * root and program FIFO_BAR1_BASE before making this mapping ready. */
     UINT32 UserdBar1Offset;

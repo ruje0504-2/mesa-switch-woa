@@ -291,6 +291,9 @@ struct _TG_GPU_CONTEXT_ENGINE {
     KSPIN_LOCK Lock;LIST_ENTRY Contexts;BOOLEAN Stopping;DXGKRNL_INTERFACE Dxgk;
     TG_GPU_CONTEXT_WORK *Active,*Notification;PVOID QueueOwner,HardwareOwner;
     TG_GPU_PRIVATE_MEMORY Commands;
+#ifdef TG_GPU_COMMAND_PAGE /* --tree can name a tree from before this record */
+    struct tg_gpu_command_memory CommandMemory;
+#endif
     struct {TG_GPU_PRIVATE_MEMORY Memory;SIZE_T ImageBytes;} Graphics;
     UINT GraphicsGeneration;UINT32 UserdBar1Offset;BOOLEAN UserdBar1Ready;
     struct tg_gpu_channel Channel;

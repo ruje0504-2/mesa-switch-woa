@@ -179,6 +179,7 @@ NTSTATUS APIENTRY TgGpuDdiCreateProcess(HANDLE adapter, DXGKARG_CREATEPROCESS *a
     if (!NT_SUCCESS(status)) {
         KeReleaseSpinLock(&e->Lock,irql); ExFreePoolWithTag(p,TAG); return status;
     }
+    p->Serial=++e->ProcessSerial;
     InsertTailList(&e->Processes,&p->Link);
     KeReleaseSpinLock(&e->Lock,irql);
     a->hKmdProcess=p;
@@ -712,16 +713,17 @@ NTSTATUS TgGpuPrepareContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w
     }
     if(NT_SUCCESS(status))status=TgGpuMapContextGraphics(&c->Device->Process->Internal,&c->Instance);
     KeReleaseSpinLock(&e->Lock,irql);
-    /* This clears 16 KiB of uncached control memory. HardwareBusy and the
-     * retained context reference keep this exclusive execution slot alive;
-     * do not make a DPC or another CPU spin across the clear and RAMFC setup.
+    /* This writes uncached control memory: 16 KiB the first time, afterwards
+     * USERD and the words in use. HardwareBusy and the retained context
+     * reference keep this exclusive execution slot alive; do not make a DPC or
+     * another CPU spin across the clear and RAMFC setup.
      * Shared process PTE publication above remains under Engine.Lock. */
     uint32_t gp_put=0;
     if (NT_SUCCESS(status) && !tg_gpu_prepare_indirect_submission(e->Commands.CpuAddress,e->Commands.Bytes,
         (UINT64)e->Commands.SystemPhysicalAddress.QuadPart,w->InternalVa,
         c->Instance.CpuAddress,c->Instance.Bytes,(UINT64)c->Instance.SystemPhysicalAddress.QuadPart,
         w->DmaAddress,w->DmaBytes,w->IndirectAddress,w->IndirectBytes,
-        w->IndirectSuffixOffset,w->Expected,&gp_put)) status=STATUS_INVALID_PARAMETER;
+        w->IndirectSuffixOffset,w->Expected,&gp_put,&e->CommandMemory)) status=STATUS_INVALID_PARAMETER;
     KeAcquireSpinLock(&e->Lock,&irql);
     if (NT_SUCCESS(status)) { w->GpPut=gp_put;TgGpuDataSyncBarrier();w->Prepared=TRUE; }
     w->HardwareBusy=FALSE;

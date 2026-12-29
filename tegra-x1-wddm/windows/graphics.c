@@ -70,6 +70,9 @@ NTSTATUS TgGpuMapContextGraphics(TG_GPU_INTERNAL_VA *v,const TG_GPU_PRIVATE_MEMO
     UINT64 physical;volatile UINT64 *pt;
     if(!internal_valid(v) || !instance_valid(m))return STATUS_INVALID_PARAMETER;
     physical=(UINT64)m->SystemPhysicalAddress.QuadPart+TG_GPU_CONTEXT_GR_OFFSET;
+    /* Mostly the context which ran last runs again. This table belongs to the
+     * driver alone, and only this function and the next write these entries. */
+    if(v->GraphicsPhysical==physical)return STATUS_SUCCESS;
     for(UINT i=0;i<TG_GPU_CONTEXT_GR_BYTES/PAGE_SIZE;++i) {
         BOOLEAN read_only=i*PAGE_SIZE>=TG_GPU_CONTEXT_ACCESS_OFFSET;
         if(!tg_gpu_pte_4k(physical+(UINT64)i*PAGE_SIZE,read_only,true,&entries[i]))
