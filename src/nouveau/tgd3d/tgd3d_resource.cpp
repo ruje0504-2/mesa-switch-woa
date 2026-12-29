@@ -634,8 +634,10 @@ static HRESULT create_resource(Device *dev, const D3D10DDIARG_CREATERESOURCE *de
    if (info->flags & FMT_NV12) {
       /* NVDEC's real tiled DPB is owned by the KMD. The public output is a
        * distinct linear NV12 allocation populated only after completion.
-       * Array slices have independent Y/UV extents and retain normal WDDM
-       * backing, CPU map, copy and retirement ownership. */
+       * Array slices have independent Y/UV extents. The CPU writes, copies
+       * and reads them, and no view, copy or handle leads the GPU or another
+       * process there. So they are ordinary memory, which it reads through
+       * its cache. */
       if (!video_device_supported(dev) || res->dim != D3D10DDIRESOURCE_TEXTURE2D ||
           res->mips != 1 || res->arraySize > TGD3D_DXVA_H264_SURFACES ||
           !tg_nvdec_output_size_supported(res->width, res->height) ||
@@ -646,7 +648,7 @@ static HRESULT create_resource(Device *dev, const D3D10DDIARG_CREATERESOURCE *de
       res->kind = ResKind::Staging;
       res->maps.resize(res->arraySize);
       staging_layout(res, info);
-      hr = resource_slice_alloc(res, &res->slice);
+      hr = process_slice_alloc(dev, res->size, &res->slice);
       if (FAILED(hr)) return hr;
       for (UINT sub = 0; desc->pInitialDataUP && sub < res->arraySize; ++sub) {
          const auto &up = desc->pInitialDataUP[sub];
@@ -2015,6 +2017,12 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
                    saved ? bytes : sl.rowPitch, bytes, rows);
       delete[] saved;
       return true;
+   }
+
+   /* NV12 is copied between NV12 textures only, all of which the CPU keeps. */
+   if ((info->flags & FMT_NV12) || dst->format == DXGI_FORMAT_NV12) {
+      TG_ERROR(dev, E_INVALIDARG);
+      return false;
    }
 
    const VkOffset3D from = {box->left, box->top, box->front}, to = {(int32_t)dx, (int32_t)dy, (int32_t)dz};
