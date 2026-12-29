@@ -53,6 +53,35 @@ void state_controls() {
    require(p.update(36,0x7fc00000)==FragmentUpdate::Invalid && p.fog_words()==before && p.fogVersion==version,"invalid fog input does not mutate effective data");
    require(p.update(99,1)==FragmentUpdate::Unhandled,"unrelated render state preserved");
 }
+
+// The matrix of a stage transforms the texel (du,dv,l) of an earlier one:
+// u+=m00*du+m10*dv, v+=m01*du+m11*dv; texbeml also scales by l*scale+offset.
+void bump_controls(const char *out) {
+   const struct {const char *name;std::vector<uint32_t> code;bool luminance;} shaders[]{
+      {"bump_texbem",{0xffff0101,0x42,0xb00f0000,0x43,0xb00f0001,0xb0e40000,1,0x800f0000,0xb0e40001,0xffff},false},
+      {"bump_texbeml",{0xffff0101,0x42,0xb00f0000,0x44,0xb00f0001,0xb0e40000,1,0x800f0000,0xb0e40001,0xffff},true},
+      {"bump_bem",{0xffff0104,0x42,0x800f0000,0xb0e40000,0x40,0x80070001,0xb0e40001,0x59,0x80030001,0x80e40001,0x80e40000,
+         0xfffd,0x42,0x800f0001,0x80e40001,1,0x800f0000,0x80e40001,0xffff},false}};
+   for(const auto &shader:shaders) {
+      Fixture f{shader.name,ShaderStage::Pixel,shader.code};compile_fixture(f,out);
+      BumpParameters bump;FixedInputs values;
+      values.samples[0]={.25f,-.5f,.375f,1};values.coordinates[1]={.125f,.5f,0,1};values.coordinateSamples=2;
+      const auto check=[&](const std::array<float,6> &e) {
+         const float l=shader.luminance?std::clamp(.375f*e[4]+e[5],0.f,1.f):1;
+         values.stageWords=bump.words();
+         fragment_oracle(f,values,{l*(.125f+e[0]*.25f-e[2]*.5f),l*(.5f+e[1]*.25f-e[3]*.5f),0,l},false);
+      };
+      check({});
+      std::array<float,6> stage{.5f,2,-.25f,.125f,.75f,.0625f},other{3,5,7,9,11,13};
+      for(uint32_t i=0;i<6;++i) {
+         const auto version=bump.version;
+         require(bump.set(1,i,stage[i]) && bump.version==version+1 && !bump.set(1,i,stage[i]) && bump.version==version+1,"a stage changes once");
+         require(bump.set(0,i,other[i]) && bump.set(2,i,other[i]),"its neighbours are others");
+      }
+      check(stage);
+      for(uint32_t i=0;i<6;++i) {stage[i]=-stage[i];bump.set(1,i,stage[i]);check(stage);}
+   }
+}
 }
 
 int main(int argc,char **argv) {
@@ -92,5 +121,6 @@ int main(int argc,char **argv) {
          fragment_oracle(f,values,expected,true);
       }
    }
+   bump_controls(out);
    std::printf("fragment-state host: %zu checks;%u production IR numerical oracles;not Windows/GPU\n",checks,numericalOracles);
 }

@@ -26,6 +26,8 @@ Bits evaluate_value(const ir::Builder &module,ir::SsaDef def,const Arguments &ar
    if(op.getOpCode()==ir::OpCode::eConstant) {
       Bits result;for(uint32_t i=0;i<op.getOperandCount();++i) result.push_back(uint32_t(op.getOperand(i)));return result;
    }
+   if(op.getOpCode()==ir::OpCode::eUndef) // Shows wherever it matters.
+      return Bits(op.getType().getBaseType(0).getVectorSize(),bits(NAN));
    if(op.getOpCode()==ir::OpCode::eParamLoad) {
       for(const auto &a:args) if(a.first==ir::SsaDef(op.getOperand(1))) return a.second;
       require(false,"reference function parameter exists");
@@ -152,6 +154,7 @@ struct FixedInputs {
    std::array<uint32_t,9> fogWords{};
    std::array<uint32_t,4> pointWords{0,0x3f800000,0x3f800000,0x3f800000};
    std::array<uint32_t,25> clipWords{};
+   std::array<uint32_t,96> stageWords{}; // Six of each texture stage.
    Color pointCoordinate{.125f,.875f,0,0};
    float pointSize=4;
    bool separateFog=false;
@@ -205,6 +208,12 @@ void bind_reference_inputs(ir::Builder &module,const FixedInputs &values) {
             require(index<7,"reference clip plane member");
             if(!index)integer=values.clipWords[0];
             else for(unsigned c=0;c<4;++c)value[c]=number(values.clipWords[1+4*(index-1)+c]);
+         }
+         else if(bank==uint32_t(ShaderBuffer::TextureStage)) {
+            require(index<16 && address.getOperandCount()>1,"reference texture stage");
+            const uint32_t member=uint32_t(address.getOperand(1));require(member<4,"reference texture stage member");
+            const uint32_t word=6*index+(member<2?2*member+(address.getOperandCount()>2?uint32_t(address.getOperand(2)):0):member+2);
+            for(uint32_t i=0;i<(member<2 && address.getOperandCount()==2?2u:1u);++i)value[i]=number(values.stageWords[word+i]);
          }
          else if(bank==uint32_t(ShaderBuffer::Sampler)) {
             const auto member=uint32_t(address.getOperand(address.getOperandCount()-1));
