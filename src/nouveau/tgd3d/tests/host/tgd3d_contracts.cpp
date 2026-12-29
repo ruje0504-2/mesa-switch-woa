@@ -144,7 +144,7 @@ static const Contract contracts[] = {
    C(created_variant_contract), {"created_variant_contract with a disk cache", [] { created_variant_contract(true); }},
    {"shader_contract", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_contract(g_PS, false, "tgd3d-ps.spv"); }},
    {"shader_cache_contracts", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_cache_contracts(false); }},
-   C(tess_shader_contract), C(process_memory_failure_contract),
+   C(tess_shader_contract), C(process_memory_failure_contract), C(input_buffers_contract),
 };
 #undef C
 

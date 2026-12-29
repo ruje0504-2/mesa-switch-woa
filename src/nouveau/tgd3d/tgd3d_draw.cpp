@@ -982,6 +982,57 @@ static UINT patch_points(D3D10_DDI_PRIMITIVE_TOPOLOGY topology)
    return value - D3D11_DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1;
 }
 
+/* Streams which the layout does not read keep what they have. This also sets
+ * the stride, so another one needs no new input layout. */
+static inline void bind_vertex_buffers(Device *dev)
+{
+   VertexBufferBindings &bound = dev->emittedVB;
+   uint32_t changed = 0;
+   for (uint32_t mask = dev->vertexSlots; mask; mask &= mask - 1) {
+      const uint32_t i = __builtin_ctz(mask);
+      const VertexBinding &vb = dev->vb[i];
+      Resource *res = vb.buffer;
+      VkBuffer buffer = VK_NULL_HANDLE;     /* an unbound stream reads zero */
+      VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
+      if (res && res->slice && vb.offset < res->size) {
+         buffer = res->slice.buffer();
+         offset = res->slice.offset + vb.offset;
+         size = res->size - vb.offset;
+         buffer_use(dev, res);
+      }
+      if (bound.buffers[i] == buffer && bound.offsets[i] == offset && bound.sizes[i] == size &&
+          bound.strides[i] == vb.stride)
+         continue;
+      bound.buffers[i] = buffer;
+      bound.offsets[i] = offset;
+      bound.sizes[i] = size;
+      bound.strides[i] = vb.stride;
+      changed |= 1u << i;
+   }
+   if (changed) {
+      const uint32_t first = __builtin_ctz(changed), end = 32 - __builtin_clz(changed);
+      dev->vk.CmdBindVertexBuffers2(dev->cmd, first, end - first, bound.buffers + first, bound.offsets + first,
+                                    bound.sizes + first, bound.strides + first);
+      ++dev->frame.vertexBinds;
+   }
+}
+
+static inline void bind_index_buffer(Device *dev)
+{
+   Resource *res = dev->indexBuffer;
+   const VkBuffer buffer = res->slice.buffer();
+   const VkDeviceSize offset = res->slice.offset + dev->indexOffset;
+   const auto type = dev->indexFormat == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+   if (buffer != dev->emittedIB || offset != dev->emittedIBOffset || type != dev->emittedIBType) {
+      dev->vk.CmdBindIndexBuffer(dev->cmd, buffer, offset, type);
+      dev->emittedIB = buffer;
+      dev->emittedIBOffset = offset;
+      dev->emittedIBType = type;
+      ++dev->frame.indexBinds;
+   }
+   buffer_use(dev, res);
+}
+
 static void emit_state(Device *dev, VkCommandBuffer cmd)
 {
    const VulkanCaps &caps = *dev->caps;
@@ -1231,9 +1282,6 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       vk.CmdSetScissorWithCount(cmd, viewport_count, rects);
    }
 
-   if (!(dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS)))
-      return;
-
    if (dirty & DIRTY_VERTEX_INPUT) {
       const ElementLayout *layout = dev->inputLayout;
       VkVertexInputBindingDescription2EXT bindings[16];
@@ -1269,37 +1317,8 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       vk.CmdSetVertexInputEXT(cmd, binding_count, bindings, attribute_count, attributes);
       dev->vertexSlots = seen_bindings;
    }
-   /* Streams which the layout does not read keep what they have. This also
-    * sets the stride, so another one needs no new input layout. */
-   VertexBufferBindings &bound = dev->emittedVB;
-   uint32_t changed = 0;
-   for (uint32_t mask = dev->vertexSlots; mask; mask &= mask - 1) {
-      const uint32_t i = __builtin_ctz(mask);
-      const VertexBinding &vb = dev->vb[i];
-      Resource *res = vb.buffer;
-      VkBuffer buffer = VK_NULL_HANDLE;     /* an unbound stream reads zero */
-      VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
-      if (res && res->slice && vb.offset < res->size) {
-         buffer = res->slice.buffer();
-         offset = res->slice.offset + vb.offset;
-         size = res->size - vb.offset;
-         buffer_use(dev, res);
-      }
-      if (bound.buffers[i] == buffer && bound.offsets[i] == offset && bound.sizes[i] == size &&
-          bound.strides[i] == vb.stride)
-         continue;
-      bound.buffers[i] = buffer;
-      bound.offsets[i] = offset;
-      bound.sizes[i] = size;
-      bound.strides[i] = vb.stride;
-      changed |= 1u << i;
-   }
-   if (changed) {
-      const uint32_t first = __builtin_ctz(changed), end = 32 - __builtin_clz(changed);
-      vk.CmdBindVertexBuffers2(cmd, first, end - first, bound.buffers + first, bound.offsets + first,
-                               bound.sizes + first, bound.strides + first);
-      ++dev->frame.vertexBinds;
-   }
+   if (dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS))
+      bind_vertex_buffers(dev);
 }
 
 static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
@@ -1401,6 +1420,7 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
 /* What constants, textures and samplers change. Nothing else in a draw
  * depends on that. */
 constexpr uint32_t DIRTY_SLOTS = DIRTY_CONSTANTS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS;
+constexpr uint32_t DIRTY_INPUT_BUFFERS = DIRTY_VERTEX_BUFFERS | DIRTY_INDEX_BUFFER;
 
 /* What a draw writes besides the targets. */
 struct DrawOutput {
@@ -1541,18 +1561,7 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
    if (output.uavs && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
       return VK_NULL_HANDLE;
    if (indexed && (dev->dirty & DIRTY_INDEX_BUFFER)) {
-      Resource *res = dev->indexBuffer;
-      const VkBuffer buffer = res->slice.buffer();
-      const VkDeviceSize offset = res->slice.offset + dev->indexOffset;
-      const auto type = dev->indexFormat == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
-      if (buffer != dev->emittedIB || offset != dev->emittedIBOffset || type != dev->emittedIBType) {
-         dev->vk.CmdBindIndexBuffer(cmd, buffer, offset, type);
-         dev->emittedIB = buffer;
-         dev->emittedIBOffset = offset;
-         dev->emittedIBType = type;
-         ++dev->frame.indexBinds;
-      }
-      buffer_use(dev, res);
+      bind_index_buffer(dev);
       dev->dirty &= ~DIRTY_INDEX_BUFFER;
    }
    for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
@@ -1581,12 +1590,27 @@ static bool bind_changed_textures(Device *dev)
    return dev->passReady && SUCCEEDED(dev->lost) && bind_textures_direct(dev, dev->cmd);
 }
 
+/* Nearly every mesh has buffers of its own. */
+[[gnu::noinline]]
+static bool bind_changed_buffers(Device *dev, uint32_t dirty)
+{
+   if (dirty & DIRTY_INDEX_BUFFER) {
+      if (!dev->indexBuffer || !dev->indexBuffer->slice)
+         return false;
+      bind_index_buffer(dev);
+   }
+   if (dirty & DIRTY_VERTEX_BUFFERS)
+      bind_vertex_buffers(dev);
+   return true;
+}
+
 /* Brings the bindings of a draw up to date for which nothing else changed but
  * queries. False if it has to go the general way. */
 static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
 {
-   if ((dirty & ~(DIRTY_SLOTS | DIRTY_QUERIES)) || !dev->directSrvs ||
-       ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)))
+   if ((dirty & ~(DIRTY_SLOTS | DIRTY_INPUT_BUFFERS | DIRTY_QUERIES)) || !dev->directSrvs ||
+       ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)) ||
+       ((dirty & DIRTY_INPUT_BUFFERS) && !bind_changed_buffers(dev, dirty)))
       return false;
    if (dirty & DIRTY_CONSTANTS)
       set_constant_buffers_direct(dev, dev->cmd);
@@ -1594,7 +1618,7 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
       queries_update(dev);
       if (FAILED(dev->lost)) return false;
    }
-   dev->dirty &= ~(DIRTY_SLOTS | DIRTY_QUERIES);
+   dev->dirty &= ~dirty;
    return true;
 }
 
