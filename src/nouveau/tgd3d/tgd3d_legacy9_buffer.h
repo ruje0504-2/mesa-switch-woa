@@ -10,44 +10,87 @@
 namespace tgd3d::legacy9 {
 
 /* Sorted, disjoint byte ranges in a fixed amount of space. A full list can no
- * longer be exact, so whoever adds to it says which error is harmless. */
+ * longer be exact: it then covers more than it was given. */
 class ByteRanges {
 public:
-   enum class Full {
-      CoverMore, // Join the closest neighbours.
-      CoverLess, // Forget the smallest range other than the added one.
-   };
    static constexpr uint32_t capacity = 8;
 
    bool empty() const { return !m_count; }
-   void clear() { m_count = 0; }
-   uint64_t bytes() const {
-      uint64_t sum = 0;
+   bool coalesced() const { return m_coalesced; }
+   void clear() { m_count = 0; m_coalesced = false; }
+   void assign(uint32_t first, uint32_t end) {
+      m_ranges[0] = {first, end};
+      m_count = first < end;
+      m_coalesced = false;
+   }
+   uint32_t bytes() const {
+      uint32_t sum = 0;
       for (uint32_t i = 0; i < m_count; ++i) sum += m_ranges[i].end - m_ranges[i].first;
       return sum;
-   }
-   bool contains(uint32_t first, uint32_t end) const {
-      for (uint32_t i = 0; i < m_count && m_ranges[i].first <= first; ++i)
-         if (first < m_ranges[i].end) return end <= m_ranges[i].end;
-      return first >= end;
    }
    bool intersects(uint32_t first, uint32_t end) const {
       for (uint32_t i = 0; i < m_count && m_ranges[i].first < end; ++i)
          if (first < m_ranges[i].end) return first < end;
       return false;
    }
-   /* Calls visit(first, end) for every part of the range the list lacks. */
-   template<typename Visit> void gaps(uint32_t first, uint32_t end, Visit &&visit) const {
-      for (uint32_t i = 0; i < m_count && first < end && m_ranges[i].first < end; ++i) {
-         if (m_ranges[i].end <= first) continue;
-         if (m_ranges[i].first > first) visit(first, m_ranges[i].first);
-         first = m_ranges[i].end;
-      }
-      if (first < end) visit(first, end);
+   /* Covers what is listed of a range: nearly always one part. Several have
+    * gaps between them. */
+   struct Cover {
+      uint32_t first = 0, end = 0;
+      bool gaps = false;
+      bool empty() const { return first >= end; }
+   };
+   Cover cover(uint32_t first, uint32_t end) const {
+      if (m_count > 1) return cover_anywhere(first, end);
+      if (!m_count) return {};
+      return {std::max(first, m_ranges[0].first), std::min(end, m_ranges[0].end)};
+   }
+   /* Calls visit(first, end) for every part of what cover() has found. */
+   template<typename Visit> void parts(const Cover &cover, Visit &&visit) const {
+      if (cover.empty()) return;
+      if (!cover.gaps) { visit(cover.first, cover.end); return; }
+      for (uint32_t i = 0; i < m_count && m_ranges[i].first < cover.end; ++i)
+         if (m_ranges[i].end > cover.first)
+            visit(std::max(cover.first, m_ranges[i].first), std::min(cover.end, m_ranges[i].end));
    }
 
-   void add(uint32_t first, uint32_t end, Full full) {
+   /* Buffers are mostly filled from front to back: the first range, or one
+    * that begins where the last one ends. */
+   void add(uint32_t first, uint32_t end) {
       if (first >= end) return;
+      if (!m_count) { assign(first, end); return; }
+      Range &last = m_ranges[m_count - 1];
+      if (first >= last.first && first <= last.end) last.end = std::max(last.end, end);
+      else add_anywhere(first, end);
+   }
+   void add(const ByteRanges &other) {
+      for (uint32_t i = 0; i < other.m_count; ++i) add(other.m_ranges[i].first, other.m_ranges[i].end);
+   }
+   /* Keep the removed interval clear even if an older gap has to be merged. */
+   void remove(uint32_t first, uint32_t end) {
+      if (!m_count || first >= end) return;
+      Range &only = m_ranges[0];
+      if (m_count > 1 || first > only.first) remove_anywhere(first, end);
+      else if (end >= only.end) clear();
+      else only.first = std::max(only.first, end);
+   }
+
+private:
+   struct Range { uint32_t first, end; };
+   Range m_ranges[capacity + 1];
+   uint8_t m_count = 0;
+   bool m_coalesced = false;
+
+   [[gnu::noinline]] Cover cover_anywhere(uint32_t first, uint32_t end) const {
+      Cover result;
+      for (uint32_t i = 0; i < m_count && m_ranges[i].first < end; ++i) {
+         if (result.empty()) result.first = std::max(first, m_ranges[i].first);
+         else result.gaps = true;
+         result.end = std::min(end, m_ranges[i].end); // Still empty if that is no more than first.
+      }
+      return result;
+   }
+   [[gnu::noinline]] void add_anywhere(uint32_t first, uint32_t end) {
       uint32_t at = 0;
       while (at < m_count && m_ranges[at].end < first) ++at;
       uint32_t next = at; // The first range behind all that overlap or touch.
@@ -58,26 +101,27 @@ public:
          return;
       }
       insert(at, {first, end});
-      if (m_count <= capacity) return;
-      if (full == Full::CoverLess) { forget_smallest(at); return; }
-      uint32_t closest = 0;
+      if (m_count > capacity) merge_closest(capacity);
+   }
+   // A split must keep the newly uploaded gap. Forgetting that one
+   // would re-upload the same bytes on every draw without a new write.
+   void merge_closest(uint32_t keep_gap) {
+      uint32_t closest = keep_gap == 0 ? 1 : 0;
       for (uint32_t i = 1; i + 1 < m_count; ++i)
-         if (m_ranges[i + 1].first - m_ranges[i].end < m_ranges[closest + 1].first - m_ranges[closest].end) closest = i;
+         if (i != keep_gap &&
+             m_ranges[i + 1].first - m_ranges[i].end < m_ranges[closest + 1].first - m_ranges[closest].end)
+            closest = i;
+      m_coalesced = true;
       m_ranges[closest].end = m_ranges[closest + 1].end;
       erase(closest + 1, closest + 2);
    }
-   void add(const ByteRanges &other, Full full) {
-      for (uint32_t i = 0; i < other.m_count; ++i) add(other.m_ranges[i].first, other.m_ranges[i].end, full);
-   }
-   /* Keeps no removed byte; a full list may forget others as well. */
-   void remove(uint32_t first, uint32_t end) {
-      if (first >= end) return;
+   [[gnu::noinline]] void remove_anywhere(uint32_t first, uint32_t end) {
       uint32_t at = 0;
       while (at < m_count && m_ranges[at].end <= first) ++at;
       if (at < m_count && m_ranges[at].first < first && m_ranges[at].end > end) {
          insert(at, {m_ranges[at].first, first});
          m_ranges[at + 1].first = end;
-         if (m_count > capacity) forget_smallest(UINT32_MAX);
+         if (m_count > capacity) merge_closest(at);
          return;
       }
       if (at < m_count && m_ranges[at].first < first) m_ranges[at++].end = first;
@@ -86,11 +130,6 @@ public:
       if (next < m_count && m_ranges[next].first < end) m_ranges[next].first = end;
       erase(at, next);
    }
-
-private:
-   struct Range { uint32_t first, end; };
-   Range m_ranges[capacity + 1];
-   uint32_t m_count = 0;
 
    void insert(uint32_t at, Range range) {
       std::copy_backward(m_ranges + at, m_ranges + m_count, m_ranges + m_count + 1);
@@ -101,12 +140,7 @@ private:
       if (at == next) return;
       std::copy(m_ranges + next, m_ranges + m_count, m_ranges + at);
       m_count -= next - at;
-   }
-   void forget_smallest(uint32_t keep) {
-      uint32_t smallest = keep ? 0 : 1;
-      for (uint32_t i = smallest + 1; i < m_count; ++i)
-         if (i != keep && m_ranges[i].end - m_ranges[i].first < m_ranges[smallest].end - m_ranges[smallest].first) smallest = i;
-      erase(smallest, smallest + 1);
+      if (!m_count) m_coalesced = false;
    }
 };
 
@@ -130,7 +164,7 @@ public:
       ready = true;
       m_size = bytes;
       m_uploaded = bytes;
-      m_present.add(0, bytes, ByteRanges::Full::CoverLess);
+      m_missing.clear();
    }
    /* Every lock says whether it makes the promise, even one which only reads. */
    void locked(bool promise, bool discard) {
@@ -138,17 +172,17 @@ public:
       if (!m_followed) {
          // Assume that the draws so far have read everything.
          m_followed = true;
-         (promise ? m_promised : m_guarded).add(0, m_size, ByteRanges::Full::CoverMore);
+         (promise ? m_promised : m_guarded).assign(0, m_size);
       } else if (!promise) {
-         m_guarded.add(m_promised, ByteRanges::Full::CoverMore);
+         m_guarded.add(m_promised);
          m_promised.clear();
       }
-      if (discard) m_present.clear(); // Changing the storage loses nothing.
+      if (discard) m_missing.assign(0, m_size); // Changing the storage loses nothing.
    }
    void unlocked(uint32_t offset, uint32_t bytes) {
       if (!bytes) return;
       ++contentVersion;
-      m_present.remove(offset, offset + bytes);
+      if (ready) m_missing.add(offset, offset + bytes);
    }
    /* A write from outside a lock promises nothing. */
    void written(uint32_t offset, uint32_t bytes) {
@@ -160,22 +194,23 @@ public:
    /* The storage holds everything and no lock has followed: neither has a
     * draw anything to upload nor does anybody have to know what it reads. */
    bool settled() const { return ready && !m_followed; }
-   bool current(uint32_t first, uint32_t end) const { return m_present.contains(first, end); }
-   template<typename Visit> void missing(uint32_t first, uint32_t end, Visit &&visit) const {
-      m_present.gaps(first, end, visit);
-   }
-   /* Whether uploading what the range lacks could change data in use. */
-   bool busy(uint32_t first, uint32_t end) const {
-      bool result = false;
-      missing(first, end, [&](uint32_t from, uint32_t to) { result |= m_guarded.intersects(from, to); });
-      return result;
+   /* What it lacks of a range, and every part of that. */
+   using Lack = ByteRanges::Cover;
+   Lack lacks(uint32_t first, uint32_t end) const { return m_missing.cover(first, end); }
+   template<typename Visit> void missing(const Lack &lack, Visit &&visit) const { m_missing.parts(lack, visit); }
+   /* Whether uploading that could change data in use. */
+   bool busy(const Lack &lack) const { return overlaps(lack, m_guarded); }
+   // Joining missing ranges can include bytes the application never touched.
+   // NOOVERWRITE says nothing about these extra writes by the driver.
+   bool may_rewrite(const Lack &lack) const {
+      return m_missing.coalesced() && overlaps(lack, m_promised);
    }
    /* New storage has to be allocated and filled again, a copy of just the
     * range serves one draw. Changes storage once copies have cost as much,
     * which is never worse than twice the better choice. */
    bool prefer_copy(uint32_t bytes) const {
       const uint64_t allocation = m_size / 8;
-      const uint64_t loss = m_present.bytes() + (m_uploaded < allocation ? allocation - m_uploaded : 0);
+      const uint64_t loss = m_size - m_missing.bytes() + (m_uploaded < allocation ? allocation - m_uploaded : 0);
       return m_copied + bytes <= loss;
    }
    void copied(uint32_t bytes) { m_copied += bytes; }
@@ -183,22 +218,28 @@ public:
    void idle() { m_guarded.clear(); m_promised.clear(); }
    void replaced() {
       idle();
-      m_present.clear();
+      m_missing.assign(0, m_size);
       m_uploaded = m_copied = 0;
    }
-   void uploaded(uint32_t first, uint32_t end) {
-      missing(first, end, [&](uint32_t from, uint32_t to) { m_uploaded += to - from; });
-      m_present.add(first, end, ByteRanges::Full::CoverLess);
+   void uploaded(const Lack &lack) {
+      missing(lack, [&](uint32_t from, uint32_t to) { m_uploaded += to - from; });
+      m_missing.remove(lack.first, lack.end);
    }
    /* Before a draw which reads this range from the storage. */
    void read(uint32_t first, uint32_t end) {
-      if (m_followed) m_promised.add(first, end, ByteRanges::Full::CoverMore);
+      if (m_followed) m_promised.add(first, end);
    }
 
 private:
+   bool overlaps(const Lack &lack, const ByteRanges &reads) const {
+      if (reads.empty()) return false;
+      bool result = false;
+      missing(lack, [&](uint32_t from, uint32_t to) { result |= reads.intersects(from, to); });
+      return result;
+   }
    uint32_t m_size = 0;
    bool m_followed = false; // Draws count from the first lock after creation.
-   ByteRanges m_present;    // Equal in the store and the storage.
+   ByteRanges m_missing;    // Not known to be equal in the store and the storage.
    ByteRanges m_promised;   // Read since the last lock without the promise.
    ByteRanges m_guarded;    // Read before it.
    uint64_t m_uploaded = 0, m_copied = 0; // For the current storage.

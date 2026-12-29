@@ -170,7 +170,8 @@ using Ranges = std::vector<std::pair<uint32_t, uint32_t>>;
 Ranges missing(const Surface *buffer)
 {
    Ranges result;
-   buffer->bufferUpload.missing(0, buffer->width, [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
+   const auto &upload = buffer->bufferUpload;
+   upload.missing(upload.lacks(0, buffer->width), [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
    return result;
 }
 

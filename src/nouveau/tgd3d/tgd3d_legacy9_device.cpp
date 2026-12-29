@@ -1235,12 +1235,16 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       table.pfnCreateResource(dev->handle(), &desc, buffer->resource(), {});
       if (FAILED(dev->error)) return dev->error;
       upload.created(buffer->width);
-   } else if (!upload.current(first, end)) {
-      bool busy = upload.busy(first, end);
+   } else if (auto lack = upload.lacks(first, end); !lack.empty()) {
+      bool busy = upload.busy(lack);
       if (busy && sequence_done(dev->slot.state, buffer->common()->sliceLastUse)) {
          upload.idle();
          busy = false;
          *use = BufferUse::Again;
+      } else if (!busy && upload.may_rewrite(lack)) {
+         // Keep this draw's earlier streams tracked. Clearing them and retrying
+         // on an idle slice can loop when more streams than gaps share a buffer.
+         busy = !sequence_done(dev->slot.state, buffer->common()->sliceLastUse);
       }
       if (busy && copyable && upload.prefer_copy(end - first)) {
          *use = BufferUse::Copy;
@@ -1256,15 +1260,16 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       if (!map.pData) return E_OUTOFMEMORY;
       if (busy) {
          upload.replaced();
+         lack = upload.lacks(first, end);
          *use = BufferUse::Again;
       }
       const BYTE *store = buffer->bufferData();
-      upload.missing(first, end, [&](UINT from, UINT to) {
+      upload.missing(lack, [&](UINT from, UINT to) {
          std::memcpy(static_cast<BYTE *>(map.pData) + from, store + from, to - from);
       });
       table.pfnDynamicIABufferUnmap(dev->handle(), buffer->resource(), 0);
       if (FAILED(dev->error)) return dev->error;
-      upload.uploaded(first, end);
+      upload.uploaded(lack);
    }
    upload.read(first, end);
    return S_OK;
