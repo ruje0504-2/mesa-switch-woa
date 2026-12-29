@@ -516,6 +516,7 @@ LONG (NTAPI * const __imp_KeReleaseMutex)(PRKMUTEX,BOOLEAN)=ReleaseMutex;
 /* Resource-only adapter tests must never open a bridge or start a thread. */
 static ULONG wow_opened, wow_closed, policy_vsync, policy_independent=1, policy_max_flip=1, policy_packet=1;
 static ULONG policy_completion;
+static ULONG policy_cached_staging;
 static enum {WowAbsent,WowDll,WowWrongType,WowShort,WowEmpty} wow_registration;
 static NTSTATUS NTAPI open_driver_key(PDEVICE_OBJECT device, ULONG flags, ACCESS_MASK access, PHANDLE key)
 {
@@ -540,9 +541,13 @@ static NTSTATUS NTAPI registry_values(ULONG relative, PCWSTR path, PRTL_QUERY_RE
             *(ULONG *)table[2].EntryContext=policy_max_flip;
             *(ULONG *)table[3].EntryContext=policy_packet;
             const WCHAR completion[]=L"CompletionInterrupt";
-            CHECK(table[4].Flags==table[0].Flags && !*(ULONG *)table[4].DefaultData && !table[5].Flags);
+            CHECK(table[4].Flags==table[0].Flags && !*(ULONG *)table[4].DefaultData);
             CHECK(!memcmp(table[4].Name,completion,sizeof(completion)));
             *(ULONG *)table[4].EntryContext=policy_completion;
+            const WCHAR staging[]=L"CachedStaging";
+            CHECK(table[5].Flags==table[0].Flags && !*(ULONG *)table[5].DefaultData && !table[6].Flags);
+            CHECK(!memcmp(table[5].Name,staging,sizeof(staging)));
+            *(ULONG *)table[5].EntryContext=policy_cached_staging;
         }
         return STATUS_SUCCESS;
     }
@@ -1031,6 +1036,8 @@ __declspec(noinline) static void TestWindowSizedPresent(TG_GPU_ADAPTER *adapter,
         info[i].pPrivateDriverData=&desc[i];info[i].PrivateDriverDataSize=sizeof(desc[i]);
     }
     CHECK(desc[0].Pitch==2560 && desc[1].Pitch==(ordinary?2560u:2688u) && desc[0].Buffer.bytes==921600);
+    CHECK(!(desc[0].Buffer.flags&TG_GPU_ALLOCATION_CPU_CACHED) &&
+          !(desc[1].Buffer.flags&TG_GPU_ALLOCATION_CPU_CACHED)==!(ordinary && policy_cached_staging));
     DXGKARG_CREATEALLOCATION create={.NumAllocations=2,.pAllocationInfo=info};
     CHECK(TgGpuDdiCreateAllocation(engine,&create)==STATUS_SUCCESS);
     os_allocation[1]=info[0].hAllocation;os_allocation[2]=info[1].hAllocation;
@@ -1157,8 +1164,12 @@ static void TestRotatedGdiPresent(const DXGKRNL_INTERFACE *dxgk)
     CHECK(TgGpuDdiCreateProcess(e,&process)==STATUS_SUCCESS);device.hKmdProcess=process.hKmdProcess;
     CHECK(TgGpuDdiCreateDevice(e,&device)==STATUS_SUCCESS);
     TestWindowSizedPresent(&adapter,device.hDevice,FALSE,FALSE);
-    TestWindowSizedPresent(&adapter,device.hDevice,TRUE,FALSE);
-    TestWindowSizedPresent(&adapter,device.hDevice,TRUE,TRUE);
+    for (policy_cached_staging=2;policy_cached_staging--;) {
+        TgGpuReadSchedulingPolicy();
+        TestWindowSizedPresent(&adapter,device.hDevice,TRUE,FALSE);
+        TestWindowSizedPresent(&adapter,device.hDevice,TRUE,TRUE);
+    }
+    policy_cached_staging=0;
     TestWindowSizedPresent(&adapter,device.hDevice,FALSE,TRUE);
     TestGdiPresent(e,device.hDevice,FALSE,TRUE,FALSE,90);
     TestGdiPresent(e,device.hDevice,TRUE,TRUE,FALSE,90);
@@ -1191,11 +1202,14 @@ static void TestStandardStagingSurface(TG_GPU_ADAPTER *adapter, TG_GPU_CONTEXT_E
         standard.pAllocationPrivateDriverData = &desc;
         CHECK(TgGpuDdiGetStandardAllocationDriverData(adapter, &standard) == STATUS_SUCCESS);
         CHECK(surface.Pitch == cases[i].pitch && desc.Pitch == surface.Pitch &&
-              desc.Buffer.bytes == cases[i].bytes && desc.Format == D3DDDIFMT_X8R8G8B8);
+              desc.Buffer.bytes == cases[i].bytes && desc.Format == D3DDDIFMT_X8R8G8B8 &&
+              desc.Buffer.flags == ((TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE) |
+                                    (policy_cached_staging ? TG_GPU_ALLOCATION_CPU_CACHED : 0u)));
         DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
         DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
         CHECK(ddi->DxgkDdiCreateAllocation(engine, &create) == STATUS_SUCCESS);
         CHECK(info.Size == cases[i].bytes && info.FlagsWddm2.CpuVisible &&
+              info.FlagsWddm2.Cached == policy_cached_staging &&
               !info.FlagsWddm2.AccessedPhysically && info.PreferredSegment.SegmentId0 == TG_GPU_PAGING_APERTURE_SEGMENT);
         DXGKARG_DESCRIBEALLOCATION describe = {.hAllocation = info.hAllocation};
         CHECK(ddi->DxgkDdiDescribeAllocation(engine, &describe) == STATUS_SUCCESS &&
@@ -1207,6 +1221,55 @@ static void TestStandardStagingSurface(TG_GPU_ADAPTER *adapter, TG_GPU_CONTEXT_E
         CHECK(TgGpuDdiGetStandardAllocationDriverData(adapter, &standard) == STATUS_INVALID_PARAMETER);
     }
     CHECK(PoolsInUse() == before && !engine->AllocationBytes);
+}
+
+/* Which descriptors may ask for cacheable backing, and what VidMm is told,
+ * without and with a segment for primaries. */
+__declspec(noinline) static void TestCachedAllocations(TG_GPU_CONTEXT_ENGINE *e,
+                                                      DRIVER_INITIALIZATION_DATA *ddi)
+{
+    enum { Buffer, Linear, Surface, Kinds };
+    const UINT visible=TG_GPU_ALLOCATION_CPU_VISIBLE,cached=TG_GPU_ALLOCATION_CPU_CACHED,
+        linear=TG_GPU_ALLOCATION_LINEAR_SURFACE,display=TG_GPU_ALLOCATION_DISPLAY_PRIMARY;
+    const UINT before=PoolsInUse();
+    for(UINT scanout=0;scanout<2;++scanout) {
+        UINT accepted=0,with_cache=0,primaries=0;
+        if(scanout) e->Tables->Scanout=(TG_GPU_PRIVATE_MEMORY){(HANDLE)8,e->Tables->Memory.CpuAddress,
+            {.QuadPart=0x98000000},TG_GPU_SCANOUT_SEGMENT_BYTES};
+        for(UINT kind=0;kind<Kinds;++kind) for(UINT flags=0;flags<32;++flags) for(UINT os=0;os<2;++os) {
+            struct tg_gpu_allocation_request buffer={TG_GPU_ALLOCATION_ABI,flags,T214_GPU_POST_FB_SIZE};
+            TG_GPU_LINEAR_ALLOCATION_REQUEST window={{TG_GPU_ALLOCATION_ABI,flags,PAGE_SIZE},D3DDDIFMT_A8R8G8B8,17,5,128};
+            TG_GPU_PRIMARY_ALLOCATION_REQUEST surface={buffer,D3DDDIFMT_A8R8G8B8,{0},D3DDDI_ROTATION_IDENTITY,
+                T214_DC_PANEL_WIDTH,T214_DC_PANEL_HEIGHT,T214_DC_PANEL_PITCH,0};
+            DXGK_ALLOCATIONINFO info={.pPrivateDriverData=kind==Buffer?(PVOID)&buffer:kind==Linear?(PVOID)&window:(PVOID)&surface,
+                .PrivateDriverDataSize=kind==Buffer?sizeof(buffer):kind==Linear?sizeof(window):sizeof(surface),
+                .FlagsWddm2.Value=os?0x80000800:0};
+            DXGKARG_CREATEALLOCATION create={.NumAllocations=1,.pAllocationInfo=&info};
+            const BOOLEAN primary=flags==(visible|display) && kind!=Linear;
+            BOOLEAN valid=kind==Buffer?!(flags&~(visible|cached)) && flags!=cached:
+                kind==Linear?(flags&~cached)==(visible|linear):flags==visible;
+            valid=valid || (primary && scanout);
+            const NTSTATUS status=ddi->DxgkDdiCreateAllocation(e,&create);
+            CHECK(status==(valid?STATUS_SUCCESS:STATUS_INVALID_PARAMETER));
+            if(!valid) {
+                CHECK(!info.hAllocation && !e->AllocationBytes && PoolsInUse()==before);
+                continue;
+            }
+            /* The OS keeps its own bits; DisableLargePageMapping is always set. */
+            CHECK(info.FlagsWddm2.Value==((os?0x80000800u:0u)|0x80u|(flags&visible?1u:0u)|(flags&cached?4u:0u)|
+                                          (primary?1u<<15:0u)));
+            CHECK(info.FlagsWddm2.Cached==((flags&cached)!=0) && info.FlagsWddm2.AccessedPhysically==primary &&
+                  info.PreferredSegment.SegmentId0==(primary?TG_GPU_SCANOUT_SEGMENT:TG_GPU_PAGING_APERTURE_SEGMENT));
+            ++accepted;with_cache+=(flags&cached)!=0;primaries+=primary;
+            DXGKARG_DESTROYALLOCATION destroy={.NumAllocations=1,.pAllocationList=&info.hAllocation};
+            CHECK(ddi->DxgkDdiDestroyAllocation(e,&destroy)==STATUS_SUCCESS);
+            CHECK(!e->AllocationBytes && PoolsInUse()==before);
+        }
+        /* Buffers with and without a mapping, linear and shadow surfaces; a
+         * mapped buffer and a linear surface also cacheable, primaries never. */
+        CHECK(primaries==(scanout?2*2u:0u) && accepted==2*6+primaries && with_cache==2*2);
+    }
+    RtlZeroMemory(&e->Tables->Scanout,sizeof(e->Tables->Scanout));
 }
 
 __declspec(noinline) static void TestLinearAllocations(TG_GPU_CONTEXT_ENGINE *e,
@@ -1668,7 +1731,12 @@ __declspec(noinline) static void TestAllocations(TG_GPU_CONTEXT_ENGINE *e,TG_GPU
     desc[0].flags=0;desc[0].bytes=TG_GPU_MEMORY_BUDGET_BYTES-TG_GPU_SCANOUT_SEGMENT_BYTES+1;
     CHECK(ddi->DxgkDdiCreateAllocation(e,&create)==STATUS_GRAPHICS_NO_VIDEO_MEMORY);
     RtlZeroMemory(&e->Tables->Scanout,sizeof(e->Tables->Scanout));
-    TestStandardStagingSurface(&surface_adapter, e, ddi);
+    for (policy_cached_staging=2;policy_cached_staging--;) {
+        TgGpuReadSchedulingPolicy();
+        TestStandardStagingSurface(&surface_adapter, e, ddi);
+    }
+    policy_cached_staging=0;
+    TestCachedAllocations(e,ddi);
     TestLinearAllocations(e,ddi);
     TestResourceMetadata(e,ddi,device,second.hDevice);
     CHECK(handle_acquires==handle_releases);
@@ -3942,9 +4010,14 @@ static __declspec(noinline) void TestAdapterLifecycle(const DXGKRNL_INTERFACE *c
     }
     for (policy_completion=2;policy_completion--;) {
         TgGpuReadSchedulingPolicy();
-        CHECK(TgGpuCompletionInterruptPolicy()==policy_completion);
+        CHECK(TgGpuCompletionInterruptPolicy()==policy_completion && !TgGpuCachedStagingPolicy());
     }
     policy_completion=0;
+    for (policy_cached_staging=2;policy_cached_staging--;) {
+        TgGpuReadSchedulingPolicy();
+        CHECK(TgGpuCachedStagingPolicy()==policy_cached_staging && !TgGpuCompletionInterruptPolicy());
+    }
+    policy_cached_staging=0;
     policy_max_flip=policy_packet=1; TgGpuReadSchedulingPolicy();
     DXGK_64_BIT_ONLY_CAPS only64;
     query.Type=DXGKQAITYPE_64BITONLYCAPS;query.pOutputData=&only64;query.OutputDataSize=sizeof(only64)-1;
