@@ -167,9 +167,21 @@ static VOID close_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatil
                              enum tg_gpu_completion_route route)
 {
     InterlockedExchange(&isr->Completion, route);
-    if (gpu)
-        reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
-    reg_write(lic, LIC_IER_CLR_OFFSET, T214_GPU_LIC_NONSTALL);
+    /* Bound the work at interrupt level. Retry a dropped clear once; the
+     * epoch's restore bits stay set until disarm verifies both routes. */
+    for (UINT attempt = 0; attempt < 2; ++attempt) {
+        if (gpu)
+            reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
+        reg_write(lic, LIC_IER_CLR_OFFSET, T214_GPU_LIC_NONSTALL);
+        reg_write(lic, LIC_FIR_CLR_OFFSET, T214_GPU_LIC_NONSTALL);
+        const ULONG ier = reg_read(lic, LIC_IER_OFFSET);
+        const ULONG fir = reg_read(lic, LIC_FIR_OFFSET);
+        const ULONG gate = gpu ? reg_read(gpu, GPU_PMC_INTR_EN_1) : 0u;
+        if (gate == MAXULONG)
+            gpu = NULL; /* Do not retry a device that no longer answers. */
+        if (!gate && !((ier | fir) & T214_GPU_LIC_NONSTALL))
+            break;
+    }
 }
 
 /* Last step of a successful arm, with no channel running. The FIFO start has
@@ -201,16 +213,22 @@ static VOID open_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile
     isr->CompletionClass = TRUE;
     reg_write(lic, LIC_CLASS_OFFSET, current_class & ~T214_GPU_LIC_NONSTALL);
     reg_write(lic, LIC_IER_SET_OFFSET, T214_GPU_LIC_NONSTALL);
-    reg_write(gpu, GPU_PMC_INTR_EN_1, 1u);
 
     const ULONG event = reg_read(gpu, GPU_PFIFO_INTR_0);
     const ULONG mask = reg_read(gpu, GPU_PMC_INTR_MSK_1);
-    const ULONG en = reg_read(gpu, GPU_PMC_INTR_EN_1);
     const ULONG cls = reg_read(lic, LIC_CLASS_OFFSET);
-    if (event == MAXULONG || (event & PFIFO_CHANNEL_EVENT) || mask != TG_GPU_MC_STALL_PFIFO ||
-        (en & 3u) != 1u || cls == MAXULONG || (cls & (T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL)) ||
-        !(reg_read(lic, LIC_IER_OFFSET) & T214_GPU_LIC_NONSTALL))
+    const ULONG ier = reg_read(lic, LIC_IER_OFFSET);
+    const ULONG routes = T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL;
+    if ((event & PFIFO_CHANNEL_EVENT) || mask != TG_GPU_MC_STALL_PFIFO ||
+        (cls & routes) || ier == MAXULONG || (ier & routes) != routes) {
         close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+        return;
+    }
+    /* Open the last gate only after verifying the mask, event and LIC. */
+    reg_write(gpu, GPU_PMC_INTR_EN_1, 1u);
+    const ULONG en = reg_read(gpu, GPU_PMC_INTR_EN_1);
+    if ((en & 3u) != 1u)
+        close_completion(isr, en == MAXULONG ? NULL : gpu, lic, TgGpuCompletionRefused);
     else
         InterlockedExchange(&isr->Completion, TgGpuCompletionOpen);
 }
@@ -265,6 +283,13 @@ static BOOLEAN arm_sync(PVOID context)
         args->Ok = FALSE;
         return TRUE;
     }
+
+    /* A previous disarm may have left the PMC gate enabled. Do not depend
+     * on this epoch requesting completion or on PFIFO having a source.
+     * Keep the restore bit until disarm. The stall setup below independently
+     * requires the nonstall LIC line to be masked. */
+    if (owed)
+        reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
 
     if (!isr->LicSaved) {
         isr->SavedLicClass = lic_cls_before;

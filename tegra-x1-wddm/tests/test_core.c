@@ -429,10 +429,12 @@ static void test_submission_memory(void)
     /* What nothing can have changed is really left alone: a mark set behind
      * the driver's back is still there, wherever a record allows it. */
     memset(&memory, 0, sizeof(memory));
-    for (uint32_t step = 0; step < 2; ++step) {
+    for (uint32_t step = 0; step < 3; ++step) {
+        const bool notify = step == 1;
         assert(tg_gpu_prepare_indirect_submission(kept, sizeof(kept), 0xc0000000, 0x4000000, kept_instance,
-            sizeof(kept_instance), 0xc0040000, 0x4000000 + TG_GPU_COMMAND_CAPTURE, 4096, 0, 0, 0, 1, false,
+            sizeof(kept_instance), 0xc0040000, 0x4000000 + TG_GPU_COMMAND_CAPTURE, 4096, 0, 0, 0, 1, notify,
             NULL, &memory));
+        assert(!!kept[TG_GPU_COMMAND_PUSH / 4 + 4] == notify);
         assert(tg_gpu_stage_submission_payload(kept, sizeof(kept), payload, 4096, false, &memory, 5));
         const uint32_t places[] = {8, TG_GPU_COMMAND_PUSH / 4 + 6, TG_GPU_COMMAND_RUNLIST / 4 + 4, CONTROL + 1024,
                                    TG_GPU_COMMAND_QMD / 4 - 1, TG_GPU_COMMAND_QMD / 4, TG_GPU_COMMAND_BYTES / 4 - 1};

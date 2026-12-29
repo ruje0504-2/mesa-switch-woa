@@ -17,7 +17,7 @@
 reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\Parameters /v CompletionInterrupt /t REG_DWORD /d 1 /f
 ```
 
-驱动加载时读取该值，重启后生效。启动结果写在同一个键的 `CompletionRoute`：
+驱动加载时读取该值，重启后生效。驱动启动时会将当时的状态写入同一键下的 `CompletionRoute`。
 
 | 值 | 含义 |
 | --- | --- |
@@ -25,8 +25,9 @@ reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\Parameters /v Comp
 | 1 | 已打开 |
 | 2 | PFIFO 没有把通道事件送往 nonstall 树（`0x2528` 不是 `0x80000000`），只轮询 |
 | 3 | 某个寄存器读回的值与写入不符，只轮询 |
+| 4 | 采样前已因连续无效中断关闭，只轮询 |
 
-运行中连续 64 次中断没有事件或无法确认时，驱动关闭这条线，继续轮询。注册表里的值不随之更新。
+运行中若连续 64 次中断均没有事件或无法确认，且相邻两次间隔均不超过 1 ms，驱动会关闭该线路并继续轮询。成功确认事件或间隔大于 1 ms 时重新计数。运行时的变化不会更新启动记录。
 
 计时事件（详细级别）里，循环记录的标志 1 表示有提交在执行，标志 16 表示这次等待由完成中断结束。
 线路工作正常时，提交期间的等待应当大多以标志 16 结束。
