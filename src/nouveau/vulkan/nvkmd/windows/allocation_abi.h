@@ -8,11 +8,16 @@
 #define TG_GPU_ALLOCATION_CPU_VISIBLE 1u
 #define TG_GPU_ALLOCATION_DISPLAY_PRIMARY 2u
 #define TG_GPU_ALLOCATION_LINEAR_SURFACE 4u
+#define TG_GPU_ALLOCATION_CPU_CACHED 8u
 /* Shared KMD/UMD description of GPU storage. DISPLAY_PRIMARY selects the
  * fixed native scanout format and contiguous VidMm segment. No request
  * supplies an address. GPU VA alignment is chosen when mapping the allocation.
- * Host-visible backing is initially write-combined; cached/coherent memory
- * types are not advertised by this request.
+ * Host-visible backing is write-combined unless CPU_CACHED asks for cacheable
+ * backing, for a buffer or a linear surface which the processor only reads.
+ * The GPU never takes part in cache coherence: with such backing a reader has
+ * to invalidate the range (D3DKMTInvalidateCache) after the GPU has written.
+ * A KMD which does not know the flag refuses the allocation, so the caller
+ * needs a way without it.
  */
 struct tg_gpu_allocation_request {
     uint32_t version, flags;

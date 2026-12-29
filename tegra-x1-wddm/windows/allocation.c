@@ -7,6 +7,7 @@
 #include "adapter.h"
 #include "adapter_abi.h"
 #include "memory_policy.h"
+#include "query.h"
 #include "../platform/t214_dc.h"
 #include "../platform/t214_resources.h"
 
@@ -105,12 +106,20 @@ static NTSTATUS request(const DXGK_ALLOCATIONINFO *info,TG_GPU_ALLOCATION_DESC *
     if(info->FlagsWddm2.CreateInVpr) return STATUS_INVALID_PARAMETER;
     if(r->version!=TG_GPU_ALLOCATION_ABI) return STATUS_GRAPHICS_DRIVER_MISMATCH;
     if((r->flags&~(TG_GPU_ALLOCATION_CPU_VISIBLE|TG_GPU_ALLOCATION_DISPLAY_PRIMARY|
-                   TG_GPU_ALLOCATION_LINEAR_SURFACE)) ||
+                   TG_GPU_ALLOCATION_LINEAR_SURFACE|TG_GPU_ALLOCATION_CPU_CACHED)) ||
         !r->bytes || r->bytes>TG_GPU_VA_LIMIT)
+        return STATUS_INVALID_PARAMETER;
+    /* WDDM wants Cached only together with CpuVisible and never on a primary.
+     * Buffers and linear surfaces are what the processor reads back. */
+    if((r->flags&TG_GPU_ALLOCATION_CPU_CACHED) &&
+        ((r->flags&(TG_GPU_ALLOCATION_CPU_VISIBLE|TG_GPU_ALLOCATION_DISPLAY_PRIMARY))!=
+         TG_GPU_ALLOCATION_CPU_VISIBLE ||
+         (size!=sizeof(*r) && !(r->flags&TG_GPU_ALLOCATION_LINEAR_SURFACE))))
         return STATUS_INVALID_PARAMETER;
     if(r->flags&TG_GPU_ALLOCATION_LINEAR_SURFACE) {
         UINT pitch;UINT64 bytes;
-        if(size!=sizeof(desc->Linear) || r->flags!=(TG_GPU_ALLOCATION_CPU_VISIBLE|
+        if(size!=sizeof(desc->Linear) ||
+            (r->flags&~TG_GPU_ALLOCATION_CPU_CACHED)!=(TG_GPU_ALLOCATION_CPU_VISIBLE|
             TG_GPU_ALLOCATION_LINEAR_SURFACE) || desc->Linear.Format==D3DDDIFMT_UNKNOWN)
             return STATUS_INVALID_PARAMETER;
         NTSTATUS status=linear_layout(desc->Linear.Width,desc->Linear.Height,
@@ -263,6 +272,10 @@ NTSTATUS APIENTRY TgGpuDdiCreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATI
         info->SupportedReadSegmentSet=info->SupportedWriteSegmentSet=1u<<(segment-1);
         info->FlagsWddm2.Value=os_flags;
         info->FlagsWddm2.CpuVisible=(allocation->Desc.Buffer.flags&TG_GPU_ALLOCATION_CPU_VISIBLE)!=0;
+        /* Write-combined otherwise. No segment is cache coherent, so VidMm has
+         * to flush this memory from the processor's cache, and whoever keeps it
+         * mapped has to invalidate it: see allocation_abi.h. */
+        info->FlagsWddm2.Cached=(allocation->Desc.Buffer.flags&TG_GPU_ALLOCATION_CPU_CACHED)!=0;
         info->FlagsWddm2.AccessedPhysically=primary;
         info->FlagsWddm2.DisableLargePageMapping=1;
         info->AllocationPriority=D3DDDI_ALLOCATIONPRIORITY_NORMAL;
@@ -498,7 +511,8 @@ static NTSTATUS copy_surface_layout(const TG_GPU_ALLOCATION *allocation,
     const TG_GPU_ALLOCATION_DESC *layout = &allocation->Desc;
     if (layout->Buffer.flags & TG_GPU_ALLOCATION_LINEAR_SURFACE) {
         const TG_GPU_LINEAR_ALLOCATION_REQUEST *linear = &layout->Linear;
-        if (linear->Buffer.flags != (TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE))
+        if ((linear->Buffer.flags & ~TG_GPU_ALLOCATION_CPU_CACHED) !=
+            (TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE))
             return STATUS_NOT_SUPPORTED;
         if (linear->Buffer.bytes > allocation->Bytes ||
             (UINT64)linear->Pitch * linear->Height > linear->Buffer.bytes ||
@@ -588,7 +602,8 @@ NTSTATUS APIENTRY TgGpuDdiGetStandardAllocationDriverData(HANDLE context,
         if (!surface)
             return STATUS_INVALID_PARAMETER;
         TG_GPU_LINEAR_ALLOCATION_REQUEST desc = {
-            .Buffer = {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE, 0},
+            .Buffer = {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE |
+                       (TgGpuCachedStagingPolicy() ? TG_GPU_ALLOCATION_CPU_CACHED : 0), 0},
             .Format = D3DDDIFMT_X8R8G8B8, .Width = surface->Width, .Height = surface->Height,
         };
         NTSTATUS status = linear_layout(desc.Width, desc.Height, desc.Format, &desc.Pitch, &desc.Buffer.bytes);
