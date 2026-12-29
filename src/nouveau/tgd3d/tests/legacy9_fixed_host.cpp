@@ -378,6 +378,8 @@ void vertex_oracle(const Fixture &fixture,const FixedTransformedKey &key,const F
 #ifndef TGD3D_LEGACY9_FRAGMENT_ONLY
 int main(int argc,char **argv) {
    FixedPixelKey referencePixel;
+   for (auto &stage : referencePixel.stages) { stage.color[0] = 4; stage.dimension = 2; }
+   require(referencePixel.active() == 8, "every stage of the reference is in use");
    auto changedPixel = referencePixel;
    require(changedPixel == referencePixel, "identical pixel key");
    changedPixel.stages[7].projected = 4;
@@ -386,6 +388,12 @@ int main(int argc,char **argv) {
    require(!(changedPixel == referencePixel), "cube selects pixel source");
    changedPixel = referencePixel; changedPixel.specular = true;
    require(!(changedPixel == referencePixel), "specular selects pixel source");
+   changedPixel = referencePixel; changedPixel.stages[4].color[0] = 1;
+   require(!(changedPixel == referencePixel), "the end of the stages selects pixel source");
+   auto inertPixel = changedPixel;
+   inertPixel.stages[4].projected = 4; inertPixel.stages[5].color[0] = 1; inertPixel.stages[7].dimension = 3;
+   require(inertPixel == changedPixel && FixedKeyHash{}(inertPixel) == FixedKeyHash{}(changedPixel) &&
+      fixed_pixel_code(inertPixel) == fixed_pixel_code(changedPixel), "what lies behind it selects nothing");
    FixedTransformedKey vertex;
    auto changedVertex = vertex;
    require(changedVertex == vertex, "identical transformed key");
