@@ -1789,7 +1789,7 @@ static DrawResult draw_in_place(LegacyDevice *dev, const Args &args)
    HRESULT hr = dev->error;
    if (SUCCEEDED(hr) && (stale & STALE_STATE)) {
       dev->stale = STALE_ALL; // Whatever a failure leaves behind.
-      hr = update_state(dev, s, stale);
+      hr = stale & STALE_STATE & ~STALE_REGISTERS ? update_state(dev, s, stale) : update_registers(dev, stale);
       if (SUCCEEDED(hr)) dev->stale = stale &= STALE_BUFFERS;
    }
    if (FAILED(hr)) return hr;

@@ -1104,7 +1104,9 @@ static void constants_replace_contract()
    CHECK(bound.size() == 1 && bound[0].address == a->slice.address() && bound[0].size == 4096 && bound[0].slot == STAGE_VS * dev.caps->cbSlots);
    CHECK(a->slice.address() == (uint64_t(uintptr_t(a->slice.buffer())) << 32) + a->slice.offset && !(a->slice.offset & 255));
    stage.shader = nullptr; stage.cbDirty = 0;
-   CHECK(replace(a, 0, 32, 6) == S_OK && !dev.dirty && stage.cbDirty == 1 << 0 && bound.size() == 1 && !a->sliceLastUse);
+   // The chunk learns of the last use with the next slice it gets back.
+   CHECK(replace(a, 0, 32, 6) == S_OK && !dev.dirty && stage.cbDirty == 1 << 0 && bound.size() == 1);
+   CHECK(std::max(a->sliceLastUse, a->slice.chunk->lastUse) == 5);
    stage.shader = &vs;
    // A failure leaves the old contents, storage and bindings alone.
    bind(2, c);
@@ -1147,7 +1149,17 @@ static void constants_replace_contract()
       fill();
       CHECK(replace(b, 1, bank, 8) == S_OK && dev.currentChunk == chunk);
    }
-   // Everything stays as long as the GPU may read it, and goes round then.
+   // Only the chunk of transient uploads gives storage in this way, not a slab.
+   a->sliceLastUse = dev.recordingSeq();
+   D3D10DDI_MAPPED_SUBRESOURCE mapped = {};
+   table.pfnDynamicConstantBufferMapDiscard({&dev}, {a}, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
+   table.pfnDynamicConstantBufferUnmap({&dev}, {a}, 0);
+   Chunk *const slab = a->slice.chunk;
+   CHECK(mapped.pData == a->slice.cpu() && slab->kind == ChunkKind::Slab && slab->live == 1 && slab->used + bank <= slab->size);
+   CHECK(replace(a, 0, 16, 12) == S_OK && holds(a->slice, 16, 12));
+   CHECK(a->slice.chunk == dev.currentChunk && !slab->live && !slab->used); // Its only slot is free again.
+   // Everything stays as long as the GPU may read it, and goes round then. What
+   // the driver notes itself may be later than the last use, but never earlier.
    struct Generation { Slice slice; UINT bytes; BYTE value; uint64_t seq; };
    std::vector<Generation> pending;
    Generation now[3];
@@ -1157,14 +1169,16 @@ static void constants_replace_contract()
    for (UINT step = 0; step < 20000; ++step) {
       const UINT i = pick(3), count = 16 * (1 + pick(pick(4) ? 16 : 256));
       auto *r = res[i];
-      now[i].slice = r->slice; now[i].seq = std::max(now[i].seq, r->sliceLastUse);
+      now[i].slice = r->slice;
+      CHECK(std::max(r->sliceLastUse, r->slice.chunk->lastUse) >= now[i].seq);
       if (now[i].seq) pending.push_back(now[i]);
       const size_t calls = bound.size();
       if (pick(9)) dev.cmd = h<VkCommandBuffer>(0x77); else dev.cmd = VK_NULL_HANDLE;
       CHECK(replace(r, i, count, BYTE(step)) == S_OK && !(r->slice.offset & 255) && r->size == ((count + 255) & ~255u));
+      CHECK(r->slice.size == r->size);
       CHECK(bound.size() == calls + (dev.cmd && i != 1));
-      now[i] = {r->slice, count, BYTE(step), 0};
-      if (!pick(3)) r->sliceLastUse = dev.recordingSeq(); // A draw found it bound.
+      now[i] = {r->slice, count, BYTE(step), dev.cmd && i != 1 ? dev.recordingSeq() : 0};
+      if (!pick(3)) now[i].seq = r->sliceLastUse = dev.recordingSeq(); // A draw found it bound.
       for (const auto &old : pending) {
          if (old.seq <= s.render) continue;
          CHECK(old.slice.chunk != r->slice.chunk || old.slice.offset >= r->slice.offset + r->size || r->slice.offset >= old.slice.offset + old.bytes);

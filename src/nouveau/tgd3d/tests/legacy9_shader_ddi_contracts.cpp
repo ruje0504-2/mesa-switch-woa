@@ -17,6 +17,8 @@
 #include <map>
 #include <random>
 
+void shader_cache_fail_next_new();
+
 namespace {
 using namespace tgd3d;
 using namespace tgd3d::legacy9;
@@ -1383,6 +1385,12 @@ void native_draw_controls()
    NativeFixture f;
    auto &t = f.table;
    HANDLE device = &f.legacy;
+   // Registers may come before any shader.
+   const FLOAT zero[4]{};
+   const D3DDDIARG_SETVERTEXSHADERCONST early{0, 1};
+   shader_cache_fail_next_new();
+   CHECK(t.pfnSetVertexShaderConst(device, &early, zero) == E_OUTOFMEMORY && !f.legacy.shaderState);
+   CHECK(t.pfnSetVertexShaderConst(device, &early, zero) == S_OK && f.legacy.shaderState);
    const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000,
       0x03000005, 0xc00f0000, 0x90e40000, 0xa0e40000, 0xffff};
    const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
@@ -1435,9 +1443,17 @@ void native_draw_controls()
    CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && f.io.draws == beforeFailure);
    CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.cbMapAttempts == maps + 3);
    CHECK(!std::memcmp(f.io.memory.at(vsFloat).data(), scale, sizeof(scale))); // Failed upload stayed dirty.
+   scale[2] = color[0] = 0.125f; // The pixel shader's registers do not hide that failure either.
+   CHECK(t.pfnSetVertexShaderConst(device, &vc, scale) == S_OK && t.pfnSetPixelShaderConst(device, &pc, color) == S_OK);
+   f.io.failConstantMap = true;
+   CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && f.io.draws == beforeFailure + 1);
+   CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.draws == beforeFailure + 2);
+   CHECK(!std::memcmp(f.io.memory.at(vsFloat).data(), scale, sizeof(scale)) &&
+         !std::memcmp(f.io.memory.at(psFloat).data(), color, sizeof(color)));
+   const UINT uploads = f.io.cbMapAttempts;
    D3DDDIARG_VIEWPORTINFO viewport{0, 0, 48, 32};
    CHECK(t.pfnSetViewport(device, &viewport) == S_OK);
-   CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.cbMapAttempts == maps + 3);
+   CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.cbMapAttempts == uploads);
    CHECK(f.device.viewports[0].Width == 48 && f.device.viewports[0].Height == 32 && creates == compiled);
    CHECK(f.device.scissors[0].left == 0 && f.device.scissors[0].top == 0 &&
       f.device.scissors[0].right == 48 && f.device.scissors[0].bottom == 32);
@@ -2411,6 +2427,8 @@ void native_state_reuse()
    const FLOAT others[]{5, 6, 7, 8};
    fails(f.io.failConstantMap, t.pfnSetVertexShaderConst(device, &vf, others));
    fails(f.io.failConstantMap, t.pfnSetPixelShaderConst(device, &pf, others));
+   CHECK(t.pfnSetPixelShaderConst(device, &pf, number) == S_OK); // Which does not hide what fails before it.
+   fails(f.io.failConstantMap, t.pfnSetVertexShaderConst(device, &vf, number));
    fails(f.io.failSamplerCreate, stage(1, D3DDDITSS_MAGFILTER, D3DTEXF_LINEAR));
    fails(f.io.failViewCreate, stage(1, D3DDDITSS_SRGBTEXTURE, 1));
    // Refused for its vertices after the state was handed over.
