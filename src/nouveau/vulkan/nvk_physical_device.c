@@ -864,6 +864,17 @@ nvk_get_device_features(const struct nv_device_info *info,
    };
 }
 
+/* The Windows GM20B command stream writes the same PTIMER counter
+ * as the display miniport's CalibrateGpuClock (19.2 MHz, step 32).
+ * Its low 61 bits advance at 614.4 MHz, i.e. 625/384 ns per tick.
+ * Queue timestamps do not require the calibrated timestamp extensions. */
+static bool
+nvk_has_gm20b_ptimer(const struct nv_device_info *info)
+{
+   return DETECT_OS_WINDOWS && info->chipset == 0x12e &&
+          info->cls_eng3d == MAXWELL_B;
+}
+
 static void
 nvk_get_device_properties(const struct nvk_instance *instance,
                           const struct nv_device_info *info,
@@ -998,9 +1009,9 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = sample_counts,
       .maxSampleMaskWords = 1,
-      .timestampComputeAndGraphics = !DETECT_OS_WINDOWS,
-      /* FIXME: Is timestamp period actually 1? */
-      .timestampPeriod = 1.0f,
+      .timestampComputeAndGraphics = !DETECT_OS_WINDOWS || nvk_has_gm20b_ptimer(info),
+      /* Keep the existing 1 ns assumption for other chips. */
+      .timestampPeriod = nvk_has_gm20b_ptimer(info) ? 625.0f / 384.0f : 1.0f,
       .maxClipDistances = 8,
       .maxCullDistances = 8,
       .maxCombinedClipAndCullDistances = 8,
@@ -2048,7 +2059,8 @@ nvk_GetPhysicalDeviceQueueFamilyProperties2(
          if (queue_family->queue_flags &
              (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
               VK_QUEUE_TRANSFER_BIT)) {
-            p->queueFamilyProperties.timestampValidBits = DETECT_OS_WINDOWS ? 0 : 64;
+            p->queueFamilyProperties.timestampValidBits =
+               nvk_has_gm20b_ptimer(&pdev->info) ? 61 : (DETECT_OS_WINDOWS ? 0 : 64);
          } else {
             p->queueFamilyProperties.timestampValidBits = 0;
          }
