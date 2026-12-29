@@ -331,11 +331,13 @@ BOOL GetHandleInformation(HANDLE h, DWORD *flags)
 
 void GetSystemInfo(SYSTEM_INFO *info) { *info = {DWORD(sysconf(_SC_PAGESIZE)), 65536, DWORD(sysconf(_SC_NPROCESSORS_ONLN))}; }
 /* Whole reservations only, as the tests make them. The size sits in a page in front. */
+bool host::refuse_memory;
 static size_t page_round(size_t size) { const size_t page = sysconf(_SC_PAGESIZE); return (size + page - 1) & ~(page - 1); }
 void *VirtualAlloc(void *at, SIZE_T size, DWORD, DWORD protect)
 {
    const size_t page = sysconf(_SC_PAGESIZE), bytes = page_round(size);
    if (at) return mprotect(at, bytes, protect == PAGE_READWRITE ? PROT_READ | PROT_WRITE : PROT_NONE) ? nullptr : at;
+   if (host::refuse_memory) return nullptr;
    auto *base = static_cast<uint8_t *>(mmap(nullptr, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
    if (base == MAP_FAILED) return nullptr;
    memcpy(base, &bytes, sizeof bytes);

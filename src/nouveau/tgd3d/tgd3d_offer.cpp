@@ -43,8 +43,9 @@ static HRESULT owner_error(const Resource *res, UINT index, UINT reason, HRESULT
 
 /* Lists the runtime's allocations among the resources. A buffer whose contents
  * were replaced while in use has none any more, but a slice of storage which
- * other resources may share. Nothing can be discarded there: offering it only
- * keeps the resource from being used until it is reclaimed. */
+ * other resources may share, and textures for video have memory of the process.
+ * Nothing can be discarded there: offering it only keeps the resource from
+ * being used until it is reclaimed. */
 static HRESULT owners(Device *dev, const DXGI_DDI_HRESOURCE *resources, UINT count,
                        bool offered, RuntimeResource **out, UINT *runtimeCount)
 {
@@ -67,7 +68,7 @@ static HRESULT owners(Device *dev, const DXGI_DDI_HRESOURCE *resources, UINT cou
       if (res->misc & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE)
          return owner_error(res, i, 5, E_INVALIDARG);
       RuntimeResource *owner = resource_runtime(res);
-      if (!owner && !(res->kind == ResKind::Buffer && res->slice && runtime_private_allocations(dev)))
+      if (!owner && !(res->slice && runtime_private_allocations(dev)))
          return owner_error(res, i, 6, DXGI_ERROR_UNSUPPORTED);
       if (resource_is_offered(res) != offered) return owner_error(res, i, 7, E_INVALIDARG);
       if (owner) out[(*runtimeCount)++] = owner;

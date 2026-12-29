@@ -34,7 +34,6 @@ struct State {
    unsigned buffers = 0, memories = 0, notifications = 0;
    bool short_output = false;
    HRESULT error = S_OK;
-   std::vector<uint8_t> freed;
 } state;
 template<typename T, typename H> T *object(H h) { return (T *)(uintptr_t)h; }
 template<typename H, typename T> H handle(T *p) { return (H)(uintptr_t)p; }
@@ -140,7 +139,7 @@ void init(Device &dev, Adapter &adapter)
       delete object<Buffer>(b); --state.buffers;
    };
    dev.vk.FreeMemory = [](VkDevice, VkDeviceMemory m, const VkAllocationCallbacks *) VKAPI_CALL {
-      auto *mem = object<Memory>(m); state.freed = mem->bytes; delete mem; --state.memories;
+      delete object<Memory>(m); --state.memories;
    };
 }
 
@@ -223,6 +222,89 @@ void decoder_input_buffers()
    }
    upload_destroy(&dev);
    CHECK(!state.buffers && !state.memories);
+}
+
+/* True once the memory is back at the system. */
+bool given_back(const void *memory)
+{
+   MEMORY_BASIC_INFORMATION info = {};
+   CHECK(VirtualQuery(memory, &info, sizeof(info)));
+   return info.State == MEM_FREE;
+}
+
+/* What a program does which reads its video back: a copy from the decoder's
+ * texture to a staging texture, which it maps. Neither has anything of Vulkan,
+ * so both are memory which the CPU reads through its cache. */
+void nv12_readback()
+{
+   Device dev; Adapter adapter; init(dev, adapter);
+   D3D10DDI_DEVICEFUNCS functions = {}; device_fill_table(&functions); resource_fill_table(&functions);
+   constexpr UINT width = 1920, height = 1088, pitch = 2048, layers = 3;
+   D3D10DDI_MIPINFO mip = {}; mip.TexelWidth = mip.PhysicalWidth = width;
+   mip.TexelHeight = mip.PhysicalHeight = height; mip.TexelDepth = mip.PhysicalDepth = 1;
+   std::vector<uint8_t> source(layers * pitch * height * 3 / 2);
+   for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t(i * 31 + i / pitch * 7 + 1);
+   const auto texel = [&](UINT layer, UINT row, UINT x) { return source[(size_t(layer) * height * 3 / 2 + row) * pitch + x]; };
+   D3D10_DDIARG_SUBRESOURCE_UP initial[layers];
+   for (UINT i = 0; i < layers; ++i) initial[i] = {source.data() + size_t(i) * pitch * height * 3 / 2, pitch, 0};
+   D3D10DDIARG_CREATERESOURCE desc = {};
+   desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+   desc.Format = DXGI_FORMAT_NV12; desc.MipLevels = desc.SampleDesc.Count = 1;
+   alignas(Resource) uint8_t storage[2][sizeof(Resource)];
+   auto *decoded = reinterpret_cast<Resource *>(storage[0]), *staging = reinterpret_cast<Resource *>(storage[1]);
+   desc.Usage = D3D10_DDI_USAGE_DEFAULT; desc.BindFlags = D3D11_DDI_BIND_DECODER;
+   desc.ArraySize = layers; desc.pInitialDataUP = initial;
+   functions.pfnCreateResource({&dev}, &desc, {decoded}, {(HANDLE)1});
+   desc.Usage = D3D10_DDI_USAGE_STAGING; desc.BindFlags = 0; desc.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+   desc.ArraySize = 1; desc.pInitialDataUP = nullptr;
+   functions.pfnCreateResource({&dev}, &desc, {staging}, {(HANDLE)2});
+   CHECK(!state.notifications && !state.buffers && !state.memories && dev.chunks.size() == 2);
+   for (const auto *res : {decoded, staging}) {
+      const Chunk *chunk = res->slice.chunk;
+      CHECK(res->kind == ResKind::Staging && chunk->kind == ChunkKind::Process && chunk->live == 1);
+      CHECK(!chunk->buffer && !chunk->memory && !chunk->runtime && !res->slice.offset && res->slice.size == res->size);
+      CHECK(!(uintptr_t(res->slice.cpu()) & 4095));
+   }
+   auto map = [&] {
+      D3D10DDI_MAPPED_SUBRESOURCE mapped = {};
+      functions.pfnStagingResourceMap({&dev}, {staging}, 0, D3D10_DDI_MAP_READ, 0, &mapped);
+      CHECK(!state.notifications && mapped.pData == staging->slice.cpu() && mapped.RowPitch == width);
+      return static_cast<const uint8_t *>(mapped.pData);
+   };
+   const uint8_t *pixels = map();
+   for (size_t i = 0; i < staging->size; ++i) CHECK(!pixels[i]);
+   functions.pfnStagingResourceUnmap({&dev}, {staging}, 0);
+   for (UINT layer = 0; layer < layers; ++layer) {
+      const UINT rows = layer ? 1080 : height; // the picture, or all of it
+      const D3D10_DDI_BOX box = {0, 0, 0, width, LONG(rows), 1};
+      functions.pfnResourceCopyRegion({&dev}, {staging}, 0, 0, 0, 0, {decoded}, layer, &box);
+      CHECK(map() == pixels);
+      for (UINT row = 0; row < height; ++row) for (UINT x = 0; x < width; x += 13)
+         CHECK(pixels[size_t(row) * width + x] == texel(row < rows ? layer : 0, row, x));
+      for (UINT row = 0; row < height / 2; ++row) for (UINT x = 0; x < width; x += 13)
+         CHECK(pixels[size_t(height + row) * width + x] == texel(row < rows / 2 ? layer : 0, height + row, x));
+      functions.pfnStagingResourceUnmap({&dev}, {staging}, 0);
+   }
+   /* Whatever else a caller copies must not get to Vulkan without a buffer. */
+   Resource image; image.dev = &dev; image.kind = ResKind::Image; image.dim = D3D10DDIRESOURCE_TEXTURE2D;
+   image.format = DXGI_FORMAT_R8_UNORM; image.width = width; image.height = height;
+   functions.pfnResourceCopyRegion({&dev}, {&image}, 0, 0, 0, 0, {decoded}, 0, nullptr);
+   CHECK(state.notifications == 1); dev.lost = S_OK;
+   functions.pfnResourceCopyRegion({&dev}, {staging}, 0, 0, 0, 0, {&image}, 0, nullptr);
+   CHECK(state.notifications == 2 && pixels[0] == texel(2, 0, 0)); dev.lost = S_OK;
+   /* It is given back at once, and no idle storage of Vulkan is made of it. */
+   upload_trim(&dev);
+   CHECK(dev.chunks.size() == 2 && pixels[0] == texel(2, 0, 0) && !given_back(pixels));
+   functions.pfnDestroyResource({&dev}, {staging});
+   CHECK(given_back(pixels) && dev.chunks.size() == 1 && dev.chunks[0] == decoded->slice.chunk);
+   pixels = decoded->slice.cpu();
+   functions.pfnDestroyResource({&dev}, {decoded});
+   CHECK(given_back(pixels) && dev.chunks.empty() && !dev.idleChunks && !dev.idleDedicatedBytes);
+   /* One which is still there ends with the device. */
+   functions.pfnCreateResource({&dev}, &desc, {staging}, {(HANDLE)3});
+   pixels = staging->slice.cpu();
+   upload_destroy(&dev);
+   CHECK(given_back(pixels) && dev.chunks.empty() && !state.buffers && !state.memories && state.notifications == 2);
 }
 
 void nv12_copy_planes()
@@ -346,6 +428,8 @@ void decode_frame(unsigned fault, bool release_target_early, Geometry geometry =
    auto *res = static_cast<Resource *>(::operator new(sizeof(Resource)));
    functions.pfnCreateResource({&dev}, &desc, {res}, {(HANDLE)1});
    CHECK(!state.notifications && res->kind == ResKind::Staging && res->layout.size() == array_size);
+   CHECK(res->slice.chunk->kind == ChunkKind::Process && !state.buffers && !state.memories);
+   std::memset(res->slice.cpu(), 0xa5, res->size);
    CHECK(res->size == array_size * frame_bytes && res->layout[output_slice].offset == output_slice * frame_bytes);
    D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW v = {{res}, h264, 0, output_slice, 1};
    std::vector<uint8_t> view_storage(video.pfnCalcPrivateVideoDecoderOutputViewSize({&dev}, &v));
@@ -356,6 +440,7 @@ void decode_frame(unsigned fault, bool release_target_early, Geometry geometry =
    CHECK(res->slice.chunk->live == 2 && res->slice.chunk->videoWrites == 1);
    CHECK(video.pfnVideoDecoderBeginFrame({&dev}, decode, &begin) == E_INVALIDARG);
    slice_unmap(&dev, res->slice); CHECK(res->slice.cpu());
+   const Slice output = res->slice; slice_hold(output); // for the checks at the end
    tgd3d_dxva_pic_h264_buffer picture_buffer = {};
    auto &pic = picture_buffer.picture;
    pic.wFrameWidthInMbsMinus1 = geometry.width / 16 - 1;
@@ -392,7 +477,7 @@ void decode_frame(unsigned fault, bool release_target_early, Geometry geometry =
    if (release_target_early) {
       video.pfnDestroyVideoDecoderOutputView({&dev}, view); std::memset(view_storage.data(), 0xdd, view_storage.size());
       functions.pfnDestroyResource({&dev}, {res}); std::memset(static_cast<void *>(res), 0xdd, sizeof(*res)); ::operator delete(res);
-      CHECK(state.memories == 1 && state.buffers == 1);
+      CHECK(output.chunk->live == 2 && output.chunk->videoWrites == 1); // The decoder still writes there.
    }
    video.pfnVideoDecoderEndFrame({&dev}, decode);
    CHECK(state.decodes == (fault == 0 || fault == 3 ? 1u : 0u));
@@ -437,19 +522,21 @@ void decode_frame(unsigned fault, bool release_target_early, Geometry geometry =
       CHECK(state.decodes == 4 && state.notifications == 5);
    }
    if (!release_target_early) {
-      CHECK(!res->slice.chunk->videoWrites && res->slice.chunk->live == 1);
+      CHECK(!res->slice.chunk->videoWrites && res->slice.chunk->live == 2);
       video.pfnDestroyVideoDecoderOutputView({&dev}, view);
       functions.pfnDestroyResource({&dev}, {res}); ::operator delete(res);
    }
-   for (const auto *chunk : dev.chunks) CHECK(!chunk->live && !chunk->retiring);
-   upload_trim(&dev);
-   CHECK(!state.buffers && !state.memories && state.freed.size() >= array_size * frame_bytes);
-   for (size_t i=0;i<state.freed.size();++i) {
+   CHECK(dev.chunks.size() == 1 && output.chunk->live == 1 && !output.chunk->videoWrites && !output.chunk->retiring);
+   CHECK(!output.offset && output.size == array_size * frame_bytes);
+   const uint8_t *pixels = output.cpu();
+   for (size_t i=0;i<output.size;++i) {
       uint8_t expected = 0xa5;
-      if (!fault && i >= first_written*frame_bytes && i < array_size*frame_bytes)
+      if (!fault && i >= first_written*frame_bytes)
          expected = i % frame_bytes < geometry.width * geometry.texture_height ? 0x3d : 0x78;
-      CHECK(state.freed[i] == expected);
+      CHECK(pixels[i] == expected);
    }
+   slice_release(&dev, output, 0);
+   CHECK(given_back(pixels) && dev.chunks.empty() && !state.buffers && !state.memories);
    video.pfnDestroyVideoDecoder({&dev}, decode);
    CHECK(!dev.videoSessions && state.destroys == 1 && state.closes == 1);
 }
@@ -460,6 +547,7 @@ void video_contracts()
    processor_enumeration();
    decoder_input_buffers();
    retained_cleanup();
+   nv12_readback();
    nv12_copy_planes();
    nv12_clear_output_view();
    decode_frame(0, false); decode_frame(0, true);

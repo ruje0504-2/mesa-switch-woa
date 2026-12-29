@@ -136,6 +136,7 @@ enum class ChunkKind : uint8_t {
    Linear,    /* filled once, starts over when every slice is back */
    Dedicated, /* one slice */
    Slab,      /* slots of one size, each reused on its own */
+   Process,   /* one slice of ordinary memory, without a buffer; only the CPU reaches it */
 };
 
 struct Chunk {
@@ -1258,6 +1259,7 @@ void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
+HRESULT process_slice_alloc(Device *dev, VkDeviceSize size, Slice *slice);
 bool slab_exchange(Device *dev, Slice *slice, uint64_t lastUse);
 HRESULT slice_map(Device *dev, Slice slice);
 void slice_unmap(Device *dev, Slice slice);

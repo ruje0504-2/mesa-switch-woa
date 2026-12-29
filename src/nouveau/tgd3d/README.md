@@ -183,6 +183,16 @@ GPU仍在使用的私有缓冲被`WRITE_DISCARD`、整体更新等操作改名�
 `TGD3D_RESOURCE_SLICE_REUSE=0`使每次改名都重新向runtime分配，仅供对照。ETW事件40在设备销毁时
 记录新建slab数、改名次数和slab内存峰值（arg0为1/2/3）。
 
+### 视频纹理
+
+NV12纹理（解码输出和供读回的staging纹理）只由处理器写入、复制和读取，没有任何视图、拷贝或句柄能让
+GPU或其他进程到达那里。所以它们不占用runtime allocation和VkBuffer，而是本进程的普通内存
+（`process_slice_alloc()`）。驱动映射的显存是写合并的，写入快，读取却每次都要等内存；原先每个1080p帧
+在拷贝到staging纹理和应用读取时，各要从写合并内存读取3,110,400字节，现在都经过缓存。
+
+Offer后内容保留但禁止使用，Reclaim报告未丢弃；Trim不涉及它；最后一个使用者归还时立即释放。NV12只能
+与NV12互相拷贝。以上由契约测试核对（包括在Wine中运行的Windows程序），读取快多少尚未在设备上测量。
+
 ## 与配套 NVK 的直接绑定
 
 `createDevice`向同一版本的NVK查询私有绑定接口（`nvk_tgd3d_binding_query`）。NVK核对版本和结构

@@ -6,7 +6,7 @@
  * already recorded keep reading the old slice, which can be used again once
  * the queue fence passes its last use.
  *
- * There are three kinds of chunks to take slices from:
+ * There are these kinds of chunks to take slices from:
  *
  *  - Slabs consist of slots of one size, each reused on its own. Buffers whose
  *    contents are replaced while in use get their new storage here. Many
@@ -15,7 +15,11 @@
  *    back: texel uploads and the first storage of small buffers.
  *  - Dedicated chunks are one slice: large ones, and the first storage of any
  *    buffer of a modern device. That is an allocation of the runtime, which
- *    may evict it or, once offered, discard its contents. */
+ *    may evict it or, once offered, discard its contents.
+ *  - Process chunks are one slice, too, but no storage of Vulkan. What the
+ *    driver maps of that is write-combined: writing is fast, while each read
+ *    waits for the memory. Decoded video is written once by the CPU, then
+ *    copied and read by it, and the GPU never sees it. */
 #include "tgd3d.h"
 
 #include <algorithm>
@@ -106,20 +110,36 @@ static bool renamed_to_pool(Resource *res)
    return dev->resourceSliceReusePolicy != 0;
 }
 
-static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chunk **out,
-                             D3D10DDI_HRTRESOURCE resource = {})
+/* With room for it in the device's list, so that chunk_add() cannot fail. */
+static Chunk *chunk_new(Device *dev)
 {
-   *out = nullptr;
    Chunk *chunk = new (std::nothrow) Chunk();
    if (!chunk)
-      return E_OUTOFMEMORY;
+      return nullptr;
    try {
       if (dev->chunks.size() == dev->chunks.capacity())
          dev->chunks.reserve(std::max<size_t>(64, 2 * dev->chunks.size()));
    } catch (const std::bad_alloc &) {
       delete chunk;
-      return E_OUTOFMEMORY;
+      return nullptr;
    }
+   return chunk;
+}
+
+static void chunk_add(Device *dev, Chunk *chunk)
+{
+   chunk->index = uint32_t(dev->chunks.size());
+   dev->chunks.push_back(chunk);
+   ++dev->frame.chunkCreate;
+}
+
+static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chunk **out,
+                             D3D10DDI_HRTRESOURCE resource = {})
+{
+   *out = nullptr;
+   Chunk *chunk = chunk_new(dev);
+   if (!chunk)
+      return E_OUTOFMEMORY;
    VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
    info.size = size;
    info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -168,9 +188,7 @@ static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chun
    chunk->kind = kind;
    /* Bound retained memory by the actual backing requirement at page granularity. */
    chunk->charge = (req.size + 4095) & ~VkDeviceSize(4095);
-   chunk->index = uint32_t(dev->chunks.size());
-   dev->chunks.push_back(chunk);
-   ++dev->frame.chunkCreate;
+   chunk_add(dev, chunk);
    *out = chunk;
    return S_OK;
 }
@@ -189,6 +207,11 @@ static void chunk_destroy(Device *dev, Chunk *chunk)
    if (chunk->kind == ChunkKind::Slab) {
       --dev->slabs[chunk->slabClass].count;
       dev->slabBytes -= chunk->charge;
+   }
+   if (chunk->kind == ChunkKind::Process) {
+      VirtualFree(chunk->cpu, 0, MEM_RELEASE);
+      delete chunk;
+      return;
    }
    dev->vk.DestroyBuffer(dev->vkdev, chunk->buffer, nullptr);
    dev->vk.FreeMemory(dev->vkdev, chunk->memory, nullptr);
@@ -432,6 +455,28 @@ HRESULT resource_slice_alloc(Resource *res, Slice *out)
    return S_OK;
 }
 
+/* Storage of zeroes for texels which no command of the GPU will ever name. */
+HRESULT process_slice_alloc(Device *dev, VkDeviceSize size, Slice *out)
+{
+   *out = {};
+   if (FAILED(dev->lost)) return dev->lost;
+   if (!size || size > TG_GPU_MEMORY_BUDGET_BYTES) return E_INVALIDARG;
+   Chunk *chunk = chunk_new(dev);
+   if (!chunk) return E_OUTOFMEMORY;
+   chunk->cpu = static_cast<uint8_t *>(VirtualAlloc(nullptr, SIZE_T(size), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+   if (!chunk->cpu) {
+      delete chunk;
+      return E_OUTOFMEMORY;
+   }
+   chunk->kind = ChunkKind::Process;
+   chunk->size = chunk->used = size;
+   chunk->live = 1;
+   chunk_add(dev, chunk);
+   ++dev->frame.sliceAlloc;
+   *out = {chunk, 0, size};
+   return S_OK;
+}
+
 void slice_hold(Slice slice)
 {
    assert(slice.chunk->kind != ChunkKind::Slab); // One owner per slot.
@@ -480,6 +525,10 @@ static void chunk_returned(Device *dev, Chunk *chunk)
       return;
    }
    chunk->lastUse = 0;
+   if (chunk->kind == ChunkKind::Process) {
+      chunk_destroy(dev, chunk);
+      return;
+   }
    if (chunk->kind == ChunkKind::Dedicated) {
       if (!chunk->runtime && SUCCEEDED(dev->lost) && chunk->size >= DEDICATED_THRESHOLD &&
           chunk->size <= MAX_DEDICATED_IDLE_BYTES &&
