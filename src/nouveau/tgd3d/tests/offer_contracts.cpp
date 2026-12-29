@@ -1107,6 +1107,12 @@ static void constants_replace_contract()
    // The chunk learns of the last use with the next slice it gets back.
    CHECK(replace(a, 0, 32, 6) == S_OK && !dev.dirty && stage.cbDirty == 1 << 0 && bound.size() == 1);
    CHECK(std::max(a->sliceLastUse, a->slice.chunk->lastUse) == 5);
+   // A reflected prefix can end inside a register. Exercise both the short
+   // copy and the tail after a 64-byte block on the same upload chunk.
+   for (UINT n : {12u, 76u}) {
+      const Slice old = a->slice;
+      CHECK(replace(a, 0, n, 0xab) == S_OK && a->slice.chunk == old.chunk && holds(a->slice, n, 0xab));
+   }
    stage.shader = &vs;
    // A failure leaves the old contents, storage and bindings alone.
    bind(2, c);

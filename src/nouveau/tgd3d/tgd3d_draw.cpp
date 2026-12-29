@@ -647,6 +647,8 @@ static inline void copy_registers(uint8_t *dst, const void *data, uint32_t bytes
    const auto *src = static_cast<const uint8_t *>(data);
    for (; bytes >= 64; bytes -= 64, dst += 64, src += 64) std::memcpy(dst, src, 64);
    for (; bytes >= 16; bytes -= 16, dst += 16, src += 16) std::memcpy(dst, src, 16);
+   // Match the ordinary copy even for a reflected byte count ending mid-register.
+   if (bytes) std::memcpy(dst, src, bytes);
 }
 
 [[gnu::noinline]]

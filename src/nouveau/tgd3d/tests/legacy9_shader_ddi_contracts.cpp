@@ -91,7 +91,7 @@ struct NativeIo {
    UINT lastMisc = 0;
    Resource *openedSource = nullptr;
    std::array<float, 9> expected{};
-   UINT cbMapAttempts = 0, vertexMaps = 0, draws = 0;
+   UINT cbMapAttempts = 0, vertexMaps = 0, draws = 0, failReplacementAt = 0;
    UINT noOverwrites = 0, vertexDiscards = 0;
    UINT indexDiscards = 0, indexAppends = 0;
    bool failIndexMap = false, tearingDownDraw = false;
@@ -250,7 +250,7 @@ HRESULT cpu_replace(Device *dev, uint32_t stage, uint32_t slot, Resource *r, con
    auto &bytes = nativeIo->memory.at(r);
    CHECK(r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER && count && !(count & 15) && count <= bytes.size());
    ++nativeIo->cbMapAttempts;
-   if (nativeIo->failConstantMap) {
+   if (nativeIo->failConstantMap || nativeIo->cbMapAttempts == nativeIo->failReplacementAt) {
       nativeIo->failConstantMap = false;
       return nativeIo->owner->error = E_OUTOFMEMORY;
    }
@@ -1388,7 +1388,13 @@ void native_draw_controls()
    // Registers may come before any shader.
    const FLOAT zero[4]{};
    const D3DDDIARG_SETVERTEXSHADERCONST early{0, 1};
+   const D3DDDIARG_SETVERTEXSHADERCONST empty{256, 0}, pastEnd{256, 1}, overflow{1, UINT32_MAX};
    shader_cache_fail_next_new();
+   // None of these calls may consume the pending allocation failure.
+   CHECK(t.pfnSetVertexShaderConst(device, &empty, nullptr) == S_OK && !f.legacy.shaderState);
+   CHECK(t.pfnSetVertexShaderConst(device, &pastEnd, zero) == E_INVALIDARG && !f.legacy.shaderState);
+   CHECK(t.pfnSetVertexShaderConst(device, &overflow, zero) == E_INVALIDARG && !f.legacy.shaderState);
+   CHECK(t.pfnSetVertexShaderConst(device, &early, nullptr) == E_INVALIDARG && !f.legacy.shaderState);
    CHECK(t.pfnSetVertexShaderConst(device, &early, zero) == E_OUTOFMEMORY && !f.legacy.shaderState);
    CHECK(t.pfnSetVertexShaderConst(device, &early, zero) == S_OK && f.legacy.shaderState);
    const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000,
@@ -1448,6 +1454,15 @@ void native_draw_controls()
    f.io.failConstantMap = true;
    CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && f.io.draws == beforeFailure + 1);
    CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.draws == beforeFailure + 2);
+   CHECK(!std::memcmp(f.io.memory.at(vsFloat).data(), scale, sizeof(scale)) &&
+         !std::memcmp(f.io.memory.at(psFloat).data(), color, sizeof(color)));
+   // A successful vertex upload must survive a failed pixel upload and retry.
+   scale[2] = color[0] = 0.25f;
+   CHECK(t.pfnSetVertexShaderConst(device, &vc, scale) == S_OK && t.pfnSetPixelShaderConst(device, &pc, color) == S_OK);
+   f.io.failReplacementAt = f.io.cbMapAttempts + 2;
+   CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && f.io.draws == beforeFailure + 2);
+   CHECK(f.io.cbMapAttempts == f.io.failReplacementAt && !std::memcmp(f.io.memory.at(vsFloat).data(), scale, sizeof(scale)));
+   CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.draws == beforeFailure + 3);
    CHECK(!std::memcmp(f.io.memory.at(vsFloat).data(), scale, sizeof(scale)) &&
          !std::memcmp(f.io.memory.at(psFloat).data(), color, sizeof(color)));
    const UINT uploads = f.io.cbMapAttempts;

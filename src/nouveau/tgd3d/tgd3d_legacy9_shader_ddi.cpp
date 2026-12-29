@@ -419,7 +419,13 @@ HRESULT set_constants(HANDLE handle, const Args *args, const void *data, ShaderS
    if (!dev || !args) return E_INVALIDARG;
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
-   if (!dev->shaderState && !create_state(dev)) return E_OUTOFMEMORY;
+   if (!dev->shaderState) {
+      // Reject invalid ranges and accept empty writes before the first allocation.
+      const uint32_t limit = ShaderConstants::register_limit(stage, bank);
+      if (args->Register > limit || args->Count > limit - args->Register || (args->Count && !data)) return E_INVALIDARG;
+      if (!args->Count) return S_OK;
+      if (!create_state(dev)) return E_OUTOFMEMORY;
+   }
    const auto update = dev->shaderState->constants.update(stage, bank, args->Register, args->Count, data);
    if (update == ConstantUpdate::Changed)
       dev->stale |= stage == ShaderStage::Vertex ? STALE_VERTEX_REGISTERS : STALE_PIXEL_REGISTERS;
