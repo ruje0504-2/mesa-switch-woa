@@ -46,6 +46,7 @@ using BYTE = uint8_t; using UCHAR = uint8_t; using BOOLEAN = uint8_t; using UINT
 using UINT = unsigned int; using UINT32 = uint32_t; using ULONG = uint32_t; using DWORD = uint32_t;
 using UINT64 = uint64_t; using ULONGLONG = uint64_t; using ULONG64 = uint64_t;
 using UINT_PTR = uintptr_t; using ULONG_PTR = uintptr_t; using INT_PTR = intptr_t; using LONG_PTR = intptr_t;
+using DWORD_PTR = uintptr_t;
 using SIZE_T = size_t; using FLOAT = float; using CHAR = char; using WCHAR = wchar_t; using HRESULT = int32_t;
 using HANDLE = void *; using PVOID = void *; using LPVOID = void *;
 using LPSTR = char *; using LPCSTR = const char *; using LPWSTR = wchar_t *; using LPCWSTR = const wchar_t *;
@@ -118,11 +119,19 @@ void EnterCriticalSection(CRITICAL_SECTION *);
 BOOL TryEnterCriticalSection(CRITICAL_SECTION *);
 void LeaveCriticalSection(CRITICAL_SECTION *);
 void AcquireSRWLockExclusive(SRWLOCK *);
+BOOL TryAcquireSRWLockExclusive(SRWLOCK *);
 void ReleaseSRWLockExclusive(SRWLOCK *);
 void AcquireSRWLockShared(SRWLOCK *);
 void ReleaseSRWLockShared(SRWLOCK *);
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE *, CRITICAL_SECTION *, DWORD);
+BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *, SRWLOCK *, DWORD, ULONG); /* held exclusively */
+void WakeConditionVariable(CONDITION_VARIABLE *);
 void WakeAllConditionVariable(CONDITION_VARIABLE *);
+/* Nobody can wait for a thread: its handle only serves to be closed. */
+using LPTHREAD_START_ROUTINE = DWORD (WINAPI *)(void *);
+#define STACK_SIZE_PARAM_IS_A_RESERVATION 0x10000u
+HANDLE CreateThread(SECURITY_ATTRIBUTES *, SIZE_T, LPTHREAD_START_ROUTINE, void *, DWORD, DWORD *);
+BOOL GetProcessAffinityMask(HANDLE, DWORD_PTR *, DWORD_PTR *);
 DWORD GetCurrentThreadId();
 DWORD GetCurrentProcessId();
 HANDLE GetCurrentProcess();
@@ -175,6 +184,7 @@ DWORD GetModuleFileNameW(HMODULE, WCHAR *, DWORD);
 HMODULE LoadLibraryW(LPCWSTR);
 HMODULE LoadLibraryExW(LPCWSTR, HANDLE, DWORD);
 BOOL FreeLibrary(HMODULE);
+[[noreturn]] void FreeLibraryAndExitThread(HMODULE, DWORD);
 FARPROC GetProcAddress(HMODULE, LPCSTR);
 
 /* Pages without access, for tests of over-reads. */

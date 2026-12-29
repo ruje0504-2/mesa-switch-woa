@@ -258,7 +258,7 @@ static void APIENTRY set_error(D3D10DDI_HRTCORELAYER layer, HRESULT hr)
 }
 static void APIENTRY amortize(D3D10DDI_HRTCORELAYER layer) { ++static_cast<Device11 *>(layer.handle)->amortized; }
 
-Device11::Device11(Adapter &adapter)
+Device11::Device11(Adapter &adapter, bool threads)
 {
    fill_callbacks(&callbacks);
    core.pfnSetErrorCb = set_error;
@@ -273,7 +273,7 @@ Device11::Device11(Adapter &adapter)
    args.DXGIBaseDDI.pDXGIDDIBaseFunctions3 = &dxgi;
    args.hRTCoreLayer.handle = this;
    args.p11UMCallbacks = &core;
-   args.Flags = 2u << 4;
+   args.Flags = 2u << 4 | (threads ? 0 : D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION);
    args.ppfnRetrieveSubObject = &retrieve;
    const HRESULT hr = tgd3d::CreateDevice({&adapter.state}, &args);
    if (FAILED(hr)) {

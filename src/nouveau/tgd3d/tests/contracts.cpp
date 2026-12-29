@@ -51,7 +51,9 @@ static unsigned newAfterSubmit;
 static bool countTextureAllocations;
 static unsigned textureAllocations;
 static thread_local int programFailNewAfter = -1;
-void program_fail_new_after(int count) { programFailNewAfter = count; }
+int program_fail_new_after(int count) { const int before = programFailNewAfter; programFailNewAfter = count; return before; }
+static std::atomic<long> liveAllocations;
+long program_live_allocations() { return liveAllocations; }
 void shader_cache_fail_next_new() { failNextNew = true; }
 void *operator new(size_t bytes)
 {
@@ -60,8 +62,14 @@ void *operator new(size_t bytes)
    if (failNextNew) { failNextNew = false; throw std::bad_alloc(); }
    if (countNewAfterSubmit) ++newAfterSubmit;
    if (countTextureAllocations) ++textureAllocations;
-   if (void *p = std::malloc(bytes ? bytes : 1)) return p;
+   if (void *p = std::malloc(bytes ? bytes : 1)) { ++liveAllocations; return p; }
    throw std::bad_alloc();
+}
+
+/* As the library does it, unlike that of a sanitizer. */
+void *operator new(size_t bytes, const std::nothrow_t &) noexcept
+{
+   try { return ::operator new(bytes); } catch (const std::bad_alloc &) { return nullptr; }
 }
 
 /* Observe the real vector deallocations of a failed CreateShader. Do not
@@ -74,6 +82,7 @@ void operator delete(void *p) noexcept
          ++shaderAllocationFrees;
       }
    }
+   if (p) --liveAllocations;
    std::free(p);
 }
 
