@@ -16,12 +16,14 @@
 #include "util/util_log.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <utility>
 
 namespace {
 using namespace tgd3d::legacy9;
@@ -781,71 +783,116 @@ void constant_controls() {
 // Random operations against one flag per byte.
 void byte_ranges() {
    constexpr uint32_t size = 97;
+   using Flags = std::array<bool, size>;
    uint32_t state = 1;
    const auto random = [&](uint32_t limit) {
       state = state * 1664525u + 1013904223u;
       return uint32_t(uint64_t(state) * limit >> 32);
    };
-   for (const auto full : {ByteRanges::Full::CoverMore, ByteRanges::Full::CoverLess}) {
-      const bool more = full == ByteRanges::Full::CoverMore;
-      for (uint32_t run = 0; run < 400; ++run) {
-         ByteRanges ranges;
-         bool exact[size]{};
-         const uint32_t longest = 1 + random(run % 2 ? 6 : size);
-         bool overflowed = false;
-         for (uint32_t step = 0; step < 60; ++step) {
-            const uint32_t first = random(size), end = std::min(size, first + random(longest + 1));
-            const bool removes = !more && random(3) == 0;
-            if (removes) ranges.remove(first, end); else ranges.add(first, end, full);
-            for (uint32_t i = first; i < end; ++i) exact[i] = !removes;
-            uint32_t pieces = 0;
-            uint64_t bytes = 0;
-            for (uint32_t i = 0; i < size; ++i) pieces += exact[i] && (!i || !exact[i - 1]);
-            overflowed |= pieces > ByteRanges::capacity;
-            bool listed[size];
-            std::fill(std::begin(listed), std::end(listed), true);
-            uint32_t previous = 0;
-            ranges.gaps(0, size, [&](uint32_t from, uint32_t to) {
-               require(from >= previous && from < to && to <= size, "gaps are sorted, disjoint and not empty");
-               previous = to + 1;
-               std::fill(listed + from, listed + to, false);
-            });
-            for (uint32_t i = 0; i < size; ++i) {
-               require(listed[i] == exact[i] || (overflowed && listed[i] == more), "a full list errs in the permitted direction only");
-               require(ranges.contains(i, i + 1) == listed[i] && ranges.intersects(i, i + 1) == listed[i], "single bytes");
-               bytes += listed[i];
-            }
-            require(ranges.bytes() == bytes, "listed size");
-            require(removes || first >= end || ranges.contains(first, end), "the added range stays");
-            const uint32_t from = random(size), to = std::min(size, from + random(size));
-            require(ranges.contains(from, to) == std::all_of(listed + from, listed + to, [](bool b) { return b; }), "contained ranges");
-            require(ranges.intersects(from, to) == std::any_of(listed + from, listed + to, [](bool b) { return b; }), "overlapping ranges");
+   struct Model {
+      ByteRanges ranges;
+      Flags exact{};
+      bool overflowed = false; // Since when it has been empty or a single range.
+      void set(uint32_t first, uint32_t end, bool value) {
+         std::fill(exact.begin() + std::min(first, end), exact.begin() + end, value);
+      }
+      static uint32_t pieces(const Flags &flags) {
+         uint32_t count = 0;
+         for (uint32_t i = 0; i < size; ++i) count += flags[i] && (!i || !flags[i - 1]);
+         return count;
+      }
+      Flags check() {
+         overflowed |= pieces(exact) > ByteRanges::capacity;
+         Flags listed{};
+         uint32_t previous = 0;
+         uint64_t bytes = 0;
+         ranges.parts(ranges.cover(0, size), [&](uint32_t from, uint32_t to) {
+            require(from >= previous && from < to && to <= size, "listed ranges are sorted, disjoint and not empty");
+            previous = to;
+            bytes += to - from;
+            std::fill(listed.begin() + from, listed.begin() + to, true);
+         });
+         for (uint32_t i = 0; i < size; ++i) {
+            require(listed[i] == exact[i] || (overflowed && listed[i]), "a full list never lacks anything");
+            require(ranges.intersects(i, i + 1) == listed[i], "single bytes");
          }
+         require(ranges.bytes() == bytes && ranges.empty() == !bytes, "listed size");
+         return listed;
+      }
+   };
+   uint32_t full = 0;
+   for (uint32_t run = 0; run < 800; ++run) {
+      Model model, other;
+      const uint32_t longest = 1 + random(run % 2 ? 6 : size);
+      uint32_t end = 0;
+      for (uint32_t step = 0; step < 60; ++step) {
+         const uint32_t first = random(3) ? random(size) : end, what = random(40); // Often where the last one ended.
+         end = std::min(size, first + random(longest + 1));
+         if (!what) {
+            model.ranges.clear(); model.exact = {}; model.overflowed = false;
+         } else if (what == 1) {
+            model.ranges.assign(first, end); model.exact = {}; model.set(first, end, true); model.overflowed = false;
+         } else if (what == 2) {
+            model.ranges.add(other.ranges);
+            const Flags listed = other.check(); // They come one after the other.
+            model.overflowed |= Model::pieces(model.exact) + Model::pieces(listed) > ByteRanges::capacity;
+            for (uint32_t i = 0; i < size; ++i) model.exact[i] |= listed[i];
+         } else if (what < 16) {
+            model.ranges.remove(first, end); model.set(first, end, false);
+         } else {
+            auto &to = what < 20 ? other : model;
+            to.ranges.add(first, end); to.set(first, end, true);
+         }
+         const Flags listed = model.check();
+         full += model.overflowed;
+         const uint32_t from = random(size), to = std::min(size, from + random(size));
+         require(model.ranges.intersects(from, to) == std::any_of(listed.begin() + from, listed.begin() + to, [](bool b) { return b; }),
+            "overlapping ranges");
+         Flags inside{}, visited{};
+         uint32_t low = size, high = 0;
+         for (uint32_t i = from; i < to; ++i) {
+            if (!(inside[i] = listed[i])) continue;
+            low = std::min(low, i);
+            high = i + 1;
+         }
+         const auto cover = model.ranges.cover(from, to);
+         require(cover.empty() == !high, "whether anything is listed");
+         require(!high || (cover.first == low && cover.end == high && cover.gaps == (Model::pieces(inside) > 1)),
+            "the smallest cover");
+         model.ranges.parts(cover, [&](uint32_t begin, uint32_t behind) {
+            require(begin < behind && (!cover.gaps || behind < cover.end || begin > cover.first), "parts are not empty");
+            for (; begin < behind; ++begin) require(!std::exchange(visited.at(begin), true), "each part comes once");
+         });
+         require(visited == inside, "all parts of the range");
       }
    }
+   require(full > 1000, "full lists are covered");
 }
 
 void buffer_controls() {
    byte_ranges();
    const auto lacks = [](const BufferUploadState &state, uint32_t size) {
       std::vector<std::pair<uint32_t, uint32_t>> result;
-      state.missing(0, size, [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
+      state.missing(state.lacks(0, size), [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
       return result;
    };
+   const auto current = [](const BufferUploadState &state, uint32_t first, uint32_t end) { return state.lacks(first, end).empty(); };
+   const auto busy = [](const BufferUploadState &state, uint32_t first, uint32_t end) { return state.busy(state.lacks(first, end)); };
+   const auto uploaded = [](BufferUploadState &state, uint32_t first, uint32_t end) { state.uploaded(state.lacks(first, end)); };
    using Ranges = std::vector<std::pair<uint32_t, uint32_t>>;
    for (uint32_t first : {0u, 1u, 7u, 48u, 999u}) {
       for (uint32_t bytes : {0u, 1u, 4u, 16u}) {
          BufferUploadState upload;
          require(!upload.ready && !upload.contentVersion, "buffer starts unallocated");
          upload.created(1024);
-         require(upload.ready && upload.current(0, 1024), "creation uploads the store");
+         require(upload.ready && current(upload, 0, 1024), "creation uploads the store");
          upload.written(first, bytes);
          require(upload.contentVersion == (bytes ? 1 : 0) && lacks(upload, 1024) == (bytes ? Ranges{{first, first + bytes}} : Ranges{}),
             "exact validated write interval");
-         require(upload.busy(0, 1024) == bool(bytes), "earlier draws may have read everything");
+         require(busy(upload, 0, 1024) == bool(bytes), "earlier draws may have read everything");
          upload.idle();
-         require(!upload.busy(0, 1024), "nothing is busy after the last draw completed");
-         upload.uploaded(0, 1024);
+         require(!busy(upload, 0, 1024), "nothing is busy after the last draw completed");
+         uploaded(upload, 0, 1024);
          require(lacks(upload, 1024).empty(), "an upload completes the storage");
       }
    }
@@ -853,28 +900,36 @@ void buffer_controls() {
    upload.created(1024);
    upload.locked(true, false);
    upload.unlocked(0, 64);
-   require(!upload.busy(0, 1024), "the promise covers all draws since creation");
-   upload.uploaded(0, 64);
+   require(!busy(upload, 0, 1024), "the promise covers all draws since creation");
+   uploaded(upload, 0, 64);
    upload.read(0, 64);
    upload.locked(true, false);
    upload.unlocked(0, 128);
-   require(!upload.busy(0, 128), "and those since the last lock without it");
-   upload.uploaded(0, 128);
+   require(!busy(upload, 0, 128), "and those since the last lock without it");
+   uploaded(upload, 0, 128);
    upload.read(64, 128);
    upload.locked(false, false); // Reading breaks the promise as well.
    upload.unlocked(0, 0);
    upload.locked(true, false);
    upload.unlocked(120, 80);
-   require(upload.busy(100, 200) && !upload.busy(200, 1024), "but not those before");
+   require(busy(upload, 100, 200) && !busy(upload, 200, 1024), "but not those before");
    require(!upload.prefer_copy(1024) && upload.prefer_copy(80), "small windows are copied while storage is mostly current");
    for (int i = 0; i < 20; ++i) require(upload.prefer_copy(944) && !upload.prefer_copy(945), "asking costs nothing");
    upload.copied(900);
    require(upload.prefer_copy(44) && !upload.prefer_copy(45), "but copies add up");
    upload.replaced();
-   require(!upload.current(0, 1) && !upload.busy(0, 1024), "new storage holds nothing and is not in use");
-   upload.uploaded(0, 1024);
+   require(!current(upload, 0, 1) && !busy(upload, 0, 1024), "new storage holds nothing and is not in use");
+   uploaded(upload, 0, 1024);
+   upload.read(300, 400);
+   upload.locked(false, false);
+   upload.unlocked(200, 100);
+   upload.unlocked(400, 100);
+   require(lacks(upload, 1024) == Ranges{{200, 300}, {400, 500}} && !busy(upload, 0, 1024) && !busy(upload, 250, 450),
+      "what lies between two missing parts may be in use");
+   upload.unlocked(399, 1);
+   require(busy(upload, 0, 1024) && !busy(upload, 0, 399), "one byte of them may not");
    upload.locked(false, true);
-   require(!upload.current(0, 1) && !upload.prefer_copy(1), "a discarded, fully used storage is replaced at once");
+   require(!current(upload, 0, 1) && !upload.prefer_copy(1), "a discarded, fully used storage is replaced at once");
    require(resident_vertex_range(256, 16, 32) && resident_vertex_range(256, 0, 0), "direct padded/zero stride bindings");
    require(resident_vertex_range(4096, 2048, 4), "native stride boundary");
    require(!resident_vertex_range(0, 12, 0) && !resident_vertex_range(UINT32_MAX, 12, 0), "signed update-box size boundary");
