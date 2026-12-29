@@ -181,7 +181,10 @@ DWORD GetEnvironmentVariableW(LPCWSTR name, WCHAR *out, DWORD size)
    for (; name[n] && n < sizeof(key) - 1; n++) key[n] = (char)name[n];
    key[n] = 0;
    const char *value = getenv(key);
-   if (!value) return 0;
+   if (!value) {
+      SetLastError(ERROR_ENVVAR_NOT_FOUND);
+      return 0;
+   }
    const DWORD length = strlen(value);
    if (length + 1 > size) return length + 1;
    for (DWORD i = 0; i <= length; i++) out[i] = value[i];
