@@ -1041,8 +1041,8 @@ HRESULT APIENTRY destroy_device(HANDLE h)
       while (!dev->queries.empty()) destroy_query(dev, *dev->queries.begin());
       destroy_shader_state(dev);
       destroy_draw_state(dev);
-      // Each destroy takes the list head, so the walk needs no index here;
-      // erasing every surface from the sorted index would be quadratic.
+      // Each destroy takes the head of the list, which a lookup finds first
+      // without the index, so that nothing has to be erased from that.
       dev->surfaceIndex.clear();
       while (dev->surfaces) destroy_resource(dev, dev->surfaces);
    }, dev);
@@ -1199,10 +1199,7 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
    }
    if ((!res->isBuffer() || res->bufferUpload.ready) && !(res->system && res->texture))
       dev->graphics.pfnDestroyResource(dev->handle(),res->resource());
-   dev->surfaceIndex.erase(res);
-   Surface **prev=&dev->surfaces;
-   while (*prev!=res) prev=&(*prev)->next;
-   *prev=res->next;
+   unregister_surface(dev, res);
    delete res;
    return dev->error;
 }

@@ -1689,8 +1689,7 @@ Surface &native_texture(NativeFixture &f)
    view->dev = &f.device;
    view->res = image;
    view->format = texture->format;
-   texture->next = f.legacy.surfaces;
-   f.legacy.surfaces = texture;
+   register_surface(&f.legacy, texture);
    return *texture;
 }
 
@@ -1865,8 +1864,7 @@ void native_state_reuse()
    depth.height = 64;
    depth.format = DXGI_FORMAT_D24_UNORM_S8_UINT;
    new (depth.view) View{};
-   depth.next = f.legacy.surfaces;
-   f.legacy.surfaces = &depth;
+   register_surface(&f.legacy, &depth);
 
    const auto stream = [&](Surface *buffer) {
       const D3DDDIARG_SETSTREAMSOURCE args{0, buffer, 0, 16};
@@ -2444,9 +2442,7 @@ void native_state_reuse()
 #undef SLOT
 
    CHECK(t.pfnSetDepthStencil(device, &noDepth) == S_OK);
-   f.legacy.surfaces = f.legacy.surfaces == &depth ? depth.next : f.legacy.surfaces;
-   for (auto *surface = f.legacy.surfaces; surface; surface = surface->next)
-      if (surface->next == &depth) surface->next = depth.next;
+   unregister_surface(&f.legacy, &depth);
    reinterpret_cast<View *>(depth.view)->~View();
    std::printf("draws after %u single changes equal complete draws\n", steps);
 }
@@ -6063,7 +6059,7 @@ void native_depth_states()
    const auto set=[&](UINT state,UINT value) {const D3DDDIARG_RENDERSTATE a{D3DDDIRENDERSTATETYPE(state),value};return t.pfnSetRenderState(device,&a);};
    Surface depth{};depth.owner=&f.legacy;depth.depthTarget=depth.stencil=true;depth.width=96;depth.height=64;
    depth.format=DXGI_FORMAT_D24_UNORM_S8_UINT;
-   depth.next=f.legacy.surfaces;f.legacy.surfaces=&depth;new(depth.view) View{};
+   register_surface(&f.legacy,&depth);new(depth.view) View{};
    D3DDDIARG_SETDEPTHSTENCIL bind{&depth};CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK);
    CHECK(set(D3DRS_ZENABLE,TRUE)==S_OK && set(D3DRS_STENCILENABLE,TRUE)==S_OK && render()==S_OK);
    auto *state=f.device.depthStencil;CHECK(state && state->desc.DepthEnable && state->desc.StencilEnable);
@@ -6097,13 +6093,13 @@ void native_depth_states()
    CHECK(!f.device.rasterizer->exactUnormBias && !f.device.rasterizer->depthBiasUnorm && !f.device.rasterizer->desc.SlopeScaledDepthBias);
    for(DXGI_FORMAT format : {DXGI_FORMAT_D16_UNORM,DXGI_FORMAT_D32_FLOAT,DXGI_FORMAT_D24_UNORM_S8_UINT}) {
       Surface other{};other.owner=&f.legacy;other.depthTarget=true;other.width=96;other.height=64;other.format=format;
-      new(other.view) View{};other.next=f.legacy.surfaces;f.legacy.surfaces=&other;bind.hZBuffer=&other;
+      new(other.view) View{};register_surface(&f.legacy,&other);bind.hZBuffer=&other;
       CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK && render()==S_OK && f.device.rasterizer->exactUnormBias);
       CHECK(f.device.rasterizer->depthBiasUnorm==(format==DXGI_FORMAT_D16_UNORM?8192.f:2097152.f));
       CHECK(f.device.rasterizer->desc.SlopeScaledDepthBias==-2.f);
       bind.hZBuffer=&depth;CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK && render()==S_OK);
       CHECK(f.device.rasterizer->depthBiasUnorm==2097152.f);
-      f.legacy.surfaces=other.next;reinterpret_cast<View *>(other.view)->~View();
+      unregister_surface(&f.legacy,&other);reinterpret_cast<View *>(other.view)->~View();
    }
    CHECK(set(D3DRS_DEPTHBIAS,bits(-.125f))==S_OK && render()==S_OK && f.device.rasterizer->depthBiasUnorm==-2097152.f);
    CHECK(set(D3DRS_DEPTHBIAS,bits(-0.f))==S_OK && set(D3DRS_SLOPESCALEDEPTHBIAS,bits(-0.f))==S_OK && render()==S_OK);
@@ -6134,7 +6130,7 @@ void native_depth_states()
    CHECK(set(D3DRS_MULTISAMPLEMASK,UINT_MAX)==S_OK);
    CHECK(render()==S_OK);f.legacy.targets[3]=nullptr;f.changed();
    bind.hZBuffer=nullptr;CHECK(t.pfnSetDepthStencil(device,&bind)==S_OK);
-   f.legacy.surfaces=depth.next;reinterpret_cast<View *>(depth.view)->~View();
+   unregister_surface(&f.legacy,&depth);reinterpret_cast<View *>(depth.view)->~View();
 }
 
 void native_shared_textures()

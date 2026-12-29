@@ -18,6 +18,7 @@ root = Path(__file__).resolve().parents[1]
 
 program = r'''
 #include "tgd3d_legacy9_registry.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -47,7 +48,7 @@ using tgd3d::legacy9::HandleIndex;
 using tgd3d::legacy9::find_linked;
 
 /* Large separate allocations with the link near the front, like Surface. */
-struct Node { Node *owner = nullptr; Node *next = nullptr; unsigned char payload[1008]; };
+struct Node { Node *owner = nullptr; Node *next = nullptr, *previous = nullptr; unsigned char payload[1000]; };
 
 /* The lookup every legacy9 DDI used before the index. */
 static Node *list_walk(Node *head, const void *handle, uint64_t *visits = nullptr) {
@@ -61,15 +62,16 @@ static Node *list_walk(Node *head, const void *handle, uint64_t *visits = nullpt
 struct Registry {
    Node *head = nullptr;
    HandleIndex<Node> index;
-   void add(Node *n) { n->next = head; head = n; index.insert(n); }          /* register_surface */
-   void remove(Node *n) {                                                    /* destroy_resource */
-      index.erase(n);
-      Node **prev = &head;
-      while (*prev != n) prev = &(*prev)->next;
-      *prev = n->next;
-      n->next = nullptr;
-   }
+   void add(Node *n) { tgd3d::legacy9::link_first(head, n); index.insert(n); }         /* register_surface */
+   void remove(Node *n) { index.erase(n); tgd3d::legacy9::unlink_item(head, n); n->next = n->previous = nullptr; } /* unregister_surface */
    bool linked(const Node *n) const { for (Node *i = head; i; i = i->next) if (i == n) return true; return false; }
+   /* Exactly these, the last one first, and the way back leads through the same. */
+   bool lists(const std::vector<Node *> &order) const {
+      const Node *at = head, *before = nullptr;
+      for (size_t i = order.size(); i--; before = at, at = at->next)
+         if (at != order[i] || at->previous != before) return false;
+      return !at;
+   }
 };
 
 int main() {
@@ -81,11 +83,14 @@ int main() {
    /* 1. Differential: random register/unregister, lookups of every kind. */
    {
       Registry r;
+      std::vector<Node *> order;
       unsigned lookups = 0;
       for (int step = 0; step < 20000; ++step) {
-         Node *n = pool[rng() % pool.size()].get();
+         Node *n = pool[rng() % (step < 2000 ? 3 : pool.size())].get(); /* first few, for its ends */
          if (rng() % 3 == 0) {
-            if (r.linked(n)) r.remove(n); else r.add(n);
+            if (r.linked(n)) { r.remove(n); order.erase(std::find(order.begin(), order.end(), n)); }
+            else { r.add(n); order.push_back(n); }
+            CHECK(r.lists(order));
          }
          Node *probe = pool[rng() % pool.size()].get();
          const void *handles[] = {

@@ -110,6 +110,26 @@ private:
    std::unique_ptr<T *[]> storage;
 };
 
+/* The owning list, linked in both directions: an application may drop thousands
+ * of objects one after the other, the oldest first, so that nothing may search
+ * all others for the one before it. */
+template <typename T>
+void link_first(T *&head, T *item) noexcept
+{
+   item->previous = nullptr;
+   item->next = head;
+   if (head)
+      head->previous = item;
+   head = item;
+}
+template <typename T>
+void unlink_item(T *&head, T *item) noexcept
+{
+   (item->previous ? item->previous->next : head) = item->next;
+   if (item->next)
+      item->next->previous = item->previous;
+}
+
 /* Membership in an intrusive `next`-linked list that `index` accelerates. */
 template <typename T>
 T *find_linked(const HandleIndex<T> &index, T *head, const void *handle) noexcept
