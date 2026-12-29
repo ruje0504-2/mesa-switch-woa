@@ -48,6 +48,10 @@ VkResult nvkmd_windows_export_memory(struct nvkmd_mem *mem, struct vk_object_bas
                                      const VkExportMemoryWin32HandleInfoKHR *info,
                                      HANDLE *handle);
 uint32_t nvkmd_windows_written_allocation(struct nvkmd_mem *mem);
+/* For NVKMD_MEM_CPU_CACHED, while it is mapped: whatever the processor's cache
+ * holds of this range is gone, and it reads what the GPU has written. */
+VkResult nvkmd_windows_invalidate_mem(struct nvkmd_mem *mem, struct vk_object_base *log,
+                                      uint64_t offset, uint64_t size);
 VkResult nvkmd_windows_set_runtime(struct nvkmd_dev *dev, const struct wsi_win32_runtime *runtime);
 VkResult nvkmd_windows_status(struct vk_object_base *log, const char *operation,
                              LONG status, VkResult failure);

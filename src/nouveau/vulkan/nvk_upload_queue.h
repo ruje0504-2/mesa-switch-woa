@@ -12,6 +12,7 @@
 
 struct nvk_device;
 struct nvkmd_ctx;
+struct nvkmd_mem;
 
 struct nvk_upload_queue {
    simple_mtx_t mutex;
@@ -19,6 +20,10 @@ struct nvk_upload_queue {
    struct nvkmd_ctx *ctx;
    struct nvk_mem_stream stream;
    uint64_t last_time_point;
+#ifdef _WIN32
+   /* A probe whose completion could not be established. */
+   struct nvkmd_mem *pending_readback;
+#endif
 
    uint32_t push_data[4096];
    struct nv_push push;
@@ -52,5 +57,14 @@ VkResult nvk_upload_queue_upload(struct nvk_device *dev,
 VkResult nvk_upload_queue_fill(struct nvk_device *dev,
                                struct nvk_upload_queue *queue,
                                uint64_t dst_addr, uint32_t data, size_t size);
+
+#ifdef _WIN32
+/* Probe a readback allocation. On an unconfirmed submission the queue owns
+ * a reference until the context can be quiesced during device teardown.
+ */
+VkResult nvk_upload_queue_fill_now(struct nvk_device *dev,
+                                   struct nvk_upload_queue *queue,
+                                   struct nvkmd_mem *mem, uint32_t data);
+#endif
 
 #endif /* NVK_UPLOAD_QUEUE_H */

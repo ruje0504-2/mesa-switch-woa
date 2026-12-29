@@ -40,6 +40,9 @@ tg_kmt_open_device(struct tg_kmt_device *dev,
    *dev = (struct tg_kmt_device){0};
    InitializeSRWLock(&dev->memory_lock);
    dev->budget = info->memory_budget_bytes;
+   /* Optional. Not every import library has it. */
+   const HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+   dev->invalidate_cache = gdi ? GetProcAddress(gdi, "D3DKMTInvalidateCache") : NULL;
    D3DKMT_OPENADAPTERFROMLUID open = {
       .AdapterLuid = { .LowPart = info->luid_low, .HighPart = info->luid_high },
    };
@@ -299,9 +302,10 @@ make_resident(struct tg_kmt_device *dev, struct tg_kmt_allocation *allocation)
 }
 
 static LONG
-allocate_memory(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
+allocate_memory(struct tg_kmt_device *dev, uint64_t size, uint32_t flags,
                  bool shared, struct tg_kmt_allocation *allocation)
 {
+   const bool cpu_visible = flags & TG_GPU_ALLOCATION_CPU_VISIBLE;
    *allocation = (struct tg_kmt_allocation){0};
    if (size > UINT64_MAX - (TG_KMT_PAGE_SIZE - 1))
       return TG_KMT_NO_VIDEO_MEMORY;
@@ -311,9 +315,7 @@ allocate_memory(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
    if (!charge_memory(dev, size))
       return TG_KMT_NO_VIDEO_MEMORY;
 
-   struct tg_gpu_allocation_request request = {
-      TG_GPU_ALLOCATION_ABI, cpu_visible ? TG_GPU_ALLOCATION_CPU_VISIBLE : 0, size,
-   };
+   struct tg_gpu_allocation_request request = {TG_GPU_ALLOCATION_ABI, flags, size};
    D3DDDI_ALLOCATIONINFO2 info = {
       .pPrivateDriverData = &request, .PrivateDriverDataSize = sizeof(request),
    };
@@ -371,14 +373,44 @@ LONG
 tg_kmt_allocate(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
                 struct tg_kmt_allocation *allocation)
 {
-   return allocate_memory(dev, size, cpu_visible, false, allocation);
+   return allocate_memory(dev, size, cpu_visible ? TG_GPU_ALLOCATION_CPU_VISIBLE : 0,
+                          false, allocation);
 }
 
 LONG
 tg_kmt_allocate_shared(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
                        struct tg_kmt_allocation *allocation)
 {
-   return allocate_memory(dev, size, cpu_visible, true, allocation);
+   return allocate_memory(dev, size, cpu_visible ? TG_GPU_ALLOCATION_CPU_VISIBLE : 0,
+                          true, allocation);
+}
+
+LONG
+tg_kmt_allocate_cached(struct tg_kmt_device *dev, uint64_t size,
+                       struct tg_kmt_allocation *allocation)
+{
+   *allocation = (struct tg_kmt_allocation){0};
+   if (!dev->invalidate_cache)
+      return TG_KMT_NOT_SUPPORTED;
+   return allocate_memory(dev, size,
+                          TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_CPU_CACHED,
+                          false, allocation);
+}
+
+LONG
+tg_kmt_invalidate_cache(const struct tg_kmt_device *dev,
+                        const struct tg_kmt_allocation *allocation,
+                        uint64_t offset, uint64_t size)
+{
+   if (!dev->invalidate_cache)
+      return TG_KMT_NOT_SUPPORTED;
+   if (offset > allocation->size || size > allocation->size - offset)
+      return TG_KMT_INVALID_PARAMETER;
+   const D3DKMT_INVALIDATECACHE args = {
+      .hDevice = dev->handle, .hAllocation = allocation->handle,
+      .Offset = (SIZE_T)offset, .Length = (SIZE_T)size,
+   };
+   return ((PFND3DKMT_INVALIDATECACHE)(void *)dev->invalidate_cache)(&args);
 }
 
 LONG

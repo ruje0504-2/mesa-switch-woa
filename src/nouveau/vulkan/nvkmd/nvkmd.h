@@ -64,6 +64,13 @@ enum nvkmd_mem_flags {
 
    /** Restrict GPU mappings to reads while allowing CPU uploads. */
    NVKMD_MEM_GPU_READ_ONLY = 1 << 7,
+
+   /** The CPU maps this memory through its cache, to read what the GPU has
+    * written.  Windows only, never coherent and never shared: everything goes
+    * through nvkmd_windows_invalidate_mem() instead of nvkmd_mem_sync_*().
+    * The allocation fails without support by the kernel driver.
+    */
+   NVKMD_MEM_CPU_CACHED = 1 << 8,
 };
 
 #define NVKMD_MEM_PLACEMENT_FLAGS \

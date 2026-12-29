@@ -58,6 +58,15 @@ LONG tg_kmt_lock(const struct tg_kmt_device *d, const struct tg_kmt_allocation *
 LONG tg_kmt_unlock(const struct tg_kmt_device *d, const struct tg_kmt_allocation *a) { UNEXPECTED(); }
 LONG tg_kmt_allocate(struct tg_kmt_device *d, uint64_t s, bool c, struct tg_kmt_allocation *a) { UNEXPECTED(); }
 LONG tg_kmt_allocate_shared(struct tg_kmt_device *d, uint64_t s, bool c, struct tg_kmt_allocation *a) { UNEXPECTED(); }
+static LONG cached_status;
+static unsigned cached_calls;
+LONG tg_kmt_allocate_cached(struct tg_kmt_device *d, uint64_t s, struct tg_kmt_allocation *a)
+{
+   CHECK(d->handle == 2 && s == sizeof(backing) && cached_status < 0);
+   *a = (struct tg_kmt_allocation){0}; ++cached_calls; return cached_status;
+}
+LONG tg_kmt_invalidate_cache(const struct tg_kmt_device *d, const struct tg_kmt_allocation *a,
+                             uint64_t o, uint64_t s) { UNEXPECTED(); }
 LONG tg_kmt_import_memory(struct tg_kmt_device *d, HANDLE h, struct tg_kmt_allocation *a) { UNEXPECTED(); }
 LONG tg_kmt_export_memory(const struct tg_kmt_allocation *a, HANDLE *h) { UNEXPECTED(); }
 LONG tg_kmt_export_memory_win32(const struct tg_kmt_allocation *a, const SECURITY_ATTRIBUTES *s,
@@ -175,7 +184,36 @@ int main(void)
       CHECK(!seen.opens && !seen.aliases && !seen.refs);
       win_destroy_device(base);
    }
+   /* Memory which the processor caches is mapped, private and never coherent:
+    * anything else does not reach the kernel, and neither falls back to it. */
+   {
+      static const uint32_t others[] = {0, NVKMD_MEM_VRAM, NVKMD_MEM_CAN_MAP | NVKMD_MEM_VRAM,
+         NVKMD_MEM_CAN_MAP | NVKMD_MEM_SHARED, NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT};
+      static const struct { LONG status; VkResult result; } refusals[] = {
+         {TG_KMT_NOT_SUPPORTED, VK_ERROR_UNKNOWN},
+         {TG_KMT_INVALID_PARAMETER, VK_ERROR_UNKNOWN},
+         {TG_KMT_NO_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY},
+         {TG_KMT_NO_VIDEO_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY},
+         {TG_KMT_DEVICE_REMOVED, VK_ERROR_DEVICE_LOST},
+      };
+      memset(&seen, 0, sizeof(seen));
+      struct nvkmd_dev *base = NULL;
+      CHECK(win_create_device(&pdev.base, NULL, &base) == VK_SUCCESS);
+      struct nvkmd_mem *memory = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(others); ++i)
+         CHECK(win_alloc_tiled_mem(base, NULL, sizeof(backing), 4096, 0, 0,
+                                   NVKMD_MEM_CPU_CACHED | others[i], &memory) ==
+               VK_ERROR_FEATURE_NOT_PRESENT && !memory && !cached_calls);
+      for (unsigned i = 0; i < ARRAY_SIZE(refusals); ++i) {
+         cached_status = refusals[i].status;
+         CHECK(win_alloc_tiled_mem(base, NULL, sizeof(backing), 4096, 0, 0,
+                                   NVKMD_MEM_CPU_CACHED | NVKMD_MEM_CAN_MAP, &memory) ==
+               refusals[i].result && !memory && cached_calls == i + 1);
+      }
+      win_destroy_device(base);
+   }
    puts("PASS: production NVK owner import v1/v2, alias acknowledgement, mapping failures, retained failed cleanup and device teardown (KMT mocked, no GPU)");
    puts("PASS: runtime owner v3 uses same-device allocation without NT export; absent/foreign transport and mixed ownership rejected (CPU control)");
+   puts("PASS: cached memory only mapped, private and non-coherent; refusals of the kernel passed on (KMT mocked)");
    return 0;
 }

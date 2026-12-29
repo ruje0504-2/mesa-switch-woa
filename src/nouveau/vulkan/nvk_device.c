@@ -331,6 +331,19 @@ nvk_device_quiesce_runtime(struct nvk_device *dev)
                  "NVK runtime contexts remain live; retaining GPU storage");
          return false;
       }
+      if (dev->upload.pending_readback) {
+         /* Runtime quiescence covers the upload context too. A native
+          * context needs an independent completion proof before freeing VA.
+          */
+         if (!runtime->version &&
+             nvkmd_ctx_sync(dev->upload.ctx, &dev->vk.base) != VK_SUCCESS) {
+            vk_loge(VK_LOG_OBJS(&dev->vk.base),
+                    "NVK upload completion unknown, retaining GPU storage");
+            return false;
+         }
+         nvkmd_mem_unref(dev->upload.pending_readback);
+         dev->upload.pending_readback = NULL;
+      }
    }
 #endif
    return true;

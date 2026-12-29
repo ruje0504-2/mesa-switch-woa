@@ -56,6 +56,13 @@ struct nvk_device {
     */
    bool cpu_write_mem_uncached;
 
+#ifdef _WIN32
+   /* Maximum tested size in bytes, zero before the first probe, negative
+    * when cached readback is disabled.
+    */
+   int64_t readback_tested;
+#endif
+
    struct nvk_upload_queue upload;
 
    struct nvk_layer_dispatch_tables layer_dispatch;

@@ -340,6 +340,17 @@ win_unmap_mem(struct nvkmd_mem *base, enum nvkmd_mem_map_flags flags, void *cpu)
    ReleaseSRWLockExclusive(&mem->map_lock);
 }
 
+VkResult
+nvkmd_windows_invalidate_mem(struct nvkmd_mem *base, struct vk_object_base *log,
+                             uint64_t offset, uint64_t size)
+{
+   struct nvkmd_windows_mem *mem = container_of(base, struct nvkmd_windows_mem, base);
+   assert(base->flags & NVKMD_MEM_CPU_CACHED);
+   const LONG status = tg_kmt_invalidate_cache(&nvkmd_windows_dev(base->dev)->kmt,
+                                               &mem->allocation, offset, size);
+   return nvkmd_windows_status(log, "D3DKMTInvalidateCache", status, VK_ERROR_MEMORY_MAP_FAILED);
+}
+
 static uint32_t
 win_log_mem(struct nvkmd_mem *base)
 {
@@ -364,8 +375,10 @@ win_finish_mem(struct nvkmd_dev *dev, struct vk_object_base *log,
    if (result != VK_SUCCESS)
       goto fail_allocation;
 
+   const bool coherent = (flags & (NVKMD_MEM_CAN_MAP | NVKMD_MEM_CPU_CACHED)) ==
+                         NVKMD_MEM_CAN_MAP;
    nvkmd_mem_init(dev, &mem->base, &win_mem_ops,
-                  flags | ((flags & NVKMD_MEM_CAN_MAP) ? NVKMD_MEM_COHERENT : 0),
+                  flags | (coherent ? NVKMD_MEM_COHERENT : 0),
                   size, TG_KMT_PAGE_SIZE);
    InitializeSRWLock(&mem->map_lock);
    mem->base.va = va;
@@ -389,7 +402,10 @@ win_alloc_tiled_mem(struct nvkmd_dev *dev, struct vk_object_base *log, uint64_t 
                     enum nvkmd_mem_flags flags, struct nvkmd_mem **out)
 {
    (void)tile_mode;
-   if (flags & NVKMD_MEM_VRAM)
+   const bool cached = flags & NVKMD_MEM_CPU_CACHED;
+   if ((flags & NVKMD_MEM_VRAM) ||
+       (cached && (flags & (NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT | NVKMD_MEM_SHARED)) !=
+                  NVKMD_MEM_CAN_MAP))
       return vk_error(log, VK_ERROR_FEATURE_NOT_PRESENT);
 
    struct nvkmd_windows_mem *mem = calloc(1, sizeof(*mem));
@@ -397,7 +413,8 @@ win_alloc_tiled_mem(struct nvkmd_dev *dev, struct vk_object_base *log, uint64_t 
       return vk_error(log, VK_ERROR_OUT_OF_HOST_MEMORY);
    struct tg_kmt_device *kmt = &nvkmd_windows_dev(dev)->kmt;
    const bool cpu_visible = flags & NVKMD_MEM_CAN_MAP;
-   LONG status = flags & NVKMD_MEM_SHARED ?
+   LONG status = cached ? tg_kmt_allocate_cached(kmt, size, &mem->allocation) :
+      flags & NVKMD_MEM_SHARED ?
       tg_kmt_allocate_shared(kmt, size, cpu_visible, &mem->allocation) :
       tg_kmt_allocate(kmt, size, cpu_visible, &mem->allocation);
    if (status < 0) {

@@ -38,8 +38,8 @@ from a separate executable directory and use System32 as its working
 directory; placing the probe beside the ICD can hide the defect.
 [Loader diagnosis and path control](../../../../../tegra-x1-wddm/docs/PORTING.md#windows-icd-manifest-path)
 
-`test-kmt-shared.exe` checks shared storage, named objects and ownership with
-controlled SDK KMT substitutes. `nvk-windows-shared-check.exe` tests live KMT
+`test-kmt-shared.exe` checks shared storage, named objects, cached allocations
+with their invalidation, and ownership with controlled SDK KMT substitutes. `nvk-windows-shared-check.exe` tests live KMT
 storage. `nvk-windows-vulkan-shared-check.exe <absolute-vulkan-1.dll>` tests
 native Vulkan buffer/image sharing, GPU writes and readback after releasing
 the producer, and re-export. The latter requires a registered ICD and an
@@ -69,7 +69,8 @@ still use the real Windows API and verify write-combined mapping.
 [Allocation and budget audit](../../../../../tegra-x1-wddm/docs/PORTING.md#host-allocation-and-budget-audit)
 
 `test-kmt-memory.exe` checks the per-group `D3DKMTQueryVideoMemoryInfo`
-bridge and the heap-budget rules with controlled substitutes.
+bridge, the heap-budget rules and the opening of a device with controlled
+substitutes.
 `nvk-windows-memory-check.exe <LUID> [MiB]` is a live probe: it prints both
 VidMm segment groups unmerged and reports which one is charged for a resident
 allocation. `NVK_WINDOWS_BUDGET_GROUP=local|non-local` selects that measured
@@ -130,6 +131,28 @@ with such a frame, the next acquire or present returns the error.
 `test-win32-present-overlap.exe` covers when frames overlap,
 `nvk-present-check.exe` (`tests/host`) the whole way to a window, with a model of
 the kernel. It has not been tested on hardware yet.
+
+GDI reads every pixel on the CPU. NVK can request CPU-cached memory for
+these private readback buffers with `TG_GPU_ALLOCATION_CPU_CACHED`. The
+swapchain calls `D3DKMTInvalidateCache` after the GPU copy finishes and
+before the first CPU read. The Vulkan memory types stay the same.
+
+Before using the cache for a larger buffer, NVK fills it with GPU
+patterns and checks the entire buffer before and after invalidation. In up
+to eight rounds, at least two must show old data before invalidation and the
+expected pattern afterwards. Any stale data after invalidation or insufficient
+evidence disables cached allocations for the device. This includes mappings
+which always appear coherent. A missing function or an unsupported KMD flag
+also falls back to ordinary memory. Device removal propagates to the caller
+without retrying. If a probe fails after submission, NVK waits for the
+upload context's idle fence. If that also fails, it reports device loss and
+retains the allocation until teardown can confirm completion. If invalidation
+fails on a frame, the swapchain does not display it and subsequent swapchains
+use ordinary memory.
+
+`nvk-present-check.exe memory` models these cases. To compare CPU time on the
+same device and KMD, run the same scene with the default settings and with
+`MESA_WSI_WIN32_CACHED_READBACK=false`. Hardware performance is unmeasured.
 
 Native offscreen Vulkan and D3D11 runtime rendering at feature level 10_0
 have physical passes on Switch Lite. Win32 Vulkan presentation, D3D runtime

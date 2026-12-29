@@ -27,6 +27,7 @@
 #define MAX_PRIMARIES 16u /* D3DDDI_MAX_WRITTEN_PRIMARIES */
 #define MAX_SYNCS 64u
 #define LIMBO_MS 20000    /* a wait which takes longer never ends */
+#define CACHE_LINE 64u
 
 #define NOT_SUPPORTED ((LONG)0xc00000bb)
 #define INVALID_HANDLE ((LONG)0xc0000008)
@@ -35,10 +36,13 @@ enum { TAG_DEVICE = 1, TAG_ALLOCATION, TAG_CONTEXT, TAG_FENCE };
 
 struct allocation {
    uint32_t device;
-   uint8_t *cpu;
+   uint8_t *cpu; /* what the GPU sees */
    uint64_t size;
    uint32_t locks;
    bool cpu_visible;
+   uint8_t *cache; /* what the CPU sees, if it is something else */
+   bool *dirty;    /* for each of its lines */
+   uint32_t invalidations;
 };
 
 struct mapping {
@@ -110,6 +114,7 @@ static struct {
    bool removed;
 
    uint32_t backlog;
+   enum nvk_kmt_cache cache;
    struct nvk_kmt_counts counts;
    struct {
       bool armed, hit;
@@ -534,11 +539,18 @@ sync_gpu(struct context *context, enum op_kind kind, uint32_t count, const uint3
 }
 
 static bool
+within(const void *cpu, const uint8_t *memory, uint64_t size)
+{
+   return memory && (uintptr_t)cpu >= (uintptr_t)memory &&
+          (uintptr_t)cpu - (uintptr_t)memory < size;
+}
+
+static bool
 is_gpu_memory(const void *cpu)
 {
    for (uint32_t i = 0; i < model.allocations.count; i++) {
       const struct allocation *a = model.allocations.items[i];
-      if (a && (const uint8_t *)cpu >= a->cpu && (const uint8_t *)cpu < a->cpu + a->size)
+      if (a && (within(cpu, a->cpu, a->size) || within(cpu, a->cache, a->size)))
          return true;
    }
    return false;
@@ -614,6 +626,9 @@ wait_cpu(uint32_t count, const uint32_t *handles, const uint64_t *values, bool a
 {
    const ULONGLONG start = GetTickCount64();
    model.counts.cpu_waits++;
+   LONG status;
+   if (injected(NVK_KMT_CPU_WAIT, &status))
+      return status;
    for (;;) {
       run(0);
       uint32_t done = 0;
@@ -861,13 +876,18 @@ tg_kmt_destroy_context(uint32_t handle)
 }
 
 static LONG
-allocate(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible, struct tg_kmt_allocation *allocation)
+allocate(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible, bool cached, struct tg_kmt_allocation *allocation)
 {
    LONG status = 0;
    *allocation = (struct tg_kmt_allocation){0};
    size = (size + TG_KMT_PAGE_SIZE - 1) & ~(TG_KMT_PAGE_SIZE - 1);
    enter();
    model.counts.allocations++;
+   model.counts.cached += cached;
+   if (cached && model.cache >= NVK_KMT_CACHE_ABSENT) {
+      status = model.cache == NVK_KMT_CACHE_ABSENT ? NOT_SUPPORTED : TG_KMT_INVALID_PARAMETER;
+      goto done;
+   }
    if (injected(NVK_KMT_ALLOCATE, &status))
       goto done;
    if (!size || size > dev->budget - dev->allocated) {
@@ -880,6 +900,12 @@ allocate(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible, struct tg_k
       .cpu = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
    };
    checked(a->cpu);
+   if (cached && model.cache != NVK_KMT_CACHE_COHERENT) {
+      a->cache = checked(VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+      a->dirty = checked(malloc(size / CACHE_LINE * sizeof(*a->dirty)));
+      memset(a->dirty, true, size / CACHE_LINE * sizeof(*a->dirty));
+      memset(a->cpu, 0xcd, size);
+   }
    dev->allocated += size;
    model.charged += size;
    *allocation = (struct tg_kmt_allocation) {
@@ -895,14 +921,66 @@ LONG
 tg_kmt_allocate(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
                 struct tg_kmt_allocation *allocation)
 {
-   return allocate(dev, size, cpu_visible, allocation);
+   return allocate(dev, size, cpu_visible, false, allocation);
 }
 
 LONG
 tg_kmt_allocate_shared(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
                        struct tg_kmt_allocation *allocation)
 {
-   return allocate(dev, size, cpu_visible, allocation);
+   return allocate(dev, size, cpu_visible, false, allocation);
+}
+
+LONG
+tg_kmt_allocate_cached(struct tg_kmt_device *dev, uint64_t size, struct tg_kmt_allocation *allocation)
+{
+   return allocate(dev, size, true, true, allocation);
+}
+
+LONG
+tg_kmt_invalidate_cache(const struct tg_kmt_device *dev, const struct tg_kmt_allocation *allocation,
+                        uint64_t offset, uint64_t size)
+{
+   LONG status = 0;
+   (void)dev;
+   enter();
+   struct allocation *a = get_allocation(allocation->handle);
+   model.counts.invalidations++;
+   if (injected(NVK_KMT_INVALIDATE, &status))
+      goto done;
+   if (!a || !a->locks || !size || offset > a->size || size > a->size - offset) {
+      failure("invalidation of %llu bytes at %llu of allocation %x", (unsigned long long)size,
+              (unsigned long long)offset, allocation->handle);
+      status = TG_KMT_INVALID_PARAMETER;
+      goto done;
+   }
+   if (!a->cache || model.cache == NVK_KMT_CACHE_STALE)
+      goto done;
+   if (model.cache == NVK_KMT_CACHE_ONE_PROOF && ++a->invalidations > 2)
+      goto done;
+   /* Whole lines, also those which are only partly inside.  What is dirty is
+    * written back, whatever the GPU has written there since. */
+   for (uint64_t line = offset / CACHE_LINE; line * CACHE_LINE < offset + size; line++) {
+      if (model.cache == NVK_KMT_CACHE_STALE_LINE && line == a->size / CACHE_LINE / 2)
+         continue;
+      uint8_t *const memory = a->cpu + line * CACHE_LINE, *const cache = a->cache + line * CACHE_LINE;
+      if (a->dirty[line])
+         memcpy(memory, cache, CACHE_LINE);
+      a->dirty[line] = false;
+      memcpy(cache, memory, CACHE_LINE);
+   }
+   /* After the initial invalidation and one successful stale-to-fresh
+    * transition, all subsequent GPU writes are visible immediately. */
+   if (model.cache == NVK_KMT_CACHE_ONE_PROOF && a->invalidations == 2) {
+      for (uint32_t i = 0; i < model.map_count; i++) {
+         struct mapping *m = &model.maps[i];
+         if (m->allocation == allocation->handle)
+            m->cpu = a->cache + (m->cpu - a->cpu);
+      }
+   }
+done:
+   leave();
+   return status;
 }
 
 LONG
@@ -926,6 +1004,9 @@ tg_kmt_free(struct tg_kmt_device *dev, struct tg_kmt_allocation *allocation)
    model.charged -= a->size;
    table_remove(&model.allocations, allocation->handle);
    VirtualFree(a->cpu, 0, MEM_RELEASE);
+   if (a->cache)
+      VirtualFree(a->cache, 0, MEM_RELEASE);
+   free(a->dirty);
    free(a);
    *allocation = (struct tg_kmt_allocation){0};
    leave();
@@ -948,7 +1029,7 @@ tg_kmt_lock(const struct tg_kmt_device *dev, const struct tg_kmt_allocation *all
       goto done;
    }
    a->locks++;
-   *cpu = a->cpu;
+   *cpu = a->cache ? a->cache : a->cpu;
 done:
    leave();
    return status;
@@ -1532,6 +1613,30 @@ nvk_kmt_is_gpu_memory(const void *cpu)
    const bool result = is_gpu_memory(cpu);
    leave();
    return result;
+}
+
+EXPORT void
+nvk_kmt_set_cache(enum nvk_kmt_cache cache)
+{
+   enter();
+   model.cache = cache;
+   leave();
+}
+
+EXPORT void *
+nvk_kmt_gpu_view(void *cpu)
+{
+   enter();
+   for (uint32_t i = 0; i < model.allocations.count; i++) {
+      const struct allocation *a = model.allocations.items[i];
+      if (a && within(cpu, a->cache, a->size)) {
+         if (model.cache != NVK_KMT_CACHE_ONE_PROOF || a->invalidations < 2)
+            cpu = a->cpu + ((uint8_t *)cpu - a->cache);
+         break;
+      }
+   }
+   leave();
+   return cpu;
 }
 
 EXPORT uint32_t

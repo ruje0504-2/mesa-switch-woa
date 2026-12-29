@@ -86,6 +86,10 @@ struct wsi_memory_allocate_info {
     /* Read only for a v2 displayable owner. Written on successful import with
      * an allocation belonging to the ICD's submitting device. */
     uint32_t *win32_written_allocation;
+    /* The processor reads every frame from this memory. It invalidates the
+     * mapped range each time, so that the driver can choose memory which is
+     * faster to read than what its memory types promise. */
+    bool win32_cpu_reads;
 #endif
 };
 

@@ -323,3 +323,42 @@ nvk_upload_queue_fill(struct nvk_device *dev,
 
    return result;
 }
+
+#ifdef _WIN32
+VkResult
+nvk_upload_queue_fill_now(struct nvk_device *dev,
+                          struct nvk_upload_queue *queue,
+                          struct nvkmd_mem *mem, uint32_t data)
+{
+   simple_mtx_lock(&queue->mutex);
+   if (queue->pending_readback) {
+      simple_mtx_unlock(&queue->mutex);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   /* Preserve unrelated commands on a failed flush. */
+   VkResult result = nvk_upload_queue_flush_locked(dev, queue, NULL);
+   if (result == VK_SUCCESS) {
+      result = nvk_upload_queue_fill_locked(dev, queue, mem->va->addr,
+                                            data, mem->size_B);
+      if (result == VK_SUCCESS)
+         result = nvk_upload_queue_sync_locked(dev, queue);
+
+      if (result != VK_SUCCESS) {
+         /* A failed signal can follow a successful execution. Discard only
+          * the local probe commands and wait on the context's separate idle
+          * fence before letting the caller release the GPU address.
+          */
+         nv_push_init(&queue->push, queue->push_data, ARRAY_SIZE(queue->push_data),
+                      nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
+         if (nvkmd_ctx_sync(queue->ctx, &dev->vk.base) != VK_SUCCESS) {
+            queue->pending_readback = nvkmd_mem_ref(mem);
+            result = vk_device_set_lost(&dev->vk, "Cannot confirm GPU readback fill completion");
+         }
+      }
+   }
+   simple_mtx_unlock(&queue->mutex);
+
+   return result;
+}
+#endif

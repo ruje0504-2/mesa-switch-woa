@@ -947,6 +947,19 @@ wsi_win32_present_cpu_image(struct wsi_win32_swapchain *chain,
          true, UINT64_MAX);
       if (result != VK_SUCCESS)
          return result;
+
+      /* The driver may have chosen memory which has to be invalidated, see
+       * wsi_memory_allocate_info::win32_cpu_reads. If that fails, there is
+       * nothing to show. The driver does not choose it for the next chain. */
+      VkMappedMemoryRange range = {};
+      range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+      range.memory = drv_chain->blit.type == WSI_SWAPCHAIN_NO_BLIT ?
+                     image->base.memory : image->base.blit.memory;
+      range.size = VK_WHOLE_SIZE;
+      const VkResult seen = drv_chain->wsi->InvalidateMappedMemoryRanges(
+         drv_chain->device, 1, &range);
+      if (seen != VK_SUCCESS)
+         return seen == VK_ERROR_DEVICE_LOST ? seen : VK_ERROR_OUT_OF_DATE_KHR;
    }
 
    const uint8_t *ptr = (const uint8_t *)image->base.cpu_map;

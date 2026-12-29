@@ -17,6 +17,7 @@
 #define TG_KMT_NO_MEMORY ((LONG)0xc0000017)
 #define TG_KMT_NO_VIDEO_MEMORY ((LONG)0xc01e0100)
 #define TG_KMT_DEVICE_REMOVED ((LONG)0xc00002b6)
+#define TG_KMT_NOT_SUPPORTED ((LONG)0xc00000bb)
 
 struct tg_kmt_fence {
    uint32_t handle;
@@ -28,6 +29,7 @@ struct tg_kmt_device {
    struct tg_kmt_fence paging;
    SRWLOCK memory_lock;
    uint64_t budget, allocated;
+   FARPROC invalidate_cache; /* D3DKMTInvalidateCache, NULL without it */
 };
 
 struct tg_kmt_allocation {
@@ -86,6 +88,15 @@ LONG tg_kmt_allocate(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
                      struct tg_kmt_allocation *allocation);
 LONG tg_kmt_allocate_shared(struct tg_kmt_device *dev, uint64_t size, bool cpu_visible,
                             struct tg_kmt_allocation *allocation);
+/* Memory which the processor maps through its cache, to read what the GPU has
+ * written. The GPU does not know about that cache: a range has to be invalidated
+ * after it has been mapped and after the GPU has written to it. Fails if the
+ * system cannot do that or the KMD does not know such memory. */
+LONG tg_kmt_allocate_cached(struct tg_kmt_device *dev, uint64_t size,
+                            struct tg_kmt_allocation *allocation);
+LONG tg_kmt_invalidate_cache(const struct tg_kmt_device *dev,
+                             const struct tg_kmt_allocation *allocation,
+                             uint64_t offset, uint64_t size);
 /* NT handles belong to the caller. An opened resource retains its own
  * reference and is released with tg_kmt_free, including partial failures.
  */
