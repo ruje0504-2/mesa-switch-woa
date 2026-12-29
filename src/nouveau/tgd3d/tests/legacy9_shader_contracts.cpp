@@ -525,7 +525,8 @@ void compile_fixture(const Fixture &f, const char *out, std::shared_ptr<const Sh
    if (source->stage() == ShaderStage::Pixel && source->major() == 1 && !mapping.samplers.empty()) {
       const std::set<uint32_t> expectedSamplers = std::strstr(f.name, "dynamic3") ? std::set<uint32_t>{3} :
          std::strstr(f.name, "dynamic5") ? std::set<uint32_t>{5} :
-         std::strstr(f.name, "dynamic_multi") ? std::set<uint32_t>{0, 5} : std::set<uint32_t>{0};
+         std::strstr(f.name, "dynamic_multi") ? std::set<uint32_t>{0, 5} :
+         !std::strncmp(f.name, "bump_", 5) ? std::set<uint32_t>{0, 1} : std::set<uint32_t>{0};
       require(mapping.samplers == expectedSamplers, "SM1 TEX/TEXLD destination selects the sampler stage");
       uint32_t samplerMask = 0, srvMask[4]{};
       std::set<uint32_t> expectedTextures;

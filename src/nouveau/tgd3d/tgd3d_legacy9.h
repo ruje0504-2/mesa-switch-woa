@@ -118,6 +118,7 @@ struct LegacyDevice {
    uint32_t samplerBindingDirty[2]{};
    uint32_t projectedSamplers = 0; // D3DTTFF_PROJECTED; consumed by PS 1.1..1.3.
    FragmentParameters fragment;
+   BumpParameters bump;
    PointParameters points;
    ClipParameters clip;
    // Projection-derived runtime state, updated even when W buffering is off.

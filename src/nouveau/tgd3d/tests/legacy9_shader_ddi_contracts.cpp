@@ -2672,8 +2672,10 @@ void native_shader_switches(UINT seed)
       case D3DDDITSS_RESULTARG: s.result = value; break;
       case D3DDDITSS_TEXCOORDINDEX: coordinates[i] = value & 0xffff; break; // Texture coordinates are generated elsewhere.
       case D3DDDITSS_TEXTURETRANSFORMFLAGS: transforms[i] = value; break;
-      case D3DDDITSS_BUMPENVMAT00: std::memcpy(&pixelFloats[fixed_bump_register + i][0], &value, sizeof(value)); break;
-      case D3DDDITSS_BUMPENVLOFFSET: std::memcpy(&pixelFloats[fixed_luminance_register + i][1], &value, sizeof(value)); break;
+      case D3DDDITSS_BUMPENVMAT00: case D3DDDITSS_BUMPENVMAT01: case D3DDDITSS_BUMPENVMAT10: case D3DDDITSS_BUMPENVMAT11:
+         std::memcpy(&pixelFloats[fixed_bump_register + i][id - D3DDDITSS_BUMPENVMAT00], &value, sizeof(value)); break;
+      case D3DDDITSS_BUMPENVLSCALE: case D3DDDITSS_BUMPENVLOFFSET:
+         std::memcpy(&pixelFloats[fixed_luminance_register + i][id - D3DDDITSS_BUMPENVLSCALE], &value, sizeof(value)); break;
       default: CHECK(!"known to this model");
       }
       const D3DDDIARG_TEXTURESTAGESTATE args{i, id, value};
@@ -3087,8 +3089,8 @@ void native_shader_switches(UINT seed)
             case 0: factor(pick(3) * 0x10203040u); break;
             case 1: stage_constant(pick(3), pick(3) * 0x01020304u); break;
             case 2: specular(pick(2)); break;
-            case 3: combiner(pick(3), D3DDDITSS_BUMPENVMAT00, bits); break;
-            case 4: combiner(pick(3), D3DDDITSS_BUMPENVLOFFSET, bits); break;
+            case 3: combiner(pick(3), D3DDDITEXTURESTAGESTATETYPE(D3DDDITSS_BUMPENVMAT00 + pick(4)), bits); break;
+            case 4: combiner(pick(3), D3DDDITEXTURESTAGESTATETYPE(D3DDDITSS_BUMPENVLSCALE + pick(2)), bits); break;
             default:
                if (pick(2)) break;
                viewport = {4 * pick(3), 4 * pick(3), 16u << pick(2), 16u << pick(2)};
@@ -4959,6 +4961,102 @@ void native_fragment_states()
    CHECK(prepare()==S_OK && f.io.cbMapAttempts==sm3Maps+5);encoded();
 }
 
+// Pixel shaders of version 1 read the matrix, scale and offset of the stages
+// in which texbem, texbeml and bem stand.
+void native_bump_environment()
+{
+   NativeFixture f;
+   auto &t = f.table;
+   HANDLE device = &f.legacy;
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE, UINT, UINT) APIENTRY { ++nativeIo->draws; };
+   const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000,
+      0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0x90e40000, 0x02000001, 0xe00f0002, 0x90e40000, 0xffff};
+   const std::vector<UINT> codes[]{
+      {0xffff0101, 0x42, 0xb00f0000, 0x43, 0xb00f0001, 0xb0e40000, 0x44, 0xb00f0002, 0xb0e40000,
+       1, 0x800f0000, 0xb0e40001, 5, 0x800f0000, 0x80e40000, 0xb0e40002, 0xffff}, // Stages 1 and 2.
+      {0xffff0104, 0x42, 0x800f0000, 0xb0e40000, 0x40, 0x80070002, 0xb0e40002, 0x59, 0x80030002, 0x80e40002, 0x80e40000,
+       0xfffd, 0x42, 0x800f0002, 0x80e40002, 1, 0x800f0000, 0x80e40002, 0xffff}, // The matrix of stage 2.
+      {0xffff0101, 0x42, 0xb00f0000, 1, 0x800f0000, 0xb0e40000, 0xffff}};
+   D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+   CHECK(t.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && t.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK);
+   HANDLE shaders[3];
+   for (UINT i = 0; i < 3; ++i) {
+      D3DDDIARG_CREATEPIXELSHADER p{UINT(codes[i].size() * sizeof(UINT))};
+      CHECK(t.pfnCreatePixelShader(device, &p, codes[i].data()) == S_OK);
+      shaders[i] = p.ShaderHandle;
+   }
+   const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+   D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+   decl.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+   const FLOAT triangle[9]{};
+   auto *buffer = native_buffer(f, triangle, sizeof(triangle));
+   const D3DDDIARG_SETSTREAMSOURCE stream{0, buffer, 0, 12};
+   CHECK(t.pfnSetStreamSource(device, &stream) == S_OK);
+
+   FLOAT stages[8][6]{};
+   const auto set = [&](UINT stage, UINT field, FLOAT value) {
+      stages[stage][field] = value;
+      const D3DDDIARG_TEXTURESTAGESTATE args{stage, D3DDDITEXTURESTAGESTATETYPE(field < 4 ? D3DDDITSS_BUMPENVMAT00 + field :
+         D3DDDITSS_BUMPENVLSCALE + field - 4), FragmentParameters::bits(value)};
+      CHECK(t.pfnSetTextureStageState(device, &args) == S_OK);
+   };
+   const auto draw = [&](UINT shader) {
+      D3DDDIARG_DRAWPRIMITIVE args{};
+      args.PrimitiveType = D3DPT_TRIANGLELIST;
+      args.PrimitiveCount = 1;
+      const UINT draws = f.io.draws;
+      CHECK(t.pfnSetPixelShader(device, shaders[shader]) == S_OK);
+      const HRESULT hr = t.pfnDrawPrimitive(device, &args, nullptr);
+      CHECK(f.io.draws == draws + (hr == S_OK));
+      return hr;
+   };
+   // Of the bytes behind those the shader reads nothing is known.
+   const auto reads = [&](UINT first, UINT end, UINT fields) {
+      auto *bank = f.device.stage[STAGE_PS].cb[UINT(ShaderBuffer::TextureStage)];
+      CHECK(bank && f.device.stage[STAGE_PS].shader->cbMask >> UINT(ShaderBuffer::TextureStage) & 1);
+      const auto &bytes = f.io.memory.at(bank);
+      CHECK(bytes.size() == 16 * sizeof(stages[0]));
+      for (UINT i = first; i < end; ++i) CHECK(!std::memcmp(&bytes[i * sizeof(stages[0])], stages[i], fields * sizeof(FLOAT)));
+   };
+   CHECK(draw(0) == S_OK);
+   reads(1, 3, 6);
+   for (UINT stage = 0; stage < 8; ++stage)
+      for (UINT field = 0; field < 6; ++field) set(stage, field, FLOAT(1 + 8 * stage + field) / 16);
+   const auto words = f.legacy.bump.words(); // Of 16 stages, as the compiled shaders have it.
+   CHECK(words.size() == 96);
+   for (UINT i = 0; i < 96; ++i) CHECK(words[i] == (i < 48 ? FragmentParameters::bits(stages[i / 6][i % 6]) : 0));
+   UINT maps = f.io.cbMapAttempts;
+   CHECK(draw(0) == S_OK && f.io.cbMapAttempts == maps + 1);
+   reads(1, 3, 6);
+   // The same values again and draws without a change upload nothing.
+   for (UINT field = 0; field < 6; ++field) set(2, field, stages[2][field]);
+   CHECK(draw(0) == S_OK && f.io.cbMapAttempts == maps + 1);
+   for (UINT field = 0; field < 6; ++field) {
+      set(2, field, -stages[2][field]);
+      CHECK(draw(0) == S_OK && f.io.cbMapAttempts == maps + 2 + field);
+      reads(1, 3, 6);
+   }
+   // Changes while a shader without them is drawn reach the next one that has.
+   CHECK(draw(2) == S_OK);
+   maps = f.io.cbMapAttempts;
+   set(2, 1, 4);
+   CHECK(draw(2) == S_OK && f.io.cbMapAttempts == maps);
+   CHECK(draw(1) == S_OK && f.io.cbMapAttempts == maps + 1);
+   reads(2, 3, 4);
+   set(1, 0, 5);
+   f.io.failConstantMap = true;
+   CHECK(draw(0) == E_OUTOFMEMORY && !f.io.failConstantMap && draw(0) == S_OK);
+   reads(1, 3, 6);
+   // What is refused changes nothing, and nothing is known of more stages.
+   const D3DDDIARG_TEXTURESTAGESTATE endless{1, D3DDDITSS_BUMPENVMAT00, 0x7f800000}, ninth{8, D3DDDITSS_BUMPENVMAT00, 0x3f800000};
+   maps = f.io.cbMapAttempts;
+   CHECK(t.pfnSetTextureStageState(device, &endless) == E_INVALIDARG && t.pfnSetTextureStageState(device, &ninth) == D3DERR_NOTAVAILABLE);
+   CHECK(draw(0) == S_OK && f.io.cbMapAttempts == maps);
+   reads(1, 3, 6);
+   CHECK(t.pfnDestroyResource(device, buffer) == S_OK);
+}
+
 void native_points()
 {
    NativeFixture f;
@@ -6406,6 +6504,7 @@ void legacy9_shader_ddi_contracts()
    native_w_info();
    native_validate_device();
    native_fragment_states();
+   native_bump_environment();
    native_points();
    native_all_streams();
    native_instancing();
