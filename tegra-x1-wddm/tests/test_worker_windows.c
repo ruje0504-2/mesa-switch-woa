@@ -27,6 +27,17 @@ static struct {
     UINT ticks,failed_loops;
     UINT services,wait_count,joins,event_cancels,closes,recovery_requests,dvfs_steps,dvfs_wakes,dvfs_begins,dvfs_completes;
 } model;
+/* The loop with a completion route, followed step by step: what it has to wait
+ * for, for how long, and when it has to look at the queue. */
+static struct {
+    BOOLEAN on,pending,first,announced,completed,serve;
+    UINT steps,random,flags;
+    UINT ends,announced_ends,early,late,open,shut,none;
+} route;
+static UINT Random(UINT n){route.random=route.random*1664525u+1013904223u;return (route.random>>8)%n;}
+static BOOLEAN RouteOpen(void){return engine.FaultIsr.Completion==TgGpuCompletionOpen;}
+/* The DPC sets the event only for an open route, at any time. */
+static void MaybeInterrupt(UINT n){if(RouteOpen() && !Random(n))engine.CompletionSignal.Header.SignalState=1;}
 /* No real thread/dispatcher/GPU is used by this native scheduling fixture. */
 static NTSTATUS Create(PHANDLE out,ULONG access,POBJECT_ATTRIBUTES attr,HANDLE process,
     PCLIENT_ID client,PKSTART_ROUTINE routine,PVOID context)
@@ -47,6 +58,15 @@ static PEX_TIMER AllocateTimer(PEXT_CALLBACK callback,PVOID context,ULONG flags)
 }
 static BOOLEAN SetTimer(PEX_TIMER timer,LONGLONG due,LONGLONG period,PEXT_SET_PARAMETERS params)
 {
+    if(route.on) {
+        /* Early when an interval begins, unless the last one was ended by an
+         * interrupt, and after an interrupt which found the work unfinished. */
+        const BOOLEAN early=route.first?!route.announced:route.completed;
+        CHECK(timer==(PEX_TIMER)&model.armed && !model.armed && route.pending && !period && !params);
+        CHECK(due==(early?-2500:-10000));
+        if(early)++route.early;else ++route.late;
+        model.armed=TRUE;return FALSE;
+    }
     CHECK(timer==(PEX_TIMER)&model.armed && !model.armed && due==model.expected_timeout[model.wait_count] && !period && !params);
     ++model.timer_arms;model.armed=TRUE;return FALSE;
 }
@@ -71,9 +91,43 @@ static LONG NTAPI ReadEvent(PRKEVENT e)
 LONG (NTAPI * const __imp_KeReadStateEvent)(PRKEVENT)=ReadEvent;
 static KIRQL NTAPI Lock(PKSPIN_LOCK l){CHECK(l==&queue.Lock && !*l);*l=1;return PASSIVE_LEVEL;}
 static VOID NTAPI Release(PKSPIN_LOCK l,KIRQL old){CHECK(l==&queue.Lock && *l && old==PASSIVE_LEVEL);*l=0;}
+static NTSTATUS RouteWait(ULONG count,PVOID objects[],PLARGE_INTEGER timeout,PKWAIT_BLOCK blocks)
+{
+    const BOOLEAN open=route.pending && RouteOpen(),timer=route.pending && model.have_timer;
+    CHECK(!route.serve && model.armed==timer);
+    CHECK(objects[0]==&worker.Stop && objects[1]==&queue.Wake);
+    CHECK(count==(route.pending?2u+timer+open:3u) && (blocks!=NULL)==(count>THREAD_WAIT_OBJECTS));
+    if(!route.pending)CHECK(objects[2]==&worker.PlatformSignal && !timeout);
+    else if(timer)CHECK(objects[2]==(PVOID)&model.armed && !timeout);
+    else CHECK(timeout && timeout->QuadPart==-10000);
+    if(open)CHECK(objects[count-1]==&engine.CompletionSignal);
+    route.flags=route.pending?TgGpuTimingLoopActive:0;route.completed=FALSE;
+    if(!route.steps--)return STATUS_WAIT_0;
+    if(open)++route.open;else if(route.pending)++route.shut;
+    MaybeInterrupt(route.pending?3:16);
+    /* The lowest signaled object ends the wait. */
+    NTSTATUS wait;
+    if(!Random(route.pending?16:2)){wait=STATUS_WAIT_0+1;route.flags|=TgGpuTimingLoopWake;}
+    else if(!route.pending){wait=STATUS_WAIT_0+2;route.flags|=TgGpuTimingLoopSignal;}
+    else if(!Random(3) || !open || !engine.CompletionSignal.Header.SignalState) {
+        if(timer)model.armed=FALSE;
+        wait=timer?STATUS_WAIT_0+2:STATUS_TIMEOUT;
+    } else {
+        engine.CompletionSignal.Header.SignalState=0;route.completed=TRUE;
+        route.flags|=TgGpuTimingLoopCompletion;wait=(NTSTATUS)(STATUS_WAIT_0+count-1);
+    }
+    route.serve=route.pending || wait==STATUS_WAIT_0+1;
+    if(!Random(16))engine.FaultIsr.Completion=(LONG)Random(5);
+    else if(!Random(8))engine.FaultIsr.Completion=TgGpuCompletionOpen;
+    return wait;
+}
 static NTSTATUS NTAPI Wait(ULONG count,PVOID objects[],WAIT_TYPE type,KWAIT_REASON reason,
     KPROCESSOR_MODE mode,BOOLEAN alertable,PLARGE_INTEGER timeout,PKWAIT_BLOCK blocks)
 {
+    if(route.on) {
+        CHECK(type==WaitAny && reason==Executive && mode==KernelMode && !alertable);
+        return RouteWait(count,objects,timeout,blocks);
+    }
     UINT i=model.wait_count++;
     CHECK(i<4 && objects[0]==&worker.Stop && objects[1]==&queue.Wake);
     CHECK(type==WaitAny && reason==Executive && mode==KernelMode && !alertable && !blocks);
@@ -112,6 +166,17 @@ NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *q,const struct tg_gpu_power_io
     const struct tg_gpu_power *power)
 {
     CHECK(q==&queue && io==&hardware.Io && power==&hardware.Power && !queue.Lock && !model.terminated);
+    if(route.on) {
+        CHECK(route.serve && !model.armed);route.serve=FALSE;
+        /* A new packet starts with the event cleared (submit_worker.c). */
+        if(!route.pending && RouteOpen())engine.CompletionSignal.Header.SignalState=0;
+        MaybeInterrupt(8);
+        route.first=!route.pending;
+        const BOOLEAN done=!Random(route.pending?3:8);
+        if(done && route.pending){++route.ends;route.announced_ends+=route.completed;route.announced=route.completed;}
+        route.none+=done && !route.pending;
+        route.pending=!done;return done?STATUS_SUCCESS:STATUS_PENDING;
+    }
     CHECK(model.services<3);if(queue.Preemptions)--queue.Preemptions;
     return model.service[model.services++];
 }
@@ -128,6 +193,10 @@ TG_GPU_SUBMISSION_TIMING *TgGpuBeginTiming(TG_GPU_SUBMISSION_TIMING *sample,enum
 ULONGLONG TgGpuTimingClock(VOID){CHECK(model.trace_loop);return ++model.ticks;}
 VOID TgGpuEndTiming(TG_GPU_SUBMISSION_TIMING *sample,NTSTATUS status)
 {
+    if(route.on) {
+        CHECK(sample && sample->Kind==TgGpuTimingLoop && sample->Flags==route.flags && !route.serve);
+        CHECK(status==STATUS_SUCCESS || (status==STATUS_PENDING && route.pending));return;
+    }
     if(!model.trace_loop){CHECK(!sample);return;}
     CHECK(sample && sample->Kind==TgGpuTimingLoop && status==STATUS_DEVICE_DATA_ERROR);
     CHECK(sample->Ticks[0]==1 && sample->Ticks[1]==2 && sample->Ticks[2]==3 && sample->Ticks[3]==4);
@@ -178,7 +247,7 @@ static void Setup(void)
 }
 void start(void)
 {
-    static const char pass[]="PASS: pending one-shot, early wake and stop, allocation fallback, DVFS, marker order, recovery and worker lifetime (controlled imports)\r\n";
+    static const char pass[]="PASS: pending one-shot, early wake and stop, allocation fallback, completion route, DVFS, marker order, recovery and worker lifetime (controlled imports)\r\n";
     ULONG written;
     Setup();hardware.Ready=FALSE;
     CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_INVALID_DEVICE_STATE);
@@ -275,6 +344,20 @@ void start(void)
         CHECK(model.exit_status==STATUS_SUCCESS && model.wait_count==2 && !model.recovery_requests);
         CHECK(model.services==!paused && queue.Preemptions==paused && model.dvfs_steps==paused);
         CHECK(model.arms==1+paused && !model.busy_arms && model.dvfs_begins==!paused);
+        CHECK(TgGpuStopWorker(&worker)==STATUS_SUCCESS);
+    }
+    /* Interrupts at the end of the work, late, early, lost and stale, on a
+     * route which opens and closes at any time, with the timer and without. */
+    for(UINT timer=0;timer<2;++timer) {
+        Setup();model.have_timer=timer!=0;model.trace_loop=TRUE;
+        engine.FaultIsr.Completion=TgGpuCompletionOpen;engine.CompletionSignal.Header.SignalState=1;
+        memset(&route,0,sizeof(route));route.on=TRUE;route.steps=300000;route.random=timer+1;
+        CHECK(TgGpuStartWorker(&worker,&queue,&hardware)==STATUS_SUCCESS);model.routine(model.context);
+        CHECK(model.terminated && model.exit_status==STATUS_SUCCESS && !queue.Paused && !model.recovery_requests);
+        CHECK(route.ends>20000 && route.announced_ends>5000 && route.ends-route.announced_ends>5000);
+        CHECK(route.open>50000 && route.shut>20000 && route.none>1000);
+        CHECK(timer?route.early>20000 && route.late>20000:!route.early && !route.late);
+        route.on=FALSE;engine.FaultIsr.Completion=TgGpuCompletionOff;
         CHECK(TgGpuStopWorker(&worker)==STATUS_SUCCESS);
     }
     /* Cancellation only means normal exit when this queue is being stopped. */

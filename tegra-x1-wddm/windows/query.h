@@ -7,5 +7,7 @@
 DXGKDDI_QUERYADAPTERINFO TgGpuDdiQueryAdapterInfo;
 DXGKDDI_QUERYADAPTERINFO TgGpuDdiQueryDisplayAdapterInfo;
 void TgGpuReadSchedulingPolicy(void);
+/* Whether the start should try the completion route of fault_isr.h. */
+BOOLEAN TgGpuCompletionInterruptPolicy(void);
 void TgGpuRegisterQueryDdi(DRIVER_INITIALIZATION_DATA *);
 #endif

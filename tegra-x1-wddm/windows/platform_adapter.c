@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "adapter.h"
 #include "gr_firmware_io.h"
+#include "query.h"
 NTSTATUS TgGpuStartPlatformAdapter(TG_GPU_ADAPTER *a)
 {
     TG_GPU_FIRMWARE firmware={0};struct tg_gpu_power_io io;UCHAR address=0;
@@ -23,6 +24,7 @@ NTSTATUS TgGpuStartPlatformAdapter(TG_GPU_ADAPTER *a)
     if(NT_SUCCESS(status) && a->Resources.Mapping[TgGpuRegisters] && a->Resources.LicMapping &&
        a->Resources.Memory[TgGpuRegisters].u.Memory.Length>=T214_GPU_REG_SIZE &&
        a->Resources.Lic.u.Memory.Length>=T214_GPU_LIC_SIZE) {
+        a->Engine.FaultIsr.CompletionWanted=TgGpuCompletionInterruptPolicy();
         status=TgGpuArmFaultIsr(&a->Engine.FaultIsr,&a->Engine.Dxgk,
             a->Resources.Mapping[TgGpuRegisters],a->Resources.LicMapping);
     }

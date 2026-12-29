@@ -99,6 +99,7 @@ VOID TgGpuInitializeContextLifetime(TG_GPU_CONTEXT_ENGINE *e)
     InitializeListHead(&e->Processes);
     InitializeListHead(&e->Devices);
     InitializeListHead(&e->Contexts);
+    KeInitializeEvent(&e->CompletionSignal,SynchronizationEvent,FALSE);
     e->Stopping=TRUE;
 }
 
@@ -436,6 +437,9 @@ VOID TgGpuDestroyFaultWork(TG_GPU_CONTEXT_ENGINE *e)
 VOID TgGpuDdiDpcRoutine(PVOID adapter)
 {
     TG_GPU_CONTEXT_ENGINE *e=adapter;
+    /* The GPU is idle until the worker has seen this completion. */
+    if(InterlockedExchange(&e->FaultIsr.CompletionPending,0))
+        (VOID)KeSetEvent(&e->CompletionSignal,IO_NO_INCREMENT,FALSE);
     /* WDDM requires this callback at DISPATCH_LEVEL. Fault bookkeeping and
      * recovery run on an independent work item, without a DPC-side object lock. */
     e->Dxgk.DxgkCbNotifyDpc(e->Dxgk.DeviceHandle);
@@ -723,7 +727,8 @@ NTSTATUS TgGpuPrepareContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w
         (UINT64)e->Commands.SystemPhysicalAddress.QuadPart,w->InternalVa,
         c->Instance.CpuAddress,c->Instance.Bytes,(UINT64)c->Instance.SystemPhysicalAddress.QuadPart,
         w->DmaAddress,w->DmaBytes,w->IndirectAddress,w->IndirectBytes,
-        w->IndirectSuffixOffset,w->Expected,&gp_put,&e->CommandMemory)) status=STATUS_INVALID_PARAMETER;
+        w->IndirectSuffixOffset,w->Expected,TgGpuCompletionRouteOpen(&e->FaultIsr)!=FALSE,
+        &gp_put,&e->CommandMemory)) status=STATUS_INVALID_PARAMETER;
     KeAcquireSpinLock(&e->Lock,&irql);
     if (NT_SUCCESS(status)) { w->GpPut=gp_put;TgGpuDataSyncBarrier();w->Prepared=TRUE; }
     w->HardwareBusy=FALSE;

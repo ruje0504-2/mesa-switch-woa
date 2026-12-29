@@ -742,6 +742,35 @@ static void test_captured_qmd(void)
 #undef SET_QMD
 }
 
+static void test_host_methods(void)
+{
+    /* The driver's own packet ends a submission with SET_REFERENCE and, for an
+     * open completion route, NON_STALL_INTERRUPT. No user packet reaches these
+     * or any other host method but the semaphore, SET_OBJECT and WFI. */
+    const struct tg_gpu_command_va va = {TG_GPU_VA_LIMIT, 0x7000000000, 0x7004000000};
+    for (uint32_t method = NVB06F_NON_STALL_INTERRUPT; method < 0x100; method += 4) {
+        if (method == NVB06F_WFI)
+            continue;
+        for (uint32_t subchannel = 0; subchannel < 8; ++subchannel) {
+            uint32_t packets[4][2] = {
+                {INCR(subchannel, method, 1)}, {NONINCR(subchannel, method, 1)},
+                {ONEINCR(subchannel, method, 1)}, {IMMD(subchannel, method, 0)},
+            };
+            for (unsigned i = 0; i < 4; ++i) {
+                const size_t bytes = i == 3 ? 4 : 8;
+                assert(!tg_gpu_validate_command_stream(packets[i], bytes));
+                assert(!tg_gpu_inspect_command_stream(packets[i], bytes, &va, NULL));
+            }
+        }
+    }
+    uint32_t across[] = {INCR(0, NVB06F_SEMAPHOREA, 5), 0, 0x4fffc, 1,
+        NVDEF(NVB06F, SEMAPHORED, OPERATION, ACQUIRE) | NVDEF(NVB06F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED) |
+        NVDEF(NVB06F, SEMAPHORED, RELEASE_SIZE, 4BYTE), 0};
+    assert(!tg_gpu_inspect_command_stream(across, sizeof(across), &va, NULL));
+    across[0] = INCR(0, NVB06F_SEMAPHOREA, 4);
+    assert(tg_gpu_inspect_command_stream(across, sizeof(across) - 4, &va, NULL));
+}
+
 static void test_native_umd_barrier(void)
 {
     /* Exact 592-byte NVK_DEBUG=push stream from the .134 native D3D clear.
@@ -1067,6 +1096,7 @@ int main(void)
     test_program_regions();
     test_shader_local_memory();
     test_captured_qmd();
+    test_host_methods();
     test_native_umd_barrier();
     test_indirect_and_xfb_streams();
     test_pipeline_statistics_stream();

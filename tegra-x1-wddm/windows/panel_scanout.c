@@ -882,14 +882,15 @@ static NTSTATUS isolate_gpu_for_system_display(TG_GPU_ADAPTER *adapter)
 {
     InterlockedExchange(&adapter->Engine.FaultIsr.Armed, 0);
     InterlockedExchange(&adapter->Engine.FaultIsr.ActiveEpoch, 0);
+    InterlockedExchange(&adapter->Engine.FaultIsr.Completion, TgGpuCompletionOff);
     adapter->Engine.Stopping = TRUE;
     if (adapter->QueueReady)
         adapter->Queue.Paused = TRUE;
     if (adapter->Resources.LicMapping &&
         adapter->Resources.Lic.u.Memory.Length >= T214_GPU_LIC_SIZE) {
         volatile PULONG lic = (volatile PULONG)adapter->Resources.LicMapping;
-        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)lic + 20u), T214_GPU_LIC_STALL);
-        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)lic + 8u), T214_GPU_LIC_STALL);
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)lic + 20u), T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL);
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)lic + 8u), T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL);
         TgGpuDataSyncBarrier();
     }
 

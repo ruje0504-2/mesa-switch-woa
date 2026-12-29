@@ -8,8 +8,10 @@ static VOID run(PVOID context)
     TG_GPU_WORKER *w=context;
     PEX_TIMER poll_timer=ExAllocateTimer(NULL,NULL,EX_TIMER_HIGH_RESOLUTION);
     PVOID idle[3]={&w->Stop,&w->Queue->Wake,&w->PlatformSignal};
-    PVOID busy[3]={&w->Stop,&w->Queue->Wake,poll_timer};
+    PVOID busy[4]={&w->Stop,&w->Queue->Wake};
+    KWAIT_BLOCK blocks[4]; /* four objects are more than the thread has blocks for */
     LARGE_INTEGER timeout,dvfs_timeout;NTSTATUS status=STATUS_SUCCESS;BOOLEAN pending=FALSE;
+    BOOLEAN announced=FALSE; /* the completion interrupt ended the last pending interval */
     LONGLONG precise_due=-10000;
     TG_GPU_SUBMISSION_TIMING storage,*timing;
     timeout.QuadPart=-10000; /* dispatcher fallback and subsequent pending waits */
@@ -28,13 +30,20 @@ static VOID run(PVOID context)
         /* A relative dispatcher timeout can defer a completed fence to the
          * next system tick. Arm a one-shot only while work is outstanding. */
         BOOLEAN precise=pending && poll_timer!=NULL;
-        if(precise)(VOID)ExSetTimer(poll_timer,precise_due,0,NULL);
-        NTSTATUS wait=KeWaitForMultipleObjects(!pending || precise?3:2,pending?busy:idle,WaitAny,Executive,KernelMode,
-            FALSE,precise?NULL:wait_timeout,NULL);
+        /* An interrupt can only come early. The timer stays armed, since the
+         * route may close at any time and a signal is not a completion. */
+        PKEVENT const signal=pending?TgGpuCompletionSignal(w->Queue->Engine):NULL;
+        ULONG objects=pending?2:3;
+        if(precise){busy[objects++]=poll_timer;(VOID)ExSetTimer(poll_timer,precise_due,0,NULL);}
+        if(signal)busy[objects++]=signal;
+        NTSTATUS wait=KeWaitForMultipleObjects(objects,pending?busy:idle,WaitAny,Executive,KernelMode,
+            FALSE,precise?NULL:wait_timeout,objects>THREAD_WAIT_OBJECTS?blocks:NULL);
+        const BOOLEAN completed=signal && wait==(NTSTATUS)(STATUS_WAIT_0+objects-1);
         if(precise) {
             if(wait==STATUS_WAIT_0+2)wait=STATUS_TIMEOUT;
             else (VOID)ExCancelTimer(poll_timer,NULL);
         }
+        if(completed)wait=STATUS_TIMEOUT; /* the same service pass, only sooner */
         TgGpuMarkTiming(timing,2);
         if(wait==STATUS_WAIT_0)break;
         if(wait!=STATUS_WAIT_0+1 && !(!pending && wait==STATUS_WAIT_0+2) && !(wait_timeout && wait==STATUS_TIMEOUT)) {
@@ -43,7 +52,8 @@ static VOID run(PVOID context)
         if (!pending && !dvfs && wait==STATUS_WAIT_0+2) KeClearEvent(&w->PlatformSignal);
         const BOOLEAN preempt=!pending && TgGpuPreemptPending(w->Queue);
         if(timing)timing->Flags=(pending?TgGpuTimingLoopActive:0)|(preempt?TgGpuTimingLoopMarker:0)|
-            (wait==STATUS_WAIT_0+1?TgGpuTimingLoopWake:0)|(wait==STATUS_WAIT_0+2?TgGpuTimingLoopSignal:0);
+            (wait==STATUS_WAIT_0+1?TgGpuTimingLoopWake:0)|(wait==STATUS_WAIT_0+2?TgGpuTimingLoopSignal:0)|
+            (completed?TgGpuTimingLoopCompletion:0);
         if(!pending && dvfs && !preempt) {
             status=TgGpuDvfsStep(w->Hardware,w->Queue,wait==STATUS_WAIT_0+1);
             TgGpuMarkTiming(timing,3);
@@ -60,9 +70,13 @@ static VOID run(PVOID context)
             }
             if(!NT_SUCCESS(status))break;
             /* Try one early observation on entering a pending interval. A long
-             * packet retains the one-millisecond cadence after this wake. */
-            precise_due=pending?-10000:-2500;
+             * packet retains the one-millisecond cadence after this wake. While
+             * interrupts announce the ends, the early one is only needed after
+             * an interrupt which came before the fence could be seen. */
+            const BOOLEAN active=pending;
             pending=status==STATUS_PENDING;
+            if(active && !pending)announced=completed;
+            precise_due=(active?completed:!announced)?-2500:-10000;
             if(!pending && dvfs)TgGpuDvfsNoteServiceComplete(&w->Hardware->Dvfs);
         }
         TgGpuEndTiming(timing,status);

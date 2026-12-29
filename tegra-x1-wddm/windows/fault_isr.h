@@ -22,6 +22,23 @@
 #define TG_GPU_FAULT_SLOTS        4u
 #define TG_GPU_FAULT_MAX_MMU_IDS  32u
 
+/* Optional route for the end of a submission over the nonstall line (SPI 158).
+ * With it the driver's completion packet ends with NON_STALL_INTERRUPT, and the
+ * worker is told when to look at the fence. It never proves a completion: the
+ * fence decides, its polling goes on, and the fault route does not depend on
+ * any of this. Every state but Open leaves the worker with polling alone. */
+enum tg_gpu_completion_route {
+    TgGpuCompletionOff,      /* not wanted, not armed, or ended by a fault */
+    TgGpuCompletionOpen,
+    TgGpuCompletionNoSource, /* PFIFO does not pass its channel event on */
+    TgGpuCompletionRefused,  /* a gate did not read back as written */
+    TgGpuCompletionStorm     /* closed after interrupts without an event */
+};
+/* Interrupts in a row, each this close to the previous one, which found no
+ * event or could not acknowledge it. */
+#define TG_GPU_COMPLETION_STRIKES 64
+#define TG_GPU_COMPLETION_STRIKES_PER_SECOND 1000 /* 1 ms */
+
 typedef struct _TG_GPU_MMU_FAULT_ENTRY {
     ULONG Id;
     ULONG Inst;
@@ -73,6 +90,12 @@ typedef struct _TG_GPU_FAULT_ISR {
     volatile LONG IsrUnreachableCount;
     volatile LONG DpcCount;
     volatile LONG CaptureCount;
+    BOOLEAN CompletionWanted; /* set by the owner before arming; arm and disarm keep it */
+    BOOLEAN CompletionClass;  /* the class of the nonstall line was changed, too */
+    volatile LONG Completion; /* enum tg_gpu_completion_route */
+    volatile LONG CompletionPending; /* ISR to DPC */
+    volatile LONG CompletionCount, CompletionStrikes;
+    volatile LONG64 CompletionStrikeQpc;
     TG_GPU_FAULT_SLOT Slots[TG_GPU_FAULT_SLOTS];
 } TG_GPU_FAULT_ISR;
 
@@ -94,8 +117,16 @@ NTSTATUS TgGpuDisarmFaultIsr(TG_GPU_FAULT_ISR *Isr, const DXGKRNL_INTERFACE *Dxg
 
 /* Minimal DIRQL top-half: increments IsrProbeEnterCount before the first GPU PRI
  * read, checks NV_PMC_INTR_0, latches Faulted & epoch into an immutable per-epoch
- * slot, masks GPU/LIC stall IRQ only, and queues a DPC. */
+ * slot, masks GPU/LIC stall IRQ only, and queues a DPC. Without a fault it
+ * acknowledges the channel event of an open completion route. */
 BOOLEAN TgGpuServiceFaultIsr(TG_GPU_FAULT_ISR *Isr, const DXGKRNL_INTERFACE *Dxgk);
+
+/* Whether completion packets should ask for the interrupt and the worker should
+ * wait for it, too. Can change to closed at any time, at DIRQL. */
+static __forceinline BOOLEAN TgGpuCompletionRouteOpen(const TG_GPU_FAULT_ISR *Isr)
+{
+    return InterlockedCompareExchange((volatile LONG *)&Isr->Completion, 0, 0) == TgGpuCompletionOpen;
+}
 
 /* Fast lock-free epoch/latch helpers for worker/submit/paging/TDR/NotifyFence. */
 BOOLEAN TgGpuIsFaultLatched(const TG_GPU_FAULT_ISR *Isr);

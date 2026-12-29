@@ -24,13 +24,15 @@ enum tg_gpu_recovery_source {
 typedef struct {pthread_mutex_t lock;pthread_cond_t idle;unsigned refs;int closed;} EX_RUNDOWN_REF,*PEX_RUNDOWN_REF;
 typedef VOID (*PIO_WORKITEM_ROUTINE)(PDEVICE_OBJECT,PVOID);
 typedef struct {pthread_mutex_t lock;PDEVICE_OBJECT device;int queued;} IO_WORKITEM,*PIO_WORKITEM;
+typedef struct {atomic_int set;} KEVENT;
 typedef struct {
     PIO_WORKITEM FaultWorkItem;
     EX_RUNDOWN_REF FaultWorkRundown;
     volatile LONG FaultWorkQueued;
     BOOLEAN FaultWorkClosed;
     volatile LONG64 DeferredRecovery;
-    struct {volatile LONG DpcPending;} FaultIsr;
+    KEVENT CompletionSignal;
+    struct {volatile LONG DpcPending,CompletionPending;} FaultIsr;
     struct {PVOID DeviceHandle;VOID (*DxgkCbNotifyDpc)(PVOID);} Dxgk;
 } TG_GPU_CONTEXT_ENGINE;
 #define TRUE 1
@@ -42,6 +44,7 @@ typedef struct {
 #define STATUS_PENDING 0x103
 #define NT_SUCCESS(x) ((NTSTATUS)(x)>=0)
 #define DelayedWorkQueue 1
+#define IO_NO_INCREMENT 0
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
 static _Thread_local unsigned irql;
 #define PAGED_CODE() assert(irql==0)
@@ -109,6 +112,8 @@ static VOID IoQueueWorkItem(PIO_WORKITEM item,PIO_WORKITEM_ROUTINE routine,int t
     assert(!pthread_create(&jobs[jobs_count++],NULL,execute,j));pthread_mutex_unlock(&jobs_lock);
     atomic_fetch_add(&queued,1);
 }
+static LONG KeSetEvent(KEVENT *e,int increment,BOOLEAN wait)
+{assert(irql==2&&!increment&&!wait);return atomic_fetch_add(&e->set,1);}
 static VOID notify(PVOID e)
 {assert(e&&irql==2);atomic_fetch_add(&notifications,1);}
 /* Real epoch consumption/recovery is exercised in the WDK context fixture;
@@ -173,6 +178,14 @@ int main(void)
 
     TG_GPU_CONTEXT_ENGINE fresh={0};fresh.Dxgk.DeviceHandle=&fresh;fresh.Dxgk.DxgkCbNotifyDpc=notify;
     assert(TgGpuCreateFaultWork(&fresh,&fresh)==STATUS_SUCCESS);
+    /* One signal for each time the completion interrupt was pending, and
+     * neither a fault nor recovery work, however many DPCs run at once. */
+    for(int i=0;i<200;++i) {
+        assert(atomic_load(&fresh.CompletionSignal.set)==i);
+        InterlockedExchange(&fresh.FaultIsr.CompletionPending,1);flood_threads(&fresh);
+        assert(!fresh.FaultIsr.CompletionPending&&atomic_load(&queued)==2&&!fresh.FaultWorkQueued);
+    }
+    assert(!e.CompletionSignal.set&&atomic_load(&fresh.CompletionSignal.set)==200);
     atomic_store(&pause_service,0);atomic_store(&inject_pending,1);
     InterlockedExchange(&fresh.FaultIsr.DpcPending,1);irql=2;TgGpuDdiDpcRoutine(&fresh);irql=0;join_jobs();
     assert(atomic_load(&queued)==4&&atomic_load(&services)==4&&!fresh.FaultWorkQueued);
@@ -198,6 +211,6 @@ int main(void)
     irql=2;assert(TgGpuDeferEngineRecovery(&software,STATUS_INVALID_PARAMETER,TgGpuRecoveryPreempt)==STATUS_DEVICE_NOT_READY);irql=0;
     assert(!software.DeferredRecovery);destroy(&software);
     assert(atomic_load(&allocations)==3&&atomic_load(&frees)==3);
-    puts("PASS: real-thread DPC coalescing, in-flight rundown wait, closed/reopened admission and callback-tail requeue (host substitutes)");
+    puts("PASS: real-thread DPC coalescing, one completion signal per interrupt, in-flight rundown wait, closed/reopened admission and callback-tail requeue (host substitutes)");
     return 0;
 }

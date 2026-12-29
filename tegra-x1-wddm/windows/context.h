@@ -72,6 +72,10 @@ struct _TG_GPU_CONTEXT_ENGINE {
     /* First software failure; high half NTSTATUS, low half recovery source.
      * The resident work item consumes it at PASSIVE, and stop drains/clears it. */
     volatile LONG64 DeferredRecovery;
+    /* From the DPC of an open completion route (fault_isr.h) to the worker:
+     * look at the fence now. Each packet starts with it cleared; one signal
+     * too many costs one observation. */
+    KEVENT CompletionSignal;
     /* Per-start state begins here. */
     TG_GPU_TABLE_SEGMENT *Tables;
     BOOLEAN DockScanout; /* complete optional real-board resource bundle */
@@ -128,6 +132,12 @@ struct _TG_GPU_CONTEXT_ENGINE {
     volatile LONG DiagMmioDoneCount;
     TG_GPU_FAULT_ISR FaultIsr;
 };
+/* What the worker can wait for besides its timer while a submission runs, or
+ * NULL while the completion route is closed. */
+static __forceinline PKEVENT TgGpuCompletionSignal(TG_GPU_CONTEXT_ENGINE *e)
+{
+    return TgGpuCompletionRouteOpen(&e->FaultIsr) ? &e->CompletionSignal : NULL;
+}
 /* The single physical execution slot is serialized; the number of software
  * contexts is limited only by allocation failures, not a fixed slot array.
  * Keep this record alive until retirement or verified reset succeeds.

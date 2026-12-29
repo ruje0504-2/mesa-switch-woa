@@ -72,6 +72,11 @@ static NTSTATUS NTAPI UnexpectedQueryValueKey(HANDLE k,PUNICODE_STRING n,KEY_VAL
 {CHECK(FALSE);return STATUS_UNSUCCESSFUL;}
 static LARGE_INTEGER NTAPI UnexpectedQpc(PLARGE_INTEGER f)
 {
+    if (interrupt_clock) {
+        CHECK(in_sync && f);
+        f->QuadPart=INTERRUPT_CLOCK_HZ;
+        return (LARGE_INTEGER){.QuadPart=*interrupt_clock};
+    }
     if (sampling_clock) {
         CHECK(level<=DISPATCH_LEVEL);
         if (f) f->QuadPart=1000000;

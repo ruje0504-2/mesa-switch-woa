@@ -48,6 +48,7 @@ static ULONG vsync_power_save;
 static ULONG flip_independent=1;
 static ULONG max_queued_flip_on_vsync=1;
 static ULONG hw_queue_packet_cap=1;
+static ULONG completion_interrupt;
 
 void TgGpuReadSchedulingPolicy(void)
 {
@@ -68,9 +69,18 @@ void TgGpuReadSchedulingPolicy(void)
         {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
          .Name=L"HwQueuePacketCap",.EntryContext=&hw_queue_packet_cap,
          .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
-         .DefaultData=&on,.DefaultLength=sizeof(on)}, {0}};
+         .DefaultData=&on,.DefaultLength=sizeof(on)},
+        {.Flags=RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK,
+         .Name=L"CompletionInterrupt",.EntryContext=&completion_interrupt,
+         .DefaultType=(REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,
+         .DefaultData=&off,.DefaultLength=sizeof(off)}, {0}};
     (VOID)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
                                   settings,NULL,NULL);
+}
+
+BOOLEAN TgGpuCompletionInterruptPolicy(void)
+{
+    return completion_interrupt!=0;
 }
 
 /* RtlQueryRegistryValues expands REG_MULTI_SZ into individual REG_SZ

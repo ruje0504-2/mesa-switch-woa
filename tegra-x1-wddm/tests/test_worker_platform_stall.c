@@ -12,9 +12,11 @@
  * worker, one run per position. Results do not depend on the host.
  *
  * Substituted: the NT dispatcher, threads and registry, Dxgkrnl, the engine
- * and channel functions of context.c and submit_worker.c, GPU registers, the
- * PMIC and the provider behind platform_io.c. Request times are inputs of the
- * scenarios, not measurements. Not a Windows kernel, GPU, PMIC or device test.
+ * and channel functions of context.c and submit_worker.c, the completion
+ * interrupt with its ISR and DPC, GPU registers, the PMIC and the provider
+ * behind platform_io.c. Packet, request, timer and interrupt times are inputs
+ * of the scenarios, not measurements. Not a Windows kernel, GPU, PMIC or
+ * device test.
  *
  * TG_EXPECT_BASELINE selects the expectations for a revision before the fix,
  * so the defects are shown, not assumed. */
@@ -36,10 +38,10 @@
 typedef int32_t NTSTATUS,LONG,INT32;typedef uint32_t ULONG,UINT,UINT32;typedef uint64_t UINT64,ULONGLONG;
 typedef int64_t LONGLONG;typedef uint16_t USHORT;typedef uint8_t UCHAR,UINT8;typedef uintptr_t ULONG_PTR;
 typedef int BOOLEAN,KIRQL,KWAIT_REASON,KPROCESSOR_MODE,WAIT_TYPE,EVENT_TYPE,KPRIORITY,KSPIN_LOCK;
-typedef void VOID,*PVOID,*HANDLE,*PFILE_OBJECT,*PDEVICE_OBJECT,*PCLIENT_ID,*PKWAIT_BLOCK;
+typedef void VOID,*PVOID,*HANDLE,*PFILE_OBJECT,*PDEVICE_OBJECT,*PCLIENT_ID;
 typedef HANDLE *PHANDLE;typedef size_t SIZE_T;typedef wchar_t WCHAR;typedef WCHAR *PWSTR;typedef const WCHAR *PCWSTR;
 typedef void *PEXT_CALLBACK,*PEXT_SET_PARAMETERS,*PEXT_CANCEL_PARAMETERS,*PEXT_DELETE_PARAMETERS;
-typedef struct { int unused; } EX_RUNDOWN_REF,TG_GPU_RESOURCES,TG_GPU_ROOT_TABLE;
+typedef struct { int unused; } EX_RUNDOWN_REF,TG_GPU_RESOURCES,TG_GPU_ROOT_TABLE,KWAIT_BLOCK,*PKWAIT_BLOCK;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER,*PLARGE_INTEGER;
 typedef struct { int kind,signaled,manual,depth,owner;LONGLONG due; } OBJECT,KMUTEX,KEVENT,*PKMUTEX,*PKEVENT,*PRKEVENT,*PEX_TIMER;
 typedef struct { ULONG Attributes; } OBJECT_ATTRIBUTES,*POBJECT_ATTRIBUTES;
@@ -54,6 +56,7 @@ typedef void (*PKSTART_ROUTINE)(void *);
 #define Executive 0
 #define KernelMode 0
 #define WaitAny 0
+#define THREAD_WAIT_OBJECTS 3
 #define NotificationEvent 0
 #define SynchronizationEvent 1
 #define IO_NO_INCREMENT 0
@@ -134,6 +137,7 @@ static void advance(LONGLONG until)
     }
     if(until>now)now=until;
 }
+static LONGLONG later(LONGLONG a,LONGLONG b){return a>b?a:b;}
 /* One position at which another processor can get in. */
 static void point(void)
 {
@@ -182,7 +186,8 @@ static NTSTATUS KeWaitForMultipleObjects(ULONG n,PVOID *objects,WAIT_TYPE type,K
     KPROCESSOR_MODE mode,BOOLEAN alertable,PLARGE_INTEGER timeout,PKWAIT_BLOCK blocks)
 {
     static LONGLONG last;static unsigned repeated;
-    assert(n && n<=3 && type==WaitAny && !reason && !mode && !alertable && !blocks && !spin_depth);
+    assert(n && n<=4 && type==WaitAny && !reason && !mode && !alertable && !spin_depth);
+    assert((blocks!=NULL)==(n>THREAD_WAIT_OBJECTS));
     LONGLONG end=timeout?now-timeout->QuadPart:NEVER;
     repeated=now==last?repeated+1:0;last=now;
     assert(repeated<400); /* a loop that makes no progress in time */
@@ -205,10 +210,14 @@ static NTSTATUS KeWaitForSingleObject(PVOID object,KWAIT_REASON reason,KPROCESSO
     PLARGE_INTEGER timeout)
 {return KeWaitForMultipleObjects(1,&object,WaitAny,reason,mode,alertable,timeout,NULL);}
 static OBJECT poll_timer;
+static LONGLONG (*timer_lateness)(void); /* none if NULL */
 static PEX_TIMER ExAllocateTimer(PEXT_CALLBACK callback,PVOID context,ULONG flags)
 {assert(!callback && !context && flags==EX_TIMER_HIGH_RESOLUTION);poll_timer=(OBJECT){.kind=3};return &poll_timer;}
 static BOOLEAN ExSetTimer(PEX_TIMER t,LONGLONG due,LONGLONG period,PEXT_SET_PARAMETERS p)
-{assert(t==&poll_timer && due<0 && !period && !p);t->due=now-due;t->signaled=1;return FALSE;}
+{
+    assert(t==&poll_timer && due<0 && !period && !p);
+    t->due=now-due+(timer_lateness?timer_lateness():0);t->signaled=1;return FALSE;
+}
 static BOOLEAN ExCancelTimer(PEX_TIMER t,PEXT_CANCEL_PARAMETERS p){assert(t==&poll_timer && !p);t->signaled=0;return TRUE;}
 static BOOLEAN ExDeleteTimer(PEX_TIMER t,BOOLEAN cancel,BOOLEAN wait,PEXT_DELETE_PARAMETERS p)
 {assert(t==&poll_timer && cancel && wait && !p);t->kind=0;return FALSE;}
@@ -271,7 +280,10 @@ typedef struct {
     UINT LastCompletedFence,EngineQueryFence;
     UINT64 SnapshotUploads,SnapshotBytes;
     volatile LONG DiagWorkerStage;
+    BOOLEAN RouteOpen; /* the completion route of fault_isr.h */
+    KEVENT CompletionSignal;
 } TG_GPU_CONTEXT_ENGINE;
+#define TgGpuCompletionSignal(e) ((e)->RouteOpen?&(e)->CompletionSignal:NULL)
 #include TG_WORK_RECORD_FRAGMENT
 typedef struct {
     PVOID pDmaBufferPrivateData;HANDLE hContext;UINT64 DmaBufferVirtualAddress;
@@ -481,12 +493,22 @@ NTSTATUS TgGpuPlatformTryEventRequest(TG_GPU_PLATFORM *p,struct tg_gpu_pmic_requ
  * A packet runs for its DmaBytes, in 100 ns. Dxgkrnl keeps one preemption
  * request outstanding per node and submits what it dropped again. */
 #define PACKETS 4000u
-static struct { LONGLONG submitted,started,completed;UINT duration;unsigned cancelled;BOOLEAN dropped;TG_GPU_QUEUE_ENTRY entry; } packets[PACKETS];
+static struct { LONGLONG submitted,started,completed;UINT duration,polls;unsigned cancelled;BOOLEAN dropped;TG_GPU_QUEUE_ENTRY entry; } packets[PACKETS];
 static struct { LONGLONG queued,answered;UINT behind,last;unsigned answers; } markers[PACKETS];
 static UINT packet_count,marker_count,last_completed;
 static LONGLONG gpu_done;
-static BOOLEAN refused;
+static BOOLEAN refused,start_routed;
 static TG_GPU_CONTEXT context={.ContextId=1};
+static CALL next_packet; /* called at a completion, as Dxgkrnl's scheduler */
+/* The packets of an open route end with an interrupt. It arrives latency after
+ * the fence, or before it, and every lose-th one not at all. */
+static struct { LONGLONG latency;unsigned lose,raised,delivered; } interrupt;
+static void completion_interrupt(LONGLONG unused)
+{
+    (void)unused;
+    if(!engine.RouteOpen)return;
+    ++interrupt.delivered;KeSetEvent(&engine.CompletionSignal,IO_NO_INCREMENT,FALSE);
+}
 
 static void submit(LONGLONG duration)
 {
@@ -568,12 +590,17 @@ static NTSTATUS TgGpuCancelCapturedWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_
 {assert(e==&engine && w->Context==&context && !packets[w->SubmissionFence].started);++packets[w->SubmissionFence].cancelled;return STATUS_SUCCESS;}
 static NTSTATUS TgGpuActivateContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w,const struct tg_gpu_command_info *info)
 {(void)info;assert(!e->Active && !e->Notification && !e->Channel.referenced);e->Active=w;w->Expected=1;e->Channel.referenced=TRUE;return STATUS_SUCCESS;}
-static NTSTATUS TgGpuPrepareContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w){(void)e;w->Prepared=TRUE;return STATUS_SUCCESS;}
+static BOOLEAN notify; /* the prepared packet asks for the interrupt */
+static NTSTATUS TgGpuPrepareContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w){notify=e->RouteOpen;w->Prepared=TRUE;return STATUS_SUCCESS;}
 static NTSTATUS TgGpuSubmitContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w,const struct tg_gpu_power_io *io,
     const struct tg_gpu_power *power)
 {
     (void)io;(void)power;assert(e->Active==w && !packets[w->SubmissionFence].started && !packets[w->SubmissionFence].cancelled);
-    packets[w->SubmissionFence].started=now;gpu_done=now+w->DmaBytes;w->Attempted=w->Submitted=TRUE;return STATUS_SUCCESS;
+    if(e->RouteOpen)KeClearEvent(&e->CompletionSignal);
+    packets[w->SubmissionFence].started=now;gpu_done=now+w->DmaBytes;w->Attempted=w->Submitted=TRUE;
+    if(notify && (!interrupt.lose || ++interrupt.raised%interrupt.lose))
+        at(later(gpu_done+interrupt.latency,now),completion_interrupt,0);
+    return STATUS_SUCCESS;
 }
 static NTSTATUS TgGpuObserveContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w,const struct tg_gpu_power_io *io,
     const struct tg_gpu_power *power)
@@ -599,6 +626,8 @@ static NTSTATUS TgGpuSignalContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_W
     } else {
         assert(packets[fence].started && !packets[fence].completed && !packets[fence].cancelled && fence>last_completed);
         packets[fence].completed=now;last_completed=fence;w->Context=NULL;e->Active=NULL;e->LastCompletedFence=fence;
+        packets[fence].polls=w->TracePolls;
+        if(next_packet)at(now+US(40),next_packet,0);
     }
     w->Notified=TRUE;point();return STATUS_SUCCESS;
 }
@@ -665,6 +694,8 @@ static void begin(enum mode mode)
     requested=after_close=under_gate=slow_on=close_on=bind_close_on=binds=0;closed_at=0;
     packet_count=marker_count=last_completed=0;gpu_done=0;refused=suspended=FALSE;
     recoveries=0;recovery_status=STATUS_SUCCESS;timing_on=FALSE;loop_count=0;
+    next_packet=NULL;timer_lateness=NULL;memset(&interrupt,0,sizeof(interrupt));interrupt.latency=US(10);
+    engine.RouteOpen=start_routed;KeInitializeEvent(&engine.CompletionSignal,SynchronizationEvent,FALSE);
     provider.policy=LADDER(1);provider.temp=45;provider.emc_khz=1600000u;provider.vote=FLOOR(1,590000u);
     provider.rail=110;provider.seq=1;provider.hang_from=NEVER;provider.legacy=mode==Rejecting;
     registry_events=mode!=Polling;platform.BridgeEpoch=platform.ProviderGeneration=1;
@@ -690,7 +721,6 @@ static void drive(void)
     actor=1;assert(TgGpuStopWorkerEx(&worker,NULL)==STATUS_SUCCESS && !worker.Thread);actor=0;
     free(queue.PreemptStorage);queue.PreemptStorage=NULL;
 }
-static LONGLONG later(LONGLONG a,LONGLONG b){return a>b?a:b;}
 static double ms(LONGLONG t){return (double)t/10000.0;}
 /* From the moment a marker could be answered: queued, and its packet retired. */
 static LONGLONG marker_latency(UINT id)
@@ -726,6 +756,8 @@ static void check_settled(void)
     assert(hardware.Clock.rail_uv==250000u+5000u*provider.rail && hardware.Clock.pll_uv==hardware.Clock.rail_uv);
 }
 
+static const char *routed(void){return start_routed?" (completion interrupt)":"";}
+
 /* ---- Scenarios ---- */
 static void raise_floor(LONGLONG uv)
 {
@@ -748,7 +780,7 @@ static void marker_before_platform_work(void)
     at(START+MS(4000),stop,0);
     timing_on=TRUE;drive();
     const LONGLONG latency=marker_latency(1);
-    printf("marker-before-platform-work: answered %.3f ms after its packet retired\n",ms(latency));
+    printf("marker-before-platform-work%s: answered %.3f ms after its packet retired\n",routed(),ms(latency));
     check_accounts();check_settled();assert(provider.ack==provider.vote);
     assert(markers[1].behind==1);
 #if TG_EXPECT_BASELINE
@@ -997,7 +1029,7 @@ static void every_position(void)
         assert(marker_count==1);worst=later(worst,marker_latency(1));
         check_accounts();check_settled();assert(provider.ack==provider.vote);
     }
-    printf("every-position: %u positions, longest marker wait %.3f ms\n",total,ms(worst));
+    printf("every-position%s: %u positions, longest marker wait %.3f ms\n",routed(),total,ms(worst));
 #if !TG_EXPECT_BASELINE
     assert(worst<=MS(16)); /* a marker inserted during a step waits for the rest of it */
 #endif
@@ -1011,8 +1043,8 @@ static void every_position(void)
             for(UINT p=1;p<=packet_count;++p)assert((!packets[p].completed || packets[p].started) && !packets[p].cancelled);
             failed+=thread.status!=STATUS_SUCCESS || worker.Failure!=STATUS_SUCCESS || queue.Failure!=STATUS_SUCCESS;
         }
-        printf("every-position %s: at most %u later requests, longest join %.3f ms, %u recorded as a worker failure\n",
-               closers[c].name,most,ms(join),failed);
+        printf("every-position %s%s: at most %u later requests, longest join %.3f ms, %u recorded as a worker failure\n",
+               closers[c].name,routed(),most,ms(join),failed);
 #if TG_EXPECT_BASELINE
         assert(failed);
 #else
@@ -1049,7 +1081,8 @@ static void suspend_window(void)
         if(recoveries){++failed;assert(suspended && recovery_status==STATUS_DEVICE_NOT_READY);continue;}
         check_accounts();check_settled();assert(last_completed>=2 && marker_count==1 && provider.ack==provider.vote);
     }
-    printf("suspend-window: %u positions, %u paused the queue, %u of these requested a GPU recovery\n",total,paused,failed);
+    printf("suspend-window%s: %u positions, %u paused the queue, %u of these requested a GPU recovery\n",
+           routed(),total,paused,failed);
     assert(paused>50);
 #if TG_EXPECT_BASELINE
     assert(failed==paused);
@@ -1072,8 +1105,86 @@ static void recovery_ends_worker(void)
     drive();
     assert(recoveries==1 && recovery_status==STATUS_DEVICE_NOT_READY && thread.status==STATUS_DEVICE_NOT_READY);
     assert(thread.exited_at<=START+MS(507) && !packets[1].completed && queue.Current.Engine);
-    printf("recovery-elsewhere: the worker ended %.1f ms after it\n",ms(thread.exited_at-START-MS(505)));
+    printf("recovery-elsewhere%s: the worker ended %.1f ms after it\n",routed(),ms(thread.exited_at-START-MS(505)));
 }
+
+#if !TG_EXPECT_BASELINE
+/* Dxgkrnl has one packet at a time on the GPU by default. From the end of a
+ * packet until the worker looks at its fence, the GPU has nothing to do. */
+#define STREAM 1000u
+static uint32_t durations,lateness;
+static uint32_t draw_number(uint32_t *state){*state=*state*1664525u+1013904223u;return *state>>8;}
+/* "as late as about a millisecond after the specified expiration time but it
+ * never expires early" (Microsoft, High-Resolution Timers) */
+static LONGLONG system_clock_tick(void){return draw_number(&lateness)%MS(1);}
+static void one_more(LONGLONG unused)
+{(void)unused;if(packet_count<STREAM)submit(US(50)+draw_number(&durations)%MS(6));}
+static struct { LONGLONG mean,longest;double looks; } seen;
+static void stream(BOOLEAN route,BOOLEAN late,unsigned lose,LONGLONG latency)
+{
+    start_routed=route;begin(Events);attach();start_routed=FALSE;
+    durations=lateness=1;interrupt.lose=lose;interrupt.latency=latency;
+    timer_lateness=late?system_clock_tick:NULL;next_packet=one_more;
+    at(START+MS(500),one_more,0);at(START+MS(20000),stop,0);
+    drive();check_accounts();assert(packet_count==STREAM && !recoveries);
+    LONGLONG sum=0,longest=0;unsigned looks=0;
+    for(UINT i=1;i<=packet_count;++i) {
+        const LONGLONG delay=packets[i].completed-packets[i].started-packets[i].duration;
+        assert(delay>=0);sum+=delay;longest=later(longest,delay);looks+=packets[i].polls;
+    }
+    seen.mean=sum/STREAM;seen.longest=longest;seen.looks=(double)looks/STREAM;
+}
+static void completion_delay(void)
+{
+    static const struct { const char *name;BOOLEAN route;unsigned lose;LONGLONG latency,limit; } cases[]={
+        {"polling",FALSE,0,0,MS(1)},
+        {"interrupt 10 us after it",TRUE,0,US(10),US(10)},
+        {"every fourth interrupt lost",TRUE,4,US(10),MS(1)},
+        {"all interrupts lost",TRUE,1,0,MS(1)},
+        /* Before the fence can be seen: then the early timer follows. */
+        {"interrupt 30 us before it",TRUE,0,-US(30),US(220)},
+    };
+    LONGLONG polling=0;
+    for(BOOLEAN late=0;late<2;++late)for(unsigned c=0;c<sizeof(cases)/sizeof(cases[0]);++c) {
+        stream(cases[c].route,late,cases[c].lose,cases[c].latency);
+        printf("completion-delay (%s, %s): %u packets of 0.05 to 6.05 ms, end seen after %.3f ms, "
+               "at most %.3f ms, %.1f looks each\n",late?"timers up to 1 ms late":"exact timers",
+               cases[c].name,STREAM,ms(seen.mean),ms(seen.longest),seen.looks);
+        /* Only an end which no interrupt announces depends on the timers. */
+        assert(seen.longest<=cases[c].limit+(late && cases[c].limit!=cases[c].latency?MS(1):0));
+        if(!c)polling=seen.mean;
+        else assert(cases[c].lose==1?seen.mean==polling:seen.mean<polling);
+    }
+}
+/* At any position: a signal without a completion, a route which is closed,
+ * and one which is closed with its signal set. */
+static void signal_now(LONGLONG unused){(void)unused;if(engine.RouteOpen)KeSetEvent(&engine.CompletionSignal,IO_NO_INCREMENT,FALSE);}
+static void close_route(LONGLONG unused){(void)unused;engine.RouteOpen=FALSE;}
+static void signal_and_close(LONGLONG unused){signal_now(unused);close_route(0);}
+static void route_changes(void)
+{
+    static const struct { CALL call;const char *name; } changes[]={
+        {signal_now,"signal"},{close_route,"close"},{signal_and_close,"signal and close"}};
+    start_routed=TRUE;
+    for(unsigned c=0;c<sizeof(changes)/sizeof(changes[0]);++c) {
+        LONGLONG worst=0;
+        script_active();inject=changes[c].call;drive();
+        const unsigned total=points;assert(total>500);
+        for(unsigned i=0;i<=total;++i) {
+            script_active();inject=changes[c].call;inject_at=i;drive();
+            check_accounts();check_settled();assert(provider.ack==provider.vote && packet_count==3);
+            assert(engine.RouteOpen==(!i || changes[c].call==signal_now));
+            for(UINT p=1;p<=packet_count;++p) {
+                const LONGLONG delay=packets[p].completed-packets[p].started-packets[p].duration;
+                assert(delay>=0 && delay<=(i?MS(1):interrupt.latency));worst=later(worst,delay);
+            }
+        }
+        printf("route-changes (%s): %u positions, packets seen at most %.3f ms after their end\n",
+               changes[c].name,total,ms(worst));
+    }
+    start_routed=FALSE;
+}
+#endif
 
 int main(void)
 {
@@ -1094,6 +1205,17 @@ int main(void)
     every_position();
     suspend_window();
     recovery_ends_worker();
+#if !TG_EXPECT_BASELINE
+    completion_delay();
+    route_changes();
+    /* The scenarios above once more, now with the interrupt. */
+    start_routed=TRUE;
+    marker_before_platform_work();
+    hung_provider(Events,"events, completion interrupt");
+    every_position();
+    suspend_window();
+    recovery_ends_worker();
+#endif
     printf("Worker and platform provider in virtual time passed (%s expectations, host substitutes).\n",
            TG_EXPECT_BASELINE?"pre-fix baseline":"fixed");
     return 0;

@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: MIT
  * Real-WDK fault ISR fixture. Normal RAM lacks the Tegra write-one aliases.
- * Substitute only those aliases on the explicitly registered LIC aperture.
+ * Substitute only those aliases on the explicitly registered LIC aperture, and
+ * PFIFO_INTR_0, which clears the written ones, on a registered GPU aperture.
  */
 #include "../windows/fault_isr.h"
 
-static PULONG lic;
-static BOOLEAN drop_set, drop_clear;
+static PULONG lic, gpu;
+static BOOLEAN drop_set, drop_clear, drop_ack;
 BOOLEAN TgTestDropNextFirClear;
+PULONG TgTestStuckRegister; /* keeps its value whatever is written */
+BOOLEAN TgTestOpenGateMasked; /* the nonstall mask changed behind an open gate */
 
 void TgTestFaultLic(PULONG registers, BOOLEAN ignore_set, BOOLEAN ignore_clear)
 {
@@ -15,8 +18,23 @@ void TgTestFaultLic(PULONG registers, BOOLEAN ignore_set, BOOLEAN ignore_clear)
     drop_clear = ignore_clear;
 }
 
+void TgTestFaultFifo(PULONG registers, BOOLEAN ignore_ack)
+{
+    gpu = registers;
+    drop_ack = ignore_ack;
+}
+
 static void write_fault_register(PULONG reg, ULONG value)
 {
+    if (reg == TgTestStuckRegister)
+        return;
+    if (gpu && reg == gpu + 0x2100 / 4) {
+        if (!drop_ack)
+            *reg &= ~value;
+        return;
+    }
+    if (gpu && reg == gpu + 0x644 / 4 && gpu[0x144 / 4])
+        TgTestOpenGateMasked = TRUE;
     WRITE_REGISTER_ULONG(reg, value);
     if (lic) {
         if (reg == lic + 16 / 4 && !drop_set)

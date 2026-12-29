@@ -169,6 +169,9 @@ static NTSTATUS start_device(PVOID context,DXGK_START_INFO *start,
     status=TgGpuStartPlatformAdapter(a);
     record_status(L"HardwareStatus",status);
     record_status(L"HardwareStage",(NTSTATUS)a->Hardware.Status.stage);
+    /* enum tg_gpu_completion_route, zero unless CompletionInterrupt asks for it */
+    record_status(L"CompletionRoute",
+        (NTSTATUS)InterlockedCompareExchange(&a->Engine.FaultIsr.Completion,0,0));
     TgGpuRecordStartup(a,TgGpuStartupHardware,status);
     if(NT_SUCCESS(status)) {
         record_status(L"BootGpuMeasuredKhz",(NTSTATUS)a->Hardware.Clock.measured_khz);
