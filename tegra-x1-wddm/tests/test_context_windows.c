@@ -516,6 +516,7 @@ static ULONG wow_opened, wow_closed, policy_vsync, policy_independent=1, policy_
 static ULONG policy_completion;
 static ULONG policy_cached_staging;
 static ULONG policy_write_combined=1;
+static ULONG policy_decoder_rest=1;
 static enum {WowAbsent,WowDll,WowWrongType,WowShort,WowEmpty} wow_registration;
 static NTSTATUS NTAPI open_driver_key(PDEVICE_OBJECT device, ULONG flags, ACCESS_MASK access, PHANDLE key)
 {
@@ -548,9 +549,13 @@ static NTSTATUS NTAPI registry_values(ULONG relative, PCWSTR path, PRTL_QUERY_RE
             CHECK(!memcmp(table[5].Name,staging,sizeof(staging)));
             *(ULONG *)table[5].EntryContext=policy_cached_staging;
             const WCHAR combined[]=L"WriteCombinedMemory";
-            CHECK(table[6].Flags==table[0].Flags && *(ULONG *)table[6].DefaultData==1 && !table[7].Flags);
+            CHECK(table[6].Flags==table[0].Flags && *(ULONG *)table[6].DefaultData==1);
             CHECK(!memcmp(table[6].Name,combined,sizeof(combined)));
             *(ULONG *)table[6].EntryContext=policy_write_combined;
+            const WCHAR rest[]=L"DecoderRest";
+            CHECK(table[7].Flags==table[0].Flags && *(ULONG *)table[7].DefaultData==1 && !table[8].Flags);
+            CHECK(!memcmp(table[7].Name,rest,sizeof(rest)));
+            *(ULONG *)table[7].EntryContext=policy_decoder_rest;
         }
         return STATUS_SUCCESS;
     }
@@ -4002,6 +4007,11 @@ static __declspec(noinline) void TestAdapterLifecycle(const DXGKRNL_INTERFACE *c
         CHECK(TgGpuCachedStagingPolicy()==policy_cached_staging && !TgGpuCompletionInterruptPolicy());
     }
     policy_cached_staging=0;
+    for (policy_decoder_rest=3;policy_decoder_rest--;) {
+        TgGpuReadSchedulingPolicy();
+        CHECK(TgGpuDecoderRestPolicy()==(policy_decoder_rest!=0) && !TgGpuCachedStagingPolicy());
+    }
+    policy_decoder_rest=1;
     policy_max_flip=policy_packet=1; TgGpuReadSchedulingPolicy();
     DXGK_64_BIT_ONLY_CAPS only64;
     query.Type=DXGKQAITYPE_64BITONLYCAPS;query.pOutputData=&only64;query.OutputDataSize=sizeof(only64)-1;

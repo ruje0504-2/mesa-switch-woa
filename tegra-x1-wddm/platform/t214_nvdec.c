@@ -390,6 +390,7 @@ enum tg_nvdec_platform_result tg_nvdec_host1x_submit(
     const struct tg_nvdec_platform_io *io, struct tg_nvdec_platform *p,
     const uint32_t *gather, uint32_t words, uint64_t gather_bus,
     void *push, uint64_t push_bus, uint32_t push_size,
+    uint32_t (*pause)(void *ctx), void *pause_ctx,
     uint32_t timeout_ms, uint32_t *expected, uint32_t *observed)
 {
     uint32_t *pb = push;
@@ -462,8 +463,14 @@ enum tg_nvdec_platform_result tg_nvdec_host1x_submit(
             *observed = value;
             return TG_NVDEC_PLATFORM_TIMEOUT;
         }
-        io->delay_us(io->ctx, step);
-        elapsed += step;
+        if (pause) {
+            const uint32_t passed = pause(pause_ctx);
+            /* Counts for something in any case, thus the limit is reached. */
+            elapsed = passed < UINT32_MAX - elapsed ? elapsed + passed + !passed : UINT32_MAX;
+        } else {
+            io->delay_us(io->ctx, step);
+            elapsed += step;
+        }
     }
     channel_stop(io, p);
     *observed = value;

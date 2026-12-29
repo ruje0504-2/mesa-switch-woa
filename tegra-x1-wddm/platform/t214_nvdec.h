@@ -106,11 +106,15 @@ enum tg_nvdec_platform_result tg_nvdec_platform_quiesce(
 /* Program the channel and submit one gather.  `push` must be a DMA buffer of
  * at least push_size+4 bytes whose bus range is below 4 GiB; `gather_bus` likewise.
  * expected receives the syncpoint target and observed the value read when
- * the wait returned.  The CPU never increments the syncpoint. */
+ * the wait returned.  The CPU never increments the syncpoint.
+ * pause passes the time between two looks at the syncpoint and returns how
+ * long that was, in microseconds.  Without it delay_us does.  The time limit
+ * counts what they passed, and only ends the wait after another look. */
 enum tg_nvdec_platform_result tg_nvdec_host1x_submit(
     const struct tg_nvdec_platform_io *io, struct tg_nvdec_platform *p,
     const uint32_t *gather, uint32_t words, uint64_t gather_bus,
     void *push, uint64_t push_bus, uint32_t push_size,
+    uint32_t (*pause)(void *ctx), void *pause_ctx,
     uint32_t timeout_ms, uint32_t *expected, uint32_t *observed);
 enum tg_nvdec_platform_result tg_nvdec_host1x_stop(
     const struct tg_nvdec_platform_io *io, struct tg_nvdec_platform *p);
