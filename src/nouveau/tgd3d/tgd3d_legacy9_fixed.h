@@ -221,8 +221,8 @@ inline std::vector<uint32_t> fixed_pixel_code(const FixedPixelKey &key) {
          }
          if (i && (key.stages[i - 1].color[0] == 22 || key.stages[i - 1].color[0] == 23)) {
             const auto matrix = fixed_bump_register + i - 1;
-            w.mul(dst(0, 7, 3), r(9, 0), c(matrix, 0x88)); // xx * (m00,m10)
-            w.mad(dst(0, 7, 3), r(9, 0x55), c(matrix, 0xdd), r(7)); // yy * (m01,m11) + prior term
+            w.mul(dst(0, 7, 3), r(9, 0), c(matrix, 0x44)); // Du * (m00,m01)
+            w.mad(dst(0, 7, 3), r(9, 0x55), c(matrix, 0xee), r(7)); // + Dv * (m10,m11)
             w.add(dst(0, 8, 3), r(8), r(7)); // Offsets apply after projection.
          }
          w.op(66, {dst(0, 2), r(8), src(10, i)});
