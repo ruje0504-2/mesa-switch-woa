@@ -22,7 +22,9 @@ static TG_GPU_ADAPTER adapter;
 static TG_GPU_PROCESS process;
 static TG_GPU_DEVICE *first,*second;
 static ULONG pool_live, acquires, releases, creates, destroys, decodes;
-static BOOLEAN fail_pool, valid_firmware=TRUE, fail_stop, fail_release, fail_decode, held;
+static SIZE_T pool_bytes;
+static int pool_left=-1; /* so many more allocations succeed */
+static BOOLEAN fail_pool, valid_firmware=TRUE, fail_stop, fail_release, fail_decode, fail_io, held;
 static BOOLEAN contend_quiesce_gate, contend_relock_gate;
 static TG_HOST1X_QUIESCE quiesce;
 static PVOID quiesce_context;
@@ -37,8 +39,9 @@ static KIRQL level;
 static PVOID NTAPI alloc(POOL_FLAGS f,SIZE_T n,ULONG tag)
 {
     (void)tag; CHECK(level==PASSIVE_LEVEL && (f==POOL_FLAG_PAGED || f==POOL_FLAG_NON_PAGED));
-    if(fail_pool)return NULL;
-    PVOID p=HeapAlloc(GetProcessHeap(),8,n);if(p)++pool_live;return p;
+    if(fail_pool || !pool_left)return NULL;
+    if(pool_left>0)--pool_left;
+    PVOID p=HeapAlloc(GetProcessHeap(),8,n);if(p){++pool_live;pool_bytes+=n;}return p;
 }
 static VOID NTAPI free_pool(PVOID p,ULONG tag)
 { (void)tag;CHECK(pool_live && HeapFree(GetProcessHeap(),0,p));--pool_live; }
@@ -125,7 +128,7 @@ NTSTATUS TgNvdecDestroy(struct tg_nvdec_win *w)
     ++destroys;return STATUS_SUCCESS;
 }
 NTSTATUS TgNvdecLoadFirmware(struct tg_nvdec_win *w,const void *data,SIZE_T n,const UINT8 sha[32])
-{ CHECK(w && data && n==128000 && sha && held);return STATUS_SUCCESS; }
+{ CHECK(w && data && n==128000 && sha && held && ((const UCHAR *)data)[n-1]==0x5a);return STATUS_SUCCESS; }
 NTSTATUS TgNvdecConfigure(struct tg_nvdec_win *w,UINT32 width,UINT32 height,UINT32 *pitch,UINT32 *ah,UINT32 *size)
 { CHECK(w && width==16 && height==16);*pitch=256;*ah=16;*size=6144;return STATUS_SUCCESS; }
 NTSTATUS TgNvdecDecode(struct tg_nvdec_win *w,const struct tg_nvdec_h264_pic *p,const UINT8 *b,UINT32 n,
@@ -133,7 +136,14 @@ NTSTATUS TgNvdecDecode(struct tg_nvdec_win *w,const struct tg_nvdec_h264_pic *p,
 {
     CHECK(w && p && b && n==3 && count==1 && size==6144);
     CHECK(!((ULONG_PTR)offsets&3u) && offsets[0]==0 && offsets[1]==3);++decodes;
+    /* The picture goes to its place in the packet, where the request was. So
+     * the request has to be somewhere else by now. */
+    CHECK(out==packet+sizeof(struct tg_nvdec_escape)+sizeof(struct tg_nvdec_decode_result));
+    CHECK((const UCHAR *)p+sizeof(*p)<=packet || (const UCHAR *)p>=packet+sizeof(packet));
+    CHECK(b+n<=packet || b>=packet+sizeof(packet));
     memset(out,0x80,size);st->mbs_correctly_decoded=1;*expected=8;*observed=fail_decode?7:8;
+    CHECK(p->width==16 && p->height==16 && b[0]==1 && b[1]==2 && b[2]==3);
+    if(fail_io)adapter.Video.IoStatus=STATUS_ACCESS_DENIED;
     return fail_decode?STATUS_IO_TIMEOUT:STATUS_SUCCESS;
 }
 const char *TgNvdecLastError(struct tg_nvdec_win *w) { (void)w;return "CPU fixture"; }
@@ -155,11 +165,30 @@ static NTSTATUS call(DRIVER_INITIALIZATION_DATA *d,TG_GPU_DEVICE *device)
     DXGKARG_ESCAPE e={.hDevice=device,.Flags={.Value=1},.pPrivateDriverData=packet,.PrivateDriverDataSize=h->size};
     return d->DxgkDdiEscape(&adapter,&e);
 }
+static struct tg_nvdec_escape *prepare_decode(UINT64 session)
+{
+    struct tg_nvdec_escape *h=make(TG_NVDEC_ESCAPE_DECODE,sizeof(struct tg_nvdec_decode_request)+3+8,
+        sizeof(struct tg_nvdec_decode_result)+6144,session);
+    struct tg_nvdec_decode_request *q=(void *)(h+1);
+    q->version=1;q->bitstream_size=3;q->slice_count=1;q->output_size=6144;q->pic.width=q->pic.height=16;
+    UCHAR *stream=(UCHAR *)(q+1);stream[0]=1;stream[1]=2;stream[2]=3;
+    UINT32 offsets[2]={0,3};memcpy(stream+3,offsets,sizeof(offsets));
+    memset(packet+h->size,0xee,64);return h;
+}
+/* Every byte of the picture and none behind it. */
+static BOOLEAN picture_is(const struct tg_nvdec_escape *h,UCHAR value)
+{
+    const UCHAR *at=(const UCHAR *)(h+1)+sizeof(struct tg_nvdec_decode_result);
+    for(UINT i=0;i<6144;++i)if(at[i]!=value)return FALSE;
+    for(UINT i=0;i<64;++i)if(packet[h->size+i]!=0xee)return FALSE;
+    return at+6144==packet+h->size;
+}
 static void prepare_load(void)
 {
     struct tg_nvdec_escape *h=make(TG_NVDEC_ESCAPE_LOAD,sizeof(struct tg_nvdec_load_request)+128000,
         sizeof(struct tg_nvdec_load_result),0);
     struct tg_nvdec_load_request *q=(void *)(h+1);q->version=1;q->size=128000;
+    ((UCHAR *)(q+1))[128000-1]=0x5a;
 }
 static TG_GPU_DEVICE *device(void)
 {
@@ -199,6 +228,7 @@ void start(void)
     for(UINT c=0;c<12;++c)nvregs[TgNvdecHost1x][c*0x4000/4]=1u<<11;
     prepare_load();h->input_bytes=MAXULONG;CHECK(call(&ddi,first)==STATUS_INVALID_PARAMETER && !acquires);
     prepare_load();fail_pool=TRUE;CHECK(call(&ddi,first)==STATUS_NO_MEMORY && first->VideoReferences==0);fail_pool=FALSE;
+    prepare_load();pool_left=1;CHECK(call(&ddi,first)==STATUS_NO_MEMORY && first->VideoReferences==0 && pool_live==2);pool_left=-1;
     core_floor_uv=637500u;prepare_load();
     CHECK(call(&ddi,first)==0 && h->result==STATUS_DEVICE_NOT_READY && !held && !creates && !first->VideoReferences);
     core_floor_uv=775000u;
@@ -245,16 +275,52 @@ void start(void)
     make(TG_NVDEC_ESCAPE_CLOSE,0,0,session);CHECK(call(&ddi,second)==0 && h->result==STATUS_INVALID_HANDLE && held);
     make(TG_NVDEC_ESCAPE_CLOSE,0,0,session+1);CHECK(call(&ddi,first)==0 && h->result==STATUS_INVALID_HANDLE && held);
     for(UINT bad=0;bad<2;++bad) {
-        h=make(TG_NVDEC_ESCAPE_DECODE,sizeof(struct tg_nvdec_decode_request)+3+8,
-            sizeof(struct tg_nvdec_decode_result)+6144,session);
-        struct tg_nvdec_decode_request *q=(void *)(h+1);q->version=1;q->bitstream_size=3;q->slice_count=1;q->output_size=6144;
-        UINT32 offsets[2]={0,3};memcpy((UCHAR *)(q+1)+3,offsets,sizeof(offsets));fail_decode=bad!=0;
+        h=prepare_decode(session);fail_decode=bad!=0;pool_bytes=0;
         CHECK(call(&ddi,first)==0);
+        /* The request and the head of the answer, but nothing of a picture's size. */
+        CHECK(pool_bytes==h->input_bytes+sizeof(struct tg_nvdec_decode_result));
         struct tg_nvdec_decode_result *r=(void *)(h+1);
         CHECK(r->bytes_written==(bad?0u:6144u) && h->result==(bad?STATUS_IO_TIMEOUT:STATUS_SUCCESS));
-        CHECK(((UCHAR *)(r+1))[0]==(bad?0:0x80));
+        CHECK(r->result==(UINT32)h->result && r->frame_size==6144 && r->expected_syncpoint==8);
+        CHECK(picture_is(h,bad?0:0x80));
     }
-    CHECK(decodes==2);
+    CHECK(decodes==2);fail_decode=FALSE;
+    /* Whatever else fails, there is no picture either, nor what was there before. */
+    for(UINT bad=0;bad<5;++bad) {
+        h=prepare_decode(session);
+        struct tg_nvdec_decode_request *q=(void *)(h+1);
+        const ULONG before=decodes;NTSTATUS expected=STATUS_INVALID_PARAMETER;
+        if(bad==0){fail_io=TRUE;expected=STATUS_ACCESS_DENIED;}
+        else if(bad==1){adapter.State=TgGpuAdapterSuspended;expected=STATUS_DEVICE_NOT_READY;}
+        else if(bad==2)q->slice_count=2;
+        else if(bad==3)q->version=2;
+        else h->session=session+1,expected=STATUS_INVALID_HANDLE;
+        CHECK(call(&ddi,first)==0 && h->result==expected && decodes==before+(bad==0));
+        fail_io=FALSE;adapter.Video.IoStatus=STATUS_SUCCESS;adapter.State=TgGpuAdapterReady;
+        const struct tg_nvdec_decode_result *r=(void *)(h+1);
+        CHECK(!r->bytes_written && r->result==(UINT32)expected && picture_is(h,0));
+    }
+    /* Without room for the head there is no answer but the status. */
+    h=make(TG_NVDEC_ESCAPE_DECODE,sizeof(struct tg_nvdec_decode_request)+3+8,sizeof(struct tg_nvdec_decode_result)-4,session);
+    memset(packet+h->size,0xee,64);
+    CHECK(call(&ddi,first)==0 && h->result==STATUS_INVALID_PARAMETER && decodes==3);
+    for(UINT i=0;i<64;++i)CHECK(packet[h->size+i]==0xee);
+    /* With just the head it says what is wrong. */
+    h=make(TG_NVDEC_ESCAPE_DECODE,sizeof(struct tg_nvdec_decode_request)+3+8,sizeof(struct tg_nvdec_decode_result),session);
+    CHECK(call(&ddi,first)==0 && h->result==STATUS_INVALID_PARAMETER && decodes==3);
+    CHECK(((struct tg_nvdec_decode_result *)(h+1))->result==(UINT32)STATUS_INVALID_PARAMETER);
+    /* At the non-decode output limit the bad configuration is delivered
+     * and rejected with a completely cleared answer. */
+    h=make(TG_NVDEC_ESCAPE_CONFIGURE,sizeof(struct tg_nvdec_config_request),4096u,session);
+    memset(h+1,0x33,h->size-sizeof(*h));
+    CHECK(call(&ddi,first)==0 && h->result==STATUS_INVALID_PARAMETER);
+    for(UINT i=0;i<h->output_bytes;++i)CHECK(!((UCHAR *)(h+1))[i]);
+    /* One byte more is rejected before allocation or delivery. */
+    h=make(TG_NVDEC_ESCAPE_CONFIGURE,sizeof(struct tg_nvdec_config_request),4097u,session);
+    memset(h+1,0x33,h->size-sizeof(*h));
+    pool_bytes=0;
+    CHECK(call(&ddi,first)==STATUS_INVALID_PARAMETER && !h->result && !pool_bytes);
+    for(UINT i=0;i<h->output_bytes;++i)CHECK(((UCHAR *)(h+1))[i]==0x33);
     fail_stop=TRUE;CHECK(TgNvdecAdapterStop(&adapter)==STATUS_DEVICE_BUSY && held && first->VideoReferences==1 && !destroys);
     fail_stop=FALSE;fail_release=TRUE;
     CHECK(TgGpuDdiDestroyDevice(first)==STATUS_DEVICE_BUSY && first->Closing && first->VideoReferences==1 && held);
