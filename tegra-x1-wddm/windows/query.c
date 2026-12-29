@@ -50,6 +50,32 @@ static ULONG max_queued_flip_on_vsync=1;
 static ULONG hw_queue_packet_cap=1;
 static ULONG completion_interrupt;
 static ULONG cached_staging;
+static BOOLEAN decoder_rest=TRUE;
+
+static NTSTATUS NTAPI read_dword(PWSTR name, ULONG type, PVOID data,
+                                ULONG bytes, PVOID context, PVOID entry)
+{
+    UNREFERENCED_PARAMETER(name);
+    UNREFERENCED_PARAMETER(entry);
+    if (type==REG_DWORD && data && bytes==sizeof(ULONG))
+        RtlCopyMemory(context,data,sizeof(ULONG));
+    return STATUS_SUCCESS;
+}
+
+/* Query switches separately so a malformed scheduling value cannot mask
+ * an explicit opt-out. Only an absent setting takes the caller's default. */
+static BOOLEAN policy_switch(PWSTR name,BOOLEAN absent)
+{
+    ULONG value=0;
+    RTL_QUERY_REGISTRY_TABLE setting[]={
+        {.Flags=RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_NOEXPAND,
+         .Name=name,.QueryRoutine=read_dword},{0}};
+    NTSTATUS status=RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
+                                           setting,&value,NULL);
+    if (status==STATUS_OBJECT_NAME_NOT_FOUND || status==STATUS_OBJECT_PATH_NOT_FOUND)
+        return absent;
+    return status==STATUS_SUCCESS && value==1;
+}
 
 void TgGpuReadSchedulingPolicy(void)
 {
@@ -81,18 +107,7 @@ void TgGpuReadSchedulingPolicy(void)
          .DefaultData=&off,.DefaultLength=sizeof(off)}, {0}};
     (VOID)RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
                                   settings,NULL,NULL);
-}
-
-/* Request a single, exact DWORD. An invalid unrelated scheduling value
- * must not prevent this query. Reject malformed DWORD lengths as well. */
-static NTSTATUS NTAPI write_combined_value(PWSTR name, ULONG type, PVOID data,
-                                          ULONG bytes, PVOID context, PVOID entry)
-{
-    UNREFERENCED_PARAMETER(name);
-    UNREFERENCED_PARAMETER(entry);
-    if (type==REG_DWORD && data && bytes==sizeof(ULONG))
-        RtlCopyMemory(context,data,sizeof(ULONG));
-    return STATUS_SUCCESS;
+    decoder_rest=policy_switch(L"DecoderRest",TRUE);
 }
 
 void TgGpuBeginCommandMemory(TG_GPU_RECORD_STATUS *record)
@@ -102,13 +117,7 @@ void TgGpuBeginCommandMemory(TG_GPU_RECORD_STATUS *record)
     record(L"WriteCombinedMemoryRoute",(NTSTATUS)MAXULONG);
     record(L"CommandMemoryClearNs",0);
     record(L"CommandMemoryLoadPageNs",0);
-    ULONG value=0;
-    RTL_QUERY_REGISTRY_TABLE setting[]={
-        {.Flags=RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_NOEXPAND,
-         .Name=L"WriteCombinedMemory",.QueryRoutine=write_combined_value},{0}};
-    NTSTATUS status=RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
-                                           setting,&value,NULL);
-    TgGpuAllowWriteCombinedMemory(status==STATUS_SUCCESS && value==1);
+    TgGpuAllowWriteCombinedMemory(policy_switch(L"WriteCombinedMemory",FALSE));
 }
 
 /* Sample only the new command buffer, before starting the hardware.
@@ -145,6 +154,11 @@ void TgGpuRecordCommandMemory(const TG_GPU_PRIVATE_MEMORY *memory,TG_GPU_RECORD_
 BOOLEAN TgGpuCompletionInterruptPolicy(void)
 {
     return completion_interrupt!=0;
+}
+
+BOOLEAN TgGpuDecoderRestPolicy(void)
+{
+    return decoder_rest;
 }
 
 BOOLEAN TgGpuCachedStagingPolicy(void)

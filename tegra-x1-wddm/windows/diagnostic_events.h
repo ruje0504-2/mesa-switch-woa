@@ -136,7 +136,7 @@ VOID TgGpuTracePagingRejection(const TG_GPU_PAGING_REJECTION_EVENT *record);
 VOID TgGpuTracePagingDirectory(const TG_GPU_PAGING_REJECTION_EVENT *record);
 
 /* Event 13/v1, verbose keyword 2. One stack-owned record per measured
- * admission, immutable capture, worker pass or worker loop. Slots contain
+ * admission, immutable capture, worker pass, worker loop or picture. Slots contain
  * absolute QPC ticks and are zero for stages not reached. No object addresses
  * are exported. Begin and End are common to all kinds. Admission slots 1..4 mark
  * gate acquisition, entry allocation, capture end and publication end.
@@ -145,8 +145,14 @@ VOID TgGpuTracePagingDirectory(const TG_GPU_PAGING_REJECTION_EVENT *record);
  * submit end, first observe end, retire end, CPU observe end and notify begin.
  * Loop slots 1..3 mark platform event arm end, wait end and DVFS step end: they
  * separate the platform work of the worker from its waits and queue passes.
+ * Decode is one picture of the video decoder: slot 1 marks the end of the
+ * preparation, slot 2 the end of the decoder's work as seen by the CPU, End the
+ * end of the copy. Bytes is the size of the bitstream, Polls the number of
+ * pauses between two looks at the syncpoint.
  */
-enum tg_gpu_timing_kind { TgGpuTimingAdmission=1, TgGpuTimingCapture, TgGpuTimingWorker, TgGpuTimingLoop };
+enum tg_gpu_timing_kind {
+    TgGpuTimingAdmission=1, TgGpuTimingCapture, TgGpuTimingWorker, TgGpuTimingLoop, TgGpuTimingDecode
+};
 enum tg_gpu_timing_worker_flags {
     TgGpuTimingPaging=1, TgGpuTimingSoftware=2, TgGpuTimingPreempt=4,
     TgGpuTimingAttempted=8, TgGpuTimingRetired=16, TgGpuTimingQmd=32, TgGpuTimingIndirect=64

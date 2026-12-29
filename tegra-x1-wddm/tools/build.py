@@ -362,7 +362,7 @@ flags = ["--target=aarch64-pc-windows-msvc", "/nologo", "/c", "/kernel",
          *[f"/imsvc{p}" for p in includes]]
 objects = []
 for source in [*core, power, clock, *nvdec_core, root / "platform/t214_nvdec.c",
-               root / "windows/nvdec_backend.c", root / "windows/nvdec_adapter.c",
+               root / "windows/nvdec_backend.c", root / "windows/nvdec_adapter.c", root / "windows/nvdec_rest.c",
                root / "platform/t214_dc.c", root / "platform/aula_dsi.c", root / "platform/t210_dpaux.c", root / "platform/t210_dp_link.c", root / "platform/t210_sor.c", root / "platform/t210_dock_clock.c", root / "platform/t210_dp_video.c", root / "windows/resources.c",
                root / "windows/panel_brightness.c", root / "windows/dock_request.c", root / "windows/dock.c", root / "windows/dock_modes.c",
                root / "windows/panel.c", root / "windows/panel_vidpn.c",
@@ -425,6 +425,15 @@ if args.windows_tests:
                     f"/out:{args.out / 'test-nvdec-adapter.exe'}", str(nvdec_adapter_test),
                     str(args.out / "nvdec_adapter.obj"), str(args.out / "device_lifetime.obj"),
                     str(args.out / "t214_nvdec.obj"), str(sdk_lib)], check=True)
+    nvdec_backend_test = args.out / "test_nvdec_backend_windows.obj"
+    subprocess.run([args.clang_cl, *flags, "/clang:-funwind-tables", f"/Fo{nvdec_backend_test}", "--",
+                    str(root / "tests/test_nvdec_backend_windows.c")], check=True)
+    subprocess.run([args.link, "/nologo", "/machine:arm64", "/subsystem:console,10.0",
+                    "/entry:start", "/include:_load_config_used", "/nodefaultlib", "/release", "/opt:ref", "/timestamp:0",
+                    f"/out:{args.out / 'test-nvdec-backend.exe'}", str(nvdec_backend_test),
+                    str(args.out / "nvdec_rest.obj"), str(args.out / "t214_nvdec.obj"),
+                    *[str(args.out / (source.stem + ".obj")) for source in nvdec_core],
+                    str(sdk_lib)], check=True)
     platform_io_model = args.out / "platform_io_model.obj"
     subprocess.run([args.clang_cl, *flags, "/DRELOCATABLE_USER_SHARED_DATA",
                     "/clang:-funwind-tables", f"/Fo{platform_io_model}", "--",

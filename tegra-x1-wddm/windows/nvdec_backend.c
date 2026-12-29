@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvdec_backend.h"
+#include "nvdec_rest.h"
+#include "diagnostic_events.h"
+#include "query.h"
 #include "../platform/t214_nvdec.h"
 
 #include <ntddk.h>
@@ -18,6 +21,8 @@ struct tg_nvdec_win {
     UINT32 width, height, pitch, aligned_height, frame_size;
     BOOLEAN surfaces_ready;
     BOOLEAN firmware_ready;
+    TG_NVDEC_REST rest;
+    TG_GPU_SUBMISSION_TIMING *timing; /* of the picture at work, if traced */
 };
 
 static UINT32 win_read32(void *ctx, UINT32 offset)
@@ -60,6 +65,13 @@ static void win_dma_sync(void *ctx, const struct tg_nvdec_dma *dma, bool to_devi
     KeMemoryBarrier();
 }
 
+static uint32_t win_pause(void *ctx, uint32_t remaining_us)
+{
+    struct tg_nvdec_win *w = ctx;
+    if (w->timing) w->timing->Polls++;
+    return TgNvdecRestPause(&w->rest, remaining_us);
+}
+
 static enum tg_nvdec_result win_submit(void *ctx, const struct tg_nvdec_dma *gather,
                                        UINT32 words, UINT32 syncpt_id,
                                        UINT32 timeout_ms, UINT32 *expected,
@@ -71,10 +83,14 @@ static enum tg_nvdec_result win_submit(void *ctx, const struct tg_nvdec_dma *gat
     if (syncpt_id != w->syncpt || !w->owner.host1x_live(w->owner.ctx) ||
         !tg_nvdec_platform_direct_dma(&w->pio))
         return TG_NVDEC_ERR_ARGUMENT;
+    TgGpuMarkTiming(w->timing, 1);
+    TgNvdecRestBegin(&w->rest);
     r = tg_nvdec_host1x_submit(&w->pio, &w->platform, gather->cpu, words,
                                gather->bus, w->push.cpu, w->push.bus,
-                               64u * 1024u, timeout_ms,
+                               64u * 1024u, win_pause, w, timeout_ms,
                                expected, observed);
+    TgNvdecRestEnd(&w->rest, r == TG_NVDEC_PLATFORM_OK);
+    TgGpuMarkTiming(w->timing, 2);
     switch (r) {
     case TG_NVDEC_PLATFORM_OK: return TG_NVDEC_OK;
     case TG_NVDEC_PLATFORM_TIMEOUT: return TG_NVDEC_ERR_TIMEOUT;
@@ -133,6 +149,7 @@ NTSTATUS TgNvdecCreate(const DXGKRNL_INTERFACE *dxgk,
     w->owner = *owner;
     w->channel = channel;
     w->syncpt = syncpt;
+    TgNvdecRestInitialize(&w->rest, TgGpuDecoderRestPolicy());
     *result = w;
     w->hal.ctx = w;
     w->hal.read32 = win_read32;
@@ -184,6 +201,7 @@ NTSTATUS TgNvdecDestroy(struct tg_nvdec_win *w)
     win_dma_free(w, &w->push);
     if (!NT_SUCCESS(TgNvdecMemoryFinish(&w->memory)))
         return STATUS_DEVICE_BUSY;
+    TgNvdecRestDelete(&w->rest);
     ExFreePoolWithTag(w, 'cvdN');
     return STATUS_SUCCESS;
 }
@@ -302,13 +320,14 @@ NTSTATUS TgNvdecConfigure(struct tg_nvdec_win *w, UINT32 width, UINT32 height,
     w->aligned_height = ah;
     w->frame_size = (UINT32)layout.linear_bytes;
     w->surfaces_ready = TRUE;
+    TgNvdecRestForget(&w->rest);
     *pitch = p;
     *aligned_height = ah;
     *frame_size = w->frame_size;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS TgNvdecDecode(struct tg_nvdec_win *w,
+static NTSTATUS decode(struct tg_nvdec_win *w,
                        const struct tg_nvdec_h264_pic *pic,
                        const UINT8 *bitstream, UINT32 bitstream_size,
                        const UINT32 *slice_offsets, UINT32 slice_count,
@@ -369,6 +388,27 @@ NTSTATUS TgNvdecDecode(struct tg_nvdec_win *w,
         return STATUS_INVALID_PARAMETER;
     }
     return STATUS_SUCCESS;
+}
+
+NTSTATUS TgNvdecDecode(struct tg_nvdec_win *w,
+                       const struct tg_nvdec_h264_pic *pic,
+                       const UINT8 *bitstream, UINT32 bitstream_size,
+                       const UINT32 *slice_offsets, UINT32 slice_count,
+                       void *output, SIZE_T output_size,
+                       struct tg_nvdec_status *status,
+                       UINT32 *expected, UINT32 *observed)
+{
+    TG_GPU_SUBMISSION_TIMING storage, *timing;
+    NTSTATUS result;
+
+    if (!w) return STATUS_INVALID_PARAMETER;
+    timing = w->timing = TgGpuBeginTiming(&storage, TgGpuTimingDecode);
+    if (timing) timing->Bytes = bitstream_size;
+    result = decode(w, pic, bitstream, bitstream_size, slice_offsets, slice_count,
+                    output, output_size, status, expected, observed);
+    w->timing = NULL;
+    TgGpuEndTiming(timing, result);
+    return result;
 }
 
 NTSTATUS TgNvdecReset(struct tg_nvdec_win *w)

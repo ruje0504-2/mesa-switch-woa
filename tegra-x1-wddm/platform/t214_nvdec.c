@@ -390,6 +390,7 @@ enum tg_nvdec_platform_result tg_nvdec_host1x_submit(
     const struct tg_nvdec_platform_io *io, struct tg_nvdec_platform *p,
     const uint32_t *gather, uint32_t words, uint64_t gather_bus,
     void *push, uint64_t push_bus, uint32_t push_size,
+    uint32_t (*pause)(void *ctx, uint32_t remaining_us), void *pause_ctx,
     uint32_t timeout_ms, uint32_t *expected, uint32_t *observed)
 {
     uint32_t *pb = push;
@@ -462,8 +463,16 @@ enum tg_nvdec_platform_result tg_nvdec_host1x_submit(
             *observed = value;
             return TG_NVDEC_PLATFORM_TIMEOUT;
         }
-        io->delay_us(io->ctx, step);
-        elapsed += step;
+        if (pause) {
+            const uint32_t remaining = timeout_ms * 1000u - elapsed;
+            const uint32_t passed = pause(pause_ctx, remaining);
+            /* Saturate at the deadline even on an arbitrarily late wake.
+             * An immediate wake must make at least one microsecond of progress. */
+            elapsed += passed >= remaining ? remaining : passed ? passed : 1u;
+        } else {
+            io->delay_us(io->ctx, step);
+            elapsed += step;
+        }
     }
     channel_stop(io, p);
     *observed = value;

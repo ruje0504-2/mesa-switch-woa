@@ -518,7 +518,8 @@ static ULONG wow_opened, wow_closed, policy_vsync, policy_independent=1, policy_
 static ULONG policy_completion;
 static ULONG policy_cached_staging;
 static ULONG policy_write_combined;
-static enum {WcDword,WcAbsent,WcWrongType,WcShort,WcLong,WcQueryFailure} wc_registration;
+static ULONG policy_decoder_rest=1;
+static enum {WcDword,WcAbsent,WcWrongType,WcShort,WcLong,WcQueryFailure} wc_registration,rest_registration;
 static BOOLEAN fail_scheduling_query;
 static UINT wc_queries;
 static ULONG wc_route,wc_clear,wc_load;
@@ -546,16 +547,18 @@ static NTSTATUS NTAPI registry_values(ULONG relative, PCWSTR path, PRTL_QUERY_RE
     CHECK(!env && path && level==PASSIVE_LEVEL);
     if (relative==RTL_REGISTRY_SERVICES) {
         if (table[0].QueryRoutine) {
+            const BOOLEAN rest=command_key(table[0].Name,L"DecoderRest");
+            const UINT registration=rest?rest_registration:wc_registration;
             CHECK(command_key(path,L"tegragpurender\\Parameters") &&
-                  command_key(table[0].Name,L"WriteCombinedMemory") && context &&
+                  (rest || command_key(table[0].Name,L"WriteCombinedMemory")) && context &&
                   table[0].Flags==(RTL_QUERY_REGISTRY_REQUIRED|RTL_QUERY_REGISTRY_NOEXPAND) &&
                   !table[1].Flags && !table[1].Name && !table[1].QueryRoutine);
-            ++wc_queries;
-            if (wc_registration==WcAbsent) return STATUS_OBJECT_NAME_NOT_FOUND;
-            ULONG data[]={policy_write_combined,0};
-            NTSTATUS status=table[0].QueryRoutine(table[0].Name,wc_registration==WcWrongType?REG_BINARY:REG_DWORD,
-                data,wc_registration==WcShort?1:wc_registration==WcLong?sizeof(data):sizeof(ULONG),context,NULL);
-            return wc_registration==WcQueryFailure?STATUS_ACCESS_DENIED:status;
+            if (!rest) ++wc_queries;
+            if (registration==WcAbsent) return STATUS_OBJECT_NAME_NOT_FOUND;
+            ULONG data[]={rest?policy_decoder_rest:policy_write_combined,0};
+            NTSTATUS status=table[0].QueryRoutine(table[0].Name,registration==WcWrongType?REG_BINARY:REG_DWORD,
+                data,registration==WcShort?1:registration==WcLong?sizeof(data):sizeof(ULONG),context,NULL);
+            return registration==WcQueryFailure?STATUS_ACCESS_DENIED:status;
         }
         if (fail_scheduling_query) return STATUS_OBJECT_TYPE_MISMATCH;
         CHECK(table[0].Flags==(RTL_QUERY_REGISTRY_DIRECT|RTL_QUERY_REGISTRY_TYPECHECK));
@@ -4058,7 +4061,24 @@ static __declspec(noinline) void TestAdapterLifecycle(const DXGKRNL_INTERFACE *c
         CHECK(TgGpuCachedStagingPolicy()==policy_cached_staging && !TgGpuCompletionInterruptPolicy());
     }
     policy_cached_staging=0;
+    /* An invalid unrelated key must not undo an explicit DecoderRest=0.
+     * Absent is the default. Invalid data or a failed read disables rest. */
+    for (UINT choice=0;choice<3;++choice) {
+        policy_decoder_rest=choice;
+        fail_scheduling_query=TRUE;
+        TgGpuReadSchedulingPolicy();
+        CHECK(TgGpuDecoderRestPolicy()==(choice==1));
+        fail_scheduling_query=FALSE;
+    }
+    policy_decoder_rest=1;
+    for (UINT bad=WcAbsent;bad<=WcQueryFailure;++bad) {
+        rest_registration=bad;
+        TgGpuReadSchedulingPolicy();
+        CHECK(TgGpuDecoderRestPolicy()==(bad==WcAbsent) && !TgGpuCachedStagingPolicy());
+    }
+    rest_registration=WcDword;
     policy_max_flip=policy_packet=1; TgGpuReadSchedulingPolicy();
+    CHECK(TgGpuDecoderRestPolicy());
     DXGK_64_BIT_ONLY_CAPS only64;
     query.Type=DXGKQAITYPE_64BITONLYCAPS;query.pOutputData=&only64;query.OutputDataSize=sizeof(only64)-1;
     CHECK(d.DxgkDdiQueryAdapterInfo(a,&query)==STATUS_BUFFER_TOO_SMALL && !wow_opened);
