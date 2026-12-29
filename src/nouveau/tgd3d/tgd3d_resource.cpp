@@ -618,7 +618,10 @@ static HRESULT create_resource(Device *dev, const D3D10DDIARG_CREATERESOURCE *de
    if (res->dim == D3D10DDIRESOURCE_BUFFER) {
       res->kind = ResKind::Buffer;
       res->size = res->width;
-      hr = resource_slice_alloc(res, &res->slice);
+      /* The CPU hands a decoder its input in these, and reads them for it.
+       * They have no other use, so none which the GPU could have. */
+      hr = res->bind == D3D11_DDI_BIND_DECODER ? process_slice_alloc(dev, res->size, &res->slice) :
+                                                 resource_slice_alloc(res, &res->slice);
       if (SUCCEEDED(hr) && dev->caps && dev->caps->transformFeedback && (res->bind & D3D10_DDI_BIND_STREAM_OUTPUT)) {
          hr = slice_alloc(dev, sizeof(UINT), 4, &res->soCounter);
          if (SUCCEEDED(hr)) memset(res->soCounter.cpu(), 0, sizeof(UINT));
@@ -1868,6 +1871,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       const VkDeviceSize end = box ? (VkDeviceSize)box->right : src->size;
       if (begin >= end || end > src->size || dx + (end - begin) > dst->size)
          return false;
+      if (!src->slice.buffer() || !dst->slice.buffer()) { TG_ERROR(dev, E_INVALIDARG); return false; }
       const bool same_buffer = src->slice.buffer() == dst->slice.buffer();
       const VkDeviceSize from = src->slice.offset + begin, to = dst->slice.offset + dx, bytes = end - begin;
       if (same_buffer && from == to) return true;
