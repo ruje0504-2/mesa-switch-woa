@@ -172,25 +172,57 @@ bool tg_nvdec_nv12_storage_layout(uint32_t pitch, uint32_t height,
     return true;
 }
 
+/* The 16 bytes which a GOB keeps together. The kernel driver is built without
+ * the compiler's idea of the C library, where memcpy() is always a call. */
+typedef uint8_t tg_nvdec_atom __attribute__((vector_size(16)));
+
+static inline tg_nvdec_atom load_atom(const uint8_t *src)
+{
+    tg_nvdec_atom atom;
+    __builtin_memcpy(&atom, src, sizeof(atom));
+    return atom;
+}
+
+static inline void store_atom(uint8_t *dst, tg_nvdec_atom atom)
+{
+    __builtin_memcpy(dst, &atom, sizeof(atom));
+}
+
 static void readback_tbl_plane(uint8_t *dst, const uint8_t *src,
                                uint32_t pitch, uint32_t rows)
 {
     /* TegraColor GOB byte ordering is also documented by NIL's tiling.rs
-     * and CopyGOBTegra (MIT). A tile is64 bytes wide and16 rows high. Copy
-     * its16-byte atoms; no alignment assumption is made for the destination. */
+     * and CopyGOBTegra (MIT). A tile is 64 bytes wide and 16 rows high. Two of
+     * its rows are two lines of 64 bytes, 256 bytes apart. No cache holds the
+     * surface: at best a load gets the CPU a whole line, and any load that
+     * comes later gets it again. So take all of a line at once.
+     * No alignment assumption is made for the destination. */
     for (uint32_t tile_y = 0; tile_y < rows; tile_y += 16u) {
         const uint32_t count = rows - tile_y < 16u ? rows - tile_y : 16u;
         for (uint32_t tile_x = 0; tile_x < pitch; tile_x += 64u) {
             const uint8_t *tile = src + (size_t)tile_y * pitch +
                                    (size_t)tile_x * 16u;
-            for (uint32_t y = 0; y < count; ++y) {
-                uint8_t *line = dst + (size_t)(tile_y + y) * pitch + tile_x;
-                const size_t row = (y / 8u) * 512u + ((y & 7u) / 2u) * 64u +
-                                    (y & 1u) * 16u;
-                memcpy(line +  0u, tile + row +   0u, 16u);
-                memcpy(line + 16u, tile + row +  32u, 16u);
-                memcpy(line + 32u, tile + row + 256u, 16u);
-                memcpy(line + 48u, tile + row + 288u, 16u);
+            uint8_t *even = dst + (size_t)tile_y * pitch + tile_x;
+            for (uint32_t y = 0; y < count; y += 2u) {
+                const uint8_t *line = tile + (y / 8u) * 512u + (y & 7u) * 32u;
+                uint8_t *odd = even + pitch;
+                const tg_nvdec_atom a = load_atom(line +   0u);
+                const tg_nvdec_atom b = load_atom(line +  16u);
+                const tg_nvdec_atom c = load_atom(line +  32u);
+                const tg_nvdec_atom d = load_atom(line +  48u);
+                const tg_nvdec_atom e = load_atom(line + 256u);
+                const tg_nvdec_atom f = load_atom(line + 272u);
+                const tg_nvdec_atom g = load_atom(line + 288u);
+                const tg_nvdec_atom h = load_atom(line + 304u);
+                store_atom(even +  0u, a);
+                store_atom(even + 16u, c);
+                store_atom(even + 32u, e);
+                store_atom(even + 48u, g);
+                store_atom(odd  +  0u, b);
+                store_atom(odd  + 16u, d);
+                store_atom(odd  + 32u, f);
+                store_atom(odd  + 48u, h);
+                even = odd + pitch;
             }
         }
     }
