@@ -56,6 +56,13 @@ struct nvk_device {
     */
    bool cpu_write_mem_uncached;
 
+#ifdef _WIN32
+   /* Memory up to 1 << readback_tested bytes has been seen to work with
+    * NVKMD_MEM_CPU_CACHED.  0: not tried yet, negative: it does not work.
+    */
+   int32_t readback_tested;
+#endif
+
    struct nvk_upload_queue upload;
 
    struct nvk_layer_dispatch_tables layer_dispatch;

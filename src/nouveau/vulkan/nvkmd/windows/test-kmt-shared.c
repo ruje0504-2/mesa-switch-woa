@@ -27,6 +27,10 @@ static bool expected_inherit;
 static DWORD section_error;
 static UINT section_calls;
 static uint64_t expected_allocation_bytes = 8192;
+static uint32_t expected_flags = TG_GPU_ALLOCATION_CPU_VISIBLE;
+static D3DKMT_INVALIDATECACHE invalidated;
+static UINT invalidations;
+static LONG invalidate_status;
 static uint64_t reserved_base, reserved_size;
 static UINT reserves, frees;
 
@@ -138,7 +142,7 @@ D3DKMTCreateAllocation2(D3DKMT_CREATEALLOCATION *args)
       request = info->pPrivateDriverData;
    }
    CHECK(request->version == TG_GPU_ALLOCATION_ABI && request->bytes == expected_allocation_bytes &&
-         request->flags == TG_GPU_ALLOCATION_CPU_VISIBLE);
+         request->flags == expected_flags);
    if (create_status)
       return create_status;
    CHECK(args->Flags.CreateResource == shared && args->Flags.NtSecuritySharing == shared);
@@ -245,6 +249,72 @@ D3DKMTOpenResourceFromNtHandle(D3DKMT_OPENRESOURCEFROMNTHANDLE *args)
    return 0;
 }
 
+/* Not an import: the bridge calls whatever it has found in gdi32.dll. */
+static NTSTATUS APIENTRY
+invalidate_control(const D3DKMT_INVALIDATECACHE *args)
+{
+   CHECK(args->hAllocation && args->hAllocation <= next_allocation &&
+         allocations[args->hAllocation].alive &&
+         allocations[args->hAllocation].device == args->hDevice);
+   invalidated = *args;
+   invalidations++;
+   return invalidate_status;
+}
+
+/* Memory which the processor reads through its cache. */
+static void
+check_cached(struct tg_kmt_device *dev)
+{
+   const UINT first = next_allocation;
+   struct tg_kmt_allocation memory;
+   HANDLE handle;
+
+   /* Of no use without the function which invalidates it. */
+   memset(&memory, 0xa5, sizeof(memory));
+   CHECK(tg_kmt_allocate_cached(dev, 4097, &memory) == TG_KMT_NOT_SUPPORTED);
+   CHECK(!memory.handle && !memory.size && !dev->allocated && next_allocation == first);
+
+   /* A KMD which does not know the flag. */
+   dev->invalidate_cache = (FARPROC)(void *)invalidate_control;
+   expected_flags = TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_CPU_CACHED;
+   create_status = TG_KMT_INVALID_PARAMETER;
+   CHECK(tg_kmt_allocate_cached(dev, 4097, &memory) == create_status);
+   CHECK(!memory.handle && !dev->allocated && next_allocation == first);
+   create_status = 0;
+
+   CHECK(tg_kmt_allocate_cached(dev, UINT64_MAX, &memory) == TG_KMT_NO_VIDEO_MEMORY &&
+         tg_kmt_allocate_cached(dev, dev->budget + 1, &memory) == TG_KMT_NO_VIDEO_MEMORY);
+   CHECK(!memory.handle && !dev->allocated && next_allocation == first);
+   CHECK(tg_kmt_allocate_cached(dev, 4097, &memory) == 0);
+   CHECK(memory.size == 8192 && memory.flags == expected_flags && !memory.resource &&
+         dev->allocated == 8192 && next_allocation == first + 1);
+   CHECK(tg_kmt_export_memory(&memory, &handle) == TG_KMT_INVALID_PARAMETER && !handle);
+
+   static const struct { uint64_t offset, size; } inside[] =
+      {{0, 8192}, {64, 128}, {4096, 4096}, {8191, 1}, {0, 0}, {8192, 0}};
+   for (UINT i = 0; i < ARRAYSIZE(inside); i++) {
+      invalidate_status = i % 2 ? TG_KMT_DEVICE_REMOVED : 0;
+      memset(&invalidated, 0xa5, sizeof(invalidated));
+      CHECK(tg_kmt_invalidate_cache(dev, &memory, inside[i].offset, inside[i].size) ==
+            invalidate_status);
+      CHECK(invalidations == i + 1 && invalidated.hDevice == dev->handle &&
+            invalidated.hAllocation == memory.handle &&
+            invalidated.Offset == inside[i].offset && invalidated.Length == inside[i].size);
+   }
+   static const struct { uint64_t offset, size; } outside[] =
+      {{0, 8193}, {8192, 1}, {8193, 0}, {4096, 4097}, {1, UINT64_MAX},
+       {UINT64_MAX, 1}, {UINT64_MAX, UINT64_MAX}};
+   for (UINT i = 0; i < ARRAYSIZE(outside); i++)
+      CHECK(tg_kmt_invalidate_cache(dev, &memory, outside[i].offset, outside[i].size) ==
+            TG_KMT_INVALID_PARAMETER);
+   dev->invalidate_cache = NULL;
+   CHECK(tg_kmt_invalidate_cache(dev, &memory, 0, 8192) == TG_KMT_NOT_SUPPORTED);
+   CHECK(invalidations == ARRAYSIZE(inside));
+
+   CHECK(tg_kmt_free(dev, &memory) == 0 && !memory.handle && !dev->allocated);
+   expected_flags = TG_GPU_ALLOCATION_CPU_VISIBLE;
+}
+
 int main(void)
 {
    const volatile uint64_t completed = 7;
@@ -288,6 +358,7 @@ int main(void)
          !producer.allocated);
    producer.budget = 65536;
    expected_allocation_bytes = 8192;
+   check_cached(&producer);
 
    const uint64_t alignments[] = {TG_KMT_PAGE_SIZE, UINT64_C(65536), UINT64_C(2) * 1024 * 1024};
    struct tg_kmt_va va;
@@ -392,7 +463,7 @@ int main(void)
    CHECK(residents >= 6 && destroys == next_allocation);
    for (UINT i = 1; i <= next_allocation; i++)
       CHECK(!allocations[i].alive);
-   const char pass[] = "PASS: Win32 section errors and budget rollback, SDK shared-resource handles, named objects, security/access/inheritance, repeated imports and failed-residency cleanup (controlled KMT)\r\n";
+   const char pass[] = "PASS: Win32 section errors and budget rollback, cached allocations and their invalidation, SDK shared-resource handles, named objects, security/access/inheritance, repeated imports and failed-residency cleanup (controlled KMT)\r\n";
    DWORD written;
    CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), pass, sizeof(pass) - 1, &written, NULL));
    return 0;

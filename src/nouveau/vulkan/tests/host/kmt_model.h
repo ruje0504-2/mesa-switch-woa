@@ -28,6 +28,8 @@ struct nvk_kmt_counts {
    uint64_t cpu_waits, cpu_signals;
    uint64_t locks;          /* D3DKMTLock2 and D3DKMTUnlock2 */
    uint64_t allocations;
+   uint64_t cached;         /* of these, asking for memory the CPU maps through its cache */
+   uint64_t invalidations;  /* D3DKMTInvalidateCache */
 };
 
 enum nvk_kmt_call {
@@ -38,6 +40,7 @@ enum nvk_kmt_call {
    NVK_KMT_RESERVE,
    NVK_KMT_MAP,
    NVK_KMT_LOCK,
+   NVK_KMT_INVALIDATE,
    NVK_KMT_CREATE_CONTEXT,
    NVK_KMT_CREATE_FENCE,
    NVK_KMT_CALLS,
@@ -61,6 +64,26 @@ void nvk_kmt_set_duration(uint32_t microseconds);
 void nvk_kmt_remove_device(void);
 /* Does this pointer lie in memory which the driver shares with the GPU? */
 bool nvk_kmt_is_gpu_memory(const void *cpu);
+/* What becomes of memory which the CPU is to map through its cache */
+enum nvk_kmt_cache {
+   /* At first the cache holds dirty lines from clearing the memory.  Later it
+    * keeps what the memory held at the last invalidation of a range. */
+   NVK_KMT_CACHE_WORKS,
+   /* Nothing gets stale, as if the system had mapped it in another way. */
+   NVK_KMT_CACHE_COHERENT,
+   /* Invalidating succeeds and does nothing. */
+   NVK_KMT_CACHE_STALE,
+   /* Invalidating succeeds and leaves out one line in the middle. */
+   NVK_KMT_CACHE_STALE_LINE,
+   /* The system has no such function. */
+   NVK_KMT_CACHE_ABSENT,
+   /* The KMD does not know this kind of memory. */
+   NVK_KMT_CACHE_REFUSED,
+};
+void nvk_kmt_set_cache(enum nvk_kmt_cache cache);
+/* Where the GPU writes what the CPU reads here, once it has invalidated its
+ * cache.  The same address, unless there is a cache in between. */
+void *nvk_kmt_gpu_view(void *cpu);
 /* Allocations, address ranges, contexts and fences which exist now. */
 uint32_t nvk_kmt_live_objects(void);
 /* Contexts and fences as tgd3d supplies them from the D3D runtime. */

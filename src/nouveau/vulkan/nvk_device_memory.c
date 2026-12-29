@@ -17,6 +17,7 @@
 #include "nvkmd/switch/nvkmd_switch.h"
 #endif
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "vk_internal_exts.h"
 #include "vk_wsi_win32_memory.h"
 
@@ -142,6 +143,102 @@ nvk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    return VK_SUCCESS;
 }
+
+#ifdef _WIN32
+DEBUG_GET_ONCE_BOOL_OPTION(cached_readback, "MESA_WSI_WIN32_CACHED_READBACK", true)
+
+/* Reads all of them in any case: afterwards the cache holds what it can. */
+static bool
+nvk_words_are(const uint32_t *words, size_t count, uint32_t value)
+{
+   uint32_t other = 0;
+   for (size_t i = 0; i < count; i++)
+      other |= words[i] ^ value;
+   return other == 0;
+}
+
+/* Makes new NVKMD_MEM_CPU_CACHED memory ready for the GPU.  With test set, it
+ * also has to be seen that invalidating a range does what it is for: its status
+ * does not say so, and a frame with lines of an older one would be the only
+ * other sign.
+ */
+static VkResult
+nvk_prepare_readback_mem(struct nvk_device *dev, struct nvkmd_mem *mem, bool test)
+{
+   struct vk_object_base *log = &dev->vk.base;
+   void *map;
+   VkResult result = nvkmd_mem_map(mem, log, NVKMD_MEM_MAP_RD, NULL, &map);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* What the system has left in the cache when it cleared the memory must not
+    * be written back over what the GPU writes.
+    */
+   result = nvkmd_windows_invalidate_mem(mem, log, 0, mem->size_B);
+
+   const uint32_t *words = map;
+   const size_t count = mem->size_B / sizeof(*words);
+   uint32_t proofs = test ? 0 : 2;
+   for (uint32_t round = 0; result == VK_SUCCESS && proofs < 2 && round < 8; round++) {
+      const uint32_t value = 0x9e3779b9u * (round + 1);
+      result = nvk_upload_queue_fill_now(dev, &dev->upload, mem->va->addr,
+                                         value, mem->size_B);
+      if (result != VK_SUCCESS)
+         break;
+
+      /* Only if the processor still sees something old, there is something to
+       * invalidate and this round proves anything.  That is not the case in the
+       * first round, if the cache has been used for other things since, and if
+       * the memory turns out to be coherent.
+       */
+      proofs += !nvk_words_are(words, count, value);
+      result = nvkmd_windows_invalidate_mem(mem, log, 0, mem->size_B);
+      if (result == VK_SUCCESS && !nvk_words_are(words, count, value))
+         result = vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                            "The CPU reads stale data from cached memory");
+   }
+
+   nvkmd_mem_unmap(mem, 0);
+   return result;
+}
+
+/* Memory for frames which the processor reads, NULL if it has to be ordinary
+ * memory.  That one is write-combined on Windows, which makes every read go to
+ * the memory on its own.
+ */
+static struct nvkmd_mem *
+nvk_alloc_readback_mem(struct nvk_device *dev, uint64_t size_B, uint64_t align_B,
+                       enum nvkmd_mem_flags flags)
+{
+   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+   const int32_t size_log2 = util_logbase2_ceil64(size_B);
+   const int32_t tested = p_atomic_read(&dev->readback_tested);
+   struct nvkmd_mem *mem;
+
+   if (tested < 0 || !debug_get_option_cached_readback() ||
+       (pdev->debug_flags & (NVK_DEBUG_ZERO_MEMORY | NVK_DEBUG_TRASH_MEMORY)))
+      return NULL;
+
+   flags = (flags & ~NVKMD_MEM_COHERENT) | NVKMD_MEM_CPU_CACHED;
+   VkResult result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
+                                         size_B, align_B, flags, &mem);
+   if (result == VK_SUCCESS) {
+      result = nvk_prepare_readback_mem(dev, mem, size_log2 > tested);
+      if (result == VK_SUCCESS) {
+         if (size_log2 > tested)
+            p_atomic_cmpxchg(&dev->readback_tested, tested, size_log2);
+         return mem;
+      }
+      nvkmd_mem_unref(mem);
+   }
+
+   /* Too little memory says nothing about the next time. */
+   if (result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+       result != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+      p_atomic_set(&dev->readback_tested, -1);
+   return NULL;
+}
+#endif
 
 enum nvk_memory_init {
    NVK_MEMORY_INIT_NONE,
@@ -371,6 +468,11 @@ nvk_allocate_memory(VkDevice device,
       if (result != VK_SUCCESS)
          goto fail_alloc;
    } else {
+#ifdef _WIN32
+      if (wsi_info && wsi_info->win32_cpu_reads && not_shared)
+         mem->mem = nvk_alloc_readback_mem(dev, aligned_size, alignment, flags);
+      if (mem->mem == NULL)
+#endif
       result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
                                    aligned_size, alignment, flags,
                                    &mem->mem);
@@ -781,6 +883,19 @@ nvk_InvalidateMappedMemoryRanges(VkDevice device,
              (range->offset + size) == mem->vk.size);
       size = ALIGN_POT(size, mem->mem->dev->pdev->dev_info.nc_atom_size_B);
 
+#ifdef _WIN32
+      if (mem->mem->flags & NVKMD_MEM_CPU_CACHED) {
+         const VkResult result =
+            nvkmd_windows_invalidate_mem(mem->mem, &mem->vk.base,
+                                         range->offset, size);
+         if (result != VK_SUCCESS) {
+            /* Do without from now on. */
+            p_atomic_set(&dev->readback_tested, -1);
+            return result;
+         }
+         continue;
+      }
+#endif
       nvkmd_mem_sync_client_map_from_gpu(mem->mem, range->offset, size);
    }
 
