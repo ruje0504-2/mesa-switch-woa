@@ -4,14 +4,16 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 
 
 def wow_d3d11_selection(selected: dict) -> dict:
     """Bind the three WOW DDI slots to one package and its private x86 pair."""
-    if not isinstance(selected.get("directory"), str) or not selected["directory"].strip():
+    if not isinstance(selected, dict) or not isinstance(selected.get("components"), dict):
+        raise ValueError("WOW D3D11 requires a selected component profile")
+    if not isinstance(selected.get("directory"), str) or not PureWindowsPath(selected["directory"]).is_absolute():
         raise ValueError("WOW D3D11 requires a selected package directory")
     components = {}
     for name in ("private-x86/TegraGpuD3DVk.dll", "private-x86/libvulkan_nouveau.dll"):

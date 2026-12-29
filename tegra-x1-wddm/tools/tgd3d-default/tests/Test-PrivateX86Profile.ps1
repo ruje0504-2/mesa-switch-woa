@@ -53,7 +53,9 @@ try {
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $false @() ''} 'registration differs'
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true @($native) 'MultiString'} 'registration differs'
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true @($umd) 'String'} 'registration differs'
-    $selection=[pscustomobject]@{directory=$fixture;components=$candidate}
+    $pair=[pscustomobject]@{}
+    foreach($name in $names){$pair|Add-Member -NotePropertyName $name -NotePropertyValue $candidate.PSObject.Properties[$name].Value}
+    $selection=[pscustomobject]@{directory=$fixture;components=$pair}
     $policyRoot=Join-Path $fixture 'policy'
     function Bind-WowPolicy($value) {
         $json=@{schema=1;files=@{};wow_d3d11=$value}|ConvertTo-Json -Depth 8
@@ -68,12 +70,22 @@ try {
     }
     Reject {Bind-WowPolicy $null} 'Invalid private x86'
     Reject {Bind-WowPolicy 'true'} 'Invalid private x86'
+    $bad=Clone $selection;$bad.components.PSObject.Properties.Remove($names[0])
+    Reject {Bind-WowPolicy $bad} 'Invalid private x86'
+    $bad=Clone $selection;$bad.components.PSObject.Properties[$names[0]].Value='A'*64
+    Reject {Bind-WowPolicy $bad} 'Invalid private x86'
+    $bad=Clone $selection;$bad.directory='relative'
+    Reject {Bind-WowPolicy $bad} 'Invalid private x86'
+    Check ($null -eq (Get-SwitchWowSelection ([pscustomobject]@{}))) 'Legacy policy'
     $snap=Bind-WowPolicy $selection
     $selection=$snap.WowD3D11
     [IO.File]::AppendAllText((Join-Path $snap.Directory 'manifest.json'),' ')
     Reject {Get-SwitchPolicySnapshot $policyRoot} 'manifest changed'
     $triple=@(Get-SwitchPrivateX86DriverNames $fixture $candidate $selection)
     Check ($triple.Count -eq 3 -and ($triple -join '|') -ceq (@($umd,$umd,$umd) -join '|')) 'DX9, DX10 and DX11 use the same WOW driver'
+    $alternate=Clone $selection;$alternate.directory=$fixture.Replace('\','/')+'/'
+    Check (@(Get-SwitchPrivateX86DriverNames $fixture $candidate $alternate).Count -eq 3) 'Trailing slash preserves registration'
+    Check (Test-SwitchWowSelection ($fixture.Replace('/','\')+'\') $selection) 'Backslash preserves registration'
     Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $triple 'MultiString' $selection;$checks++
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $triple 'MultiString'} 'registration differs'
     foreach($wrong in @(@($umd),@($umd,$umd),@($umd,$umd,$umd,$umd),@($umd,$native,$umd),@($umd,$umd,''),@($icd,$umd,$umd))){
@@ -93,6 +105,31 @@ try {
     $loaded=[pscustomobject]@{};foreach($name in $names){$loaded|Add-Member -NotePropertyName $name -NotePropertyValue $candidate.PSObject.Properties[$name].Value}
     $case=[pscustomobject]@{client_abi='x86';passed=$true;before_boot=44;after_boot=44;output_verified=$true;normal_exit=$true;loaded_components=$loaded}
     $e=[pscustomobject]@{directory=$fixture;trial=[pscustomobject]@{boot_record=44};cases=@($case)}
+    $old=[pscustomobject]@{schema=1;directory=$fixture;source_commit=('a'*40);components=$candidate;qualification='old.json'}
+    $new=Clone $old;$new|Add-Member -NotePropertyName wow_d3d11 -NotePropertyValue $true
+    Check (!(Test-SwitchWowD3D11 $old) -and (Test-SwitchWowD3D11 $new)) 'Same bytes, different registration'
+    Reject {Test-SwitchWowD3D11 ([pscustomobject]@{wow_d3d11='false'})} 'Invalid WOW'
+    Save-SwitchRollbackProfile $policyRoot $old
+    Save-SwitchRollbackProfile $policyRoot $new
+    $legacy=Read-SwitchPolicyJson (Get-SwitchRollbackPath $policyRoot $fixture)
+    $modern=Read-SwitchPolicyJson (Get-SwitchRollbackPath $policyRoot $fixture $true)
+    Check (!(Test-SwitchWowD3D11 $legacy) -and (Test-SwitchWowD3D11 $modern)) 'Independent recovery receipts'
+    Assert-SwitchWowTrial $old $e $candidate $false;$checks++
+    Reject {Assert-SwitchWowTrial $new $e $candidate $true} 'registration differs'
+    $proof=Clone $e;$proof.trial|Add-Member -NotePropertyName wow_d3d11 -NotePropertyValue $true
+    Reject {Assert-SwitchWowTrial $old $proof $candidate $true} 'registration differs'
+    Reject {Assert-SwitchWowTrial $new $proof $candidate $false} 'registration differs'
+    Reject {Assert-SwitchWowTrial $new $proof $candidate $true} 'Missing x86 D3D11'
+    $proof.cases[0]|Add-Member -NotePropertyName graphics_api -NotePropertyValue 'D3D11'
+    Assert-SwitchWowTrial $new $proof $candidate $true;$checks++
+    foreach($name in $names){
+        $bad=Clone $proof;$bad.cases[0].loaded_components.PSObject.Properties.Remove($name)
+        Reject {Assert-SwitchWowTrial $new $bad $candidate $true} 'Missing x86 D3D11'
+    }
+    foreach($field in @('passed','output_verified','normal_exit','client_abi','after_boot','graphics_api')){
+        $bad=Clone $proof;$bad.cases[0].$field=$false
+        Reject {Assert-SwitchWowTrial $new $bad $candidate $true} 'Missing x86 D3D11'
+    }
     Assert-SwitchChangedComponentLoads $base $candidate $e;$checks++
     foreach($field in @('client_abi','normal_exit','output_verified','after_boot')){
         $bad=Clone $e

@@ -19,6 +19,7 @@ $ledger=Read-SwitchPolicyJson (Join-Path $SourceDirectory 'open-faults.json')
 $baseline=Read-SwitchPolicyJson (Join-Path $SourceDirectory 'graphics-baseline.json')
 Assert-SwitchFaultLedger $ledger
 Assert-SwitchAcceptedBaseline $baseline
+$null=Get-SwitchWowSelection $manifest
 $root=Join-Path $env:ProgramFiles 'SwitchWOA-GpuBoot'
 $mutex=[Threading.Mutex]::new($false,'Global\SwitchWOA-GraphicsBootPolicy')
 $locked=$false
