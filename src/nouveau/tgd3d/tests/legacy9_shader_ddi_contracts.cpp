@@ -631,7 +631,7 @@ struct NativeFixture : Fixture {
    }
 };
 
-Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool external = false, UINT indexSize = 0)
+Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool external = false, UINT indexSize = 0, bool drawnLocked = true)
 {
    D3DDDI_SURFACEINFO info{};
    info.Width = size;
@@ -644,7 +644,7 @@ Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool exte
    desc.SurfCount = desc.MipLevels = 1;
    desc.Flags.VertexBuffer = !indexSize;
    desc.Flags.IndexBuffer = indexSize != 0;
-   desc.Flags.MightDrawFromLocked = 1;
+   desc.Flags.MightDrawFromLocked = drawnLocked;
    CHECK(!f.table.pfnCreateResource && f.table.pfnCreateResource2(&f.legacy, &desc) == S_OK);
    return static_cast<Surface *>(desc.hResource);
 }
@@ -1218,8 +1218,92 @@ void native_buffer_reuse()
    }
    CHECK(copies > 1 && f.device.indexBuffer == R(indices->resource()));
    CHECK(t.pfnDestroyResource(device, indices) == S_OK);
+
+   // A lock inside of one with the promise may ask to discard, with or without
+   // the promise. The application may then write what the GPU still reads.
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE h, UINT count, UINT first) APIENTRY {
+      nativeIo->expectedOffset = D(h)->vb[0].buffer->usage == D3D10_DDI_USAGE_DYNAMIC ? 0 : 9 * 36;
+      cpu_draw(h, count, first, 0, false);
+   };
+   const auto &upload = buffer->bufferUpload;
+   for (const bool both : {false, true}) {
+      while (draw(9) != S_OK || f.device.vb[0].buffer != R(buffer->resource())) CHECK(++copies < 1000);
+      CHECK(upload.lacks(9 * triangle, 10 * triangle).empty());
+      D3DDDIARG_LOCK outer{buffer}, inner{buffer};
+      outer.Flags.WriteOnly = outer.Flags.NoOverwrite = 1;
+      inner.Flags.WriteOnly = inner.Flags.Discard = 1;
+      inner.Flags.NoOverwrite = both;
+      CHECK(t.pfnLock(device, &outer) == S_OK && t.pfnLock(device, &inner) == S_OK && inner.pSurfData == outer.pSurfData);
+      for (UINT i = 0; i < 9; ++i) model[9 * 9 + i] = value();
+      std::memcpy(static_cast<BYTE *>(inner.pSurfData) + 9 * triangle, &model[9 * 9], triangle);
+      const D3DDDIARG_UNLOCK done{buffer};
+      CHECK(t.pfnUnlock(device, &done) == S_OK && t.pfnUnlock(device, &done) == S_OK && !buffer->locked);
+      CHECK(upload.busy(upload.lacks(9 * triangle, 10 * triangle)));
+      const UINT seen = io.vertexMaps, changed = io.bufferRenames;
+      CHECK(draw(9) == S_OK && (io.vertexMaps - seen) + (io.bufferRenames - changed) == 1);
+   }
    CHECK(t.pfnDestroyResource(device, buffer) == S_OK && io.mappedBuffers.empty());
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+}
+
+// The runtime says when it creates a buffer whether the application may draw
+// while it keeps a lock of it. A lock inside another one succeeds whatever it
+// asks for, but it cannot give this to a buffer which does not have it.
+void native_locked_draws()
+{
+   NativeFixture f;
+   auto &t = f.table;
+   auto &io = f.io;
+   HANDLE device = &f.legacy;
+   const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff};
+   const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+   D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+   D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+   CHECK(t.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && t.pfnCreatePixelShader(device, &p, ps) == S_OK);
+   CHECK(t.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK && t.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
+   const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+   D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+   decl.NumVertexElements = 1;
+   CHECK(t.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
+      nativeIo->expectedIndexOffset = D(h)->indexOffset + 2 * start; // Copies are anywhere in the ring.
+      cpu_draw(h, count, start, base, true);
+   };
+   io.expected = {-1, -1, 0.5f, 1, -1, 0.5f, 0, 1, 0.5f};
+   const UINT16 numbers[]{0, 1, 2};
+   const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
+   UINT drawn = 0;
+   const auto draw = [&](HRESULT expected) {
+      drawn += expected == S_OK;
+      return t.pfnDrawIndexedPrimitive(device, &args) == expected && io.indexedDraws == drawn;
+   };
+   for (const bool able : {false, true})
+      for (const bool index : {false, true}) {
+         auto *vertices = native_buffer(f, io.expected.data(), sizeof(io.expected), false, 0, able || index);
+         auto *indices = native_buffer(f, numbers, sizeof(numbers), false, 2, able || !index), *held = index ? indices : vertices;
+         const D3DDDIARG_SETSTREAMSOURCE stream{0, vertices, 0, 12};
+         const D3DDDIARG_SETINDICES bound{indices, 2};
+         CHECK(t.pfnSetStreamSource(device, &stream) == S_OK && t.pfnSetIndices(device, &bound) == S_OK && draw(S_OK));
+         const auto lock = [&](bool asks) {
+            D3DDDIARG_LOCK l{held};
+            l.Flags.ReadOnly = 1;
+            l.Flags.MightDrawFromLocked = asks;
+            return t.pfnLock(device, &l);
+         };
+         const auto unlock = [&] {
+            const D3DDDIARG_UNLOCK u{held};
+            return t.pfnUnlock(device, &u) == S_OK;
+         };
+         const HRESULT expected = able ? S_OK : D3DERR_INVALIDCALL;
+         CHECK(lock(true) == (able ? S_OK : E_INVALIDARG) && held->locked == able && held->allowLockedDraw == able);
+         if (able) CHECK(draw(S_OK) && unlock());
+         CHECK(lock(false) == S_OK && !held->allowLockedDraw && draw(D3DERR_INVALIDCALL));
+         CHECK(lock(true) == S_OK && held->allowLockedDraw == able && draw(expected));
+         CHECK(lock(false) == S_OK && held->allowLockedDraw == able && draw(expected));
+         CHECK(unlock() && unlock() && held->locked && held->allowLockedDraw == able && draw(expected));
+         CHECK(unlock() && !held->locked && !held->allowLockedDraw && draw(S_OK));
+         CHECK(t.pfnDestroyResource(device, vertices) == S_OK && t.pfnDestroyResource(device, indices) == S_OK);
+      }
 }
 
 // An application may lock a buffer again before it unlocks it. After the first
@@ -1430,14 +1514,15 @@ void native_buffer_streams(uint32_t seed)
       else if (what < 9) {
          auto &b = buffers[pick(4) == 0];
          if (b.held.empty() || (b.held.size() < 3 && !pick(3))) {
-            const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1), kind = pick(6);
+            // The first lock may not ask for both D3DLOCK_DISCARD and D3DLOCK_NOOVERWRITE.
+            const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1), kind = pick(b.held.empty() ? 6 : 7);
             D3DDDIARG_LOCK lock{};
             lock.hResource = b.surface;
             lock.Flags.RangeValid = lock.Flags.MightDrawFromLocked = 1;
             lock.Range.Offset = first;
             lock.Range.Size = bytes;
-            lock.Flags.NoOverwrite = kind < 2;
-            lock.Flags.Discard = kind == 2;
+            lock.Flags.NoOverwrite = kind < 2 || kind == 6;
+            lock.Flags.Discard = kind == 2 || kind == 6;
             lock.Flags.ReadOnly = kind == 5;
             CHECK(t.pfnLock(device, &lock) == S_OK && !std::memcmp(lock.pSurfData, &b.bytes[first], bytes));
             if (kind >= 2) b.promised.clear();
@@ -7246,6 +7331,7 @@ void legacy9_shader_ddi_contracts()
    texturesAtOnce = false;
    native_resident_buffers();
    native_buffer_reuse();
+   native_locked_draws();
    native_nested_locks();
    for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed);
    shader_storage_rebind();

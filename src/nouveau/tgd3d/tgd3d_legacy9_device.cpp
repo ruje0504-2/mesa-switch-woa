@@ -659,7 +659,7 @@ HRESULT lock_buffer(Surface *res, D3DDDIARG_LOCK *args)
       res->lockedBytes = end - start;
       res->write = !flags.ReadOnly;
    }
-   res->allowLockedDraw |= flags.MightDrawFromLocked;
+   res->allowLockedDraw |= flags.MightDrawFromLocked && res->mightDrawLocked;
    res->bufferUpload.locked(flags.NoOverwrite, flags.Discard);
    return S_OK;
 }

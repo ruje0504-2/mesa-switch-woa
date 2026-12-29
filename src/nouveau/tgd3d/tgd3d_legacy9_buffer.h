@@ -155,9 +155,12 @@ public:
       m_uploaded = bytes;
       m_missing.clear();
    }
-   /* Every lock says whether it makes the promise, even one which only reads. */
+   /* Every lock says whether it makes the promise, even one which only reads.
+    * Discarding allows to write anywhere and so takes the promise back, even
+    * for a lock inside another one, which may ask for both. */
    void locked(bool promise, bool discard) {
       if (!ready) return;
+      promise = promise && !discard;
       if (!m_followed) {
          // Assume that the draws so far have read everything.
          m_followed = true;
