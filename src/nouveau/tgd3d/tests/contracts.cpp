@@ -2328,9 +2328,9 @@ static void state_rebind_contract()
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
    D3D10DDI_DEVICEFUNCS table = {};
    state_fill_table(&table);
-   BlendState blend;
-   DepthStencilState depth;
-   RasterizerState rasterizer;
+   BlendState blend{};
+   DepthStencilState depth{};
+   RasterizerState rasterizer{};
    ElementLayout layout;
    FLOAT factor[] = {0.25f, 0.5f, 0.75f, 1.0f};
    D3D10_DDI_VIEWPORT viewports[16] = {};
@@ -2373,7 +2373,7 @@ static void state_rebind_contract()
    dev.dirty = 0;
    table.pfnSetRasterizerState(h, {});
    CHECK(dev.dirty == DIRTY_RASTERIZER && !dev.rasterizer);
-   RasterizerState clipping; clipping.desc.ScissorEnable = TRUE;
+   RasterizerState clipping{}; clipping.desc.ScissorEnable = TRUE;
    for (auto *state : {&clipping, &rasterizer, &clipping, (RasterizerState *)nullptr}) {
       dev.dirty = 0;
       table.pfnSetRasterizerState(h, {state});
@@ -4265,7 +4265,7 @@ static void msaa_draw_resolve_contract()
    t.pfnSetRasterizerState({&dev}, {});
    end_rendering(&dev); target.centeredSamples = true;
    t.pfnDraw({&dev}, 3, 0); CHECK(locationEnable && locationCount == 4);
-   RasterizerState rs; rs.forceSampleCount = true;
+   RasterizerState rs{}; rs.forceSampleCount = true;
    t.pfnSetRasterizerState({&dev}, {&rs});
    FLOAT factors[4]{};t.pfnSetBlendState({&dev}, {}, factors, 2);
    expectedPs = handle<VkShaderEXT>(911);
