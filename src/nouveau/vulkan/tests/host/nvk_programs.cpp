@@ -170,7 +170,7 @@ const Programs::Source Programs::sources[] = {
    {"scene_pc.vert", STAGE_VERTEX, 3, READS_PUSH},
    {"scene_planes.vert", STAGE_VERTEX, 3},
    {"scene_layer.vert", STAGE_VERTEX, 3, SETS_LAYER},
-   {"scene_stream.vert", STAGE_VERTEX, 3},
+   {"scene_stream.vert", STAGE_VERTEX, 3, WRITES_XFB},
    {"scene_material.vert", STAGE_VERTEX, 7},
    {"scene_image.vert", STAGE_VERTEX, 3, READS_IMAGE},
    {"scene.tesc", STAGE_CONTROL, 4},
@@ -328,6 +328,13 @@ Programs::create_objects(scene_ubo_mode mode)
    }
 }
 
+static bool
+line_restricts_multisampling(VkLineRasterizationModeEXT mode)
+{
+   return mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT ||
+          mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT;
+}
+
 void
 Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng, const char *linked_fragments)
 {
@@ -350,6 +357,9 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng,
          continue;
       std::vector<const Source *> candidates;
       for (const Source &source : sources) {
+         /* Only the last pre-rasterization stage can specify Xfb. */
+         if ((source.flags & WRITES_XFB) && (used[STAGE_CONTROL] || used[STAGE_GEOMETRY]))
+            continue;
          /* With views the layer is not the shader's to choose. */
          if (source.stage == stage && !((source.flags & SETS_LAYER) && kind == PASS_MULTIVIEW) &&
              (stage != STAGE_FRAGMENT || !linked_fragments || !strcmp(source.name, linked_fragments)))
@@ -375,6 +385,19 @@ Programs::create_pipeline(scene_ubo_mode mode, PassKind kind, std::mt19937 &rng,
    /* Commands may only ask for sample locations which somebody has given. */
    if (p.state.plain && p.dynamic[STATE_SAMPLE_LOCATIONS_ENABLE_EXT])
       p.dynamic[STATE_SAMPLE_LOCATIONS_EXT] = true;
+
+   if (p.state.plain && p.dynamic[STATE_LINE_STIPPLE_ENABLE_EXT])
+      p.dynamic[STATE_LINE_STIPPLE_EXT] = true;
+
+   /* The line state in the pipeline create info constrains the three
+    * multisample enables even before we know what the draws will use. */
+   if (!p.state.plain && line_restricts_multisampling(p.state.line_mode)) {
+      p.state.alpha_to_coverage = p.state.alpha_to_one = p.state.sample_shading = false;
+      if (!p.dynamic[STATE_LINE_RASTERIZATION_MODE_EXT]) {
+         p.dynamic[STATE_ALPHA_TO_COVERAGE_ENABLE_EXT] = false;
+         p.dynamic[STATE_ALPHA_TO_ONE_ENABLE_EXT] = false;
+      }
+   }
 
    /* So that create() can tell which stages there are */
    for (unsigned stage = 0; stage < STAGES; stage++) {
@@ -727,6 +750,28 @@ StateCommands::match_counts()
 }
 
 void
+StateCommands::match_lines()
+{
+   if (!dynamic(STATE_LINE_RASTERIZATION_MODE_EXT) || !line_restricts_multisampling(line_mode_))
+      return;
+   const VkPrimitiveTopology topology = !pipeline_ || dynamic(STATE_PRIMITIVE_TOPOLOGY) ?
+      topology_ : topology_for(stages_, pipeline_->state.topology);
+   if (topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST && topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
+      return;
+
+   /* Shader objects may leave alpha-to-one unused. Consult the command
+    * buffer only for values supplied dynamically. */
+   const bool coverage = dynamic(STATE_ALPHA_TO_COVERAGE_ENABLE_EXT) ?
+      alpha_to_coverage_ : pipeline_ && pipeline_->state.alpha_to_coverage;
+   const bool one = dynamic(STATE_ALPHA_TO_ONE_ENABLE_EXT) ?
+      alpha_to_one_ : pipeline_ && pipeline_->state.alpha_to_one;
+   if (coverage || one || (pipeline_ && pipeline_->state.sample_shading)) {
+      line_mode_ = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT;
+      vk_->CmdSetLineRasterizationModeEXT(cmd_, line_mode_);
+   }
+}
+
+void
 StateCommands::change()
 {
    const unsigned state = pick(STATE_COUNT);
@@ -851,7 +896,10 @@ StateCommands::set(unsigned state, const GraphicsState &from)
    case STATE_DEPTH_CLIP_ENABLE_EXT: vk_->CmdSetDepthClipEnableEXT(cmd_, from.depth_clip); break;
    case STATE_PROVOKING_VERTEX_MODE_EXT: vk_->CmdSetProvokingVertexModeEXT(cmd_, from.provoking); break;
    case STATE_LINE_WIDTH: vk_->CmdSetLineWidth(cmd_, from.line_width); break;
-   case STATE_LINE_RASTERIZATION_MODE_EXT: vk_->CmdSetLineRasterizationModeEXT(cmd_, from.line_mode); break;
+   case STATE_LINE_RASTERIZATION_MODE_EXT:
+      line_mode_ = from.line_mode;
+      vk_->CmdSetLineRasterizationModeEXT(cmd_, line_mode_);
+      break;
    case STATE_LINE_STIPPLE_ENABLE_EXT: vk_->CmdSetLineStippleEnableEXT(cmd_, from.stipple); break;
    case STATE_LINE_STIPPLE_EXT:
       vk_->CmdSetLineStippleEXT(cmd_, from.stipple_factor, from.stipple_pattern);
@@ -868,9 +916,13 @@ StateCommands::set(unsigned state, const GraphicsState &from)
       vk_->CmdSetSampleMaskEXT(cmd_, VkSampleCountFlagBits(needed_samples_), &from.sample_mask);
       break;
    case STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
-      vk_->CmdSetAlphaToCoverageEnableEXT(cmd_, from.alpha_to_coverage);
+      alpha_to_coverage_ = from.alpha_to_coverage;
+      vk_->CmdSetAlphaToCoverageEnableEXT(cmd_, alpha_to_coverage_);
       break;
-   case STATE_ALPHA_TO_ONE_ENABLE_EXT: vk_->CmdSetAlphaToOneEnableEXT(cmd_, from.alpha_to_one); break;
+   case STATE_ALPHA_TO_ONE_ENABLE_EXT:
+      alpha_to_one_ = from.alpha_to_one;
+      vk_->CmdSetAlphaToOneEnableEXT(cmd_, alpha_to_one_);
+      break;
    case STATE_SAMPLE_LOCATIONS_ENABLE_EXT:
       /* The hardware has no freedom with a single sample. */
       vk_->CmdSetSampleLocationsEnableEXT(cmd_, from.custom_locations && needed_samples_ > 1);

@@ -30,6 +30,7 @@ enum {
    READS_IMAGE = 8,
    SETS_LAYER = 16,
    READS_LATE_PUSH = 32, /* words 8 to 11 */
+   WRITES_XFB = 64,
 };
 
 struct StageShader {
@@ -229,6 +230,7 @@ public:
     * buffer still has to set it, and can wait with that until the draw. */
    bool need_samples(uint32_t samples);
    void set_samples();
+   void match_lines();
    /* What the command buffer has set last, 0 if there is nothing */
    uint32_t samples() const { return known_[STATE_RASTERIZATION_SAMPLES_EXT] ? samples_ : 0; }
    /* Shader objects leave some state alone, which pipelines would set. */
@@ -262,6 +264,8 @@ private:
    const Pipeline *pipeline_ = nullptr;
    StageShaders stages_ = {};
    VkPrimitiveTopology topology_ = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; /* set by a command, as the others here */
+   VkLineRasterizationModeEXT line_mode_ = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+   bool alpha_to_coverage_ = false, alpha_to_one_ = false;
    uint32_t viewports_ = 0, scissors_ = 0, samples_ = 0;
    /* These depend on the number of samples: for how many they were set last */
    enum { SAMPLE_STATES = 4 };

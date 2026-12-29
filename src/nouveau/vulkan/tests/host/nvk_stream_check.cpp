@@ -1709,6 +1709,7 @@ Check::draw_nothing()
 void
 Check::draw()
 {
+   state_.match_lines();
    if (state_.need_samples(samples_))
       state_.set_samples();
    now_.vb = state_.vb;
