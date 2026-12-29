@@ -352,7 +352,7 @@ static void error_text(TG_GPU_ADAPTER *a, char *out)
     out[n]=0;
 }
 static NTSTATUS execute(TG_GPU_ADAPTER *a, TG_GPU_DEVICE *device,
-    struct tg_nvdec_escape *h, const void *in, void *out)
+    struct tg_nvdec_escape *h, const void *in, void *out, void *picture)
 {
     TG_NVDEC_ADAPTER *v=&a->Video;
     NTSTATUS status;
@@ -433,7 +433,7 @@ static NTSTATUS execute(TG_GPU_ADAPTER *a, TG_GPU_DEVICE *device,
         v->Operation="H.264 submission";
         status=!clock_live(a)?STATUS_DEVICE_NOT_READY:
             TgNvdecDecode(v->Backend,&q->pic,bitstream,q->bitstream_size,offsets,q->slice_count,
-                r+1,q->output_size,&st,&r->expected_syncpoint,&r->observed_syncpoint);
+                picture,q->output_size,&st,&r->expected_syncpoint,&r->observed_syncpoint);
         r->result=(UINT32)status;
         r->mbs_correctly_decoded=st.mbs_correctly_decoded; r->mbs_in_error=st.mbs_in_error;
         r->cycles=st.cycles; r->error_status=st.error_status; r->slice_header_error_code=st.slice_header_error_code;
@@ -467,11 +467,19 @@ static NTSTATUS APIENTRY escape(HANDLE adapter, const DXGKARG_ESCAPE *args)
     NTSTATUS status=TgGpuReferenceVideoDevice(&a->Engine,args->hDevice,&device);
     if (status!=STATUS_SUCCESS) return status;
     void *input=NULL, *output=NULL;
+    /* The input is captured first, and nothing is ever read back from the
+     * packet. So a picture can go straight to its place in there instead of
+     * megabytes of pool, which are cleared, filled and copied for each one.
+     * Everything else of an answer is put together in memory of the driver. */
+    UCHAR *answer=(UCHAR *)args->pPrivateDriverData+sizeof(h);
+    const BOOLEAN decode=h.command==TG_NVDEC_ESCAPE_DECODE &&
+        h.output_bytes>=sizeof(struct tg_nvdec_decode_result);
+    const UINT32 built=decode?(UINT32)sizeof(struct tg_nvdec_decode_result):h.output_bytes;
     if (h.input_bytes) input=ExAllocatePool2(POOL_FLAG_PAGED,h.input_bytes,TAG);
-    if (h.output_bytes) output=ExAllocatePool2(POOL_FLAG_PAGED,h.output_bytes,TAG);
-    if ((h.input_bytes && !input) || (h.output_bytes && !output)) status=STATUS_NO_MEMORY;
+    if (built) output=ExAllocatePool2(POOL_FLAG_PAGED,built,TAG);
+    if ((h.input_bytes && !input) || (built && !output)) status=STATUS_NO_MEMORY;
     else {
-        if (input) RtlCopyMemory(input,(const UCHAR *)args->pPrivateDriverData+sizeof(h),h.input_bytes);
+        if (input) RtlCopyMemory(input,answer,h.input_bytes);
         h.result=lock_gate(&a->Video.Gate);
         if(h.result==STATUS_SUCCESS) {
             h.result=TgGpuWaitForGate(&a->Queue.DispatchGate,&a->Queue.Stop);
@@ -481,7 +489,7 @@ static NTSTATUS APIENTRY escape(HANDLE adapter, const DXGKARG_ESCAPE *args)
                     (a->State!=TgGpuAdapterReady || a->Engine.Stopping || a->Engine.Resetting ||
                      a->Engine.RecoveryPending || a->ShutdownFinal))
                     h.result=STATUS_DEVICE_NOT_READY;
-                else h.result=execute(a,device,&h,input,output);
+                else h.result=execute(a,device,&h,input,output,answer+built);
                 if (h.result==STATUS_SUCCESS && a->Video.IoStatus!=STATUS_SUCCESS && h.command!=TG_NVDEC_ESCAPE_CLOSE)
                     h.result=a->Video.IoStatus;
                 if (a->Video.DispatchGateHeld) {
@@ -490,16 +498,16 @@ static NTSTATUS APIENTRY escape(HANDLE adapter, const DXGKARG_ESCAPE *args)
             }
             unlock(&a->Video.Gate);
         }
-        if (h.command==TG_NVDEC_ESCAPE_DECODE && output && h.output_bytes>=sizeof(struct tg_nvdec_decode_result)) {
+        if (decode) {
             struct tg_nvdec_decode_result *r=output;
             r->result=(UINT32)h.result;
             if (h.result!=STATUS_SUCCESS) {
                 r->bytes_written=0;
-                RtlZeroMemory(r+1,h.output_bytes-sizeof(*r));
+                RtlZeroMemory(answer+built,h.output_bytes-built);
             }
         }
         RtlCopyMemory(args->pPrivateDriverData,&h,sizeof(h));
-        if (output) RtlCopyMemory((UCHAR *)args->pPrivateDriverData+sizeof(h),output,h.output_bytes);
+        if (output) RtlCopyMemory(answer,output,built);
         status=STATUS_SUCCESS; /* delivery only; caller must inspect h.result */
     }
     if (input) ExFreePoolWithTag(input,TAG);
