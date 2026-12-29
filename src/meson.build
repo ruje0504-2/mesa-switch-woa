@@ -15,6 +15,20 @@ if (with_nouveau_vk and not with_tgd3d and host_machine.system() == 'windows' an
   add_project_arguments('-mno-ms-bitfields', language : ['c', 'cpp'])
 endif
 
+# The top-level SSE2 flags request stack realignment for 32-bit x86.
+# Clang on Windows already assumes only four-byte incoming alignment and
+# realigns when required, for example for spilled vectors. Keep GCC's
+# protection in mixed toolchains by checking the two languages separately.
+if (host_machine.system() == 'windows' and host_machine.cpu_family() == 'x86' and
+    get_option('sse2') and cc.get_id() != 'msvc')
+  if cc.get_id() == 'clang' and cc.has_argument('-mno-stackrealign')
+    add_project_arguments('-mno-stackrealign', language : 'c')
+  endif
+  if cpp.get_id() == 'clang' and cpp.has_argument('-mno-stackrealign')
+    add_project_arguments('-mno-stackrealign', language : 'cpp')
+  endif
+endif
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')
