@@ -83,6 +83,44 @@ static HRESULT create_view(Surface *surface, DXGI_FORMAT format, BYTE *storage)
    return surface->owner->error;
 }
 
+// Keep the sampled image distinct from the writable attachment. Copy through
+// the common command stream so previous writes and later reads stay ordered.
+HRESULT snapshot_target(Surface *src)
+{
+   if (!src->texture || src->levels != 1 || src->cube || src->volume || src->samples != 1 ||
+       src->externallyWritable || src->lockedLevels) return D3DERR_INVALIDCALL;
+   auto *dev = src->owner;
+   if (!src->feedback) {
+      std::unique_ptr<Surface> copy(new (std::nothrow) Surface{});
+      if (!copy) return E_OUTOFMEMORY;
+      copy->owner = dev;
+      copy->format = src->format;
+      copy->colorFormat = src->colorFormat;
+      copy->width = src->width;
+      copy->height = src->height;
+      copy->levels = 1;
+      D3D10DDI_MIPINFO mip{src->width, src->height, 1, src->width, src->height, 1};
+      D3D10DDIARG_CREATERESOURCE desc{};
+      desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+      desc.Format = color_resource_format(src->format);
+      desc.Usage = D3D10_DDI_USAGE_DEFAULT;
+      desc.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+      desc.SampleDesc.Count = desc.ArraySize = desc.MipLevels = 1;
+      desc.pMipInfoList = &mip;
+      dev->graphics.pfnCreateResource(dev->handle(), &desc, copy->resource(), {});
+      if (FAILED(dev->error)) return dev->error;
+      const HRESULT hr = create_view(copy.get(), copy->format, copy->view);
+      if (FAILED(hr)) {
+         dev->graphics.pfnDestroyResource(dev->handle(), copy->resource());
+         return hr;
+      }
+      src->feedback = std::move(copy);
+   }
+   dev->graphics.pfnResourceCopyRegion(dev->handle(), src->feedback->resource(), 0, 0, 0, 0,
+                                       src->resource(), 0, nullptr);
+   return dev->error;
+}
+
 HRESULT texture_view(Surface *surface, bool srgb, D3D10DDI_HSHADERRESOURCEVIEW *view)
 {
    if (srgb && !surface->srgbReady) {

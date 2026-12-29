@@ -1114,13 +1114,13 @@ static void render_texture_pixels(Run &r) {
    const auto bind = [&](UINT slot, HANDLE h, UINT sub = 0) {
       const D3DDDIARG_SETRENDERTARGET v{slot,h,sub}; return a.pfnSetRenderTarget(d,&v);
    };
-   const auto make = [&](bool cube, bool opaque, bool target, bool system) {
-      std::vector<D3DDDI_SURFACEINFO> info(cube ? 18 : 3);
+   const auto make = [&](bool cube, bool opaque, bool target, bool system, UINT levels = 3) {
+      std::vector<D3DDDI_SURFACEINFO> info(cube ? 18 : levels);
       for (UINT i = 0; i < info.size(); ++i) { info[i].Width = info[i].Height = 32 >> (i % 3); info[i].Depth = 1; }
       D3DDDIARG_CREATERESOURCE2 c{}; c.Format = opaque ? D3DDDIFMT_X8R8G8B8 : D3DDDIFMT_A8R8G8B8;
       c.Pool = system ? D3DDDIPOOL_SYSTEMMEM : D3DDDIPOOL_VIDEOMEMORY;
       c.Flags.Texture = 1; c.Flags.CubeMap = cube; c.Flags.RenderTarget = target;
-      c.SurfCount = UINT(info.size()); c.MipLevels = 3; c.pSurfList = info.data();
+      c.SurfCount = UINT(info.size()); c.MipLevels = levels; c.pSurfList = info.data();
       check(a.pfnCreateResource2(d,&c),"render-texture resource"); r.resources.push_back(c.hResource); return c.hResource;
    };
    const auto shader = [&](std::vector<UINT> code) {
@@ -1167,6 +1167,27 @@ static void render_texture_pixels(Run &r) {
       D3DDDIARG_BLT v{}; v.hSrcResource=src; v.hDstResource=dst; v.SrcSubResourceIndex=ss; v.DstSubResourceIndex=ds;
       v.SrcRect=c; v.DstRect=b; check(a.pfnBlt(d,&v),"render-texture Blt");
    };
+   // Sample a small bright center into the entire attachment, twice.
+   // A missing draw leaves the dark border. A stale snapshot leaves the first color.
+   {
+      const HANDLE rt = make(false,false,true,false,1), back = make(false,false,false,true,1);
+      check(bind(0,rt),"feedback target");
+      check(a.pfnSetTexture(d,0,rt),"feedback input");
+      check(a.pfnSetPixelShader(d,sampled[0]),"feedback shader");
+      const FLOAT uv[]{.5f,.5f,0,0};
+      const D3DDDIARG_SETVERTEXSHADERCONST c{0,1};
+      check(a.pfnSetVertexShaderConst(d,&c,uv),"feedback coordinates");
+      const RECT center{12,12,20,20}, full{0,0,32,32};
+      for (BYTE channel : {BYTE(80),BYTE(200)}) {
+         const Color tint{channel,60,30,180};
+         clear({0,0,0,0}); clear(tint,&center);
+         check(paint(),"feedback draw");
+         copy(back,0,rt,0,full,full);
+         r.target=back;
+         r.read("feedback-"+std::to_string(channel),tint);
+      }
+      check(a.pfnSetTexture(d,0,nullptr),"detach feedback");
+   }
    const FLOAT directions[6][3]{{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
    for (bool opaque : {false,true}) for (bool cube : {false,true}) {
       const std::string name=std::string("rttex-")+(opaque?"x8-":"a8-")+(cube?"cube":"2d");
@@ -1227,7 +1248,7 @@ static void render_texture_pixels(Run &r) {
       D3DDDIARG_UNLOCK unlock{}; unlock.hResource=back; unlock.SubResourceIndex=2; check(a.pfnUnlock(d,&unlock),"render-texture upload source unlock");
       r.lockedResource=nullptr; r.lockedSubresource=0; copy(src,2,back,2,{0,0,8,8},{0,0,8,8}); sample("-system-upload",0,2,blue);
    }
-   require(r.images-first==188,"render-texture image count");
+   require(r.images-first==190,"render-texture image count");
 }
 
 template<typename T> static std::vector<BYTE> format_bytes(std::initializer_list<T> values) {
@@ -2065,7 +2086,7 @@ int wmain(int argc, wchar_t **argv) {
       else if (samplers) sampler_pixels(run); else {
          pixels(run);if(streams || instancing || depth) stream_pixels(run);if(instancing || depth) instance_pixels(run);if(depth) depth_pixels(run);
       }
-      require(run.images==(fixedFragment?142u+legacy9_fixed_test::images+legacy9_point_test::images+legacy9_line_test::images+legacy9_semantic_test::images:linesSemantics?legacy9_line_test::images+legacy9_semantic_test::images:renderFlow?142u:msaaQueries?40u:resources?552u:rttex?299u:mrt?237u:bias?178u:samplers?126u:depth?220u:instancing?94u:streams?77u:48u),"complete image matrix");
+      require(run.images==(fixedFragment?142u+legacy9_fixed_test::images+legacy9_point_test::images+legacy9_line_test::images+legacy9_semantic_test::images:linesSemantics?legacy9_line_test::images+legacy9_semantic_test::images:renderFlow?142u:msaaQueries?40u:resources?554u:rttex?301u:mrt?237u:bias?178u:samplers?126u:depth?220u:instancing?94u:streams?77u:48u),"complete image matrix");
       run.close();
       require(run.contexts && run.contexts==run.contextsClosed && run.queues && run.queues==run.queuesClosed &&
          run.fences==2 && run.fencesClosed==2 && !run.cleanupErrors,"KMT/DDI cleanup");

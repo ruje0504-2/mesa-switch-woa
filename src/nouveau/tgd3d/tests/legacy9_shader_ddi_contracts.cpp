@@ -5702,6 +5702,34 @@ void native_render_target_textures()
       const UINT uploads = f.io.textureUploads, compiled = creates, maps = f.io.cbMapAttempts, views = f.io.viewCreates;
       CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.textureUploads == uploads &&
          creates == compiled && f.io.cbMapAttempts == maps && f.io.viewCreates == views);
+      if (!cube) {
+         desc.SurfCount = desc.MipLevels = 1;
+         auto *single = make();
+         bind.hRenderTarget = single;
+         CHECK(t.pfnSetRenderTarget(device, &bind) == S_OK && t.pfnSetTexture(device, 0, single) == S_OK);
+         const UINT before = f.io.draws, copies = f.io.imageCopies;
+         f.io.failImageCreate = true;
+         CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && !single->feedback);
+         f.io.failViewCreate = true;
+         CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && !single->feedback);
+         f.io.failCopy = true;
+         CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == E_OUTOFMEMORY && single->feedback);
+         CHECK(f.io.draws == before && f.io.imageCopies == copies);
+         auto *snapshot = single->feedback->common();
+         for (UINT i = 1; i <= 2; ++i) {
+            f.io.images.at(single->common())[0][0] = BYTE(31 * i);
+            CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK);
+            CHECK(f.io.draws == before + i && f.io.imageCopies == copies + i);
+            CHECK(f.device.stage[STAGE_PS].srv[0]->res == snapshot &&
+                  f.io.images.at(snapshot) == f.io.images.at(single->common()));
+         }
+         bind.hRenderTarget = output;
+         CHECK(t.pfnSetRenderTarget(device, &bind) == S_OK);
+         CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.io.imageCopies == copies + 2);
+         CHECK(f.device.stage[STAGE_PS].srv[0]->res == single->common());
+         CHECK(t.pfnDestroyResource(device, single) == S_OK && !f.io.images.count(snapshot));
+         std::puts("PASS: legacy9 2D feedback snapshot, retry, refresh, unbind and teardown");
+      }
       CHECK(t.pfnDestroyResource(device, output) == S_OK);
       CHECK(t.pfnDestroyResource(device, target) == S_OK && !f.legacy.targets[0] && !f.legacy.targets[1] && !f.legacy.sampled[0]);
       CHECK(!f.legacy.targetSubresources[0] && !f.legacy.targetSubresources[1]);

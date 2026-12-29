@@ -97,6 +97,7 @@ constexpr UINT vertex_ring_bytes = 2 * 1024 * 1024;
 constexpr UINT buffer_copy_limit = vertex_ring_bytes / 8;
 
 struct DrawState {
+   UINT copiedTargets = 0; // Per draw, shared by all sampler slots and both stages.
    Declaration *declarations = nullptr;
    HandleIndex<Declaration> declarationIndex; // The same, for lookup.
    Declaration *decl = nullptr;
@@ -1141,10 +1142,20 @@ static HRESULT texture_sampler(LegacyDevice *dev, SamplingState &s, Surface *tex
    if (texture && texture->textureDimension() != dimension) return D3DERR_INVALIDCALL;
    D3D10DDI_HSHADERRESOURCEVIEW srv{};
    if (texture) {
-      if (texture->target)
-         for (auto *target : dev->targets)
-            if (target == texture) return D3DERR_INVALIDCALL; // The SRV covers every mip/face.
       HRESULT hr = prepare_texture(texture);
+      if (FAILED(hr)) return hr;
+      if (texture->target) {
+         for (UINT i = 0; i < max_render_targets; ++i) {
+            if (dev->targets[i] != texture) continue;
+            if (!(dev->draw->copiedTargets & (1u << i))) {
+               hr = snapshot_target(texture);
+               if (FAILED(hr)) return hr;
+               dev->draw->copiedTargets |= 1u << i;
+            }
+            texture = texture->feedback.get();
+            break;
+         }
+      }
       if (SUCCEEDED(hr) && s.srgb && !texture->srgbReady) hr = texture_view(texture, true, &srv);
       if (FAILED(hr)) return hr;
       srv = {s.srgb ? texture->srgbView : texture->view};
@@ -2151,6 +2162,11 @@ static void trace_accepted_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, b
 
 static inline HRESULT finish_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UINT primitives, bool indexed, DrawResult result)
 {
+   // A subsequent draw must see this draw's writes even with no state change.
+   if (dev->draw && dev->draw->copiedTargets) {
+      dev->draw->copiedTargets = 0;
+      dev->stale = STALE_ALL;
+   }
    if (FAILED(result.value)) dev->refusedLine = result.line;
    else if (primitives && trace_enabled(TGD3D_TRACE_LEGACY9_DRAW)) trace_accepted_draw(dev, primitive, indexed);
    return result.value;

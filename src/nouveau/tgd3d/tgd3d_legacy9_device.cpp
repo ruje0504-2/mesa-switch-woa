@@ -1187,6 +1187,11 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
       } else dev->graphics.pfnDestroyRenderTargetView(dev->handle(), res->rtv());
    }
    if (res->depthTarget) dev->graphics.pfnDestroyDepthStencilView(dev->handle(),res->dsv());
+   if (auto *copy = res->feedback.get()) {
+      if (copy->srgbReady) dev->graphics.pfnDestroyShaderResourceView(dev->handle(), {copy->srgbView});
+      dev->graphics.pfnDestroyShaderResourceView(dev->handle(), {copy->view});
+      dev->graphics.pfnDestroyResource(dev->handle(), copy->resource());
+   }
    if (res->hasShadow) dev->graphics.pfnDestroyResource(dev->handle(),res->staging());
    for (auto &stream : dev->vertexStreams)
       if (stream == res) stream = nullptr;

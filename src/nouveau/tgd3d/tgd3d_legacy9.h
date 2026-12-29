@@ -212,6 +212,8 @@ struct Surface {
    const ColorFormat *colorFormat = nullptr;
    std::unique_ptr<BYTE[]> ownedBytes;
    std::unique_ptr<TextureLevel[]> texture;
+   // Private SRV storage for a draw which samples its own 2D attachment.
+   std::unique_ptr<Surface> feedback;
    UINT levels = 0, lockedLevels = 0;
    bool needsTextureUpload = false, cube = false, volume = false, srgbReady = false;
    UINT textureDimension() const { return volume ? 2 : cube ? 1 : 0; }
@@ -289,6 +291,7 @@ HRESULT APIENTRY volume_blt(HANDLE handle, const D3DDDIARG_VOLUMEBLT1 *args);
 HRESULT APIENTRY update_subresource(HANDLE handle, const D3DDDIARG_UPDATESUBRESOURCEUP *args);
 HRESULT update_subresource_locked(LegacyDevice *dev, const D3DDDIARG_UPDATESUBRESOURCEUP *args);
 HRESULT prepare_texture(Surface *surface);
+HRESULT snapshot_target(Surface *surface);
 HRESULT prepare_texture_subresource(Surface *surface, UINT subresource);
 HRESULT texture_view(Surface *surface, bool srgb, D3D10DDI_HSHADERRESOURCEVIEW *view);
 HRESULT texture_target_view(Surface *surface, UINT subresource);
