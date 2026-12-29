@@ -276,9 +276,15 @@ void cpu_texture(Device *dev, uint32_t stage, uint32_t slot, View *view, uint32_
 // or through its own first (or base) vertex; `first` is what the draw adds.
 bool stream_offset(const VertexBinding &vb, UINT expected, int64_t first)
 {
-   // Snapshot streams carry the already rebased data at a ring-relative offset.
+   // Copies in the ring are already rebased: they begin where the binding does
+   // or, as elements of one array, somewhere behind the start of the ring.
    return vb.buffer && (vb.buffer->usage == D3D10_DDI_USAGE_DYNAMIC ?
-      !expected && !first && !(vb.offset & 15) : int64_t(vb.offset) + first * vb.stride == expected);
+      !expected && (first ? first > 0 && !vb.offset : !(vb.offset & 15)) : int64_t(vb.offset) + first * vb.stride == expected);
+}
+// Copies may keep the distance of their vertices or leave out what is not read.
+bool stream_stride(const VertexBinding &vb, UINT expected)
+{
+   return vb.stride == expected || (vb.buffer->usage == D3D10_DDI_USAGE_DYNAMIC && vb.stride > expected && vb.stride <= 2 * expected);
 }
 
 void cpu_draw(D3D10DDI_HDEVICE h, UINT count, UINT start, INT base, bool indexed)
@@ -293,7 +299,7 @@ void cpu_draw(D3D10DDI_HDEVICE h, UINT count, UINT start, INT base, bool indexed
    CHECK(d->rasterizer && d->rasterizer->desc.ScissorEnable);
    const auto &vb = d->vb[0];
    const int64_t first = indexed ? int64_t(base) - nativeIo->expectedIndexBase : int64_t(start);
-   CHECK(vb.stride == nativeIo->expectedStride && stream_offset(vb, nativeIo->expectedOffset, first) && nativeIo->memory.count(vb.buffer));
+   CHECK(stream_offset(vb, nativeIo->expectedOffset, first) && stream_stride(vb, nativeIo->expectedStride) && nativeIo->memory.count(vb.buffer));
    if (nativeIo->drawsInFlight) vb.buffer->sliceLastUse = d->recordingSeq();
    const auto &bytes = nativeIo->memory.at(vb.buffer);
    if (indexed) {
@@ -3811,7 +3817,7 @@ void native_vertex_formats()
       CHECK(layout->vkFormat(0) == expected.format.vk && layout->elements[0].AlignedByteOffset == 4);
       CHECK(layout->numericClasses == (expected.format.wOne ? 3u : 0u));
       const auto &vb = d->vb[0];
-      CHECK(vb.buffer && vb.stride == expected.stride && stream_offset(vb, expected.offset, first));
+      CHECK(stream_offset(vb, expected.offset, first) && stream_stride(vb, expected.stride));
       const auto &memory = nativeIo->memory.at(vb.buffer);
       for (UINT i = 0; i < 3; ++i) {
          const UINT offset = vb.offset + (first + i) * vb.stride + 4;
@@ -3895,7 +3901,7 @@ void native_diffuse_input()
       auto *d = D(h);
       // The SM2 declarations v2/v5/v8 compile to consecutive Vulkan input locations.
       constexpr UINT position = 0, color0 = 1, color1 = 2;
-      CHECK(count == 3 && !first && d->inputLayout && d->inputLayout->count == 3 &&
+      CHECK(count == 3 && d->inputLayout && d->inputLayout->count == 3 &&
             d->inputLayout->registerMask == ((1u << position) | (1u << color0) | (1u << color1)));
       for (UINT i = 0; i < d->inputLayout->count; ++i) {
          const auto &e = d->inputLayout->elements[i];
@@ -3907,13 +3913,13 @@ void native_diffuse_input()
             CHECK(vb.buffer && e.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
             DWORD value;
             const auto &bytes = nativeIo->memory.at(vb.buffer);
-            const uint64_t start = uint64_t(vb.offset) + e.AlignedByteOffset;
+            const uint64_t start = uint64_t(vb.offset) + uint64_t(first) * vb.stride + e.AlignedByteOffset;
             CHECK(start + uint64_t(count - 1) * vb.stride + sizeof(value) <= bytes.size());
             if (!explicitDiffuse) CHECK(start == 0 && bytes.size() == sizeof(value));
             std::memcpy(&value, bytes.data() + size_t(start), sizeof(value));
             CHECK(value == (explicitDiffuse ? 0x80204060u : 0xffffffffu));
             CHECK(explicitDiffuse ? vb.stride == 16 : !vb.stride && vb.buffer->usage == D3D10_DDI_USAGE_IMMUTABLE);
-         } else CHECK(e.InputRegister == position && vb.buffer && e.InputSlot == 0);
+         } else CHECK(e.InputRegister == position && stream_offset(vb, 0, first) && e.InputSlot == 0);
       }
       ++nativeIo->draws;
    };
@@ -3983,6 +3989,642 @@ void native_diffuse_input()
    CHECK(t.pfnSetRenderState(dev,&dither)==D3DERR_NOTAVAILABLE && draw()==S_OK);
 }
 
+// What the GPU reads for draws from the rings, and that nothing writes there
+// again before a discard.
+struct RingReads {
+   struct Read { Resource *buffer; size_t at; std::vector<BYTE> bytes; };
+   std::vector<Read> kept;
+   std::array<std::vector<BYTE>, 2> inputs; // Of the last draw, by location.
+   UINT draws = 0, instances = 0, topology = 0;
+   size_t vertexEnd = SIZE_MAX, indexEnd = SIZE_MAX; // What the rings are filled to.
+
+   void keep(Resource *buffer, size_t first, size_t end, size_t &filled)
+   {
+      if (buffer->usage != D3D10_DDI_USAGE_DYNAMIC) return;
+      filled = end;
+      const auto &memory = nativeIo->memory.at(buffer);
+      kept.push_back({buffer, first, {memory.begin() + first, memory.begin() + end}});
+   }
+   void discarded(Resource *buffer)
+   {
+      const auto &memory = nativeIo->memory.at(buffer);
+      for (const auto &read : kept)
+         CHECK(read.buffer != buffer || std::equal(read.bytes.begin(), read.bytes.end(), memory.begin() + read.at));
+      kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const Read &read) { return read.buffer == buffer; }), kept.end());
+   }
+   void draw(const Device *d, UINT count, UINT start, INT base, bool indexed, UINT number)
+   {
+      const auto &layout = *d->inputLayout;
+      std::vector<int64_t> vertices(count);
+      for (UINT i = 0; i < count; ++i) vertices[i] = int64_t(start) + i;
+      if (indexed) {
+         const UINT size = d->indexFormat == DXGI_FORMAT_R32_UINT ? 4 : 2;
+         const size_t at = d->indexOffset + size_t(start) * size;
+         const auto &memory = nativeIo->memory.at(d->indexBuffer);
+         CHECK(at + size_t(count) * size <= memory.size());
+         for (UINT i = 0; i < count; ++i) {
+            UINT value = 0;
+            std::memcpy(&value, memory.data() + at + size_t(i) * size, size);
+            vertices[i] = int64_t(value) + base;
+         }
+         keep(d->indexBuffer, at, at + size_t(count) * size, indexEnd);
+      }
+      for (auto &input : inputs) input.clear();
+      for (UINT element = 0; element < layout.count; ++element) {
+         const auto &e = layout.elements[element];
+         const auto &vb = d->vb[e.InputSlot];
+         const UINT bytes = e.Format == DXGI_FORMAT_B8G8R8A8_UNORM ? 4 : 12;
+         auto &out = inputs.at(e.InputRegister);
+         if (!vb.buffer) { out.assign(size_t(count) * bytes, 0); continue; }
+         const auto &memory = nativeIo->memory.at(vb.buffer);
+         CHECK(vb.stride <= 2048 && !((vb.offset | vb.stride | e.AlignedByteOffset) & 3)); // The GPU takes no others.
+         size_t first = SIZE_MAX, end = 0;
+         for (const int64_t vertex : vertices) {
+            CHECK(vertex >= 0);
+            const size_t at = vb.offset + size_t(vertex) * vb.stride + e.AlignedByteOffset;
+            CHECK(at + bytes <= memory.size());
+            out.insert(out.end(), memory.begin() + at, memory.begin() + at + bytes);
+            first = std::min(first, at); end = std::max(end, at + bytes);
+         }
+         keep(vb.buffer, first, end, vertexEnd);
+      }
+      ++draws;
+      instances = number;
+      topology = UINT(d->topology);
+   }
+};
+RingReads *ringReads;
+
+// Shaders and declarations for draws from memory of the application, and a GPU
+// which fetches the vertices.
+struct MemoryFixture : NativeFixture {
+   // The position alone, also with a texture coordinate or a colour, which the
+   // declaration may lack. The last one has registers up to c3, the others c0.
+   enum Reads : UINT { Position, Coordinate, Color };
+   // Declarations: position first, position at byte 8, a coordinate behind the
+   // position, one in the second stream, position far behind.
+   enum : UINT { Plain, Shifted, Textured, TwoStreams, Wide, LayoutCount };
+   RingReads gpu;
+   HANDLE shaders[3]{}, layouts[LayoutCount]{};
+
+   MemoryFixture()
+   {
+      ringReads = &gpu;
+      auto &graphics = legacy.graphics;
+      auto &caps = adapter.vk.caps;
+      caps.bresenhamLines = caps.geometryShader = caps.depthClamp = caps.instanceDivisor = true;
+      graphics.pfnDraw = [](D3D10DDI_HDEVICE h, UINT count, UINT start) APIENTRY { ringReads->draw(D(h), count, start, 0, false, 1); };
+      graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
+         ringReads->draw(D(h), count, start, base, true, 1);
+      };
+      graphics.pfnDrawIndexedInstanced = [](D3D10DDI_HDEVICE h, UINT count, UINT instances, UINT start, INT base, UINT) APIENTRY {
+         ringReads->draw(D(h), count, start, base, true, instances);
+      };
+      graphics.pfnDynamicIABufferMapDiscard = [](D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, UINT sub, D3D10_DDI_MAP mode, UINT flags,
+                                                 D3D10DDI_MAPPED_SUBRESOURCE *out) APIENTRY {
+         ringReads->discarded(R(buffer));
+         cpu_map(h, buffer, sub, mode, flags, out);
+      };
+      const std::vector<UINT> codes[]{
+         {0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x03000005, 0xc00f0000, 0x90e40000, 0xa0e40000, 0xffff},
+         {0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x80000005, 0x900f0001,
+            0x03000005, 0xc00f0000, 0x90e40000, 0xa0e40000, 0x02000001, 0xe00f0000, 0x90e40001, 0xffff},
+         {0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x0200001f, 0x8000000a, 0x900f0001,
+            0x03000005, 0xc00f0000, 0x90e40000, 0xa0e40003, 0x02000001, 0xd00f0000, 0x90e40001, 0xffff}};
+      for (UINT i = 0; i < 3; ++i) {
+         D3DDDIARG_CREATEVERTEXSHADERFUNC v{UINT(codes[i].size() * 4)};
+         CHECK(table.pfnCreateVertexShaderFunc(&legacy, &v, codes[i].data()) == S_OK);
+         shaders[i] = v.ShaderHandle;
+      }
+      const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+      D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+      CHECK(table.pfnCreatePixelShader(&legacy, &p, ps) == S_OK && table.pfnSetPixelShader(&legacy, p.ShaderHandle) == S_OK);
+      constexpr BYTE method = D3DDECLMETHOD_DEFAULT, position = D3DDECLUSAGE_POSITION, coordinate = D3DDECLUSAGE_TEXCOORD;
+      const std::vector<D3DDDIVERTEXELEMENT> elements[LayoutCount]{
+         {{0, 0, D3DDECLTYPE_FLOAT3, method, position, 0}},
+         {{0, 8, D3DDECLTYPE_FLOAT3, method, position, 0}},
+         {{0, 0, D3DDECLTYPE_FLOAT3, method, position, 0}, {0, 12, D3DDECLTYPE_FLOAT3, method, coordinate, 0}},
+         {{0, 0, D3DDECLTYPE_FLOAT3, method, position, 0}, {1, 4, D3DDECLTYPE_FLOAT3, method, coordinate, 0}},
+         {{0, 1100, D3DDECLTYPE_FLOAT3, method, position, 0}}};
+      for (UINT i = 0; i < LayoutCount; ++i) {
+         D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+         decl.NumVertexElements = UINT(elements[i].size());
+         CHECK(table.pfnCreateVertexShaderDecl(&legacy, &decl, elements[i].data()) == S_OK);
+         layouts[i] = decl.ShaderHandle;
+      }
+      use(Position, Plain);
+   }
+   ~MemoryFixture() { ringReads = nullptr; }
+   void use(UINT reads, UINT layout)
+   {
+      CHECK(table.pfnSetVertexShaderFunc(&legacy, shaders[reads]) == S_OK && table.pfnSetVertexShaderDecl(&legacy, layouts[layout]) == S_OK);
+   }
+   void stream(const void *data, UINT stride, UINT number = 0)
+   {
+      const D3DDDIARG_SETSTREAMSOURCEUM bind{number, stride};
+      CHECK(table.pfnSetStreamSourceUm(&legacy, &bind, data) == S_OK);
+   }
+   void instances(UINT count)
+   {
+      const D3DDDIARG_SETSTREAMSOURCEFREQ frequency{0, count > 1 ? D3DSTREAMSOURCE_INDEXEDDATA | count : 1};
+      CHECK(table.pfnSetStreamSourceFreq(&legacy, &frequency) == S_OK);
+   }
+};
+
+// Draws from memory of the application with others in between. Whatever way
+// the driver takes, the GPU reads what the memory held at the time of the call,
+// with the state of that time, and draws with vertices of one size which
+// follow each other share their bindings.
+void native_memory_draws(uint32_t seed)
+{
+   MemoryFixture f;
+   auto &gpu = f.gpu;
+   auto &t = f.table;
+   const HANDLE device = &f.legacy;
+   constexpr UINT Position = MemoryFixture::Position, Coordinate = MemoryFixture::Coordinate, Color = MemoryFixture::Color;
+   std::mt19937 random(seed);
+   const auto pick = [&](UINT n) { return UINT(random() % n); };
+   constexpr UINT memoryBytes = 1 << 20, indexBytes = 1 << 16, bufferBytes = 1 << 14;
+   std::vector<BYTE> memory(memoryBytes), indexMemory(indexBytes + 1), content(bufferBytes);
+   for (auto *bytes : {&memory, &content}) for (BYTE &byte : *bytes) byte = BYTE(random() % unwritten);
+   std::vector<uint16_t> numbers(300);
+   for (auto &number : numbers) number = uint16_t(pick(100));
+   Surface *const buffer = native_buffer(f, content.data(), bufferBytes);
+   Surface *const indexBuffer = native_buffer(f, numbers.data(), UINT(numbers.size() * 2), false, 2);
+
+   struct Stream { const BYTE *data; UINT stride; } streams[2]{};
+   UINT layout = 0, reads = Position, plainDraws = 0, shared = 0, refused = 0, failures = 0, inPlace = 0, discards = 0;
+   float registers[2][16]{}; // Of the vertex and the pixel shader.
+   // What the last draw left bound if it came from the ring as elements of an array.
+   struct Ring { UINT stride = 0, layout = 0, reads = 0, indexSize = 0; } ring;
+   bool settled = false; // The last draw left all of the state as triangles need it.
+   const UINT strides[]{12, 16, 20, 24, 28, 32, 36, 40, 48, 52, 64, 13, 22, 100, 0};
+   const auto extent = [&](UINT stream) {
+      return stream ? 16u : layout == 1 ? 20u : layout == 2 && reads == Coordinate ? 24u : 12u;
+   };
+   for (UINT step = 0; step < 4000; ++step) {
+      // The state of the draw.
+      if (!pick(6)) { reads = pick(3); CHECK(t.pfnSetVertexShaderFunc(device, f.shaders[reads]) == S_OK); }
+      if (!pick(6)) { layout = pick(4); CHECK(t.pfnSetVertexShaderDecl(device, f.layouts[layout]) == S_OK); }
+      if (!pick(4)) { // Also those which the shader does not read until another one does.
+         const D3DDDIARG_SETVERTEXSHADERCONST one{pick(4), 1};
+         registers[0][4 * one.Register + pick(4)] = float(step);
+         CHECK(t.pfnSetVertexShaderConst(device, &one, registers[0] + 4 * one.Register) == S_OK);
+      }
+      if (!pick(8)) {
+         const D3DDDIARG_SETPIXELSHADERCONST one{0, 1};
+         registers[1][pick(4)] = float(step);
+         CHECK(t.pfnSetPixelShaderConst(device, &one, registers[1]) == S_OK);
+      }
+      // The draw itself.
+      const bool fromBuffer = !pick(8), indexed = pick(5) < 2, instanced = indexed && !pick(20), second = pick(2);
+      const D3DPRIMITIVETYPE primitive = !pick(40) ? D3DPT_LINELIST : pick(3) ? D3DPT_TRIANGLELIST : pick(2) ? D3DPT_TRIANGLESTRIP : D3DPT_TRIANGLEFAN;
+      const UINT primitives = 1 + (fromBuffer ? pick(30) : pick(8) ? pick(12) : pick(3) ? pick(200) : pick(3000));
+      const UINT count = primitive == D3DPT_TRIANGLELIST ? 3 * primitives : primitive == D3DPT_LINELIST ? 2 * primitives : primitives + 2;
+      const UINT minimum = indexed ? pick(40) : 0, range = indexed ? 3 + pick(pick(10) ? 60 : 1000) : count;
+      const UINT firstVertex = fromBuffer || !second ? pick(30) : 0, firstByte = !fromBuffer && second ? pick(500) : 0;
+      if (fromBuffer) {
+         const UINT stride = 12 + 4 * pick(3) + 8 * (layout == 1) + 12 * (layout == 2);
+         for (UINT i = 0; i < 2; ++i) {
+            streams[i] = {content.data() + 16 * i, stride + 4 * i};
+            const D3DDDIARG_SETSTREAMSOURCE bind{i, buffer, 16 * i, streams[i].stride};
+            CHECK(t.pfnSetStreamSource(device, &bind) == S_OK);
+         }
+         if (indexed) {
+            const D3DDDIARG_SETINDICES bind{indexBuffer, 2};
+            CHECK(t.pfnSetIndices(device, &bind) == S_OK);
+         }
+      } else {
+         const UINT sizes = !pick(4) ? UINT(std::size(strides)) : 4;
+         for (UINT i = 0; i < 2; ++i) {
+            const bool known = streams[i].data >= memory.data() && streams[i].data < memory.data() + memory.size();
+            if (known && pick(3)) continue; // The next draw may use the same memory with other contents.
+            streams[i] = {memory.data() + pick(5000), strides[pick(sizes)]};
+            f.stream(streams[i].data, streams[i].stride, i);
+         }
+      }
+      const BYTE *const memoryEnd = fromBuffer ? content.data() + content.size() : memory.data() + memory.size();
+      const bool twoStreams = layout == 3 && reads == Coordinate;
+      bool possible = true;
+      for (UINT i = 0; i <= UINT(twoStreams); ++i) {
+         if (!fromBuffer || indexed) // Indices of the buffer are below 100.
+            possible &= uint64_t(firstVertex + minimum + range + 100) * streams[i].stride + firstByte + 100 <= uint64_t(memoryEnd - streams[i].data);
+         else
+            possible &= uint64_t(firstVertex + range) * streams[i].stride + 100 <= uint64_t(memoryEnd - streams[i].data);
+      }
+      if (!possible) continue;
+      if (instanced) f.instances(3);
+      const UINT indexSize = fromBuffer || pick(4) ? 2 : 4, startIndex = pick(20), skew = pick(4) ? 0 : pick(2);
+      std::vector<UINT> vertices(count);
+      bool valid = true;
+      BYTE *const indexData = indexMemory.data() + skew;
+      if (indexed && fromBuffer) {
+         if (startIndex + count > numbers.size()) { if (instanced) f.instances(1); continue; }
+         for (UINT i = 0; i < count; ++i) vertices[i] = numbers[startIndex + i];
+      } else if (indexed) {
+         const UINT used = pick(8) ? range : 1 + pick(2), above = pick(range - used + 1); // Also no more than one or two vertices.
+         for (UINT i = 0; i < count; ++i) vertices[i] = minimum + above + (pick(3) ? std::min(i, used - 1) : pick(used));
+         if (!pick(20)) {
+            valid = false;
+            vertices[pick(count)] = pick(2) && minimum ? minimum - 1 : minimum + range;
+         }
+         for (UINT i = 0; i < count; ++i) std::memcpy(indexData + size_t(startIndex + i) * indexSize, &vertices[i], indexSize);
+      } else {
+         for (UINT i = 0; i < count; ++i) vertices[i] = i;
+      }
+      std::array<std::vector<BYTE>, 2> expected;
+      for (UINT input = 0; input < (reads ? 2u : 1u); ++input) {
+         const UINT stream = input && twoStreams, offset = input ? (twoStreams ? 4 : 12) : layout == 1 ? 8 : 0;
+         const UINT bytes = input && reads == Color ? 4 : 12;
+         for (const UINT vertex : vertices) {
+            const BYTE *from = streams[stream].data + uint64_t(firstVertex + vertex) * streams[stream].stride + (stream ? 0 : firstByte) + offset;
+            if (input && (reads == Color || layout < 2)) expected[input].insert(expected[input].end(), bytes, reads == Color ? 0xff : 0);
+            else if (valid) expected[input].insert(expected[input].end(), from, from + bytes);
+         }
+      }
+      bool strideRefused = false;
+      for (UINT i = 0; i <= UINT(twoStreams); ++i) strideRefused |= streams[i].stride && streams[i].stride < extent(i);
+      const bool failVertices = !pick(60), failIndices = !pick(60);
+      f.io.failVertexMap = failVertices; f.io.failIndexMap = failIndices;
+      f.device.dirty = 0;
+      const UINT before = gpu.draws, discarded = f.io.vertexDiscards + f.io.indexDiscards;
+      // Whether the rings have room in any case.
+      constexpr size_t ringBytes = 2 << 20;
+      const bool room = gpu.vertexEnd < ringBytes && gpu.vertexEnd + size_t(range + 2) * streams[0].stride + 64 <= ringBytes &&
+         (!indexed || (gpu.indexEnd < ringBytes && gpu.indexEnd + size_t(count) * indexSize + 32 <= ringBytes));
+      HRESULT hr;
+      if (indexed && !fromBuffer && second) {
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 args{primitive, INT(firstByte), minimum, range, startIndex * indexSize, primitives};
+         hr = t.pfnDrawIndexedPrimitive2(device, &args, indexSize, indexData, nullptr);
+      } else if (indexed) {
+         if (!fromBuffer) CHECK(t.pfnSetIndicesUm(device, indexSize, indexData) == S_OK);
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{primitive, INT(firstVertex), fromBuffer ? 0 : minimum, fromBuffer ? 100 : range, startIndex, primitives};
+         hr = t.pfnDrawIndexedPrimitive(device, &args);
+      } else if (!fromBuffer && second) {
+         const D3DDDIARG_DRAWPRIMITIVE2 args{primitive, firstByte, primitives};
+         hr = t.pfnDrawPrimitive2(device, &args);
+      } else {
+         const D3DDDIARG_DRAWPRIMITIVE args{primitive, firstVertex, primitives};
+         hr = t.pfnDrawPrimitive(device, &args, nullptr);
+      }
+      const bool failed = (failVertices && !f.io.failVertexMap) || (failIndices && !f.io.failIndexMap);
+      f.io.failVertexMap = f.io.failIndexMap = false;
+      const bool discard = f.io.vertexDiscards + f.io.indexDiscards != discarded;
+      discards += discard;
+      if (instanced) f.instances(1);
+      if (!valid || strideRefused || failed) {
+         CHECK(gpu.draws == before && (failed ? hr == E_OUTOFMEMORY : hr == (strideRefused ? D3DERR_INVALIDCALL : E_INVALIDARG)));
+         ++(failed ? failures : refused);
+         if (failed) ring = {};
+         settled &= !failed && !instanced && primitive != D3DPT_LINELIST;
+         if (indexed && !fromBuffer && gpu.indexEnd < ringBytes) gpu.indexEnd += size_t(count) * indexSize + 16;
+         continue;
+      }
+      CHECK(hr == S_OK && gpu.draws == before + 1 && gpu.instances == (instanced ? 3u : 1u));
+      CHECK(gpu.inputs == expected && (primitive == D3DPT_LINELIST || gpu.topology == UINT(primitive)));
+      for (const UINT stage : {STAGE_VS, STAGE_PS})
+         CHECK(!std::memcmp(f.io.memory.at(f.device.stage[stage].cb[UINT(ShaderBuffer::Float)]).data(), registers[stage == STAGE_PS],
+                            stage == STAGE_VS && reads == Color ? 64 : 16));
+      ++(fromBuffer ? inPlace : plainDraws);
+      // Which of them have to share the bindings of the ring.
+      const UINT stride = streams[0].stride;
+      const bool array = !fromBuffer && !twoStreams && !instanced && primitive != D3DPT_LINELIST && !(stride & 3) && stride &&
+         stride <= 2 * extent(0) && uint64_t(range) * stride <= 64 * 1024 && (!indexed || primitive != D3DPT_TRIANGLESTRIP);
+      const bool complete = !std::exchange(settled, !instanced && primitive != D3DPT_LINELIST);
+      if (!array || complete || !room) { ring = {}; continue; }
+      if (!discard && ring.stride == stride && ring.layout == layout && ring.reads == reads && (!indexed || ring.indexSize == indexSize)) {
+         CHECK(!(f.device.dirty & (DIRTY_VERTEX_BUFFERS | DIRTY_VERTEX_INPUT | DIRTY_INDEX_BUFFER)));
+         ++shared;
+      }
+      ring = discard ? Ring{} : Ring{stride, layout, reads, indexed ? indexSize : ring.indexSize};
+      // The memory belongs to the application again.
+      for (UINT i = 0; i < 20; ++i) memory[pick(20000)] = BYTE(random() % unwritten);
+   }
+   for (Resource *kept : {gpu.kept.empty() ? nullptr : gpu.kept.front().buffer, gpu.kept.empty() ? nullptr : gpu.kept.back().buffer})
+      if (kept) gpu.discarded(kept);
+   std::printf("PASS: seed %u: %u draws from memory, %u with the bindings of the draw before, %u from buffers in between, %u refused, "
+               "%u failed, %u discards\n", seed, plainDraws, shared, inPlace, refused, failures, discards);
+   CHECK(plainDraws > 2000 && shared > 300 && refused > 100 && failures > 20 && inPlace > 200 && discards > 2);
+   CHECK(t.pfnDestroyResource(device, buffer) == S_OK && t.pfnDestroyResource(device, indexBuffer) == S_OK);
+}
+
+// At the limits the short way for draws from memory and the general one answer
+// alike, and neither touches more of the memory than the draw needs: the pages
+// around it are out of bounds.
+void native_memory_limits()
+{
+   MemoryFixture f;
+   auto &t = f.table;
+   const HANDLE device = &f.legacy;
+   constexpr size_t page = 4096;
+   struct Region {
+      BYTE *all, *begin, *end;
+      Region()
+      {
+         all = static_cast<BYTE *>(VirtualAlloc(nullptr, 6 * page, MEM_RESERVE, PAGE_NOACCESS));
+         begin = all + page; end = begin + 4 * page;
+         CHECK(all && VirtualAlloc(begin, 4 * page, MEM_COMMIT, PAGE_READWRITE) == begin);
+      }
+      ~Region() { VirtualFree(all, 0, MEM_RELEASE); }
+   } memory, indexMemory;
+   for (size_t i = 0; i < 4 * page; ++i) memory.begin[i] = BYTE(i * 37 % unwritten);
+
+   // Draws after one which leaves nothing to hand over but its own bindings,
+   // then with all state to hand over again, which is the general way.
+   const float usual[9]{};
+   const BYTE constant[1200]{};
+   UINT compared = 0;
+   const auto alike = [&](HRESULT expected, UINT count, auto &&draw) {
+      std::array<std::vector<BYTE>, 2> inputs[2];
+      for (UINT general = 0; general < 2; ++general) {
+         f.stream(constant, 0);
+         const D3DDDIARG_DRAWPRIMITIVE plain{D3DPT_TRIANGLELIST, 0, 1};
+         CHECK(t.pfnDrawPrimitive(device, &plain, nullptr) == S_OK);
+         const UINT before = f.gpu.draws;
+         f.gpu.inputs = {};
+         CHECK(draw(general != 0) == expected && f.gpu.draws == before + count);
+         inputs[general] = f.gpu.inputs;
+      }
+      CHECK(inputs[0] == inputs[1] && (count || inputs[0][0].empty()));
+      ++compared;
+   };
+   const auto complete = [&](bool general) { if (general) f.legacy.stale = STALE_ALL; };
+   const auto plain_draw = [&](const void *data, UINT stride, D3DPRIMITIVETYPE primitive, UINT primitives, UINT first, UINT bytes, bool offset) {
+      return [=, &f, &t](bool general) {
+         f.stream(data, stride);
+         complete(general);
+         const D3DDDIARG_DRAWPRIMITIVE one{primitive, first, primitives};
+         const D3DDDIARG_DRAWPRIMITIVE2 two{primitive, bytes, primitives};
+         return offset ? t.pfnDrawPrimitive2(device, &two) : t.pfnDrawPrimitive(device, &one, nullptr);
+      };
+   };
+   const auto indexed_draw = [&](const void *data, UINT stride, D3DPRIMITIVETYPE primitive, UINT primitives, INT base, UINT minimum, UINT range,
+                                 const void *indices, UINT size, UINT start, bool offset) {
+      return [=, &f, &t](bool general) {
+         f.stream(data, stride);
+         if (!offset) CHECK(t.pfnSetIndicesUm(device, size, indices) == S_OK);
+         complete(general);
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE one{primitive, base, minimum, range, start, primitives};
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 two{primitive, base, minimum, range, start, primitives};
+         return offset ? t.pfnDrawIndexedPrimitive2(device, &two, size, indices, nullptr) : t.pfnDrawIndexedPrimitive(device, &one);
+      };
+   };
+   const auto at = [](const void *address, int64_t bytes) { // Also outside of the memory.
+      return reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(address) + uintptr_t(bytes));
+   };
+
+   for (const UINT layout : {MemoryFixture::Plain, MemoryFixture::Shifted}) {
+      f.use(MemoryFixture::Position, layout);
+      const UINT extent = layout == MemoryFixture::Plain ? 12 : 20;
+      for (const UINT stride : {20u, 24u, 28u, 40u}) for (const UINT primitives : {1u, 2u, 7u, 17u, 100u}) {
+         const UINT count = 3 * primitives, bytes = (count - 1) * stride + extent;
+         for (const void *data : {static_cast<const void *>(memory.begin), at(memory.end, -int64_t(bytes))}) {
+            alike(S_OK, 1, plain_draw(data, stride, D3DPT_TRIANGLELIST, primitives, 0, 0, false));
+            alike(S_OK, 1, plain_draw(at(data, -5 * int64_t(stride)), stride, D3DPT_TRIANGLELIST, primitives, 5, 0, false));
+            alike(S_OK, 1, plain_draw(at(data, -70), stride, D3DPT_TRIANGLELIST, primitives, 0, 70, true));
+            alike(S_OK, 1, plain_draw(data, stride, D3DPT_TRIANGLESTRIP, count - 2, 0, 0, false));
+            // The indices refer to some vertices in the middle of their range
+            // only and end where their memory does.
+            for (const UINT size : {2u, 4u}) {
+               constexpr UINT minimum = 100, below = 9;
+               BYTE *const indices = indexMemory.end - count * size;
+               for (UINT i = 0; i < count; ++i) { const UINT value = minimum + below + i; std::memcpy(indices + i * size, &value, size); }
+               const auto *zero = at(data, -int64_t(minimum + below) * stride);
+               const UINT range = below + count + 11;
+               alike(S_OK, 1, indexed_draw(zero, stride, D3DPT_TRIANGLELIST, primitives, 0, minimum, range, indices, size, 0, false));
+               alike(S_OK, 1, indexed_draw(at(zero, -3 * int64_t(stride)), stride, D3DPT_TRIANGLELIST, primitives, 3, minimum, range,
+                                           at(indices, -int64_t(8 * size)), size, 8, false));
+               alike(S_OK, 1, indexed_draw(at(zero, 3 * int64_t(stride)), stride, D3DPT_TRIANGLEFAN, count - 2, -3, minimum, range, indices, size, 0, false));
+               alike(S_OK, 1, indexed_draw(at(zero, -50), stride, D3DPT_TRIANGLELIST, primitives, 50, minimum, range,
+                                           at(indices, -40), size, 40, true));
+               alike(S_OK, 1, indexed_draw(at(zero, 50), stride, D3DPT_TRIANGLELIST, primitives, -50, minimum, range, indices, size, 0, true));
+               // One more or less is not in the range.
+               alike(E_INVALIDARG, 0, indexed_draw(zero, stride, D3DPT_TRIANGLELIST, primitives, 0, minimum + below + 1, range, indices, size, 0, false));
+               alike(E_INVALIDARG, 0, indexed_draw(zero, stride, D3DPT_TRIANGLELIST, primitives, 0, minimum, below + count - 1, indices, size, 0, false));
+               alike(S_OK, 1, indexed_draw(zero, stride, D3DPT_TRIANGLELIST, primitives, 0, minimum + below, count, indices, size, 0, false));
+            }
+         }
+      }
+   }
+
+   // Addresses which do not exist.
+   f.use(MemoryFixture::Position, MemoryFixture::Plain);
+   const auto *last = reinterpret_cast<const BYTE *>(UINTPTR_MAX);
+   uint16_t few[]{0, 1, 2};
+   alike(E_INVALIDARG, 0, plain_draw(last - 34, 12, D3DPT_TRIANGLELIST, 1, 0, 0, false));
+   alike(E_INVALIDARG, 0, plain_draw(last - 11, 12, D3DPT_TRIANGLELIST, 1, 1, 0, false));
+   alike(E_INVALIDARG, 0, plain_draw(last - 100, 12, D3DPT_TRIANGLELIST, 1, 0, 101, true));
+   alike(E_INVALIDARG, 0, plain_draw(last - 100, 12, D3DPT_TRIANGLELIST, 1, 0, 66, true));
+   alike(E_INVALIDARG, 0, indexed_draw(last - 34, 12, D3DPT_TRIANGLELIST, 1, 0, 0, 3, few, 2, 0, false));
+   alike(E_INVALIDARG, 0, indexed_draw(last - 100, 12, D3DPT_TRIANGLELIST, 1, 9, 0, 3, few, 2, 0, false));
+   for (const bool offset : {false, true}) {
+      alike(E_INVALIDARG, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 1, 0, 0, 3, last - 4, 2, 0, offset));
+      alike(E_INVALIDARG, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 1, 0, 0, 3, last - 3, 2, 4, offset));
+   }
+   alike(E_INVALIDARG, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 1, 0, 0, 3, nullptr, 2, 0, true));
+   alike(E_INVALIDARG, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 1, 0, 0, 3, nullptr, 2, 4, true));
+   const UINT zeros[6]{};
+   for (const UINT size : {0u, 1u, 3u, 8u}) for (const void *indices : {static_cast<const void *>(few), static_cast<const void *>(zeros)})
+      alike(E_INVALIDARG, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 1, 0, 0, 3, indices, size, 0, true));
+   alike(D3DERR_INVALIDCALL, 0, plain_draw(nullptr, 12, D3DPT_TRIANGLELIST, 1, 0, 0, false));
+   alike(D3DERR_INVALIDCALL, 0, plain_draw(usual, 8, D3DPT_TRIANGLELIST, 1, 0, 0, false));
+
+   // Numbers.
+   for (const bool offset : {false, true}) {
+      alike(S_OK, 0, plain_draw(usual, 12, D3DPT_TRIANGLELIST, 0, 0, 0, offset));
+      alike(S_OK, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 0, 0, 0, 3, few, 2, 0, offset));
+      for (const UINT many : {max_primitives + 1, UINT_MAX / 3 + 2, UINT_MAX}) {
+         alike(D3DERR_INVALIDCALL, 0, plain_draw(usual, 12, D3DPT_TRIANGLELIST, many, 0, 0, offset));
+         alike(D3DERR_INVALIDCALL, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, many, 0, 0, 3, few, 2, 0, offset));
+      }
+      for (const UINT kind : {0u, 7u, UINT_MAX}) {
+         alike(D3DERR_NOTAVAILABLE, 0, plain_draw(usual, 12, D3DPRIMITIVETYPE(kind), 1, 0, 0, offset));
+         alike(D3DERR_NOTAVAILABLE, 0, indexed_draw(usual, 12, D3DPRIMITIVETYPE(kind), 1, 0, 0, 3, few, 2, 0, offset));
+      }
+      const struct { UINT minimum, range; } windows[]{{0, 0}, {0, max_vertex_index + 2}, {0, UINT_MAX}, {max_vertex_index + 1, 1}, {max_vertex_index, 2},
+                                                       {max_vertex_index - 1, 3}, {UINT_MAX, 1}, {UINT_MAX, 4}, {3, UINT_MAX - 1}};
+      for (const auto &window : windows)
+         for (const UINT back : {0u, window.minimum, window.minimum + window.range - 1}) {
+            const UINT inside[]{back, back, back};
+            const auto *data = at(memory.begin, -12 * int64_t(back));
+            alike(E_INVALIDARG, 0, indexed_draw(usual, 12, D3DPT_TRIANGLELIST, 1, 0, window.minimum, window.range, few, 2, 0, offset));
+            alike(E_INVALIDARG, 0, indexed_draw(data, 12, D3DPT_TRIANGLELIST, 1, 0, window.minimum, window.range, inside, 4, 0, offset));
+         }
+   }
+   // The largest index of 16 bits is an ordinary one in lists and fans, a
+   // vertex far behind may be the only one.
+   uint16_t high[]{65533, 65534, 65535};
+   for (const auto primitive : {D3DPT_TRIANGLELIST, D3DPT_TRIANGLEFAN})
+      alike(S_OK, 1, indexed_draw(at(memory.begin, -65533 * 12), 12, primitive, 1, 0, 65533, 3, high, 2, 0, false));
+   alike(S_OK, 1, indexed_draw(at(memory.begin, -65533 * 12), 12, D3DPT_TRIANGLESTRIP, 1, 0, 65533, 3, high, 2, 0, false));
+   const UINT same[]{max_vertex_index, max_vertex_index, max_vertex_index};
+   alike(S_OK, 1, indexed_draw(at(memory.end, -int64_t(max_vertex_index) * 12 - 12), 12, D3DPT_TRIANGLELIST, 1, 0, max_vertex_index, 1, same, 4, 0, false));
+
+   // Vertices larger than the GPU takes, more than one stream.
+   f.use(MemoryFixture::Position, MemoryFixture::Wide);
+   for (const UINT stride : {1112u, 2044u, 2048u, 2052u, 2224u, 2228u, 5000u})
+      for (const void *data : {static_cast<const void *>(memory.begin), at(memory.end, -int64_t(2 * stride + 1112))}) {
+         alike(S_OK, 1, plain_draw(data, stride, D3DPT_TRIANGLELIST, 1, 0, 0, false));
+         alike(S_OK, 1, indexed_draw(data, stride, D3DPT_TRIANGLELIST, 1, 0, 0, 3, few, 2, 0, false));
+      }
+   f.stream(at(memory.end, -48), 16, 1);
+   f.use(MemoryFixture::Coordinate, MemoryFixture::TwoStreams);
+   alike(S_OK, 1, plain_draw(memory.begin, 16, D3DPT_TRIANGLELIST, 1, 0, 0, false));
+   alike(S_OK, 1, indexed_draw(memory.begin, 16, D3DPT_TRIANGLELIST, 1, 0, 0, 3, few, 2, 0, false));
+
+   // Instances, which only indexed draws can have. Two draws with one setting.
+   f.use(MemoryFixture::Position, MemoryFixture::Plain);
+   f.stream(memory.begin, 16);
+   CHECK(t.pfnSetIndicesUm(device, 2, few) == S_OK);
+   f.instances(3);
+   for (UINT i = 0; i < 3; ++i) {
+      const D3DDDIARG_DRAWINDEXEDPRIMITIVE draw{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
+      CHECK(t.pfnDrawIndexedPrimitive(device, &draw) == S_OK && f.gpu.instances == 3);
+      const D3DDDIARG_DRAWPRIMITIVE refused{D3DPT_TRIANGLELIST, 0, 1};
+      if (i) CHECK(t.pfnDrawPrimitive(device, &refused, nullptr) == D3DERR_NOTAVAILABLE);
+   }
+   f.instances(1);
+   alike(S_OK, 1, indexed_draw(memory.begin, 16, D3DPT_TRIANGLELIST, 1, 0, 0, 3, few, 2, 0, false));
+   CHECK(f.gpu.instances == 1);
+
+   // A buffer in the stream is where the vertices come from, not what the
+   // stream held before.
+   const float other[9]{9, 8, 7, 6, 5, 4, 3, 2, 1};
+   Surface *const buffer = native_buffer(f, other, sizeof(other));
+   alike(S_OK, 1, [&](bool general) {
+      f.stream(usual, 12);
+      const D3DDDIARG_SETSTREAMSOURCE bind{0, buffer, 0, 12};
+      CHECK(t.pfnSetStreamSource(device, &bind) == S_OK);
+      complete(general);
+      const D3DDDIARG_DRAWPRIMITIVE2 draw{D3DPT_TRIANGLELIST, 0, 1};
+      const HRESULT hr = t.pfnDrawPrimitive2(device, &draw);
+      CHECK(f.gpu.inputs[0].size() == sizeof(other) && !std::memcmp(f.gpu.inputs[0].data(), other, sizeof(other)));
+      return hr;
+   });
+   CHECK(t.pfnDestroyResource(device, buffer) == S_OK);
+   std::printf("PASS: %u draws from memory at the limits have the same results in both ways\n", compared);
+}
+
+// Draws from memory fill the rings to the last byte and never go beyond it.
+void native_memory_rings()
+{
+   MemoryFixture f;
+   auto &t = f.table;
+   const HANDLE device = &f.legacy;
+   constexpr UINT ringBytes = 2 << 20, stride = 16, most = 3000;
+   std::vector<BYTE> memory(size_t(most + 1) * stride);
+   std::mt19937 random(5);
+   for (BYTE &byte : memory) byte = BYTE(random() % unwritten);
+   std::vector<uint16_t> indices(ringBytes / 64 + 8);
+   for (auto &index : indices) index = uint16_t(random() % 3);
+   f.stream(memory.data(), stride);
+
+   const auto read = [&](UINT vertices) { return std::vector<BYTE>(memory.begin() + vertices * stride, memory.begin() + vertices * stride + 12); };
+   const auto plain = [&](UINT count) {
+      const D3DDDIARG_DRAWPRIMITIVE draw{D3DPT_TRIANGLESTRIP, 0, count - 2};
+      CHECK(t.pfnDrawPrimitive(device, &draw, nullptr) == S_OK && f.gpu.inputs[0].size() == size_t(count) * 12);
+      for (UINT i = 0; i < count; ++i) CHECK(!std::memcmp(f.gpu.inputs[0].data() + 12 * i, read(i).data(), 12));
+   };
+   const auto indexed = [&](UINT count, UINT size) {
+      std::vector<UINT> wide;
+      if (size == 4) wide.assign(indices.begin(), indices.begin() + count);
+      const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 draw{D3DPT_TRIANGLEFAN, 0, 0, 3, 0, count - 2};
+      CHECK(t.pfnDrawIndexedPrimitive2(device, &draw, size, size == 4 ? static_cast<const void *>(wide.data()) : indices.data(), nullptr) == S_OK);
+      CHECK(f.gpu.inputs[0].size() == size_t(count) * 12);
+      for (UINT i = 0; i < count; ++i) CHECK(!std::memcmp(f.gpu.inputs[0].data() + 12 * i, read(indices[i]).data(), 12));
+   };
+   const auto room = [](size_t filled) { return ringBytes - UINT((filled + 15) & ~size_t(15)); };
+
+   UINT discards = 1;
+   plain(3);
+   for (const UINT more : {0u, 1u, 0u, 2u}) {
+      while (room(f.gpu.vertexEnd) > most * stride) plain(most - 10);
+      plain(room(f.gpu.vertexEnd) / stride + more);
+      // One vertex more goes the general way, which packs them.
+      CHECK(f.io.vertexDiscards == discards && f.device.vb[0].stride == (more ? 12 : stride) && (more || room(f.gpu.vertexEnd) == 0));
+      if (more) continue;
+      plain(3); // Nothing is left.
+      CHECK(f.io.vertexDiscards == ++discards);
+   }
+   discards = f.io.indexDiscards + 1;
+   indexed(3, 2);
+   CHECK(f.io.indexDiscards == discards);
+   const UINT large = UINT(indices.size()) - 8; // Bytes of 16 bits each.
+   for (const UINT size : {2u, 4u, 2u, 4u}) for (const UINT more : {0u, 1u}) {
+      while (room(f.gpu.indexEnd) > large * size) indexed(large - 16, size);
+      const UINT vertices = f.io.vertexDiscards;
+      indexed(room(f.gpu.indexEnd) / size + more, size);
+      discards += more;
+      CHECK(f.io.indexDiscards == discards && (more || room(f.gpu.indexEnd) == 0) && f.io.vertexDiscards == vertices);
+      if (more) continue;
+      indexed(3, size);
+      CHECK(f.io.indexDiscards == ++discards);
+   }
+   std::printf("PASS: %u draws from memory end where the rings do\n", f.gpu.draws);
+}
+
+// What cannot be had for a draw from memory leaves out this draw alone.
+void native_memory_failures()
+{
+   const float vertices[]{1, 2, 3, 4, 5, 6, 7, 8, 9};
+   const uint16_t indices[]{2, 0, 1};
+   // In this version all inputs have to be there.
+   const UINT plain[]{0xfffe0101, 31, 0x80000000, 0x900f0000, 1, 0xc00f0000, 0x90e40000, 0xffff};
+   const UINT colored[]{0xfffe0101, 31, 0x80000000, 0x900f0000, 31, 0x8000000a, 0x900f0001,
+      1, 0xc00f0000, 0x90e40000, 1, 0xd00f0000, 0x90e40001, 0xffff};
+   for (UINT entry = 0; entry < 4; ++entry) {
+      MemoryFixture f;
+      auto &t = f.table;
+      const HANDLE device = &f.legacy;
+      f.stream(vertices, 12);
+      CHECK(t.pfnSetIndicesUm(device, 2, indices) == S_OK);
+      const auto draw = [&] {
+         const D3DDDIARG_DRAWPRIMITIVE one{D3DPT_TRIANGLELIST, 0, 1};
+         const D3DDDIARG_DRAWPRIMITIVE2 two{D3DPT_TRIANGLELIST, 0, 1};
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE three{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
+         const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 four{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
+         return entry == 0 ? t.pfnDrawPrimitive(device, &one, nullptr) : entry == 1 ? t.pfnDrawPrimitive2(device, &two) :
+            entry == 2 ? t.pfnDrawIndexedPrimitive(device, &three) : t.pfnDrawIndexedPrimitive2(device, &four, 2, indices, nullptr);
+      };
+      const auto drawn = [&] {
+         const UINT before = f.gpu.draws;
+         CHECK(draw() == S_OK && f.gpu.draws == before + 1 && f.gpu.inputs[0].size() == sizeof(vertices));
+         for (UINT i = 0; i < 3; ++i) CHECK(!std::memcmp(f.gpu.inputs[0].data() + 12 * i, vertices + 3 * (entry < 2 ? i : indices[i]), 12));
+      };
+      const auto refused = [&](HRESULT expected) { // Where the short way begins.
+         const UINT before = f.gpu.draws;
+         CHECK(f.legacy.stale && !(f.legacy.stale & ~(STALE_PARTS | STALE_SHADERS)));
+         CHECK(draw() == expected && f.gpu.draws == before);
+      };
+      // A vertex shader which the declaration does not suit.
+      D3DDDIARG_CREATEVERTEXSHADERFUNC first{sizeof(plain)}, second{sizeof(colored)};
+      CHECK(t.pfnCreateVertexShaderFunc(device, &first, plain) == S_OK && t.pfnCreateVertexShaderFunc(device, &second, colored) == S_OK);
+      CHECK(t.pfnSetVertexShaderFunc(device, first.ShaderHandle) == S_OK);
+      drawn();
+      CHECK(t.pfnSetVertexShaderFunc(device, second.ShaderHandle) == S_OK);
+      refused(D3DERR_INVALIDCALL);
+      CHECK(f.legacy.stale == STALE_ALL);
+      f.use(MemoryFixture::Position, MemoryFixture::Plain);
+      drawn();
+      // The white colour of vertices without one, which has a buffer from then on.
+      f.use(MemoryFixture::Color, MemoryFixture::Plain);
+      f.io.failBufferCreate = true;
+      refused(E_OUTOFMEMORY);
+      CHECK(!f.io.failBufferCreate);
+      drawn();
+      CHECK(f.gpu.inputs[1] == std::vector<BYTE>(12, 0xff));
+      // Registers.
+      const float values[4]{float(entry), 1, 2, 3};
+      const D3DDDIARG_SETVERTEXSHADERCONST registers{3, 1};
+      CHECK(t.pfnSetVertexShaderConst(device, &registers, values) == S_OK);
+      f.io.failConstantMap = true;
+      refused(E_OUTOFMEMORY);
+      CHECK(!f.io.failConstantMap && f.legacy.stale == STALE_ALL);
+      drawn();
+      CHECK(!std::memcmp(f.io.memory.at(f.device.stage[STAGE_VS].cb[UINT(ShaderBuffer::Float)]).data() + 48, values, sizeof(values)));
+   }
+}
+
 // A draw from the application's own buffers which fails on the way, because
 // the driver cannot supply what they lack, or at its end.
 void native_failed_draws()
@@ -4041,7 +4683,7 @@ void native_missing_vertex_inputs()
    expected = {};
    f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE h, UINT count, UINT start) APIENTRY {
       auto *d = D(h);
-      CHECK(count == 3 && !start && d->inputLayout);
+      CHECK(count == 3 && d->inputLayout);
       CHECK(d->inputLayout->registerMask == (expected.realMask | expected.missingMask));
       UINT realSlots = 0, nullSlots = 0;
       for (UINT i = 0; i < d->inputLayout->count; ++i) {
@@ -4053,7 +4695,7 @@ void native_missing_vertex_inputs()
             nullSlots |= 1u << e.InputSlot;
          } else {
             CHECK(expected.realMask & (1u << e.InputRegister));
-            CHECK(vb.buffer && nativeIo->memory.count(vb.buffer) && vb.stride == expected.stride);
+            CHECK(stream_offset(vb, 0, start) && nativeIo->memory.count(vb.buffer) && stream_stride(vb, expected.stride));
             CHECK(e.Format == expected.formats[e.InputRegister]);
             realSlots |= 1u << e.InputSlot;
          }
@@ -6510,6 +7152,10 @@ void legacy9_shader_ddi_contracts()
    common_sampler_cube_mode();
    native_missing_vertex_inputs();
    native_diffuse_input();
+   for (uint32_t seed = 1; seed <= 4; ++seed) native_memory_draws(seed);
+   native_memory_limits();
+   native_memory_rings();
+   native_memory_failures();
    native_failed_draws();
    native_vertex_formats();
    native_multiple_streams();
