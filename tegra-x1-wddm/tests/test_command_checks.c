@@ -40,7 +40,8 @@
 #define ONEINCR(subchannel, method, count) (INCR(subchannel, method, count) ^ 0x80000000u)
 #define MACRO(slot, count)                 ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_##slot), count)
 
-enum { MOST_WORDS = TG_GPU_COMMAND_CAPTURE_BYTES / 4 };
+/* Give the generator and both preparation copies the same headroom. */
+enum { STREAM_CAPACITY = TG_GPU_COMMAND_CAPTURE_BYTES / 4 + 0x4000 };
 
 static uint64_t seed;
 static unsigned round_number;
@@ -163,7 +164,9 @@ static bool compare_mappings(const uint32_t *words, size_t count, const struct t
 static bool compare(const uint32_t *words, size_t count, const struct tg_gpu_submit_indirect *indirect,
                     const struct tg_gpu_command_va *va, const struct tg_gpu_program_state *before)
 {
-    static uint32_t complete_words[MOST_WORDS], quick_words[MOST_WORDS];
+    static uint32_t complete_words[STREAM_CAPACITY], quick_words[STREAM_CAPACITY];
+    if (count > STREAM_CAPACITY)
+        failed("too many words to compare", words, count);
     struct tg_gpu_command_info complete, quick, untouched;
     memset(&untouched, 0x5a, sizeof(untouched));
     memcpy(&complete, &untouched, sizeof(complete));
@@ -283,17 +286,25 @@ static void every_method(void)
 
 /* Streams of what NVK records */
 
-static uint32_t stream[MOST_WORDS + 0x4000];
+static uint32_t stream[STREAM_CAPACITY];
 static size_t stream_words;
 static uint32_t spoil; /* One in so many words is not what it should be. */
 
+static void require_space(size_t count)
+{
+    if (count > STREAM_CAPACITY - stream_words)
+        failed("generated stream too large", stream, stream_words);
+}
+
 static void put(uint32_t word)
 {
+    require_space(1);
     stream[stream_words++] = spoil && one_in(spoil) ? odd(word) : word;
 }
 
 static void put_all(const uint32_t *words, size_t count)
 {
+    require_space(count);
     memcpy(stream + stream_words, words, count * 4);
     stream_words += count;
 }
@@ -529,6 +540,7 @@ static void qmd_packet(uint32_t x, uint32_t y)
     }
 #undef SET_QMD
     put(NONINCR(1, NVB1C0_NO_OPERATION, TG_GPU_QMD_RECORD_WORDS));
+    require_space(TG_GPU_QMD_RECORD_WORDS);
     for (unsigned i = 0; i < TG_GPU_QMD_RECORD_WORDS; i++) {
         if (i < TG_GPU_QMD_WORDS)
             put(qmd[i]);
@@ -620,6 +632,7 @@ static void rare(void)
     case 5: put(INCR(0, TG_GPU_NVK_MME_ZERO_ADDR_HI, 2)), put_address(data(0x1000)); break;
     case 6: put(INCR(0, NVB197_SET_VERTEX_STREAM_SUBSTITUTE_A, 2)), put_address(data(0x1000)); break;
     case 7:
+        require_space(TG_GPU_PRESENT_HALFTURN_WORDS);
         stream_words += tg_gpu_encode_present_halfturn(stream + stream_words, TG_GPU_PRESENT_HALFTURN_WORDS,
                                                        data(256), data(256), &turned, below(2));
         break;
@@ -679,7 +692,11 @@ static void damage(void)
         case 2: stream[at] = stream[below((uint32_t)stream_words)]; break;
         case 3: stream_words = at + 1; break;
         case 4: memmove(stream + at, stream + at + 1, (--stream_words - at) * 4); break;
-        default: memmove(stream + at + 1, stream + at, (stream_words++ - at) * 4); break;
+        default:
+            require_space(1);
+            memmove(stream + at + 1, stream + at, (stream_words - at) * 4);
+            stream_words++;
+            break;
         }
     }
 }
