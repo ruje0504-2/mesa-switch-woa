@@ -97,8 +97,8 @@ static void adapter_caps_contracts()
          }
       }
    };
-   /* Opt-in cannot bypass missing backend capabilities. Ordinary processes
-    * keep FL11_0, independently of the modern DDI version table above. */
+   /* Neither the default nor an explicit request can bypass missing
+    * backend capabilities. DDI version negotiation is independent. */
    CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", nullptr));
    levels(7);
    CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", L"1"));
@@ -113,7 +113,7 @@ static void adapter_caps_contracts()
    const wchar_t *values[] = {nullptr, L"0", L"1", L"10", L"11", L"", L"true", L" 1", L"1 "};
    for (const wchar_t *value : values) {
       CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", value));
-      levels(value && value[0] == L'1' && value[1] == L'\0' ? 15 : 7);
+      levels(!value || (value[0] == L'1' && value[1] == L'\0') ? 15 : 7);
    }
    CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", L"1"));
    for (VkSampleCountFlagBits missing : {VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_8_BIT, VK_SAMPLE_COUNT_16_BIT}) {
@@ -130,8 +130,10 @@ static void adapter_caps_contracts()
       *feature = false; levels(7); *feature = true;
    }
    CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", nullptr));
+   levels(15);
+   CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", L"0"));
    levels(7);
-   CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", L"1"));
+   CHECK(SetEnvironmentVariableW(L"TGD3D_FL11_1_APPLICATION", nullptr));
    levels(15);
    c.formatA8 = false; levels(7); c.formatA8 = true;
    c.graphicsUavSlots = 63; levels(7); c.graphicsUavSlots = 64;
