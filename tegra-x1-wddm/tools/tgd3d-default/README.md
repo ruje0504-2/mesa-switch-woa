@@ -68,3 +68,26 @@ Fence桥接仍屏蔽。该组合用于用户测试，稳定性尚未验收通过
 该对照包的`RESTORE.cmd`恢复带bit14的729.6MHz基线SYS（SHA256以`c629328e`开头），
 不是更早的原始`.158`。恢复后先保持门控桌面；需要恢复原来的登录后tgd3d启动时，
 从原基线包运行`Install-Default.ps1 -Prepared`，再按其提示启用。
+
+## 32 位 D3D11 和 GM20B 时间戳
+
+使用同一个 x86 UMD 提供 DX9、DX10 和 DX11 时，Windows 的
+[版本 11 DDI 注册规则](https://learn.microsoft.com/windows-hardware/drivers/display/enabling-support-for-the-direct3d-version-11-ddi)
+要求按顺序列出三个入口。旧包默认只用第一个入口。对已跟踪两份私有 x86 DLL 且导出
+`OpenAdapter`、`OpenAdapter10`、`OpenAdapter10_2` 的包，可在打包策略时加
+`--wow-d3d11`。这会在策略清单里绑定所选目录和 x86 UMD、ICD 的 SHA-256。
+同时保留原策略和原注册值供恢复。打包和安装策略本身均不修改注册表。
+
+在安装器现有的注册阶段，从已校验的策略快照读取 `WowD3D11`。用
+`[string[]]@(Get-SwitchPrivateX86DriverNames $Directory $privateLive $policy.WowD3D11)`
+生成 `UserModeDriverNameWow` 的 `REG_MULTI_SZ`。其中 `$privateLive` 由
+`Get-SwitchInstalledProfile` 对该包的两份私有 x86 DLL 计算得出。仅对跟踪了这两份
+DLL 的包写入，核对读回值。不要填充 DX12 项。使用一次性许可重启后，通过
+`kmt_umd_names.c` 的 x86 版本确认 DX9、DX10、DX11 都命中同一 x86 路径。
+切回旧包时还原其策略和注册值，再按原流程恢复。该选项不改变 Vulkan 或原生 D3D 的注册。
+
+在设备上分别运行 x86、x64、ARM64 的 `d3d11_timestamp.cpp` 测试程序。使用对应目标的
+LLVM-MinGW C++ 编译器，参数为 `-std=c++17 -D_WIN32_WINNT=0x0a00 -static -ld3d11 -luser32 -ldxguid`，
+链接库放在源文件之后。每个客户端会用同一组时间戳查询测量三次清屏和拷贝，要求时间戳递增、
+时钟连续、像素读回正确。查询失败时的设备移除会使后续界面资源创建失败，排查时先看
+`CreateQuery` 和 `GetDeviceRemovedReason`。此测试不验收实屏或跑分。

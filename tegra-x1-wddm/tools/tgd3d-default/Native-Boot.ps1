@@ -309,6 +309,10 @@ try {
             if((Get-FileHash -LiteralPath $acrFile).Hash -ne $acrExpected){throw 'Installed ACR differs from the selected package'}
         }
         $privateNames=@('private-x86/TegraGpuD3DVk.dll','private-x86/libvulkan_nouveau.dll')
+        $x86Selection=$policy.WowD3D11
+        if($x86Selection -and $x86Selection.directory -ieq $Directory -and !$m.private_x86){
+            throw 'Selected D3D11 registration requires a tracked private x86 package'
+        }
         if($m.private_x86){
             if(!$policy -or $m.private_x86 -isnot [pscustomobject] -or @($m.private_x86.PSObject.Properties).Count -ne 2){throw 'Private x86 tracking requires the installed policy and both DLLs'}
             $privateLive=Get-SwitchInstalledProfile $Directory $privateNames
@@ -317,7 +321,7 @@ try {
                 Assert-SwitchHash $expected
                 if($privateLive.PSObject.Properties[$name].Value -ne $expected){throw 'Private x86 files differ from the package'}
             }
-            Assert-SwitchPrivateX86Registration $Directory $privateLive $slots $wowPresent $wowSlots $wowKind
+            Assert-SwitchPrivateX86Registration $Directory $privateLive $slots $wowPresent $wowSlots $wowKind $x86Selection
         }
         if($Mode -eq 'Accept' -and ($k -ne $VerifiedKmd -or $u -ne $VerifiedUmd -or $i -ne $VerifiedIcd)){throw 'Accepted baseline hashes differ'}
         if($persistent){
@@ -335,7 +339,7 @@ try {
                 $live=Get-SwitchInstalledProfile $Directory @($approved.components.PSObject.Properties.Name)
                 if($live.PSObject.Properties[$privateNames[0]] -and !$m.private_x86){throw 'Tracked private x86 metadata is missing'}
                 if($m.private_x86 -and !$live.PSObject.Properties[$privateNames[0]]){throw 'Previously accepted profile does not cover the active private x86 implementation'}
-                Assert-SwitchPrivateX86Registration $Directory $live $slots $wowPresent $wowSlots $wowKind
+                Assert-SwitchPrivateX86Registration $Directory $live $slots $wowPresent $wowSlots $wowKind $x86Selection
                 if(!(Test-SwitchSameProfile $approved.components $live)){throw 'Previously accepted graphics package bytes changed'}
                 if($Mode -eq 'Restore' -or [string]::IsNullOrWhiteSpace($Qualification)){$approval='RestoreAccepted'}
             }
@@ -349,7 +353,7 @@ try {
                 $live=Get-SwitchInstalledProfile $Directory @($e.Data.components.PSObject.Properties.Name)
                 if($live.PSObject.Properties[$privateNames[0]] -and !$m.private_x86){throw 'Tracked private x86 metadata is missing'}
                 if($m.private_x86 -and !$live.PSObject.Properties[$privateNames[0]]){throw 'Qualification omits the active private x86 implementation'}
-                Assert-SwitchPrivateX86Registration $Directory $live $slots $wowPresent $wowSlots $wowKind
+                Assert-SwitchPrivateX86Registration $Directory $live $slots $wowPresent $wowSlots $wowKind $x86Selection
                 $priorFile=Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Qualification))) 'previous-qualification.json'
                 Assert-SwitchPromotion $ledger $e.Data $e.Sha256 $live $Directory $previousApproved $priorFile $Qualification
                 Assert-SwitchChangedComponentLoads $previousApproved.components $live $e.Data

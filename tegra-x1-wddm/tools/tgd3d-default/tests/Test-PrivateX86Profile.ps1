@@ -53,6 +53,43 @@ try {
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $false @() ''} 'registration differs'
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true @($native) 'MultiString'} 'registration differs'
     Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true @($umd) 'String'} 'registration differs'
+    $selection=[pscustomobject]@{directory=$fixture;components=$candidate}
+    $policyRoot=Join-Path $fixture 'policy'
+    function Bind-WowPolicy($value) {
+        $json=@{schema=1;files=@{};wow_d3d11=$value}|ConvertTo-Json -Depth 8
+        $path=Join-Path $fixture 'bundle.json'
+        [IO.File]::WriteAllText($path,$json)
+        $revision=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+        $dst=Join-Path (Join-Path $policyRoot 'policies') $revision
+        $null=[IO.Directory]::CreateDirectory($dst)
+        [IO.File]::Copy($path,(Join-Path $dst 'manifest.json'))
+        [IO.File]::WriteAllText((Join-Path $policyRoot 'active-policy.txt'),$revision)
+        Get-SwitchPolicySnapshot $policyRoot
+    }
+    Reject {Bind-WowPolicy $null} 'Invalid private x86'
+    Reject {Bind-WowPolicy 'true'} 'Invalid private x86'
+    $snap=Bind-WowPolicy $selection
+    $selection=$snap.WowD3D11
+    [IO.File]::AppendAllText((Join-Path $snap.Directory 'manifest.json'),' ')
+    Reject {Get-SwitchPolicySnapshot $policyRoot} 'manifest changed'
+    $triple=@(Get-SwitchPrivateX86DriverNames $fixture $candidate $selection)
+    Check ($triple.Count -eq 3 -and ($triple -join '|') -ceq (@($umd,$umd,$umd) -join '|')) 'DX9, DX10 and DX11 use the same WOW driver'
+    Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $triple 'MultiString' $selection;$checks++
+    Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $triple 'MultiString'} 'registration differs'
+    foreach($wrong in @(@($umd),@($umd,$umd),@($umd,$umd,$umd,$umd),@($umd,$native,$umd),@($umd,$umd,''),@($icd,$umd,$umd))){
+        Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $wrong 'MultiString' $selection} 'registration differs'
+    }
+    Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $triple 'String' $selection} 'registration differs'
+    Reject {Get-SwitchPrivateX86DriverNames $fixture $changed $selection} 'both selected DLLs'
+    Reject {Get-SwitchPrivateX86DriverNames $fixture $partial $selection} 'both selected DLLs'
+    Reject {Get-SwitchPrivateX86DriverNames $fixture $base $selection} 'both selected DLLs'
+    $other=Clone $selection;$other.directory+='-other'
+    Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true @($umd) 'MultiString' $other;$checks++
+    Reject {Assert-SwitchPrivateX86Registration $fixture $candidate $slots $true $triple 'MultiString' $other} 'registration differs'
+    $other=Clone $selection;$other.components.PSObject.Properties.Remove($names[1])
+    Reject {Get-SwitchPrivateX86DriverNames $fixture $candidate $other} 'both selected DLLs'
+    $other=Clone $selection;$other.components.PSObject.Properties[$names[0]].Value='bad'
+    Reject {Get-SwitchPrivateX86DriverNames $fixture $candidate $other} 'both selected DLLs'
     $loaded=[pscustomobject]@{};foreach($name in $names){$loaded|Add-Member -NotePropertyName $name -NotePropertyValue $candidate.PSObject.Properties[$name].Value}
     $case=[pscustomobject]@{client_abi='x86';passed=$true;before_boot=44;after_boot=44;output_verified=$true;normal_exit=$true;loaded_components=$loaded}
     $e=[pscustomobject]@{directory=$fixture;trial=[pscustomobject]@{boot_record=44};cases=@($case)}

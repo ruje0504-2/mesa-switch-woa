@@ -8,7 +8,15 @@ function Get-SwitchPolicySnapshot([string]$Root) {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $revision) { throw 'Promotion policy manifest changed' }
     $manifest=[IO.File]::ReadAllText($path)|ConvertFrom-Json -ErrorAction Stop
     if ($manifest.schema -ne 1) { throw 'Unknown promotion policy bundle' }
-    return [pscustomobject]@{Directory=$folder;Files=$manifest.files;Revision=$revision}
+    $wow=$null
+    if ($manifest.PSObject.Properties['wow_d3d11']) {
+        $wow=$manifest.wow_d3d11
+        if ($wow -isnot [pscustomobject] -or $wow.directory -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($wow.directory) -or $wow.components -isnot [pscustomobject]) {
+            throw 'Invalid private x86 D3D11 selection'
+        }
+    }
+    return [pscustomobject]@{Directory=$folder;Files=$manifest.files;Revision=$revision;WowD3D11=$wow}
 }
 
 function Get-SwitchPolicyFile($Snapshot,[string]$Name) {
@@ -34,12 +42,35 @@ function Get-SwitchInstalledProfile([string]$Directory,[string[]]$Names,[switch]
     return [pscustomobject]$result
 }
 
-function Assert-SwitchPrivateX86Registration([string]$Directory,$Profile,[string[]]$Slots,[bool]$WowPresent,[string[]]$WowSlots,[string]$WowKind) {
-    if (!$Profile.PSObject.Properties['private-x86/TegraGpuD3DVk.dll']) { return }
-    $native=Join-Path (Join-Path $Directory 'app') 'TegraGpuD3DVk.dll'
+# A WOW REG_MULTI_SZ has one entry per Direct3D DDI in DX9, DX10, DX11
+# order, even when one DLL exports all three. A legacy package has DX9 only.
+function Get-SwitchPrivateX86DriverNames([string]$Directory,$Profile,$Selection) {
+    $umd='private-x86/TegraGpuD3DVk.dll'
+    $icd='private-x86/libvulkan_nouveau.dll'
+    $count=1
+    if ($Selection -and $Selection.directory -ieq $Directory) {
+        foreach ($name in @($umd,$icd)) {
+            $expected=$Selection.components.PSObject.Properties[$name].Value
+            $actual=$Profile.PSObject.Properties[$name].Value
+            if ($expected -isnot [string] -or $expected -cnotmatch '^[0-9a-f]{64}$' -or
+                $actual -isnot [string] -or $actual -cne $expected) {
+                throw 'Private x86 D3D11 selection requires both selected DLLs'
+            }
+        }
+        $count=3
+    }
+    if (!$Profile.PSObject.Properties[$umd]) { return }
     $x86=Join-Path (Join-Path $Directory 'private-x86') 'TegraGpuD3DVk.dll'
+    for ($i=0;$i -lt $count;$i++) { $x86 }
+}
+
+function Assert-SwitchPrivateX86Registration([string]$Directory,$Profile,[string[]]$Slots,[bool]$WowPresent,[string[]]$WowSlots,[string]$WowKind,$Selection=$null) {
+    $expected=@(Get-SwitchPrivateX86DriverNames $Directory $Profile $Selection)
+    if (!$expected.Count) { return }
+    $native=Join-Path (Join-Path $Directory 'app') 'TegraGpuD3DVk.dll'
     if (@($Slots).Count -ne 4 -or $Slots[0] -ine $native -or $Slots[1] -ine $native -or $Slots[2] -ine $native -or
-        !$WowPresent -or $WowKind -cne 'MultiString' -or @($WowSlots).Count -ne 1 -or $WowSlots[0] -ine $x86) {
+        !$WowPresent -or $WowKind -cne 'MultiString' -or @($WowSlots).Count -ne $expected.Count -or
+        @($WowSlots | Where-Object { $_ -ine $expected[0] }).Count -ne 0) {
         throw 'Native D3D9 or private x86 registration differs from the tracked profile'
     }
 }
