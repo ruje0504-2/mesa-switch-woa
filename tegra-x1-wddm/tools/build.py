@@ -240,6 +240,12 @@ subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 str(root / "tests/test_nvdec_platform.c"),
                 "-o", str(nvdec_platform_test)], check=True)
 subprocess.run([str(nvdec_platform_test.resolve())], check=True)
+nvdec_readback_test = args.out / "test-nvdec-readback"
+subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                *[f"-I{p}" for p in nvdec_inc],
+                str(root / "tests/test_nvdec_readback.c"),
+                "-o", str(nvdec_readback_test)], check=True)
+subprocess.run([str(nvdec_readback_test.resolve())], check=True)
 if args.nvdec_firmware:
     nvdec_model_test = args.out / "test-nvdec-model"
     subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",

@@ -15,7 +15,11 @@
 才会去看这些内存，而每次寄存器写入之前都有一条 DSB，此前的写入都已完成。驱动在通道退出并执行 DSB 之后，
 才从这块内存读回围栏。
 
-启动阶段用的固件和工作内存、扫描输出段、视频解码器的内存不变。
+视频解码器的内存（命令、码流、工作区和图像面）也这样申请。每解一帧，处理器都要把图像从图像面读出来重排成线性
+NV12：1080p 是 3,342,336 字节。设备内存要为此做 208,896 次 16 字节的访问；写合并内存每次可以取回 64 字节，
+所以重排时每条 64 字节只读一次，并且一次读完。
+
+启动阶段用的固件和工作内存、扫描输出段不变。
 
 ## 关闭和比较
 
@@ -29,7 +33,7 @@ reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\Parameters /v Writ
 
 | 值 | 含义 |
 | --- | --- |
-| `WriteCombinedMemoryRoute` | 0 表示已关闭，1 表示命令内存和页表段都是写合并映射，2 表示系统拒绝过，至少有一处用的是原来的类型 |
+| `WriteCombinedMemoryRoute` | 0 表示已关闭，1 表示命令内存和页表段都是写合并映射，2 表示系统拒绝过，至少有一处用的是原来的类型。解码器在播放时才申请内存，不计入这里 |
 | `CommandMemoryClearNs` | 清零 144 KiB 命令内存所用的纳秒数，取四次中最短的一次 |
 | `CommandMemoryLoadPageNs` | 以 64 位为单位读完 4 KiB 所用的纳秒数，取四次中最短的一次 |
 
@@ -39,6 +43,8 @@ reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\Parameters /v Writ
 ## 验证范围
 
 `tests/test_context_windows.c` 和 `tests/test_paging_windows.c` 核对注册表值、哪些分配使用写合并内存、系统拒绝或
-关闭时的退回，以及两种内存都没有时的失败路径。它们用普通内存代替，不能说明快慢，也看不到写入到达的先后。
+关闭时的退回，以及两种内存都没有时的失败路径，`tests/test_nvdec_memory_windows.c` 对解码器的内存做同样的核对。
+它们用普通内存代替，不能说明快慢，也看不到写入到达的先后。`tests/test_nvdec_readback.c` 把读出的每个字节与独立的
+地址公式比较，并核对图像面的每条 64 字节只读一次。
 
 尚未在 Switch 上运行。
