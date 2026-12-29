@@ -242,6 +242,7 @@ wsi_device_init(struct wsi_device *wsi,
    WSI_GET_CB(QueueSubmit2);
    WSI_GET_CB(SetDebugUtilsObjectNameEXT);
    WSI_GET_CB(WaitForFences);
+   WSI_GET_CB(InvalidateMappedMemoryRanges);
    WSI_GET_CB(MapMemory);
    WSI_GET_CB(UnmapMemory);
    if (wsi->has_present_wait)
@@ -3166,6 +3167,9 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
       .implicit_sync = info->image_type == WSI_IMAGE_TYPE_DRM &&
                        !info->explicit_sync && !chain->dma_buf_semaphore,
       .dma_buf_sync_file = chain->dma_buf_semaphore,
+#if VK_WSI_WIN32_CONTRACTS
+      .win32_cpu_reads = info->image_type == WSI_IMAGE_TYPE_CPU,
+#endif
    };
    VkMemoryDedicatedAllocateInfo buf_mem_dedicated_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,

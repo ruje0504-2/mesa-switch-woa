@@ -323,3 +323,27 @@ nvk_upload_queue_fill(struct nvk_device *dev,
 
    return result;
 }
+
+VkResult
+nvk_upload_queue_fill_now(struct nvk_device *dev,
+                          struct nvk_upload_queue *queue,
+                          uint64_t dst_addr, uint32_t data, size_t size)
+{
+   VkResult result;
+
+   simple_mtx_lock(&queue->mutex);
+   result = nvk_upload_queue_flush_locked(dev, queue, NULL);
+   if (result == VK_SUCCESS) {
+      result = nvk_upload_queue_fill_locked(dev, queue, dst_addr, data, size);
+      if (result == VK_SUCCESS)
+         result = nvk_upload_queue_sync_locked(dev, queue);
+
+      /* A failed flush keeps the commands for the next one. */
+      if (result != VK_SUCCESS)
+         nv_push_init(&queue->push, queue->push_data, ARRAY_SIZE(queue->push_data),
+                      nvk_queue_subchannels_from_engines(NVKMD_ENGINE_COPY));
+   }
+   simple_mtx_unlock(&queue->mutex);
+
+   return result;
+}

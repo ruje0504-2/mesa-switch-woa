@@ -53,4 +53,11 @@ VkResult nvk_upload_queue_fill(struct nvk_device *dev,
                                struct nvk_upload_queue *queue,
                                uint64_t dst_addr, uint32_t data, size_t size);
 
+/* Fills the memory and waits for that.  If it fails, nothing of it is left in
+ * the queue, so that the memory can go away.
+ */
+VkResult nvk_upload_queue_fill_now(struct nvk_device *dev,
+                                   struct nvk_upload_queue *queue,
+                                   uint64_t dst_addr, uint32_t data, size_t size);
+
 #endif /* NVK_UPLOAD_QUEUE_H */

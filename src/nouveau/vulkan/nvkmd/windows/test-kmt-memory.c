@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* VidMm budget queries and heap rules with controlled KMT substitutes. */
+/* VidMm budget queries, heap rules and the opening of a device with controlled
+ * KMT substitutes. */
 #include "kmt_native.h"
 #include <d3dkmthk.h>
 #include <string.h>
@@ -16,6 +17,74 @@ static const struct tg_gpu_adapter_info adapter = {
 static UINT opens, closes, queries, statistics;
 static LONG open_status, close_status, query_status[TG_KMT_MEMORY_GROUPS], statistics_status;
 static struct tg_kmt_video_memory live[TG_KMT_MEMORY_GROUPS];
+static const volatile uint64_t paging_value = 1;
+static UINT devices, paging_queues, lookups;
+static LONG device_status, paging_status;
+static bool exported;
+
+static void
+invalidate_control(void)
+{
+}
+
+/* Intercept this SDK import in the fixture only, so that both answers can be
+ * checked on every system. */
+static FARPROC WINAPI
+lookup_control(HMODULE module, LPCSTR name)
+{
+   CHECK(module && module == GetModuleHandleW(L"gdi32.dll") &&
+         !strcmp(name, "D3DKMTInvalidateCache"));
+   lookups++;
+   return exported ? (FARPROC)(void *)invalidate_control : NULL;
+}
+
+typedef FARPROC (WINAPI *lookup_fn)(HMODULE, LPCSTR);
+#ifdef _M_IX86
+lookup_fn imp_GetProcAddress __asm__("__imp__GetProcAddress@8") = lookup_control;
+#else
+lookup_fn __imp_GetProcAddress = lookup_control;
+#endif
+
+NTSTATUS APIENTRY
+D3DKMTCreateDevice(D3DKMT_CREATEDEVICE *args)
+{
+   CHECK(!devices && opens == closes + 1 && args->hAdapter == 0x40000040 + opens);
+   if (device_status < 0)
+      return device_status;
+   devices++;
+   args->hDevice = 0x51;
+   return 0;
+}
+
+NTSTATUS APIENTRY
+D3DKMTDestroyDevice(const D3DKMT_DESTROYDEVICE *args)
+{
+   CHECK(devices && !paging_queues && args->hDevice == 0x51);
+   devices--;
+   return 0;
+}
+
+NTSTATUS APIENTRY
+D3DKMTCreatePagingQueue(D3DKMT_CREATEPAGINGQUEUE *args)
+{
+   CHECK(devices && !paging_queues && args->hDevice == 0x51 && !args->PhysicalAdapterIndex &&
+         args->Priority == D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL);
+   if (paging_status < 0)
+      return paging_status;
+   paging_queues++;
+   args->hPagingQueue = 0x61;
+   args->hSyncObject = 0x71;
+   args->FenceValueCPUVirtualAddress = (void *)&paging_value;
+   return 0;
+}
+
+NTSTATUS APIENTRY
+D3DKMTDestroyPagingQueue(D3DDDI_DESTROYPAGINGQUEUE *args)
+{
+   CHECK(paging_queues && args->hPagingQueue == 0x61);
+   paging_queues--;
+   return 0;
+}
 
 NTSTATUS APIENTRY
 D3DKMTOpenAdapterFromLuid(CONST D3DKMT_OPENADAPTERFROMLUID *in)
@@ -82,8 +151,43 @@ same(const struct tg_kmt_video_memory *a, const struct tg_kmt_video_memory *b)
    return !memcmp(a, b, sizeof(*a));
 }
 
+/* A device opens with and without the optional function. If it does not open,
+ * nothing of it is left. */
+static void
+check_open(void)
+{
+   const struct tg_kmt_device none = {0};
+   struct tg_kmt_device dev;
+   /* With all of its functions replaced, nothing else loads it. */
+   CHECK(LoadLibraryW(L"gdi32.dll"));
+   for (UINT i = 0; i < 4; i++) {
+      memset(&dev, 0xa5, sizeof(dev));
+      exported = i % 2;
+      CHECK(tg_kmt_open_device(&dev, &adapter) == 0 && lookups == i + 1);
+      CHECK(dev.adapter == 0x40000040 + opens && dev.handle == 0x51 && dev.paging_queue == 0x61 &&
+            dev.paging.handle == 0x71 && dev.paging.value == &paging_value &&
+            dev.budget == TG_GPU_MEMORY_BUDGET_BYTES && !dev.allocated);
+      CHECK(dev.invalidate_cache == (exported ? (FARPROC)(void *)invalidate_control : NULL));
+      CHECK(tg_kmt_close_device(&dev) == 0 && !memcmp(&dev, &none, sizeof(dev)));
+      CHECK(!devices && !paging_queues && opens == closes);
+   }
+   for (UINT i = 0; i < 3; i++) {
+      LONG *const status = i == 0 ? &open_status : i == 1 ? &device_status : &paging_status;
+      *status = DENIED;
+      memset(&dev, 0xa5, sizeof(dev));
+      CHECK(tg_kmt_open_device(&dev, &adapter) == DENIED);
+      CHECK(!dev.adapter && !dev.handle && !dev.paging_queue && !dev.paging.handle &&
+            !dev.paging.value && !dev.allocated);
+      CHECK(!devices && !paging_queues && opens == closes);
+      *status = 0;
+   }
+   opens = closes = 0;
+}
+
 int main(void)
 {
+   check_open();
+
    struct tg_kmt_video_memory groups[TG_KMT_MEMORY_GROUPS];
    const struct tg_kmt_video_memory zero[TG_KMT_MEMORY_GROUPS] = {0};
 

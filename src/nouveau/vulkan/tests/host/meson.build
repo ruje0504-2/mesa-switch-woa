@@ -188,8 +188,9 @@ nvk_descriptor_check = executable(
 if with_platform_windows and host_machine.cpu_family() != 'x86'
   nvk_present_check = executable(
     'nvk-present-check',
-    ['present_check.c', 'nvk_host.c', 'kmt_model.c'],
-    include_directories : [inc_include, inc_src, include_directories('../..')],
+    ['present_check.c', 'nvk_host.c', 'kmt_model.c', nvk_kmd_core],
+    include_directories : [inc_include, inc_src, include_directories('../..', '../../../../..')],
+    c_args : ['-Wno-pointer-arith'], # the KMD sources build without this warning
     dependencies : [
       declare_dependency(dependencies : nvk_deps).partial_dependency(compile_args : true, includes : true),
       cc.find_library('gdi32'), cc.find_library('user32'), cc.find_library('winmm'),

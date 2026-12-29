@@ -9,12 +9,14 @@
  * A submission that renders notes down which frame its image holds when it is
  * done, and the copy for the CPU paints the colour of that frame.  Whoever
  * reads pixels too early, reuses an image too early, leaves out a frame or
- * shows it in the wrong order shows a wrong colour in the window.
+ * shows it in the wrong order shows a wrong colour in the window.  So does
+ * whoever reads old lines of the cache, or lets them get back to the memory.
  *
- * nvk-present-check [sync] [case]
+ * nvk-present-check [sync] [uncached] [case]
  *
- * With "sync", presents must not overlap.  Times are only compared if the
- * compositor itself has been on time, and with plenty of room.
+ * With "sync", presents must not overlap.  With "uncached", the driver may not
+ * use memory which the CPU maps through its cache.  Times are only compared if
+ * the compositor itself has been on time, and with plenty of room.
  */
 #include <windows.h>
 #undef CreateSemaphore /* it is a function of Vulkan as well */
@@ -32,6 +34,11 @@
 
 #include <vulkan/vulkan_win32.h>
 
+#include "cl90b5.h"
+#include "nv_push.h"
+#include "nvk_device.h"
+#include "nvk_physical_device.h"
+#include "tegra-x1-wddm/core/command_stream.h"
 #include "vulkan/wsi/wsi_common_private.h"
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -64,7 +71,7 @@ static struct {
 #undef X
 } vk;
 
-static bool never_overlaps;
+static bool never_overlaps, never_cached;
 static const char *case_name = "";
 static volatile LONG failures;
 
@@ -151,8 +158,10 @@ static struct {
    HRESULT result; /* of DwmFlush() */
    bool stop;
    bool idle;      /* nothing to compose: DwmFlush() returns at once */
+   bool gaps;      /* The swapchain breaks, and frames may be left out. */
    struct {
       uint32_t generation, frame;
+      bool gap;
    } looks[WINDOWS][MAX_LOOKS];
    uint32_t look_count[WINDOWS];
    uint32_t shown[WINDOWS]; /* number of the last frame which it has seen */
@@ -205,10 +214,12 @@ look_at(uint32_t w)
    ReleaseDC(t->window, dc);
    if (!frame)
       return;
-   CHECK(frame == display.shown[w] || frame == display.shown[w] + 1, "window %u shows frame %u after %u", w, frame,
-         display.shown[w]);
+   const bool gap = display.gaps && frame > display.shown[w] + 1;
+   CHECK(frame == display.shown[w] || frame == display.shown[w] + 1 || gap, "window %u shows frame %u after %u", w,
+         frame, display.shown[w]);
    display.shown[w] = frame;
    if (display.look_count[w] < MAX_LOOKS) {
+      display.looks[w][display.look_count[w]].gap = gap;
       display.looks[w][display.look_count[w]].generation = display.generation;
       display.looks[w][display.look_count[w]++].frame = frame;
    }
@@ -412,20 +423,89 @@ paint(const struct target *t, VkSwapchainKHR handle, uint32_t image)
    const uint32_t pixel = 0xff000000u | GetGValue(color) << 8 |
                           (rgba ? GetBValue(color) << 16 | GetRValue(color) :
                                   GetRValue(color) << 16 | GetBValue(color));
+   uint8_t *const memory = nvk_kmt_gpu_view(wsi->cpu_map);
    for (uint32_t y = 0; y < t->height; y++) {
-      uint32_t *row = (uint32_t *)((uint8_t *)wsi->cpu_map + (size_t)y * wsi->row_pitches[0]);
+      uint32_t *row = (uint32_t *)(memory + (size_t)y * wsi->row_pitches[0]);
       for (uint32_t x = 0; x < t->width; x++)
          row[x] = pixel;
    }
+}
+
+/* The driver tries out memory by filling it with the copy engine.  That is the
+ * only thing here which does what the commands say.
+ */
+static uint32_t fills; /* submissions with such commands */
+static bool making_chain; /* It only tries out memory then, and waits for it. */
+static struct nvk_host_buffer other; /* what the check itself fills that way */
+
+static void
+fill(const uint32_t *methods)
+{
+   const uint64_t to = (uint64_t)methods[NV90B5_OFFSET_OUT_UPPER / 4] << 32 | methods[NV90B5_OFFSET_OUT_LOWER / 4];
+   const bool several = methods[NV90B5_LAUNCH_DMA / 4] >> (0 ? NV90B5_LAUNCH_DMA_MULTI_LINE_ENABLE) & 1;
+   const uint32_t lines = several ? methods[NV90B5_LINE_COUNT / 4] : 1, words = methods[NV90B5_LINE_LENGTH_IN / 4];
+   CHECK(making_chain || to == other.address, "memory is filled when nobody waits for it any more");
+   for (uint32_t y = 0; y < lines; y++) {
+      uint32_t *line = nvk_stream_map(to + (uint64_t)y * methods[NV90B5_PITCH_OUT / 4], (uint64_t)words * 4);
+      CHECK(line, "the memory which is filled is not mapped");
+      for (uint32_t x = 0; line && x < words; x++)
+         line[x] = methods[NV90B5_SET_REMAP_CONST_A / 4];
+   }
+}
+
+static bool
+range_mapped(void *unused, uint64_t base, uint64_t end, enum tg_gpu_pitch_access access)
+{
+   (void)unused, (void)access;
+   return nvk_stream_mapped(base, end);
+}
+
+static bool
+run_fills(const struct nvk_stream_push *push)
+{
+   const uint32_t *const words = push->words, count = push->bytes / 4;
+   static uint32_t methods[0x2000 / 4];
+   bool any = false;
+   for (uint32_t i = 0; i < count;) {
+      const uint32_t header = words[i++], type = header >> 29, method = header & 0xfff;
+      const uint32_t field = header >> 16 & 0x1fff; /* the number of values, or the only one */
+      for (uint32_t j = 0; j < (type == 4 ? 1 : field); j++) {
+         const uint32_t value = type == 4 ? field : words[i++];
+         const uint32_t at = method + (type == 1 ? j : type == 5 ? min(j, 1) : 0);
+         if ((header >> 13 & 7) != SUBC_NV90B5 || at >= ARRAYSIZE(methods))
+            continue;
+         methods[at] = value;
+         if (at == NV90B5_LAUNCH_DMA / 4 && (value >> (0 ? NV90B5_LAUNCH_DMA_REMAP_ENABLE) & 1)) {
+            fill(methods);
+            any = true;
+         }
+      }
+   }
+   if (!any)
+      return false;
+
+   uint32_t *const copy = malloc(push->bytes);
+   NVK_HOST_CHECK(copy);
+   memcpy(copy, words, push->bytes);
+   const struct tg_gpu_command_va va = {TG_GPU_VA_LIMIT, TG_GPU_VA_LIMIT - (1u << 20), TG_GPU_VA_LIMIT};
+   struct tg_gpu_command_info info = {0};
+   struct tg_gpu_program_state programs = {0};
+   CHECK(tg_gpu_prepare_command_stream(copy, push->bytes, &va, &info) &&
+            tg_gpu_check_stream_mappings(copy, push->bytes, NULL, &programs, range_mapped, NULL),
+         "the KMD refuses to fill memory");
+   free(copy);
+   return true;
 }
 
 /* Something has been submitted and is done now. */
 static void
 execute(void *data, uint32_t channel, const struct nvk_stream_push *pushes, uint32_t count)
 {
-   (void)data, (void)channel, (void)pushes, (void)count;
+   (void)data, (void)channel;
    lock_display();
-   if (expected_count) {
+   if (count == 1 && run_fills(pushes)) {
+      fills++;
+   } else if (expected_count) {
       const struct expected *e = &expected[expected_first];
       expected_first = (expected_first + 1) % ARRAYSIZE(expected);
       expected_count--;
@@ -446,10 +526,33 @@ execute(void *data, uint32_t channel, const struct nvk_stream_push *pushes, uint
 
 /* The application */
 
+/* A call into the kernel which fails while the next swapchain is made */
+static struct {
+   bool armed, hit;
+   enum nvk_kmt_call call;
+   uint32_t failed_chains;
+} chain_fault;
+
+static void
+fail_next_chain(enum nvk_kmt_call call, uint32_t after, int32_t status)
+{
+   nvk_kmt_fail(call, after, status);
+   chain_fault.armed = true;
+   chain_fault.call = call;
+}
+
+static void
+set_making_chain(bool now)
+{
+   lock_display();
+   making_chain = now;
+   unlock_display();
+}
+
 static void
 create_chain_after(struct target *t, VkSwapchainKHR old, uint32_t images)
 {
-   NVK_HOST_VK(vk.CreateSwapchainKHR(host.device, &(VkSwapchainCreateInfoKHR) {
+   const VkSwapchainCreateInfoKHR info = {
       .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
       .surface = t->surface,
       .minImageCount = images,
@@ -463,7 +566,19 @@ create_chain_after(struct target *t, VkSwapchainKHR old, uint32_t images)
       .presentMode = VK_PRESENT_MODE_FIFO_KHR,
       .clipped = VK_TRUE,
       .oldSwapchain = old,
-   }, NULL, &t->chain));
+   };
+   set_making_chain(true);
+   VkResult result = vk.CreateSwapchainKHR(host.device, &info, NULL, &t->chain);
+   if (chain_fault.armed) {
+      chain_fault.armed = false;
+      chain_fault.hit = nvk_kmt_failed(chain_fault.call);
+      if (result != VK_SUCCESS && chain_fault.hit) {
+         chain_fault.failed_chains++;
+         result = vk.CreateSwapchainKHR(host.device, &info, NULL, &t->chain);
+      }
+   }
+   set_making_chain(false);
+   NVK_HOST_VK(result);
    if (old) {
       /* Whatever has been presented is on the screen before anything else. */
       const uint32_t w = t - targets;
@@ -560,7 +675,8 @@ check_frames(const struct target *t)
    uint32_t last = 0;
    for (uint32_t i = 0; i < display.look_count[w]; i++) {
       const uint32_t frame = display.looks[w][i].frame;
-      CHECK(frame == last || frame == last + 1, "window %u shows frame %u after %u", w, frame, last);
+      CHECK(frame == last || frame == last + 1 || display.looks[w][i].gap, "window %u shows frame %u after %u", w,
+            frame, last);
       last = frame;
    }
    CHECK(last == t->presented, "window %u shows frame %u at the end instead of %u", w, last, t->presented);
@@ -1090,6 +1206,272 @@ case_lost_device(void)
    DestroyWindow(window);
 }
 
+static void
+open_device(void)
+{
+   NVK_HOST_VK(nvk_host_create_device(&host, NULL));
+#define X(name)                                                               \
+   vk.name = (PFN_vk##name)host.GetDeviceProcAddr(host.device, "vk" #name);   \
+   NVK_HOST_CHECK(vk.name);
+   PRESENT_DEVICE_FUNCS(X)
+#undef X
+   command_pool = nvk_host_command_pool(&host);
+   /* The first submission comes with some of the driver's own. */
+   nvk_host_submit(&host, begin_and_end(nvk_host_command_buffer(&host, command_pool)));
+}
+
+static void
+close_device(void)
+{
+   nvk_kmt_set_duration(0);
+   host.DestroyCommandPool(host.device, command_pool, NULL);
+   nvk_host_destroy_device(&host);
+   const uint32_t left = nvk_kmt_live_objects();
+   CHECK(!left, "%u kernel objects are left", left);
+   CHECK(!nvk_host_allocations(), "%lld blocks of host memory are left", (long long)nvk_host_allocations());
+}
+
+/* Which memory the images of a swapchain get, for each kind of system */
+
+static struct {
+   uint64_t attempts, invalidations;
+   uint32_t fills;
+} seen;
+
+static void
+look_at_memory(void)
+{
+   const struct nvk_kmt_counts counts = nvk_kmt_get_counts();
+   seen.attempts = counts.cached;
+   seen.invalidations = counts.invalidations;
+   lock_display();
+   seen.fills = fills;
+   unlock_display();
+}
+
+/* What has happened since */
+static void
+check_memory(const char *when, uint32_t attempts, uint32_t rounds, uint32_t invalidations)
+{
+   const uint64_t old_attempts = seen.attempts, old_invalidations = seen.invalidations;
+   const uint32_t old_fills = seen.fills;
+   look_at_memory();
+   CHECK(seen.attempts - old_attempts == attempts, "%s: asked %llu times for cached memory instead of %u", when,
+         (unsigned long long)(seen.attempts - old_attempts), attempts);
+   CHECK(seen.fills - old_fills == rounds, "%s: %u rounds of the test instead of %u", when, seen.fills - old_fills,
+         rounds);
+   CHECK(seen.invalidations - old_invalidations == invalidations, "%s: %llu invalidations instead of %u", when,
+         (unsigned long long)(seen.invalidations - old_invalidations), invalidations);
+}
+
+/* The images which the CPU reads through a cache */
+static uint32_t
+cached_images(const struct target *t)
+{
+   VK_FROM_HANDLE(wsi_swapchain, chain, t->chain);
+   uint32_t cached = 0;
+   for (uint32_t i = 0; i < chain->image_count; i++) {
+      void *const map = chain->get_wsi_image(chain, i)->cpu_map;
+      cached += nvk_kmt_gpu_view(map) != map;
+   }
+   return cached;
+}
+
+/* The queue which fills the memory holds something else already, like the code
+ * of a new shader.  No failure may lose that.
+ */
+static void
+queue_other(uint32_t value)
+{
+   VK_FROM_HANDLE(nvk_device, dev, host.device);
+   other = nvk_host_buffer_create(&host, 4096);
+   memset(other.map, 0, other.size);
+   NVK_HOST_VK(nvk_upload_queue_fill(dev, &dev->upload, other.address, value, other.size));
+}
+
+static uint32_t
+missing_words(uint32_t value)
+{
+   /* It is there before whatever is submitted next. */
+   nvk_host_submit(&host, begin_and_end(nvk_host_command_buffer(&host, command_pool)));
+   uint32_t missing = 0;
+   for (uint32_t i = 0; i < other.size / 4; i++)
+      missing += ((const uint32_t *)other.map)[i] != value;
+   nvk_host_buffer_finish(&host, &other);
+   return missing;
+}
+
+static void
+new_device(enum nvk_kmt_cache cache)
+{
+   close_device();
+   nvk_kmt_set_cache(cache);
+   open_device();
+   look_at_memory();
+}
+
+static void
+case_memory(void)
+{
+   static const struct {
+      const char *name;
+      enum nvk_kmt_cache cache;
+      bool works;
+      uint32_t rounds;
+   } systems[] = {
+      {"works", NVK_KMT_CACHE_WORKS, true, 2},     {"coherent", NVK_KMT_CACHE_COHERENT, true, 8},
+      {"stale", NVK_KMT_CACHE_STALE, false, 1},    {"stale line", NVK_KMT_CACHE_STALE_LINE, false, 1},
+      {"absent", NVK_KMT_CACHE_ABSENT, false, 0},  {"refused", NVK_KMT_CACHE_REFUSED, false, 0},
+   };
+   static const struct load light = {0, 5, 0}, heavy = {0, 50, 5};
+   for (uint32_t i = 0; i < ARRAYSIZE(systems); i++) {
+      const bool works = systems[i].works && !never_cached;
+      const uint32_t rounds = never_cached ? 0 : systems[i].rounds;
+      const uint32_t own_view = works && systems[i].cache == NVK_KMT_CACHE_WORKS;
+      printf("%s\n", systems[i].name);
+      new_device(systems[i].cache);
+
+      /* Each image is invalidated once at the start, the first one also after
+       * every round.  Where it does not work, one attempt is enough. */
+      struct target *t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 3);
+      check_memory("first swapchain", works ? 3 : !never_cached, rounds, rounds + (works ? 3 : rounds));
+      CHECK(cached_images(t) == 3 * own_view, "%u cached images", cached_images(t));
+      draw_frames(t, 6, &light);
+      draw_frames(t, 8, &heavy);
+      create_chain(t, 2);
+      check_memory("14 frames and another swapchain", works ? 2 : 0, 0, works ? 14 + 2 : 0);
+      draw_frames(t, 5, &light);
+      destroy_target(t, true);
+
+      /* The test covers a size up to the next power of two. */
+      t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 64, 2);
+      draw_frames(t, 2, &light);
+      destroy_target(t, true);
+      check_memory("up to the same power of two", works ? 2 : 0, 0, works ? 5 + 2 + 2 : 0);
+      t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 640, 300, 2);
+      check_memory("larger window", works ? 2 : 0, works ? rounds : 0, works ? rounds + 2 : 0);
+      CHECK(cached_images(t) == 2 * own_view, "%u cached images", cached_images(t));
+      draw_frames(t, 4, &heavy);
+      destroy_target(t, true);
+      t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 2);
+      check_memory("small window again", works ? 2 : 0, 0, works ? 4 + 2 : 0);
+      draw_frames(t, 3, &light);
+      destroy_target(t, true);
+   }
+
+   /* What the driver fills when it allocates it is written by the CPU, and the
+    * cache would write that back at any time. */
+   {
+      new_device(NVK_KMT_CACHE_WORKS);
+      VK_FROM_HANDLE(nvk_device, dev, host.device);
+      nvk_device_physical_mut(dev)->debug_flags |= NVK_DEBUG_TRASH_MEMORY;
+      struct target *t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 2);
+      check_memory("memory which is filled", 0, 0, 0);
+      draw_frames(t, 3, &heavy);
+      destroy_target(t, true);
+      nvk_device_physical_mut(dev)->debug_flags &= ~NVK_DEBUG_TRASH_MEMORY;
+   }
+
+   /* Something goes wrong while the driver makes a swapchain.  It is made at
+    * the second attempt at the latest, and it works.
+    */
+   static const struct {
+      enum nvk_kmt_call call;
+      const char *name;
+   } calls[] = {
+      {NVK_KMT_ALLOCATE, "allocation"},     {NVK_KMT_RESERVE, "reservation"},  {NVK_KMT_MAP, "mapping"},
+      {NVK_KMT_LOCK, "lock"},               {NVK_KMT_INVALIDATE, "invalidation"}, {NVK_KMT_SUBMIT, "submission"},
+      {NVK_KMT_GPU_SIGNAL, "signal"},       {NVK_KMT_CREATE_FENCE, "fence"},
+   };
+   static const int32_t statuses[] = {
+      (int32_t)0xc0000017 /* NO_MEMORY */, (int32_t)0xc01e0100 /* GRAPHICS_NO_VIDEO_MEMORY */,
+      (int32_t)0xc000000d /* INVALID_PARAMETER */,
+   };
+   for (uint32_t i = 0; i < ARRAYSIZE(calls) * ARRAYSIZE(statuses); i++) {
+      const uint32_t c = i / ARRAYSIZE(statuses), s = i % ARRAYSIZE(statuses);
+      uint32_t n = 0, ordinary = 0;
+      chain_fault.failed_chains = 0;
+      for (bool hit = true; hit; n += hit) {
+         new_device(NVK_KMT_CACHE_WORKS);
+         const uint32_t failed = chain_fault.failed_chains;
+         queue_other(0x0ce40000 + n);
+         fail_next_chain(calls[c].call, n, statuses[s]);
+         struct target *t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 3);
+         hit = chain_fault.hit;
+         const uint32_t missing = missing_words(0x0ce40000 + n);
+         CHECK(!missing, "%s %u, %08x: %u words of something else are missing", calls[c].name, n, statuses[s], missing);
+
+         const uint32_t cached = cached_images(t), wanted = never_cached ? 0 : 3;
+         if (failed != chain_fault.failed_chains || !hit) {
+            /* It was about something else.  All images are new. */
+            CHECK(cached == wanted, "%s %u, %08x: %u images are cached instead of %u", calls[c].name, n, statuses[s],
+                  cached, wanted);
+         } else {
+            /* Too little memory concerns one image, anything else also those
+             * after it. */
+            VK_FROM_HANDLE(wsi_swapchain, chain, t->chain);
+            uint32_t first = 0;
+            for (void *map; first < 3; first++) {
+               map = chain->get_wsi_image(chain, first)->cpu_map;
+               if (nvk_kmt_gpu_view(map) == map)
+                  break;
+            }
+            CHECK(!never_cached && cached == (s < 2 ? 2 : first),
+                  "%s %u, %08x: %u images are cached, %u before the first other one", calls[c].name, n, statuses[s],
+                  cached, first);
+            ordinary++;
+         }
+         draw_frames(t, 2, &light);
+         create_chain(t, 2);
+         CHECK(cached_images(t) == (never_cached || (s == 2 && cached < 3) ? 0 : 2),
+               "%s %u, %08x: %u images of the next swapchain are cached", calls[c].name, n, statuses[s],
+               cached_images(t));
+         draw_frames(t, 1, &light);
+         destroy_target(t, true);
+      }
+      printf("%-12s %08x: %2u calls, %u failed swapchains, %u with ordinary memory\n", calls[c].name, statuses[s],
+             n, chain_fault.failed_chains, ordinary);
+   }
+
+   /* It fails for a frame.  That one is not shown, and the next swapchain does
+    * without.  Another one can be on its way already.  At last the device is
+    * gone, which is another error. */
+   for (uint32_t i = 0; i < 6 && !never_cached; i++) {
+      const uint32_t later = i / 2 % 2;
+      const bool removed = i >= 4;
+      const VkResult error = removed ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
+      new_device(NVK_KMT_CACHE_WORKS);
+      struct target *t = create_target(0, VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 3);
+      draw_frames(t, 5, i & 1 ? &heavy : &light);
+      Sleep(3 * PERIOD_MS); /* until the last one is there */
+      lock_display();
+      display.gaps = true;
+      unlock_display();
+      const uint32_t broken = 5 + later + 1;
+      nvk_kmt_fail(NVK_KMT_INVALIDATE, later,
+                   (int32_t)(removed ? 0xc00002b6 /* DEVICE_REMOVED */ : 0xc000000d /* INVALID_PARAMETER */));
+      const uint32_t frames = draw_until_error(t, error);
+      CHECK(nvk_kmt_failed(NVK_KMT_INVALIDATE), "no invalidation has failed");
+      CHECK(frames <= later + 1, "error after %u frames", frames);
+      CHECK(draw_until_error(t, error) == 0, "the swapchain works again");
+      forget_expected();
+      Sleep(3 * PERIOD_MS);
+      lock_display();
+      for (uint32_t l = 0; l < display.look_count[0]; l++)
+         CHECK(display.looks[0][l].frame != broken, "frame %u has been shown", broken);
+      CHECK(display.shown[0] == broken - 1 || (display.shown[0] == broken + 1 && !never_overlaps),
+            "frame %u has been shown at last, and frame %u was broken", display.shown[0], broken);
+      t->presented = display.shown[0];
+      display.gaps = false;
+      unlock_display();
+      create_chain(t, 2);
+      CHECK(!cached_images(t), "%u images are cached", cached_images(t));
+      draw_frames(t, 6, &heavy);
+      destroy_target(t, true);
+   }
+   nvk_kmt_set_cache(NVK_KMT_CACHE_WORKS);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1097,7 +1479,7 @@ static const struct {
    {"loads", case_loads},           {"changes", case_changes}, {"formats", case_formats},
    {"swapchains", case_swapchains}, {"windows", case_windows}, {"acquire", case_acquire},
    {"errors", case_errors},         {"no_thread", case_no_thread}, {"idle", case_idle},
-   {"lost_device", case_lost_device},
+   {"lost_device", case_lost_device}, {"memory", case_memory},
 };
 
 int
@@ -1106,18 +1488,22 @@ main(int argc, char **argv)
    int arg = 1;
    never_overlaps = arg < argc && !strcmp(argv[arg], "sync");
    arg += never_overlaps;
+   never_cached = arg < argc && !strcmp(argv[arg], "uncached");
+   arg += never_cached;
    if (arg < argc) {
       uint32_t i = 0;
       while (i < ARRAYSIZE(cases) && strcmp(argv[arg], cases[i].name))
          i++;
       if (i == ARRAYSIZE(cases) || arg + 1 != argc) {
-         fprintf(stderr, "usage: %s [sync] [case]\n", argv[0]);
+         fprintf(stderr, "usage: %s [sync] [uncached] [case]\n", argv[0]);
          return 2;
       }
    }
    /* The driver only looks once. */
    if (never_overlaps)
       _putenv("MESA_WSI_WIN32_PRESENT_OVERLAP=false");
+   if (never_cached)
+      _putenv("MESA_WSI_WIN32_CACHED_READBACK=false");
 
    LARGE_INTEGER now;
    QueryPerformanceFrequency(&now);
@@ -1157,22 +1543,9 @@ main(int argc, char **argv)
       case_name = cases[i].name;
       printf("== %s\n", case_name);
       fflush(stdout);
-      NVK_HOST_VK(nvk_host_create_device(&host, NULL));
-#define X(name)                                                               \
-      vk.name = (PFN_vk##name)host.GetDeviceProcAddr(host.device, "vk" #name); \
-      NVK_HOST_CHECK(vk.name);
-      PRESENT_DEVICE_FUNCS(X)
-#undef X
-      command_pool = nvk_host_command_pool(&host);
-      /* The first submission comes with some of the driver's own. */
-      nvk_host_submit(&host, begin_and_end(nvk_host_command_buffer(&host, command_pool)));
+      open_device();
       cases[i].run();
-      nvk_kmt_set_duration(0);
-      host.DestroyCommandPool(host.device, command_pool, NULL);
-      nvk_host_destroy_device(&host);
-      const uint32_t left = nvk_kmt_live_objects();
-      CHECK(!left, "%u kernel objects are left", left);
-      CHECK(!nvk_host_allocations(), "%lld blocks of host memory are left", (long long)nvk_host_allocations());
+      close_device();
    }
    lock_display();
    display.stop = true;
