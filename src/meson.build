@@ -14,6 +14,17 @@ if (host_machine.system() == 'windows' and cc.get_argument_syntax() == 'gcc' and
   add_project_arguments('-mno-ms-bitfields', language : ['c', 'cpp'])
 endif
 
+# Windows aligns the stack of a 32-bit program to four bytes only. Code of GCC
+# needs -mstackrealign for that, which the top level adds. LLVM counts on no
+# more than these four bytes there and aligns the stack of the functions which
+# keep aligned objects on it anyway. The option makes every other function which
+# calls something align it too, at the price of a frame pointer and a register.
+if (host_machine.system() == 'windows' and
+    host_machine.cpu_family() == 'x86' and
+    cc.get_id() == 'clang' and cc.has_argument('-mno-stackrealign'))
+  add_project_arguments('-mno-stackrealign', language : ['c', 'cpp'])
+endif
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')
