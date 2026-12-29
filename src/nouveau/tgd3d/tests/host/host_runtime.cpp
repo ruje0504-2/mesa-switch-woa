@@ -107,8 +107,9 @@ HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore)
 {
    if (restore) *restore = {};
    while (RuntimeResource *p = dev->usedAbsent) {
-      if (HRESULT hr = runtime_make_resident(dev, p); FAILED(hr)) return hr;
+      const HRESULT hr = runtime_make_resident(dev, p);
       if (restore) ++restore->allocations;
+      if (FAILED(hr)) return hr;
       unlink_use(p);
    }
    return S_OK;

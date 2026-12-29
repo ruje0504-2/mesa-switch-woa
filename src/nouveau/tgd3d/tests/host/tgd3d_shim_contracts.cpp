@@ -91,7 +91,21 @@ static void residency_contract()
    ResidencyRestore restore{};
    HOST_CHECK(prepare_resource_residency(&dev, &restore) == S_OK);
    HOST_CHECK(!dev.usedAbsent && restore.allocations == 1);
-   HOST_CHECK(runtime_destroy(held[0]) == S_OK);
+   // Reuse the restored entry. The head succeeds and the next entry is
+   // still offered. Like the runtime, count both attempts on this pass.
+   for (unsigned i = 1; i < 3; ++i)
+      HOST_CHECK(runtime_private_create(&dev, {}, 4096, &held[i]) == S_OK);
+   HOST_CHECK(runtime_offer(&dev, held, 3, D3DDDI_OFFER_PRIORITY{}) == S_OK);
+   for (auto p : held) runtime_use(&dev, p);
+   HOST_CHECK(runtime_reclaim(&dev, &held[2], 1, nullptr) == S_OK);
+   HOST_CHECK(prepare_resource_residency(&dev, &restore) == DXGI_ERROR_INVALID_CALL);
+   HOST_CHECK(restore.allocations == 2 && dev.usedAbsent == held[1]);
+   HOST_CHECK(host::runtime_backing(held[2]) == host::Backing::Usable);
+   HOST_CHECK(host::runtime_backing(held[1]) == host::Backing::Offered);
+   HOST_CHECK(runtime_destroy(held[2]) == S_OK);
+   HOST_CHECK(runtime_destroy(held[0]) == S_OK && dev.usedAbsent == held[1]);
+   HOST_CHECK(runtime_destroy(held[1]) == S_OK && !dev.usedAbsent);
+   HOST_CHECK(prepare_resource_residency(&dev, &restore) == S_OK && !restore.allocations);
 #endif
 }
 
