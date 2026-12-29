@@ -16,6 +16,7 @@
 
 #include "tgd3d_dxva_h264.h"
 #include <algorithm>
+#include <memory>
 #include <string.h>
 #include <vector>
 
@@ -72,6 +73,8 @@ struct VideoDecoder {
     HRESULT frame_error;
     std::vector<tgd3d_dxva_slice_h264_short> slices;
     std::vector<uint8_t> bitstream;
+    /* What all frames are exchanged with the kernel driver in, see decode_packet(). */
+    std::unique_ptr<uint8_t[]> packet;
     Slice output;
     SubLayout output_layout;
     UINT output_slot;
@@ -98,6 +101,24 @@ static HRESULT native_call(VideoSession *s, uint32_t command,
                                                    input, input_size, output, output_size));
     trace(TGD3D_TRACE_VIDEO, hr, command, s->native.session);
     return hr;
+}
+
+/* The packet of a decoder: the request with its bitstream goes in and the
+ * answer with its picture, megabytes of it, comes back in the same place.
+ * Neither is copied or cleared for a frame, and as nothing clears the packet
+ * when it is made either, only what frames really use of it takes memory. */
+static tg_nvdec_escape *decode_packet(VideoDecoder *dec)
+{
+    static_assert(alignof(tg_nvdec_escape) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ &&
+                  sizeof(tg_nvdec_escape) % alignof(tg_nvdec_decode_request) == 0 &&
+                  sizeof(tg_nvdec_escape) % alignof(tg_nvdec_decode_result) == 0);
+    if (!dec->packet) {
+        const size_t request = sizeof(tg_nvdec_decode_request) + bitstream_capacity + TG_NVDEC_MAX_SLICES * 3 + 16 +
+                               (TG_NVDEC_MAX_SLICES + 1) * sizeof(uint32_t);
+        dec->packet.reset(new uint8_t[sizeof(tg_nvdec_escape) +
+                                      std::max(request, sizeof(tg_nvdec_decode_result) + dec->frame_size)]);
+    }
+    return reinterpret_cast<tg_nvdec_escape *>(dec->packet.get());
 }
 
 static bool close_session(Device *dev, VideoSession *s)
@@ -449,33 +470,39 @@ static HRESULT finish_frame(VideoDecoder *dec)
         slices[i].offset = dec->slices[i].BSNALunitDataLocation;
         slices[i].size = dec->slices[i].SliceBytesInBuffer;
     }
-    std::vector<uint8_t> assembled(dec->bitstream.size() + dec->slices.size() * 3 + 16);
-    std::vector<uint32_t> offsets(dec->slices.size() + 1);
+    tg_nvdec_escape *packet = decode_packet(dec);
+    auto *request = reinterpret_cast<tg_nvdec_decode_request *>(packet + 1);
+    auto *stream = reinterpret_cast<uint8_t *>(request + 1);
+    uint32_t offsets[TG_NVDEC_MAX_SLICES + 1];
     uint32_t bytes = 0, count = 0;
     if (tgd3d_h264_assemble_bitstream(dec->bitstream.data(), dec->bitstream.size(),
-            slices, (uint32_t)dec->slices.size(), assembled.data(), assembled.size(),
-            &bytes, offsets.data(), &count) != TGD3D_H264_MAP_OK || count != dec->slices.size())
+            slices, (uint32_t)dec->slices.size(), stream, dec->bitstream.size() + dec->slices.size() * 3 + 16,
+            &bytes, offsets, &count) != TGD3D_H264_MAP_OK || count != dec->slices.size())
         return E_INVALIDARG;
-    std::vector<uint8_t> input(sizeof(tg_nvdec_decode_request) + bytes + offsets.size() * sizeof(uint32_t));
-    auto *request = reinterpret_cast<tg_nvdec_decode_request *>(input.data());
     request->version = TG_NVDEC_CONTROL_VERSION;
     request->bitstream_size = bytes;
     request->slice_count = count;
     request->output_size = dec->frame_size;
     request->pic = pic;
-    memcpy(request + 1, assembled.data(), bytes);
-    memcpy(input.data() + sizeof(*request) + bytes, offsets.data(), offsets.size() * sizeof(uint32_t));
-    std::vector<uint8_t> output(sizeof(tg_nvdec_decode_result) + dec->frame_size);
-    auto *result = reinterpret_cast<tg_nvdec_decode_result *>(output.data());
+    const uint32_t offset_bytes = (count + 1) * (uint32_t)sizeof(uint32_t);
+    memcpy(stream + bytes, offsets, offset_bytes);
     /* The hardware may have overwritten its target even when the call fails. */
     dec->slot_owners[pic.curr_slot] = 0;
-    HRESULT hr = native_call(dec->session, TG_NVDEC_ESCAPE_DECODE, input.data(), (uint32_t)input.size(),
-                             output.data(), (uint32_t)output.size());
+    BOOL answered = FALSE;
+    trace(TGD3D_TRACE_VIDEO, E_PENDING, TG_NVDEC_ESCAPE_DECODE, dec->session->native.session);
+    HRESULT hr = native_result(tg_nvdec_native_exchange(&dec->session->native, TG_NVDEC_ESCAPE_DECODE, packet,
+        (uint32_t)sizeof(*request) + bytes + offset_bytes, (uint32_t)sizeof(tg_nvdec_decode_result) + dec->frame_size,
+        &answered));
+    trace(TGD3D_TRACE_VIDEO, hr, TG_NVDEC_ESCAPE_DECODE, dec->session->native.session);
+    /* Without an answer the request is still there. */
+    auto *result = reinterpret_cast<tg_nvdec_decode_result *>(packet + 1);
     trace(TGD3D_TRACE_VIDEO, hr, 7,
-          uint64_t(result->expected_syncpoint) << 32 | result->observed_syncpoint);
+          answered ? uint64_t(result->expected_syncpoint) << 32 | result->observed_syncpoint : 0);
     if (FAILED(hr)) {
-        result->error[sizeof(result->error)-1] = 0;
-        trace_message(result->error);
+        if (answered) {
+            result->error[sizeof(result->error)-1] = 0;
+            trace_message(result->error);
+        }
         return hr;
     }
     if (result->version != TG_NVDEC_CONTROL_VERSION || result->result ||
@@ -486,7 +513,7 @@ static HRESULT finish_frame(VideoDecoder *dec)
         result->pitch != dec->pitch || result->aligned_height != dec->aligned_height ||
         result->frame_size != dec->frame_size || result->bytes_written != dec->frame_size)
         return E_FAIL;
-    hr = write_nv12(dec, output.data() + sizeof(*result), dec->desc.SampleWidth,
+    hr = write_nv12(dec, reinterpret_cast<const uint8_t *>(result + 1), dec->desc.SampleWidth,
                     dec->desc.SampleHeight, dec->pitch, dec->aligned_height);
     if (SUCCEEDED(hr) && pic.ref_pic_flag)
         dec->slot_owners[pic.curr_slot] = dec->output_slot + 1;

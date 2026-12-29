@@ -16,6 +16,13 @@ LONG tg_nvdec_native_open(struct tg_nvdec_native *, const struct tg_gpu_adapter_
 LONG tg_nvdec_native_call(struct tg_nvdec_native *, uint32_t command,
                          const void *input, uint32_t input_size,
                          void *output, uint32_t output_size);
+/* The same without a copy or an allocation. The packet is the caller's, with
+ * room for the larger of input and output behind its header, which this fills
+ * in. The input is there already; if *answered gets set, the output is there
+ * instead, and the status is the driver's. Otherwise it was not delivered. */
+LONG tg_nvdec_native_exchange(struct tg_nvdec_native *, uint32_t command,
+                             struct tg_nvdec_escape *packet, uint32_t input_size,
+                             uint32_t output_size, BOOL *answered);
 /* On failure, handles remain available for actual cleanup, never zeroed to
  * turn a failed hardware stop into apparent success. */
 LONG tg_nvdec_native_close(struct tg_nvdec_native *);
