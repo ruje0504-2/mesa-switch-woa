@@ -184,11 +184,22 @@ static VOID open_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile
         return;
     }
     isr->PendingRestore |= TG_RESTORE_COMPLETION;
-    isr->CompletionClass = TRUE;
     reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
+    if (reg_read(gpu, GPU_PMC_INTR_EN_1) != 0u) {
+        close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+        return;
+    }
     reg_write(gpu, GPU_PFIFO_INTR_0, PFIFO_CHANNEL_EVENT);
     reg_write(gpu, GPU_PMC_INTR_MSK_1, TG_GPU_MC_STALL_PFIFO);
-    reg_write(lic, LIC_CLASS_OFFSET, reg_read(lic, LIC_CLASS_OFFSET) & ~T214_GPU_LIC_NONSTALL);
+    /* LIC_CLASS is shared. Never copy a failed read into unrelated lines
+     * or change the stall route which arm_sync has just verified. */
+    const ULONG current_class = reg_read(lic, LIC_CLASS_OFFSET);
+    if (current_class == MAXULONG || (current_class & T214_GPU_LIC_STALL)) {
+        close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+        return;
+    }
+    isr->CompletionClass = TRUE;
+    reg_write(lic, LIC_CLASS_OFFSET, current_class & ~T214_GPU_LIC_NONSTALL);
     reg_write(lic, LIC_IER_SET_OFFSET, T214_GPU_LIC_NONSTALL);
     reg_write(gpu, GPU_PMC_INTR_EN_1, 1u);
 
