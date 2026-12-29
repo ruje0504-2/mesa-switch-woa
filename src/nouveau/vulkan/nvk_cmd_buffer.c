@@ -94,6 +94,7 @@ nvk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    struct nvk_cmd_buffer *cmd;
    VkResult result;
 
+   static_assert(alignof(struct nvk_cmd_buffer) <= 8, "What is asked for here");
    cmd = vk_zalloc(&pool->vk.alloc, sizeof(*cmd), 8,
                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (cmd == NULL)

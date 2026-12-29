@@ -162,7 +162,10 @@ struct nvk_root_tracking {
 };
 
 struct nvk_descriptor_state {
-   alignas(16) char root[sizeof(struct nvk_root_descriptor_table)];
+   /* No more than malloc() gives a command buffer: that is 8 bytes on 32-bit
+    * Windows. Compilers use instructions there which fault if it is less than
+    * what is said here. */
+   alignas(8) char root[sizeof(struct nvk_root_descriptor_table)];
    /** Writes root table words immediately; NULL for compute.
     *
     * Used for state which is not covered by nvk_root_tracking.
