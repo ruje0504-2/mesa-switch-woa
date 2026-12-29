@@ -179,7 +179,7 @@ static VOID close_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatil
         const ULONG gate = gpu ? reg_read(gpu, GPU_PMC_INTR_EN_1) : 0u;
         if (gate == MAXULONG)
             gpu = NULL; /* Do not retry a device that no longer answers. */
-        if (!gate && !((ier | fir) & T214_GPU_LIC_NONSTALL))
+        if ((!gpu || !gate) && !((ier | fir) & T214_GPU_LIC_NONSTALL))
             break;
     }
 }
@@ -197,12 +197,21 @@ static VOID open_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile
     }
     isr->PendingRestore |= TG_RESTORE_COMPLETION;
     reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
-    if (reg_read(gpu, GPU_PMC_INTR_EN_1) != 0u) {
-        close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+    const ULONG disabled = reg_read(gpu, GPU_PMC_INTR_EN_1);
+    if (disabled != 0u) {
+        close_completion(isr, disabled == MAXULONG ? NULL : gpu, lic, TgGpuCompletionRefused);
         return;
     }
     reg_write(gpu, GPU_PFIFO_INTR_0, PFIFO_CHANNEL_EVENT);
     reg_write(gpu, GPU_PMC_INTR_MSK_1, TG_GPU_MC_STALL_PFIFO);
+    const ULONG event = reg_read(gpu, GPU_PFIFO_INTR_0);
+    const ULONG mask = event == MAXULONG ? MAXULONG : reg_read(gpu, GPU_PMC_INTR_MSK_1);
+    if ((event & PFIFO_CHANNEL_EVENT) || mask != TG_GPU_MC_STALL_PFIFO) {
+        /* The PMC gate is already shut. Clear only the LIC so an
+         * unreadable GPU is not probed again in this callback. */
+        close_completion(isr, NULL, lic, TgGpuCompletionRefused);
+        return;
+    }
     /* LIC_CLASS is shared. Never copy a failed read into unrelated lines
      * or change the stall route which arm_sync has just verified. */
     const ULONG current_class = reg_read(lic, LIC_CLASS_OFFSET);
@@ -212,16 +221,15 @@ static VOID open_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile
     }
     isr->CompletionClass = TRUE;
     reg_write(lic, LIC_CLASS_OFFSET, current_class & ~T214_GPU_LIC_NONSTALL);
-    reg_write(lic, LIC_IER_SET_OFFSET, T214_GPU_LIC_NONSTALL);
-
-    const ULONG event = reg_read(gpu, GPU_PFIFO_INTR_0);
-    const ULONG mask = reg_read(gpu, GPU_PMC_INTR_MSK_1);
-    const ULONG cls = reg_read(lic, LIC_CLASS_OFFSET);
-    const ULONG ier = reg_read(lic, LIC_IER_OFFSET);
     const ULONG routes = T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL;
-    if ((event & PFIFO_CHANNEL_EVENT) || mask != TG_GPU_MC_STALL_PFIFO ||
-        (cls & routes) || ier == MAXULONG || (ier & routes) != routes) {
-        close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+    if (reg_read(lic, LIC_CLASS_OFFSET) & routes) {
+        close_completion(isr, NULL, lic, TgGpuCompletionRefused);
+        return;
+    }
+    reg_write(lic, LIC_IER_SET_OFFSET, T214_GPU_LIC_NONSTALL);
+    const ULONG ier = reg_read(lic, LIC_IER_OFFSET);
+    if (ier == MAXULONG || (ier & routes) != routes) {
+        close_completion(isr, NULL, lic, TgGpuCompletionRefused);
         return;
     }
     /* Open the last gate only after verifying the mask, event and LIC. */
@@ -488,17 +496,18 @@ static BOOLEAN completion_irq(TG_GPU_FAULT_ISR *isr, const DXGKRNL_INTERFACE *dx
                               volatile PULONG gpu, volatile PULONG lic)
 {
     const ULONG before = reg_read(gpu, GPU_PFIFO_INTR_0);
+    ULONG last_fifo = before;
     const BOOLEAN event = before != MAXULONG && (before & PFIFO_CHANNEL_EVENT);
     if (event) {
         /* Write one to clear, and never a bit which reports a fault. The
          * readback makes sure that the level line drops before the return. */
         reg_write(gpu, GPU_PFIFO_INTR_0, PFIFO_CHANNEL_EVENT);
-        const ULONG after = reg_read(gpu, GPU_PFIFO_INTR_0);
+        last_fifo = reg_read(gpu, GPU_PFIFO_INTR_0);
         (VOID)InterlockedIncrement(&isr->CompletionCount);
         InterlockedExchange(&isr->CompletionPending, 1);
         if (dxgk && dxgk->DxgkCbQueueDpc)
             (VOID)dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
-        if (after != MAXULONG && !(after & PFIFO_CHANNEL_EVENT)) {
+        if (last_fifo != MAXULONG && !(last_fifo & PFIFO_CHANNEL_EVENT)) {
             InterlockedExchange(&isr->CompletionStrikes, 0);
             return TRUE;
         }
@@ -513,7 +522,7 @@ static BOOLEAN completion_irq(TG_GPU_FAULT_ISR *isr, const DXGKRNL_INTERFACE *dx
     if (now - last > frequency.QuadPart / TG_GPU_COMPLETION_STRIKES_PER_SECOND)
         InterlockedExchange(&isr->CompletionStrikes, 0);
     if (InterlockedIncrement(&isr->CompletionStrikes) >= TG_GPU_COMPLETION_STRIKES)
-        close_completion(isr, gpu, lic, TgGpuCompletionStorm);
+        close_completion(isr, last_fifo == MAXULONG ? NULL : gpu, lic, TgGpuCompletionStorm);
     return event;
 }
 

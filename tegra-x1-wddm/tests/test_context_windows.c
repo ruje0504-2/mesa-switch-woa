@@ -32,6 +32,7 @@ void TgTestFaultFifo(PULONG registers, BOOLEAN ignore_ack);
 extern PULONG TgTestStuckRegister;
 extern BOOLEAN TgTestOpenGateMasked;
 extern UINT TgTestBadClassRead;
+extern BOOLEAN TgTestIerEnabled, TgTestPmcEnabled, TgTestLostEventRead, TgTestGpuReprobed, TgTestLoseOnAck;
 
 __declspec(dllimport) void __stdcall ExitProcess(ULONG);
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(ULONG);
@@ -4957,12 +4958,25 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
         if(gate==2){TgTestStuckRegister=&s.Lic[24/4];s.Lic[24/4]&=~T214_GPU_LIC_STALL;}
         if(gate==3){TgTestFaultLic(s.Lic,TRUE,FALSE);s.Lic[12/4]|=T214_GPU_LIC_STALL;}
         if(gate==4)TgTestFaultFifo(s.Gpu,TRUE);
+        TgTestIerEnabled=TgTestPmcEnabled=FALSE;
         CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && completion_closed(&s,TgGpuCompletionRefused));
         CHECK((s.Lic[12/4]&T214_GPU_LIC_STALL) && s.Gpu[0x140/4]==1 && s.Gpu[0x640/4]==TG_GPU_MC_STALL_MASK);
+        if(gate==0 || gate==2 || gate==4)CHECK(!TgTestIerEnabled && !TgTestPmcEnabled);
+        if(gate==3)CHECK(!TgTestPmcEnabled);
         TgTestStuckRegister=NULL;completion_select(&s);
         const ULONG cls=gate==2?T214_GPU_LIC_NONSTALL|8u:T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u;
         CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && s.Lic[24/4]==cls);
     }
+
+    /* Losing the GPU while reading the channel event must not be
+     * followed by another GPU register access in the same callback. */
+    completion_registers(&s);completion_select(&s);s.Gpu[0x2100/4]=MAXULONG;
+    TgTestFaultFifo(s.Gpu,TRUE);
+    TgTestIerEnabled=TgTestPmcEnabled=TgTestLostEventRead=TgTestGpuReprobed=FALSE;
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_closed(&s,TgGpuCompletionRefused));
+    CHECK(TgTestLostEventRead && !TgTestGpuReprobed && !TgTestIerEnabled && !TgTestPmcEnabled);
+    TgTestLostEventRead=FALSE;completion_select(&s);
+    CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore);
 
     /* Do not copy an unreadable class to the other 31 interrupt lines. */
     completion_registers(&s);TgTestBadClassRead=3;
@@ -5045,6 +5059,27 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
         CHECK(!completion_interrupt(&s) && completion_closed(&s,TgGpuCompletionStorm));
         CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && completion_closed(&s,TgGpuCompletionOff) &&
               !isr->CompletionPending && s.Lic[24/4]==(T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u));
+    }
+
+    /* If the last strike loses PFIFO on either read, retire the LIC
+     * route without another MMIO access to the unresponsive GPU. */
+    for(UINT ack=0;ack<2;++ack) {
+        completion_registers(&s);completion_select(&s);completion_clock+=INTERRUPT_CLOCK_HZ;
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s));
+        for(UINT i=1;i<TG_GPU_COMPLETION_STRIKES;++i) {
+            completion_clock+=10;
+            CHECK(!completion_interrupt(&s) && completion_open(&s));
+        }
+        completion_clock+=10;
+        s.Gpu[0x2100/4]=ack?0x80000000u:MAXULONG;
+        TgTestLostEventRead=TgTestGpuReprobed=FALSE;
+        TgTestLoseOnAck=(BOOLEAN)ack;
+        CHECK(completion_interrupt(&s)==(ack!=0));
+        CHECK(TgTestLostEventRead && !TgTestGpuReprobed && isr->Completion==TgGpuCompletionStorm);
+        CHECK(!(s.Lic[12/4]&T214_GPU_LIC_NONSTALL) && s.Gpu[0x144/4]==1);
+        TgTestLostEventRead=TgTestLoseOnAck=FALSE;
+        s.Gpu[0x2100/4]=0;
+        CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore);
     }
 
     /* A fault goes first, even together with an event, and ends the route. The
