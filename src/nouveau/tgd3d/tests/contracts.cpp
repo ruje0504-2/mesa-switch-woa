@@ -5345,8 +5345,8 @@ static void created_variant_contract(bool cached = false)
          need(vs, vertexKey); need(ps, classes | asked);
          CHECK(!setErrorCalls && draws == ++counted && translated + imported == known + news && (!round || translated == spirv));
          atDraws += news;
-         CHECK(programs.at(boundVertex - 0x1000) == complete(4, vertexKey));
-         CHECK(programs.at(boundPixel - 0x1000) == complete(ps.kind, classes | all));
+         const Words &wantVertex = complete(4, vertexKey), &wantPixel = complete(ps.kind, classes | all); // may add programs
+         CHECK(programs.at(boundVertex - 0x1000) == wantVertex && programs.at(boundPixel - 0x1000) == wantPixel);
       }
       for (UINT i = 0; i < vertexTypes; ++i) table.pfnDestroyShader(h, {vertex[i].memory});
       for (UINT i = 0; i < 4 * pixelTypes; ++i) table.pfnDestroyShader(h, {pixel[i].memory});

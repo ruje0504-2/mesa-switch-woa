@@ -157,6 +157,7 @@ static void test_submission(void)
     assert(command[2]==0x4001000 && command[3]==0x80001100); /* KERNEL completion, wait */
     assert(push[0]==0x2001001e && push[1]==1); /* WFI, scope ALL */
     assert(push[2]==0x20010014 && push[3]==0x13579bdf); /* SET_REFERENCE */
+    assert(!push[4] && !push[5]);
     assert(command[TG_GPU_COMMAND_FENCE/4]==0xeca86420 && userd[35]==0);
     assert(instance[0]==0 && instance[2]==0xc0002000 && instance[18]==0x4000000 && instance[57]==0);
     assert(instance[128]==0xa5a5a5a5 && instance[131]==0xa5a5a5a5);
@@ -171,7 +172,7 @@ static void test_submission(void)
         uint32_t gp_put = 0;
         assert(tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 24,
-            0x30000000, 40, 0, 0x55aa1234, &gp_put, NULL));
+            0x30000000, 40, 0, 0x55aa1234, false, &gp_put, NULL));
         assert(gp_put == 3);
         assert(command[0] == 0x20000000 && command[1] == 0x1800);
         assert(command[2] == 0x30000000 && command[3] == 0x80002800);
@@ -180,19 +181,33 @@ static void test_submission(void)
 
         assert(tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 48,
-            0x31000000, 12, 16, 0x66bb5678, &gp_put, NULL));
+            0x31000000, 12, 16, 0x66bb5678, false, &gp_put, NULL));
         assert(gp_put == 4);
         assert(command[0] == 0x20000000 && command[1] == 0x1000);
         assert(command[2] == 0x31000000 && command[3] == 0x80000c00);
         assert(command[4] == 0x20000010 && command[5] == 0x2000);
         assert(command[6] == 0x04001000 && command[7] == 0x80001100);
 
+        /* The notification comes last, after the reference: two more words of
+         * the driver's own packet, and nothing else is different. */
+        static uint32_t silent[TG_GPU_COMMAND_BYTES / 4];
+        memcpy(silent, command, sizeof(silent));
+        assert(tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
+            instance, sizeof(instance), 0xc0040000, 0x20000000, 48,
+            0x31000000, 12, 16, 0x66bb5678, true, &gp_put, NULL));
+        assert(gp_put == 4 && command[6] == 0x04001000 && command[7] == 0x80001900);
+        assert(push[0] == 0x2001001e && push[1] == 1 && push[2] == 0x20010014 && push[3] == 0x66bb5678);
+        assert(push[4] == 0x20010008 && push[5] == 0); /* NON_STALL_INTERRUPT */
+        command[7] = 0x80001100;
+        push[4] = 0;
+        assert(!memcmp(silent, command, sizeof(silent)));
+
         assert(!tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 48,
-            0x31000000, 12, 48, 0x1, &gp_put, NULL));
+            0x31000000, 12, 48, 0x1, false, &gp_put, NULL));
         assert(!tg_gpu_prepare_indirect_submission(command, sizeof(command), 0xc0000000, 0x4000000,
             instance, sizeof(instance), 0xc0040000, 0x20000000, 24,
-            0x30000002, 40, 0, 0x1, &gp_put, NULL));
+            0x30000002, 40, 0, 0x1, false, &gp_put, NULL));
     }
 }
 
@@ -351,7 +366,7 @@ static void test_submission_memory(void)
             edges[draw(&state, sizeof(edges) / sizeof(edges[0]))];
         const uint32_t indirect = bytes >= 12 ? draw(&state, 3) : 0;
         const uint64_t va = draw(&state, 2) ? 0x8000000 : 0x4000000;
-        const bool has_qmd = draw(&state, 3) == 0, driver = draw(&state, 6) == 0;
+        const bool has_qmd = draw(&state, 3) == 0, driver = draw(&state, 6) == 0, notify = draw(&state, 2) == 0;
         uint32_t put = 0, put_anew = 0;
 
         if (draw(&state, 40) == 0) {
@@ -369,7 +384,8 @@ static void test_submission_memory(void)
             const struct tg_gpu_command_memory before = memory;
             memcpy(anew, kept, sizeof(kept));
             assert(!tg_gpu_prepare_indirect_submission(kept, sizeof(kept), 0xc0000000, va, kept_instance,
-                sizeof(kept_instance), 0xc0040000, va + TG_GPU_COMMAND_CAPTURE, bytes, 0, 0, 4, step, NULL, &memory));
+                sizeof(kept_instance), 0xc0040000, va + TG_GPU_COMMAND_CAPTURE, bytes, 0, 0, 4, step, notify,
+                NULL, &memory));
             assert(!memcmp(anew, kept, sizeof(kept)));
             assert(before.qmd_process == memory.qmd_process &&
                    before.capture_clear == memory.capture_clear &&
@@ -378,7 +394,7 @@ static void test_submission_memory(void)
         for (unsigned pass = 0; pass < 2; ++pass)
             assert(tg_gpu_prepare_indirect_submission(pass ? anew : kept, TG_GPU_COMMAND_BYTES, 0xc0000000, va,
                 pass ? instance : kept_instance, 4096, 0xc0040000, va + TG_GPU_COMMAND_CAPTURE, bytes,
-                indirect ? 0x30000000 : 0, indirect ? 16 : 0, indirect == 2 ? 8 : 0, step,
+                indirect ? 0x30000000 : 0, indirect ? 16 : 0, indirect == 2 ? 8 : 0, step, notify,
                 pass ? &put_anew : &put, pass ? NULL : &memory));
         assert(put == 2 + indirect && put == put_anew);
         if (driver) {
@@ -415,9 +431,10 @@ static void test_submission_memory(void)
     memset(&memory, 0, sizeof(memory));
     for (uint32_t step = 0; step < 2; ++step) {
         assert(tg_gpu_prepare_indirect_submission(kept, sizeof(kept), 0xc0000000, 0x4000000, kept_instance,
-            sizeof(kept_instance), 0xc0040000, 0x4000000 + TG_GPU_COMMAND_CAPTURE, 4096, 0, 0, 0, 1, NULL, &memory));
+            sizeof(kept_instance), 0xc0040000, 0x4000000 + TG_GPU_COMMAND_CAPTURE, 4096, 0, 0, 0, 1, false,
+            NULL, &memory));
         assert(tg_gpu_stage_submission_payload(kept, sizeof(kept), payload, 4096, false, &memory, 5));
-        const uint32_t places[] = {8, TG_GPU_COMMAND_PUSH / 4 + 4, TG_GPU_COMMAND_RUNLIST / 4 + 4, CONTROL + 1024,
+        const uint32_t places[] = {8, TG_GPU_COMMAND_PUSH / 4 + 6, TG_GPU_COMMAND_RUNLIST / 4 + 4, CONTROL + 1024,
                                    TG_GPU_COMMAND_QMD / 4 - 1, TG_GPU_COMMAND_QMD / 4, TG_GPU_COMMAND_BYTES / 4 - 1};
         for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); ++i) {
             assert(kept[places[i]] == (step ? 0xfeedbeef : 0));

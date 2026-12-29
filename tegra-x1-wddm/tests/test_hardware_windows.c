@@ -94,6 +94,10 @@ static PHYSICAL_ADDRESS NTAPI Physical(PVOID p)
     CHECK(offset<sizeof(memory));result.QuadPart=0xc2000000+(offset/sizeof(memory[0]))*0x1000000+offset%sizeof(memory[0]);return result;
 }
 PHYSICAL_ADDRESS (NTAPI * const __imp_MmGetPhysicalAddress)(PVOID)=Physical;
+/* Only the interrupt routine reads the clock, and none arrives here. */
+static LARGE_INTEGER NTAPI UnexpectedClock(PLARGE_INTEGER frequency)
+{(void)frequency;CHECK(FALSE);return (LARGE_INTEGER){0};}
+LARGE_INTEGER (NTAPI * const __imp_KeQueryPerformanceCounter)(PLARGE_INTEGER)=UnexpectedClock;
 static NTSTATUS NTAPI Allocate(HANDLE device,DXGKARGCB_ALLOCATECONTIGUOUSMEMORY *a)
 {
     UINT i;

@@ -12,9 +12,11 @@
 #define GPU_PMC_INTR_EN_1       0x000144u
 #define GPU_PMC_ENABLE          0x000200u
 #define GPU_PMC_INTR_MSK_0      0x000640u
+#define GPU_PMC_INTR_MSK_1      0x000644u
 #define GPU_PBUS_INTR_0         0x001100u
 #define GPU_PFIFO_INTR_0        0x002100u
 #define GPU_PFIFO_INTR_EN_0     0x002140u
+#define GPU_PFIFO_INTR_EN_1     0x002528u
 #define GPU_PFIFO_MMU_FAULT_ID  0x00259cu
 #define GPU_PFIFO_MMU_FAULT_BASE 0x002800u
 #define GPU_PTIMER_PRI_SAVE0    0x009084u
@@ -39,6 +41,7 @@
 
 #define PFIFO_PBDMA_SUMMARY     0x20000000u
 #define PFIFO_RUNLIST_EVENT     0x40000000u
+#define PFIFO_CHANNEL_EVENT     0x80000000u /* NON_STALL_INTERRUPT */
 #define PBDMA_ENGINE_EVENT      0x01000000u
 
 #define LIC_FIR_OFFSET          0u
@@ -58,7 +61,8 @@
 #define TG_RESTORE_PMC_MASK     0x10u
 #define TG_RESTORE_GPU_ROLLBACK (TG_RESTORE_FIFO_EN | TG_RESTORE_PBDMA_EN | TG_RESTORE_PMC_MASK)
 #define TG_RESTORE_PMC_DISABLE  0x40u
-#define TG_RESTORE_GPU_ALL      (TG_RESTORE_GPU_ROLLBACK | TG_RESTORE_PMC_DISABLE)
+#define TG_RESTORE_COMPLETION   0x80u /* the delivery gate of the nonstall tree */
+#define TG_RESTORE_GPU_ALL      (TG_RESTORE_GPU_ROLLBACK | TG_RESTORE_PMC_DISABLE | TG_RESTORE_COMPLETION)
 
 static __forceinline ULONG reg_read(volatile PULONG base, ULONG byte_offset)
 {
@@ -77,6 +81,7 @@ static __forceinline VOID reg_write(volatile PULONG base, ULONG byte_offset, ULO
 static BOOLEAN restore_lic_pending(TG_GPU_FAULT_ISR *isr, volatile PULONG lic)
 {
     ULONG pending = isr->PendingRestore & TG_RESTORE_LIC_ALL;
+    const ULONG owned = T214_GPU_LIC_STALL | (isr->CompletionClass ? T214_GPU_LIC_NONSTALL : 0u);
     if (!isr->LicSaved && !pending)
         return TRUE;
     if (!lic)
@@ -87,12 +92,11 @@ static BOOLEAN restore_lic_pending(TG_GPU_FAULT_ISR *isr, volatile PULONG lic)
     if (isr->LicSaved && (pending & TG_RESTORE_LIC_CLASS)) {
         const ULONG cls = reg_read(lic, LIC_CLASS_OFFSET);
         if (cls != MAXULONG)
-            reg_write(lic, LIC_CLASS_OFFSET,
-                (cls & ~T214_GPU_LIC_STALL) | (isr->SavedLicClass & T214_GPU_LIC_STALL));
+            reg_write(lic, LIC_CLASS_OFFSET, (cls & ~owned) | (isr->SavedLicClass & owned));
     }
     if (isr->LicSaved) {
         const ULONG cls = reg_read(lic, LIC_CLASS_OFFSET);
-        if (cls == MAXULONG || ((cls ^ isr->SavedLicClass) & T214_GPU_LIC_STALL))
+        if (cls == MAXULONG || ((cls ^ isr->SavedLicClass) & owned))
             pending |= TG_RESTORE_LIC_CLASS;
         else
             pending &= ~TG_RESTORE_LIC_CLASS;
@@ -106,6 +110,7 @@ static BOOLEAN restore_lic_pending(TG_GPU_FAULT_ISR *isr, volatile PULONG lic)
     isr->PendingRestore = (isr->PendingRestore & ~TG_RESTORE_LIC_ALL) | pending;
     if (pending == 0u) {
         isr->LicSaved = FALSE;
+        isr->CompletionClass = FALSE;
         return TRUE;
     }
     return FALSE;
@@ -143,12 +148,60 @@ static BOOLEAN restore_gpu_pending(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu)
         if (reg_read(gpu, GPU_PBDMA0_INTR_EN_0) == isr->SavedPbdmaEnable)
             pending &= ~TG_RESTORE_PBDMA_EN;
     }
+    if (pending & TG_RESTORE_COMPLETION) {
+        reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
+        if (reg_read(gpu, GPU_PMC_INTR_EN_1) == 0u)
+            pending &= ~TG_RESTORE_COMPLETION;
+    }
     isr->PendingRestore = (isr->PendingRestore & ~TG_RESTORE_GPU_ALL) | pending;
     if (pending == 0u) {
         isr->GpuSaved = FALSE;
         return TRUE;
     }
     return FALSE;
+}
+
+/* Shut both gates of the nonstall line and nothing of the stall line. The
+ * disarm that ends every epoch gives back the class and verifies the gates. */
+static VOID close_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile PULONG lic,
+                             enum tg_gpu_completion_route route)
+{
+    InterlockedExchange(&isr->Completion, route);
+    if (gpu)
+        reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
+    reg_write(lic, LIC_IER_CLR_OFFSET, T214_GPU_LIC_NONSTALL);
+}
+
+/* Last step of a successful arm, with no channel running. The FIFO start has
+ * enabled the channel event, and only this event, for the nonstall tree, as
+ * nvgpu does (gk20a/fifo_gk20a.c, common/mc/mc_gm20b.c). It stays masked in
+ * PFIFO_INTR_EN_0, so a pending one is no stall interrupt. Whatever does not
+ * read back as written leaves the route closed and the fault route armed. */
+static VOID open_completion(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu, volatile PULONG lic)
+{
+    if (reg_read(gpu, GPU_PFIFO_INTR_EN_1) != PFIFO_CHANNEL_EVENT) {
+        InterlockedExchange(&isr->Completion, TgGpuCompletionNoSource);
+        return;
+    }
+    isr->PendingRestore |= TG_RESTORE_COMPLETION;
+    isr->CompletionClass = TRUE;
+    reg_write(gpu, GPU_PMC_INTR_EN_1, 0u);
+    reg_write(gpu, GPU_PFIFO_INTR_0, PFIFO_CHANNEL_EVENT);
+    reg_write(gpu, GPU_PMC_INTR_MSK_1, TG_GPU_MC_STALL_PFIFO);
+    reg_write(lic, LIC_CLASS_OFFSET, reg_read(lic, LIC_CLASS_OFFSET) & ~T214_GPU_LIC_NONSTALL);
+    reg_write(lic, LIC_IER_SET_OFFSET, T214_GPU_LIC_NONSTALL);
+    reg_write(gpu, GPU_PMC_INTR_EN_1, 1u);
+
+    const ULONG event = reg_read(gpu, GPU_PFIFO_INTR_0);
+    const ULONG mask = reg_read(gpu, GPU_PMC_INTR_MSK_1);
+    const ULONG en = reg_read(gpu, GPU_PMC_INTR_EN_1);
+    const ULONG cls = reg_read(lic, LIC_CLASS_OFFSET);
+    if (event == MAXULONG || (event & PFIFO_CHANNEL_EVENT) || mask != TG_GPU_MC_STALL_PFIFO ||
+        (en & 3u) != 1u || cls == MAXULONG || (cls & (T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL)) ||
+        !(reg_read(lic, LIC_IER_OFFSET) & T214_GPU_LIC_NONSTALL))
+        close_completion(isr, gpu, lic, TgGpuCompletionRefused);
+    else
+        InterlockedExchange(&isr->Completion, TgGpuCompletionOpen);
 }
 
 typedef struct _ISR_SYNC_ARGS {
@@ -174,6 +227,11 @@ static BOOLEAN arm_sync(PVOID context)
     InterlockedExchange(&isr->GpuUnreachable, 0);
     InterlockedExchange(&isr->DpcPending, 0);
     InterlockedExchange(&isr->FaultEpoch, 0);
+    InterlockedExchange(&isr->Completion, TgGpuCompletionOff);
+    InterlockedExchange(&isr->CompletionPending, 0);
+    InterlockedExchange(&isr->CompletionStrikes, 0);
+    /* A nonstall gate which an earlier disarm could not shut is still owed. */
+    const ULONG owed = isr->PendingRestore & TG_RESTORE_COMPLETION;
 
     /* Validate GPU and LIC apertures before touching any shared LIC or GPU mask.
      * Physical GM20B reset leaves NV_PMC_INTR_MSK_0 (0x640) at ~0u (0xffffffff),
@@ -253,7 +311,7 @@ static BOOLEAN arm_sync(PVOID context)
         /* Reverse-order rollback of all registers modified above (B09).
          * Track each unverified leaf/master/LIC register in PendingRestore so a
          * subsequent DisarmFaultIsr retries unfinished work with delivery masked. */
-        isr->PendingRestore = TG_RESTORE_LIC_ALL | TG_RESTORE_GPU_ALL;
+        isr->PendingRestore = TG_RESTORE_LIC_ALL | TG_RESTORE_GPU_ROLLBACK | TG_RESTORE_PMC_DISABLE | owed;
         const BOOLEAN lic_ok = restore_lic_pending(isr, lic);
         const BOOLEAN gpu_ok = restore_gpu_pending(isr, gpu);
         isr->GpuRegs = gpu_ok ? NULL : gpu;
@@ -262,7 +320,7 @@ static BOOLEAN arm_sync(PVOID context)
         return TRUE;
     }
 
-    isr->PendingRestore = TG_RESTORE_LIC_ALL | TG_RESTORE_PMC_DISABLE;
+    isr->PendingRestore = TG_RESTORE_LIC_ALL | TG_RESTORE_PMC_DISABLE | owed;
     LONG epoch = InterlockedIncrement(&isr->Epoch);
     if (!epoch)
         epoch = InterlockedIncrement(&isr->Epoch);
@@ -274,6 +332,8 @@ static BOOLEAN arm_sync(PVOID context)
     TgGpuDataSyncBarrier();
     InterlockedExchange(&isr->ActiveEpoch, epoch);
     InterlockedExchange(&isr->Armed, 1);
+    if (isr->CompletionWanted)
+        open_completion(isr, gpu, lic);
     args->Ok = TRUE;
     return TRUE;
 }
@@ -291,6 +351,8 @@ static BOOLEAN disarm_sync(PVOID context)
     InterlockedExchange(&isr->Armed, 0);
     InterlockedExchange(&isr->ActiveEpoch, 0);
     InterlockedExchange(&isr->DpcPending, 0);
+    InterlockedExchange(&isr->Completion, TgGpuCompletionOff);
+    InterlockedExchange(&isr->CompletionPending, 0);
 
     /* Do NOT re-probe GPU PMC if a prior ISR already observed 0xffffffff (B03).
      * For a previously reachable powered GPU, retry any unfinished arm_sync
@@ -383,6 +445,42 @@ static BOOLEAN unclaimed_irq(TG_GPU_FAULT_ISR *isr, volatile PULONG gpu,
     return FALSE;
 }
 
+/* No fault, and the completion route is open. Any line of the adapter which
+ * nobody else claims comes here; only a pending event is ours. The DPC wakes
+ * the worker. */
+static BOOLEAN completion_irq(TG_GPU_FAULT_ISR *isr, const DXGKRNL_INTERFACE *dxgk,
+                              volatile PULONG gpu, volatile PULONG lic)
+{
+    const ULONG before = reg_read(gpu, GPU_PFIFO_INTR_0);
+    const BOOLEAN event = before != MAXULONG && (before & PFIFO_CHANNEL_EVENT);
+    if (event) {
+        /* Write one to clear, and never a bit which reports a fault. The
+         * readback makes sure that the level line drops before the return. */
+        reg_write(gpu, GPU_PFIFO_INTR_0, PFIFO_CHANNEL_EVENT);
+        const ULONG after = reg_read(gpu, GPU_PFIFO_INTR_0);
+        (VOID)InterlockedIncrement(&isr->CompletionCount);
+        InterlockedExchange(&isr->CompletionPending, 1);
+        if (dxgk && dxgk->DxgkCbQueueDpc)
+            (VOID)dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
+        if (after != MAXULONG && !(after & PFIFO_CHANNEL_EVENT)) {
+            InterlockedExchange(&isr->CompletionStrikes, 0);
+            return TRUE;
+        }
+    } else {
+        (VOID)InterlockedIncrement(&isr->UnclaimedCount);
+    }
+
+    /* A line that stays asserted would keep this processor here forever. */
+    LARGE_INTEGER frequency;
+    const LONG64 now = KeQueryPerformanceCounter(&frequency).QuadPart;
+    const LONG64 last = InterlockedExchange64(&isr->CompletionStrikeQpc, now);
+    if (now - last > frequency.QuadPart / TG_GPU_COMPLETION_STRIKES_PER_SECOND)
+        InterlockedExchange(&isr->CompletionStrikes, 0);
+    if (InterlockedIncrement(&isr->CompletionStrikes) >= TG_GPU_COMPLETION_STRIKES)
+        close_completion(isr, gpu, lic, TgGpuCompletionStorm);
+    return event;
+}
+
 BOOLEAN TgGpuServiceFaultIsr(TG_GPU_FAULT_ISR *Isr, const DXGKRNL_INTERFACE *Dxgk)
 {
     if (!Isr)
@@ -423,9 +521,12 @@ BOOLEAN TgGpuServiceFaultIsr(TG_GPU_FAULT_ISR *Isr, const DXGKRNL_INTERFACE *Dxg
     (VOID)InterlockedIncrement(&Isr->IsrProbeDoneCount);
 
     const BOOLEAN unreachable = (mc_intr0 == MAXULONG);
-    if (!unreachable && !(mc_intr0 & TG_GPU_MC_STALL_MASK))
+    if (!unreachable && !(mc_intr0 & TG_GPU_MC_STALL_MASK)) {
+        if (TgGpuCompletionRouteOpen(Isr))
+            return completion_irq(Isr, Dxgk, gpu, lic);
         return unclaimed_irq(Isr, gpu, lic, reg_read(lic, LIC_FIR_OFFSET),
                              reg_read(lic, LIC_IER_OFFSET));
+    }
 
     /* Latch software Faulted BEFORE masking hardware so concurrent Worker paths
      * observe the fault immediately even if the mask write stalls. */
@@ -448,6 +549,9 @@ BOOLEAN TgGpuServiceFaultIsr(TG_GPU_FAULT_ISR *Isr, const DXGKRNL_INTERFACE *Dxg
     reg_write(lic, LIC_IER_CLR_OFFSET, T214_GPU_LIC_STALL);
     reg_write(lic, LIC_FIR_CLR_OFFSET, T214_GPU_LIC_STALL);
     (VOID)InterlockedIncrement(&Isr->IsrMaskCount);
+    /* Nobody acknowledges a channel event after this. Recovery arms again. */
+    if (TgGpuCompletionRouteOpen(Isr))
+        close_completion(Isr, unreachable ? NULL : gpu, lic, TgGpuCompletionOff);
 
     TG_GPU_FAULT_SLOT *slot = &Isr->Slots[(ULONG)epoch & (TG_GPU_FAULT_SLOTS - 1u)];
     slot->TopHalf = (TG_GPU_FAULT_ISR_EVENT){

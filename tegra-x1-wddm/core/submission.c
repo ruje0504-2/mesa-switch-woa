@@ -75,7 +75,7 @@ bool tg_gpu_stage_driver_packet(void *commands, size_t command_bytes,
 bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t physical,
     uint64_t va, void *instance, size_t instance_bytes, uint64_t instance_physical,
     uint64_t app_va, uint32_t app_bytes, uint64_t indirect_va, uint32_t indirect_bytes,
-    uint32_t suffix_offset, uint32_t fence_value, uint32_t *gp_put_out,
+    uint32_t suffix_offset, uint32_t fence_value, bool notify, uint32_t *gp_put_out,
     struct tg_gpu_command_memory *memory)
 {
     struct tg_gpu_gpfifo_entry prefix, indirect, suffix, completion, *ring=commands;
@@ -89,7 +89,7 @@ bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t p
         (va & 0xfff) || va>=TG_GPU_VA_LIMIT || TG_GPU_COMMAND_BYTES>TG_GPU_VA_LIMIT-va ||
         !app_bytes || (app_bytes & 3) || !fence_value || fence_value==UINT32_MAX ||
         !tg_gpu_build_gpfifo(app_va,prefix_bytes/4,false,&prefix) ||
-        !tg_gpu_build_gpfifo(va+TG_GPU_COMMAND_PUSH,4,true,&completion))
+        !tg_gpu_build_gpfifo(va+TG_GPU_COMMAND_PUSH,notify?6:4,true,&completion))
         return false;
     if (!indirect_bytes) {
         if (indirect_va || suffix_offset)
@@ -114,8 +114,8 @@ bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t p
     userd=(uint32_t *)((uint8_t *)commands+TG_GPU_COMMAND_USERD);
     runlist=(uint32_t *)((uint8_t *)commands+TG_GPU_COMMAND_RUNLIST);
     if (memory && memory->control_clear) {
-        /* Of these pages the host writes only USERD. The packet and the
-         * runlist always have the same length, the ring does not. */
+        /* Of these pages the host writes only USERD. The same words of the
+         * packet and the runlist are written every time, not of the ring. */
         memset(userd,0,TG_GPU_COMMAND_PAGE);
         memset(ring,0,4*sizeof(*ring));
     } else {
@@ -142,6 +142,11 @@ bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t p
     push[2]=NVDEF(NVB06F,DMA_INCR,OPCODE,VALUE) | NVVAL(NVB06F,DMA_INCR,COUNT,1) |
             NVVAL(NVB06F,DMA_INCR,ADDRESS,NVB06F_SET_REFERENCE>>2);
     push[3]=fence_value;
+    /* Nouveau and nvgpu end their fences the same way; the handle is ignored.
+     * User packets cannot contain this method (command_stream.c). */
+    push[4]=notify ? NVDEF(NVB06F,DMA_INCR,OPCODE,VALUE) | NVVAL(NVB06F,DMA_INCR,COUNT,1) |
+            NVVAL(NVB06F,DMA_INCR,ADDRESS,NVB06F_NON_STALL_INTERRUPT>>2) : 0;
+    push[5]=0;
     *(uint32_t *)((uint8_t *)commands+TG_GPU_COMMAND_FENCE)=~fence_value;
     /* Empty until the hot channel path publishes GP_PUT through BAR1. */
     userd[35]=0;
@@ -165,5 +170,5 @@ bool tg_gpu_prepare_submission(void *commands, size_t bytes, uint64_t physical,
 {
     return tg_gpu_prepare_indirect_submission(commands, bytes, physical, va,
         instance, instance_bytes, instance_physical, app_va, app_bytes,
-        0, 0, 0, fence_value, NULL, NULL);
+        0, 0, 0, fence_value, false, NULL, NULL);
 }

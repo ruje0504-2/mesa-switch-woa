@@ -169,6 +169,10 @@ NTSTATUS TgGpuSubmitContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *w,
     runlist=(UINT64)e->Commands.SystemPhysicalAddress.QuadPart+TG_GPU_COMMAND_RUNLIST;
     const UINT gp_put=w->GpPut?w->GpPut:2u;
     KeReleaseSpinLock(&e->Lock,irql);
+    /* Whatever is signaled before this packet starts belongs to an earlier
+     * one, whose end was seen without the interrupt. */
+    PKEVENT const stale=TgGpuCompletionSignal(e);
+    if(stale)KeClearEvent(stale);
     /* All waits/MMIO run outside the object spin lock. References remain held
      * even when a partial bind fails or a teardown request races this worker.
      */

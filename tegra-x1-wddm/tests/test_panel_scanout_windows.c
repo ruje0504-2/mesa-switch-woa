@@ -990,6 +990,7 @@ void start(void)
             static ULONG fake_clamp[1] = {0};
             static ULONG fake_car[6] = {0};
             static ULONG fake_mc_flush[2] = {0, 1u << 2};
+            static ULONG fake_lic[T214_GPU_LIC_SIZE / sizeof(ULONG)] = {0};
             adapter.Hardware.Power.owned = true;
             adapter.Hardware.Power.ready = true;
             adapter.Hardware.Isolated = FALSE;
@@ -1024,7 +1025,13 @@ void start(void)
             CHECK(!adapter.Hardware.Isolated && (fake_clamp[0] & 1u) == 1u && (fake_car[4] & (1u << 24)) != 0u);
             /* Now reflect asserted CAR_RESET_X bit 24 -> isolation proven -> succeeds! */
             fake_car[3] = 1u << 24;
+            adapter.Resources.LicMapping = fake_lic;
+            adapter.Resources.Lic.u.Memory.Length = sizeof(fake_lic);
+            InterlockedExchange(&adapter.Engine.FaultIsr.Completion, TgGpuCompletionOpen);
             CHECK(d.DxgkDdiSystemDisplayEnable(&adapter, 7, &sflags, &sw, &sh, &sfmt) == STATUS_SUCCESS);
+            /* Both GPU lines are cut off at the LIC. */
+            CHECK(!TgGpuCompletionRouteOpen(&adapter.Engine.FaultIsr) &&
+                  fake_lic[20 / 4] == (T214_GPU_LIC_STALL | T214_GPU_LIC_NONSTALL) && fake_lic[8 / 4] == fake_lic[20 / 4]);
             CHECK(adapter.Hardware.Isolated && adapter.Platform.PreservedGpuIsolated &&
                   !adapter.Hardware.Power.ready &&
                   adapter.Engine.FaultIsr.IsrProbeEnterCount == 0 &&
@@ -1039,6 +1046,8 @@ void start(void)
             adapter.Resources.Mapping[TgGpuClamp] = NULL;
             adapter.Resources.Mapping[TgGpuCarX] = NULL;
             adapter.Resources.Mapping[TgGpuMcFlush] = NULL;
+            adapter.Resources.LicMapping = NULL;
+            adapter.Resources.Lic.u.Memory.Length = 0;
         }
 
         /* Landscape 90-degree handheld mapping: 1280x720, (lx=2, ly=1) -> (px=718, py=2). */

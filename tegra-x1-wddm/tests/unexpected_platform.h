@@ -39,6 +39,8 @@ static NTSTATUS UnexpectedThread(PHANDLE h,ULONG access,POBJECT_ATTRIBUTES a,HAN
     return STATUS_SUCCESS;
 }
 static NTSTATUS UnexpectedTerminate(NTSTATUS status){CHECK(FALSE);return STATUS_UNSUCCESSFUL;}
+static PKTHREAD NTAPI UnexpectedCurrentThread(VOID){CHECK(FALSE);return NULL;}
+static KPRIORITY NTAPI UnexpectedPriority(PKTHREAD thread,KPRIORITY priority){CHECK(FALSE);return 0;}
 static PEX_TIMER UnexpectedTimerAlloc(PEXT_CALLBACK callback,PVOID context,ULONG flags)
 {CHECK(FALSE);return NULL;}
 static BOOLEAN UnexpectedTimerSet(PEX_TIMER timer,LONGLONG due,LONGLONG period,PEXT_SET_PARAMETERS params)
@@ -72,6 +74,11 @@ static NTSTATUS NTAPI UnexpectedQueryValueKey(HANDLE k,PUNICODE_STRING n,KEY_VAL
 {CHECK(FALSE);return STATUS_UNSUCCESSFUL;}
 static LARGE_INTEGER NTAPI UnexpectedQpc(PLARGE_INTEGER f)
 {
+    if (interrupt_clock) {
+        CHECK(in_sync && f);
+        f->QuadPart=INTERRUPT_CLOCK_HZ;
+        return (LARGE_INTEGER){.QuadPart=*interrupt_clock};
+    }
     if (sampling_clock) {
         CHECK(level<=DISPATCH_LEVEL);
         if (f) f->QuadPart=1000000;
@@ -90,6 +97,8 @@ static LARGE_INTEGER NTAPI UnexpectedQpc(PLARGE_INTEGER f)
 #pragma clang diagnostic pop
 NTSTATUS (* const __imp_PsCreateSystemThread)(PHANDLE,ULONG,POBJECT_ATTRIBUTES,HANDLE,PCLIENT_ID,PKSTART_ROUTINE,PVOID)=UnexpectedThread;
 NTSTATUS (* const __imp_PsTerminateSystemThread)(NTSTATUS)=UnexpectedTerminate;
+PKTHREAD (NTAPI * const __imp_KeGetCurrentThread)(VOID)=UnexpectedCurrentThread;
+KPRIORITY (NTAPI * const __imp_KeSetPriorityThread)(PKTHREAD,KPRIORITY)=UnexpectedPriority;
 __typeof__(&ExAllocateTimer) const __imp_ExAllocateTimer=UnexpectedTimerAlloc;
 __typeof__(&ExSetTimer) const __imp_ExSetTimer=UnexpectedTimerSet;
 __typeof__(&ExCancelTimer) const __imp_ExCancelTimer=UnexpectedTimerCancel;

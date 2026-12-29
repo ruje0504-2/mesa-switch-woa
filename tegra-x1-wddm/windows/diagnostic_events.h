@@ -152,10 +152,12 @@ enum tg_gpu_timing_worker_flags {
     TgGpuTimingAttempted=8, TgGpuTimingRetired=16, TgGpuTimingQmd=32, TgGpuTimingIndirect=64
 };
 /* Active: an item was running before the wait. Marker: a queued preemption
- * marker went before the DVFS step. Wake, Signal: the event that ended the
- * wait; neither is set for a timer. */
+ * marker went before the DVFS step. Wake, Signal, Completion: the event that
+ * ended the wait; none is set for a timer. Completion is the interrupt at the
+ * end of a submission. */
 enum tg_gpu_timing_loop_flags {
-    TgGpuTimingLoopActive=1, TgGpuTimingLoopMarker=2, TgGpuTimingLoopWake=4, TgGpuTimingLoopSignal=8
+    TgGpuTimingLoopActive=1, TgGpuTimingLoopMarker=2, TgGpuTimingLoopWake=4, TgGpuTimingLoopSignal=8,
+    TgGpuTimingLoopCompletion=16
 };
 typedef struct _TG_GPU_SUBMISSION_TIMING {
     ULONG Kind,Fence,ContextId,Flags,Bytes,Polls;

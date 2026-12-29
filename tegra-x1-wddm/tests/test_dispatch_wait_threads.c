@@ -20,7 +20,7 @@ typedef struct { LONGLONG QuadPart; } LARGE_INTEGER,*PLARGE_INTEGER;
 typedef struct { int kind,signaled,manual,depth;pthread_t owner; } OBJECT,KMUTEX,KEVENT,*PKMUTEX,*PKEVENT;
 typedef int KSPIN_LOCK;typedef struct { unsigned Attributes; } OBJECT_ATTRIBUTES,*POBJECT_ATTRIBUTES;
 typedef void (*PKSTART_ROUTINE)(void *);typedef void *PCLIENT_ID,*PEX_TIMER,*PEXT_CALLBACK,*PEXT_SET_PARAMETERS,*PEXT_CANCEL_PARAMETERS;
-typedef void *PEXT_DELETE_PARAMETERS,*PKWAIT_BLOCK;
+typedef void *PEXT_DELETE_PARAMETERS;typedef struct { int unused; } KWAIT_BLOCK,*PKWAIT_BLOCK;
 #define TRUE 1
 #define FALSE 0
 #define NTAPI
@@ -32,6 +32,7 @@ typedef void *PEXT_DELETE_PARAMETERS,*PKWAIT_BLOCK;
 #define Executive 0
 #define KernelMode 0
 #define WaitAny 0
+#define THREAD_WAIT_OBJECTS 3
 #define NotificationEvent 0
 #define SynchronizationEvent 1
 #define IO_NO_INCREMENT 0
@@ -145,6 +146,10 @@ static NTSTATUS PsCreateSystemThread(PHANDLE out,ULONG access,POBJECT_ATTRIBUTES
     THREAD *t=calloc(1,sizeof(*t));assert(t);t->routine=routine;t->argument=argument;
     assert(!pthread_create(&t->thread,NULL,thread_main,t));*out=t;return STATUS_SUCCESS;
 }
+#define LOW_REALTIME_PRIORITY 16
+static PVOID KeGetCurrentThread(void){return &thread_exit;}
+static KPRIORITY KeSetPriorityThread(PVOID t,KPRIORITY priority)
+{assert(t==&thread_exit&&priority==LOW_REALTIME_PRIORITY);return 8;}
 static NTSTATUS PsTerminateSystemThread(NTSTATUS status){thread_exit=status;return STATUS_SUCCESS;}
 static NTSTATUS ZwWaitForSingleObject(HANDLE handle,BOOLEAN alertable,PLARGE_INTEGER timeout) {
     THREAD *t=handle;assert(!alertable&&timeout&&timeout->QuadPart==TG_GPU_WAIT_100NS);
@@ -177,9 +182,11 @@ NTSTATUS TgGpuServiceWorkQueue(TG_GPU_WORK_QUEUE *q,const struct tg_gpu_power_io
 static NTSTATUS TgGpuRequestEngineRecoveryAt(TG_GPU_CONTEXT_ENGINE *e,NTSTATUS status,int source,
     const DXGKARG_SUBMITCOMMANDVIRTUAL *a){(void)e;(void)status;assert(source==TgGpuRecoveryWorker&&!a);++recoveries;return STATUS_SUCCESS;}
 static void TgGpuStartFaultWork(TG_GPU_CONTEXT_ENGINE *e){assert(e);}
-/* Event 13 is off, as by default. */
+/* Event 13 and the completion interrupt are off, as by default. */
 typedef struct { ULONG Flags; } TG_GPU_SUBMISSION_TIMING;
-enum { TgGpuTimingLoopActive=1,TgGpuTimingLoopMarker=2,TgGpuTimingLoopWake=4,TgGpuTimingLoopSignal=8 };
+enum { TgGpuTimingLoopActive=1,TgGpuTimingLoopMarker=2,TgGpuTimingLoopWake=4,TgGpuTimingLoopSignal=8,
+    TgGpuTimingLoopCompletion=16 };
+#define TgGpuCompletionSignal(engine) ((void)(engine),(PKEVENT)NULL)
 #define TgGpuBeginTiming(sample,kind) ((void)(sample),(TG_GPU_SUBMISSION_TIMING *)NULL)
 #define TgGpuMarkTiming(sample,slot) ((void)(sample))
 #define TgGpuEndTiming(sample,status) ((void)(sample))

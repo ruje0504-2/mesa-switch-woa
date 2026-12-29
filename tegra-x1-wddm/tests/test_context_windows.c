@@ -28,6 +28,9 @@ const IMAGE_LOAD_CONFIG_DIRECTORY64 _load_config_used={
 extern BOOLEAN TgTestDropNextFirClear;
 static ULONG restart_gpu_regs[T214_GPU_REG_SIZE/4];
 void TgTestFaultLic(PULONG registers, BOOLEAN ignore_set, BOOLEAN ignore_clear);
+void TgTestFaultFifo(PULONG registers, BOOLEAN ignore_ack);
+extern PULONG TgTestStuckRegister;
+extern BOOLEAN TgTestOpenGateMasked;
 
 __declspec(dllimport) void __stdcall ExitProcess(ULONG);
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(ULONG);
@@ -49,14 +52,17 @@ static KIRQL level;
 static TG_GPU_CONTEXT_ENGINE *prepare_probe_engine;
 static TG_GPU_CONTEXT_WORK *prepare_probe_work;
 static UINT prepare_probe_calls;
+static UINT prepare_calls,prepare_notifies; /* packets with the completion interrupt */
 /* Only the context fixture redirects this call. Execute the real control
  * buffer encoder after checking its IRQL and retained ownership. */
 bool TestPrepareIndirect(void *commands,size_t bytes,uint64_t physical,uint64_t va,
     void *instance,size_t instance_bytes,uint64_t instance_physical,
     uint64_t app_va,uint32_t app_bytes,uint64_t indirect_va,uint32_t indirect_bytes,
-    uint32_t suffix_offset,uint32_t fence_value,uint32_t *gp_put,struct tg_gpu_command_memory *memory)
+    uint32_t suffix_offset,uint32_t fence_value,bool notify,uint32_t *gp_put,
+    struct tg_gpu_command_memory *memory)
 {
     CHECK(level==PASSIVE_LEVEL);
+    ++prepare_calls;prepare_notifies+=notify;
     if(prepare_probe_engine) {
         TG_GPU_CONTEXT_ENGINE *e=prepare_probe_engine;
         TG_GPU_CONTEXT_WORK *w=prepare_probe_work;
@@ -77,7 +83,7 @@ bool TestPrepareIndirect(void *commands,size_t bytes,uint64_t physical,uint64_t 
         ++prepare_probe_calls;
     }
     return tg_gpu_prepare_indirect_submission(commands,bytes,physical,va,instance,instance_bytes,
-        instance_physical,app_va,app_bytes,indirect_va,indirect_bytes,suffix_offset,fence_value,gp_put,memory);
+        instance_physical,app_va,app_bytes,indirect_va,indirect_bytes,suffix_offset,fence_value,notify,gp_put,memory);
 }
 static POBJECT_TYPE context_file_type=(POBJECT_TYPE)(ULONG_PTR)0x46494c45u;
 POBJECT_TYPE *IoFileObjectType=&context_file_type;
@@ -449,7 +455,7 @@ static VOID NTAPI InitializeLock(PKSPIN_LOCK lock)
 }
 VOID (NTAPI * const __imp_KeInitializeSpinLock)(PKSPIN_LOCK)=InitializeLock;
 static VOID NTAPI InitializeEvent(PRKEVENT event,EVENT_TYPE type,BOOLEAN state)
-{ CHECK(event && (type==SynchronizationEvent || type==NotificationEvent));event->Header.SignalState=state; }
+{ CHECK(event && (type==SynchronizationEvent || type==NotificationEvent));event->Header.Type=(UCHAR)type;event->Header.SignalState=state; }
 static LONG NTAPI SetEvent(PRKEVENT event,KPRIORITY priority,BOOLEAN wait)
 { CHECK(event && !priority && !wait);event->Header.SignalState=1;return 0; }
 VOID (NTAPI * const __imp_KeInitializeEvent)(PRKEVENT,EVENT_TYPE,BOOLEAN)=InitializeEvent;
@@ -507,6 +513,7 @@ NTSTATUS (NTAPI * const __imp_KeWaitForSingleObject)(PVOID,KWAIT_REASON,KPROCESS
 LONG (NTAPI * const __imp_KeReleaseMutex)(PRKMUTEX,BOOLEAN)=ReleaseMutex;
 /* Resource-only adapter tests must never open a bridge or start a thread. */
 static ULONG wow_opened, wow_closed, policy_vsync, policy_independent=1, policy_max_flip=1, policy_packet=1;
+static ULONG policy_completion;
 static enum {WowAbsent,WowDll,WowWrongType,WowShort,WowEmpty} wow_registration;
 static NTSTATUS NTAPI open_driver_key(PDEVICE_OBJECT device, ULONG flags, ACCESS_MASK access, PHANDLE key)
 {
@@ -530,6 +537,10 @@ static NTSTATUS NTAPI registry_values(ULONG relative, PCWSTR path, PRTL_QUERY_RE
             CHECK(!memcmp(table[2].Name,flip,sizeof(flip)) && !memcmp(table[3].Name,packet,sizeof(packet)));
             *(ULONG *)table[2].EntryContext=policy_max_flip;
             *(ULONG *)table[3].EntryContext=policy_packet;
+            const WCHAR completion[]=L"CompletionInterrupt";
+            CHECK(table[4].Flags==table[0].Flags && !*(ULONG *)table[4].DefaultData && !table[5].Flags);
+            CHECK(!memcmp(table[4].Name,completion,sizeof(completion)));
+            *(ULONG *)table[4].EntryContext=policy_completion;
         }
         return STATUS_SUCCESS;
     }
@@ -601,6 +612,8 @@ static BOOLEAN sampling_clock;
 static volatile LONG *fault_on_clock_qpc;
 static UINT clock_qpcs;
 static LONGLONG clock_base;
+#define INTERRUPT_CLOCK_HZ 10000000
+static LONGLONG *interrupt_clock; /* read by the interrupt routine */
 #include "unexpected_platform.h"
 static PVOID NTAPI Pool(POOL_FLAGS flags,SIZE_T bytes,ULONG tag)
 {
@@ -1674,6 +1687,7 @@ static struct {
     UINT32 userd_put;
     UINT32 gpu_fence,*cpu_fence;
     UINT doorbells,reads_after_fault,writes_after_fault;
+    const LONG *event;LONG event_at_doorbell;
     UCHAR enable,voltage;
     BOOLEAN fail_preempt,fail_reset,fail_tlb,delay_reference,hold_cpu_reference;
     TG_GPU_CONTEXT_ENGINE *fault_after_doorbell_engine;
@@ -1762,6 +1776,7 @@ static void Write(void *context,UINT32 address,UINT32 value)
     case 0x5801308c:
         CHECK(hw.inst && hw.ctrl && hw.runlist==2 && !hw.sched && value>=2 && value<=4);
         hw.userd_put=value;++hw.doorbells;
+        if(hw.event)hw.event_at_doorbell=*hw.event;
         if(hw.fault_after_doorbell_engine) {
             TG_GPU_CONTEXT_ENGINE *fe=hw.fault_after_doorbell_engine;
             volatile PULONG gr=fe->FaultIsr.GpuRegs;
@@ -2684,6 +2699,7 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
     CHECK(TgGpuInitializeWorkQueue(&q,&e)==STATUS_SUCCESS);
     memset(&hw,0,sizeof(hw));hw.mc=0x100;hw.pb=hw.map=hw.sched=1;hw.expected_root=0x940000;
     hw.cpu_fence=(UINT32 *)((UCHAR *)e.Commands.CpuAddress+TG_GPU_COMMAND_FENCE);
+    hw.event=&e.CompletionSignal.Header.SignalState;
     owner.Engine=&e;owner.Ready=TRUE;owner.Power=power;e.HardwareOwner=&owner;
     e.UserdBar1Ready=TRUE;e.UserdBar1Offset=0x13000;
     UCHAR *memory=e.Commands.CpuAddress,*mirror=memory+TG_GPU_COMMAND_QMD,*known=expected+TG_GPU_COMMAND_QMD;
@@ -2714,6 +2730,11 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
             mapped[user]=NULL;mirror_user=3;
         }
         TG_GPU_CONTEXT *context=c[turns[turn].context];
+        /* Only an open completion route asks for the interrupt, and forgets
+         * the one of an earlier packet. */
+        e.FaultIsr.Completion=turn%5;e.CompletionSignal.Header.SignalState=1;
+        const bool notify=turn%5==TgGpuCompletionOpen;
+        const UINT notifies=prepare_notifies;
         TG_GPU_CONTEXT_WORK paging={.Engine=&e,.Paging=TRUE,.SubmissionFence=400+turn,.CompletionFence=400+turn};
         const TG_GPU_CONTEXT_WORK *w=&q.Current;UINT32 encoded[TG_GPU_PAGING_DMA_MAX_WORDS];
         const void *words=packet.Words;UINT bytes=turns[turn].bytes,gp_put=0;
@@ -2747,7 +2768,10 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
         }
         CHECK(w->Submitted && w->DmaBytes==bytes && w->Expected);
         CHECK(tg_gpu_prepare_indirect_submission(expected,sizeof(expected),physical,w->InternalVa,instance,sizeof(instance),
-            0x90000000,w->DmaAddress,w->DmaBytes,0,0,0,w->Expected,&gp_put,NULL) && gp_put==w->GpPut);
+            0x90000000,w->DmaAddress,w->DmaBytes,0,0,0,w->Expected,notify,&gp_put,NULL) && gp_put==w->GpPut);
+        CHECK(prepare_notifies==notifies+notify && e.CompletionSignal.Header.SignalState==!notify &&
+              hw.event_at_doorbell==!notify);
+        e.CompletionSignal.Header.SignalState=1;
         if(user==2) {
             CHECK(tg_gpu_stage_driver_packet(expected,sizeof(expected),words,bytes,NULL));
         } else {
@@ -2781,7 +2805,7 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
             CHECK(TgGpuCancelContextNotification(&e,&paging)==STATUS_SUCCESS);
         } else
             CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_SUCCESS && !q.Current.Engine);
-        CHECK(!context->References && !e.Active);
+        CHECK(!context->References && !e.Active && e.CompletionSignal.Header.SignalState==1);
     }
     CHECK(TgGpuStopWorkQueue(&q)==STATUS_SUCCESS);e.HardwareOwner=NULL;
     /* A process which starts later is none of the earlier ones. */
@@ -3683,10 +3707,15 @@ static __declspec(noinline) VOID TestAdapterRestartFromTimeout(const DXGKRNL_INT
     }
     restart_fixture.irq_at_worker_start=restart_fixture.fail_restart_disarm=FALSE;
     restart_gpu_regs[TG_GPU_PMC_INTR_0/4]=0;
+    /* A restart arms the way the start did. */
+    a.Engine.FaultIsr.CompletionWanted=TRUE;restart_gpu_regs[0x2528/4]=0x80000000u;
+    TgTestFaultFifo(restart_gpu_regs,FALSE);
     CHECK(TgGpuDdiRestartFromTimeout(&a)==STATUS_SUCCESS && !a.Engine.DiagRestartSite &&
           !a.Engine.DiagRestartCleanup && a.Engine.DiagRestartPmcSampled && !a.Engine.DiagRestartPmcIntr);
+    CHECK(TgGpuCompletionRouteOpen(&a.Engine.FaultIsr) && restart_gpu_regs[0x144/4]==1);
     CHECK(TgGpuDisarmFaultIsr(&a.Engine.FaultIsr,&a.Engine.Dxgk,TRUE)==STATUS_SUCCESS);
-    TgTestFaultLic(NULL,FALSE,FALSE);
+    CHECK(!TgGpuCompletionRouteOpen(&a.Engine.FaultIsr) && !restart_gpu_regs[0x144/4]);
+    TgTestFaultLic(NULL,FALSE,FALSE);TgTestFaultFifo(NULL,FALSE);
 
     /* Teardown and leak verification. */
     tdr_trace_enabled=savedTdr;trace_engine=savedTrace;
@@ -3902,6 +3931,11 @@ static __declspec(noinline) void TestAdapterLifecycle(const DXGKRNL_INTERFACE *c
         CHECK(d.DxgkDdiQueryAdapterInfo(a,&query)==STATUS_SUCCESS &&
               !driver.caps.MaxQueuedFlipOnVSync && driver.caps.SchedulingCaps.HwQueuePacketCap==!setting);
     }
+    for (policy_completion=2;policy_completion--;) {
+        TgGpuReadSchedulingPolicy();
+        CHECK(TgGpuCompletionInterruptPolicy()==policy_completion);
+    }
+    policy_completion=0;
     policy_max_flip=policy_packet=1; TgGpuReadSchedulingPolicy();
     DXGK_64_BIT_ONLY_CAPS only64;
     query.Type=DXGKQAITYPE_64BITONLYCAPS;query.pOutputData=&only64;query.OutputDataSize=sizeof(only64)-1;
@@ -4796,6 +4830,309 @@ static UINT32 fault_test_read32(void *ctx, UINT32 address)
     const ULONG *regs = ctx;
     if (address < 0x57000000u || address >= 0x57800010u) return UINT32_MAX;
     return regs[(address - 0x57000000u) / 4u];
+}
+
+/* The completion route of fault_isr.h. Registers in RAM show which gates it
+ * opens and closes, not that a GPU raises the interrupt. */
+struct completion_side {
+    TG_GPU_CONTEXT_ENGINE Engine;
+    ULONG Gpu[0x40150u/sizeof(ULONG)],Lic[T214_GPU_LIC_SIZE/sizeof(ULONG)];
+};
+static LONGLONG completion_clock;
+static VOID completion_registers(struct completion_side *s)
+{
+    memset(s->Gpu,0,sizeof(s->Gpu));memset(s->Lic,0,sizeof(s->Lic));
+    s->Gpu[0x2100/4]=0xc0000000u; /* runlist and channel events from before */
+    s->Gpu[0x2140/4]=0x40000000u|TG_GPU_FIFO_ERROR_MASK;
+    s->Gpu[0x2528/4]=0x80000000u; /* execute.c */
+    s->Gpu[0x4010c/4]=0x01000010u;
+    s->Gpu[0x640/4]=s->Gpu[0x644/4]=MAXULONG;
+    s->Lic[12/4]=0x1234u;
+    s->Lic[24/4]=T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u;
+}
+static VOID completion_select(struct completion_side *s)
+{
+    TgTestFaultLic(s->Lic,FALSE,FALSE);TgTestFaultFifo(s->Gpu,FALSE);
+}
+static NTSTATUS completion_arm(struct completion_side *s)
+{
+    return TgGpuArmFaultIsr(&s->Engine.FaultIsr,&s->Engine.Dxgk,s->Gpu,s->Lic);
+}
+static NTSTATUS completion_disarm(struct completion_side *s,BOOLEAN powered)
+{
+    return TgGpuDisarmFaultIsr(&s->Engine.FaultIsr,&s->Engine.Dxgk,powered);
+}
+static BOOLEAN completion_interrupt(struct completion_side *s)
+{
+    const KIRQL old=level;
+    level=3;in_sync=TRUE;interrupt_clock=&completion_clock;
+    const BOOLEAN claimed=TgGpuServiceFaultIsr(&s->Engine.FaultIsr,&s->Engine.Dxgk);
+    interrupt_clock=NULL;in_sync=FALSE;level=old;
+    return claimed;
+}
+/* Whether a route which is open stays open after an interrupt without a fault. */
+static struct {LONGLONG last;UINT row;} completion_model;
+static BOOLEAN completion_expected(BOOLEAN event)
+{
+    const LONGLONG since=completion_clock-completion_model.last;
+    if(event){completion_model.row=0;return TRUE;}
+    completion_model.last=completion_clock;
+    if(since>INTERRUPT_CLOCK_HZ/TG_GPU_COMPLETION_STRIKES_PER_SECOND)completion_model.row=0;
+    return ++completion_model.row<TG_GPU_COMPLETION_STRIKES;
+}
+static VOID completion_dpc(struct completion_side *s)
+{
+    const KIRQL old=level;
+    level=DISPATCH_LEVEL;TgGpuDdiDpcRoutine(&s->Engine);level=old;
+}
+/* Everything of the nonstall line shut, and nothing left to give back but
+ * what the epoch still owns. */
+static BOOLEAN completion_closed(const struct completion_side *s,enum tg_gpu_completion_route route)
+{
+    return s->Engine.FaultIsr.Completion==(LONG)route && !TgGpuCompletionRouteOpen(&s->Engine.FaultIsr) &&
+        !s->Gpu[0x144/4] && !((s->Lic[0]|s->Lic[12/4])&T214_GPU_LIC_NONSTALL);
+}
+static BOOLEAN completion_open(const struct completion_side *s)
+{
+    return TgGpuCompletionRouteOpen(&s->Engine.FaultIsr) && s->Engine.FaultIsr.Armed &&
+        s->Gpu[0x144/4]==1 && s->Gpu[0x644/4]==TG_GPU_MC_STALL_PFIFO &&
+        (s->Lic[12/4]&T214_GPU_LIC_NONSTALL) && !((s->Lic[0]|s->Lic[24/4])&T214_GPU_LIC_NONSTALL);
+}
+/* The state of the fault route and all registers but those of the other one. */
+static BOOLEAN same_fault_route(const struct completion_side *x,const struct completion_side *y)
+{
+    static const UINT gpu[]={0x100,0x104,0x140,0x200,0x204,0x640,0x2140,0x2528,0x259c,0x2630,0x40108,0x4010c,0x40148};
+    const TG_GPU_FAULT_ISR *a=&x->Engine.FaultIsr,*b=&y->Engine.FaultIsr;
+    for(UINT i=0;i<RTL_NUMBER_OF(gpu);++i)if(x->Gpu[gpu[i]/4]!=y->Gpu[gpu[i]/4])return FALSE;
+    return !((x->Gpu[0x2100/4]^y->Gpu[0x2100/4])&~0x80000000u) &&
+        !((x->Lic[0]^y->Lic[0])&~T214_GPU_LIC_NONSTALL) && !((x->Lic[12/4]^y->Lic[12/4])&~T214_GPU_LIC_NONSTALL) &&
+        !((x->Lic[24/4]^y->Lic[24/4])&~T214_GPU_LIC_NONSTALL) &&
+        a->Armed==b->Armed && a->Faulted==b->Faulted && a->GpuUnreachable==b->GpuUnreachable &&
+        a->DpcPending==b->DpcPending && a->Epoch==b->Epoch && a->ActiveEpoch==b->ActiveEpoch &&
+        a->FaultEpoch==b->FaultEpoch && a->IsrEnterCount==b->IsrEnterCount && a->IsrMaskCount==b->IsrMaskCount &&
+        a->IsrUnreachableCount==b->IsrUnreachableCount && a->DisarmedMaskCount==b->DisarmedMaskCount &&
+        !((a->PendingRestore^b->PendingRestore)&~0x80u) && a->LicSaved==b->LicSaved && a->GpuSaved==b->GpuSaved &&
+        !((a->SavedLicClass^b->SavedLicClass)&~T214_GPU_LIC_NONSTALL) && a->SavedPmcMask==b->SavedPmcMask &&
+        !a->GpuRegs==!b->GpuRegs && !a->LicRegs==!b->LicRegs;
+}
+static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE *dxgk,TG_GPU_TABLE_SEGMENT *tables)
+{
+    static struct completion_side s,t,saved;
+    TG_GPU_FAULT_ISR *isr=&s.Engine.FaultIsr;
+    const UINT pools=PoolsInUse();
+    memset(&s,0,sizeof(s));memset(&t,0,sizeof(t));completion_clock=1;
+    TgGpuInitializeContextLifetime(&s.Engine);TgGpuInitializeContextLifetime(&t.Engine);
+    CHECK(TgGpuInitializeContextEngine(&s.Engine,dxgk,tables)==STATUS_SUCCESS);
+    CHECK(TgGpuInitializeContextEngine(&t.Engine,dxgk,tables)==STATUS_SUCCESS);
+
+    /* Not asked for: nothing of the nonstall line is touched but its LIC gate. */
+    completion_registers(&s);completion_select(&s);
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && completion_closed(&s,TgGpuCompletionOff));
+    CHECK(s.Gpu[0x644/4]==MAXULONG && s.Gpu[0x2100/4]==0x80000000u && s.Lic[24/4]==(T214_GPU_LIC_NONSTALL|8u));
+    CHECK(!completion_interrupt(&s) && s.Gpu[0x2100/4]==0x80000000u && !isr->CompletionPending && !isr->Faulted);
+    CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS);
+
+    /* Asked for, but one gate does not answer: polling goes on as before, and
+     * the fault route is armed all the same. */
+    isr->CompletionWanted=TRUE;
+    static const ULONG sources[]={0,0x80000001u,0x40000000u,MAXULONG};
+    for(UINT i=0;i<RTL_NUMBER_OF(sources);++i) {
+        completion_registers(&s);s.Gpu[0x2528/4]=sources[i];
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && completion_closed(&s,TgGpuCompletionNoSource));
+        CHECK(s.Gpu[0x644/4]==MAXULONG && s.Gpu[0x2100/4]==0x80000000u);
+        CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore);
+    }
+    for(UINT gate=0;gate<5;++gate) {
+        completion_registers(&s);
+        if(gate==0)TgTestStuckRegister=&s.Gpu[0x644/4];
+        if(gate==1)TgTestStuckRegister=&s.Gpu[0x144/4];
+        if(gate==2){TgTestStuckRegister=&s.Lic[24/4];s.Lic[24/4]&=~T214_GPU_LIC_STALL;}
+        if(gate==3){TgTestFaultLic(s.Lic,TRUE,FALSE);s.Lic[12/4]|=T214_GPU_LIC_STALL;}
+        if(gate==4)TgTestFaultFifo(s.Gpu,TRUE);
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && completion_closed(&s,TgGpuCompletionRefused));
+        CHECK((s.Lic[12/4]&T214_GPU_LIC_STALL) && s.Gpu[0x140/4]==1 && s.Gpu[0x640/4]==TG_GPU_MC_STALL_MASK);
+        TgTestStuckRegister=NULL;completion_select(&s);
+        const ULONG cls=gate==2?T214_GPU_LIC_NONSTALL|8u:T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u;
+        CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && s.Lic[24/4]==cls);
+    }
+
+    /* Open. Of what was pending only the two events are gone. The gate may
+     * have been left open, but not while the line is set up. */
+    completion_registers(&s);s.Gpu[0x2100/4]|=1;s.Gpu[0x144/4]=1;
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s) && s.Gpu[0x2100/4]==1 && !TgTestOpenGateMasked);
+    CHECK(s.Lic[12/4]==(0x1234u|T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL) && s.Lic[24/4]==8u);
+    CHECK(s.Engine.CompletionSignal.Header.Type==SynchronizationEvent && !s.Engine.CompletionSignal.Header.SignalState);
+    const LONG epoch=isr->Epoch;
+    for(UINT i=0;i<100;++i) {
+        /* Nothing pending is nobody's interrupt, and no reason to do anything. */
+        const UINT queued=queues;
+        completion_clock+=INTERRUPT_CLOCK_HZ;
+        saved=s;
+        CHECK(!completion_interrupt(&s) && queues==queued && !memcmp(s.Gpu,saved.Gpu,sizeof(s.Gpu)) &&
+              !memcmp(s.Lic,saved.Lic,sizeof(s.Lic)) && isr->UnclaimedCount==saved.Engine.FaultIsr.UnclaimedCount+1);
+        /* The end of a submission: acknowledged alone, and handed to the DPC. */
+        s.Gpu[0x2100/4]=0x80000000u|(i*0x9e3779b9u&0x7fffffffu);
+        saved=s;saved.Gpu[0x2100/4]&=0x7fffffffu;
+        CHECK(completion_interrupt(&s) && queues==queued+1 && isr->CompletionPending==1 &&
+              isr->CompletionCount==(LONG)i+1 && !isr->CompletionStrikes);
+        CHECK(!memcmp(s.Gpu,saved.Gpu,sizeof(s.Gpu)) && !memcmp(s.Lic,saved.Lic,sizeof(s.Lic)));
+        CHECK(isr->Armed && !isr->Faulted && !isr->DpcPending && isr->Epoch==epoch && isr->ActiveEpoch==epoch);
+        CHECK(!s.Engine.CompletionSignal.Header.SignalState);
+        completion_dpc(&s);
+        CHECK(s.Engine.CompletionSignal.Header.SignalState==1 && !isr->CompletionPending);
+        /* Any other DPC of the adapter says nothing about a completion. */
+        s.Engine.CompletionSignal.Header.SignalState=0;
+        completion_dpc(&s);
+        CHECK(!s.Engine.CompletionSignal.Header.SignalState);
+    }
+
+    /* A register which does not answer holds no event. */
+    completion_clock+=INTERRUPT_CLOCK_HZ;s.Gpu[0x2100/4]=MAXULONG;saved=s;
+    CHECK(!completion_interrupt(&s) && !isr->CompletionPending && !memcmp(s.Gpu,saved.Gpu,sizeof(s.Gpu)) &&
+          isr->UnclaimedCount==saved.Engine.FaultIsr.UnclaimedCount+1 && completion_open(&s));
+
+    /* A line which stays asserted without an event, or whose event does not go
+     * away, closes the route and leaves the other one alone. Rare ones do not,
+     * nor do events in between. */
+    s.Gpu[0x2100/4]=0;
+    for(UINT i=0;i<5*TG_GPU_COMPLETION_STRIKES;++i) {
+        completion_clock+=INTERRUPT_CLOCK_HZ/TG_GPU_COMPLETION_STRIKES_PER_SECOND+1;
+        CHECK(!completion_interrupt(&s) && completion_open(&s) && isr->CompletionStrikes==1);
+    }
+    for(UINT i=0;i<5*TG_GPU_COMPLETION_STRIKES;++i) {
+        completion_clock+=INTERRUPT_CLOCK_HZ/TG_GPU_COMPLETION_STRIKES_PER_SECOND;
+        s.Gpu[0x2100/4]=i%(TG_GPU_COMPLETION_STRIKES-1)?0:0x80000000u;
+        CHECK(completion_interrupt(&s)==(i%(TG_GPU_COMPLETION_STRIKES-1)==0) && completion_open(&s));
+    }
+    for(UINT kind=0;kind<2;++kind) {
+        completion_registers(&s);completion_select(&s);completion_clock+=INTERRUPT_CLOCK_HZ;
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s) && !isr->CompletionStrikes);
+        s.Gpu[0x2100/4]=kind?0x80000000u:0;TgTestFaultFifo(s.Gpu,TRUE);
+        for(UINT i=1;i<TG_GPU_COMPLETION_STRIKES;++i) {
+            completion_clock+=10;
+            CHECK(completion_interrupt(&s)==(kind!=0) && completion_open(&s) && isr->CompletionPending==(LONG)kind);
+        }
+        completion_clock+=10;
+        CHECK(completion_interrupt(&s)==(kind!=0) && completion_closed(&s,TgGpuCompletionStorm));
+        CHECK(isr->Armed && !isr->Faulted && s.Gpu[0x140/4]==1 && (s.Lic[12/4]&T214_GPU_LIC_STALL));
+        CHECK(!completion_interrupt(&s) && completion_closed(&s,TgGpuCompletionStorm));
+        CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && completion_closed(&s,TgGpuCompletionOff) &&
+              !isr->CompletionPending && s.Lic[24/4]==(T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u));
+    }
+
+    /* A fault goes first, even together with an event, and ends the route. The
+     * next arm opens it again. A GPU which does not answer is left alone. */
+    for(UINT kind=0;kind<2;++kind) {
+        completion_registers(&s);completion_select(&s);
+        CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s));
+        s.Gpu[0x100/4]=kind?MAXULONG:TG_GPU_MC_STALL_PFIFO;s.Gpu[0x2100/4]=0x80000100u;
+        const LONG count=isr->CompletionCount;
+        CHECK(completion_interrupt(&s) && isr->Faulted && !isr->Armed && isr->DpcPending &&
+              isr->FaultEpoch==isr->Epoch && s.Gpu[0x2100/4]==0x80000100u && isr->CompletionCount==count &&
+              isr->Completion==TgGpuCompletionOff && s.Gpu[0x144/4]==kind && s.Gpu[0x140/4]==kind &&
+              !((s.Lic[0]|s.Lic[12/4])&(T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL)));
+        CHECK(!completion_interrupt(&s) && s.Gpu[0x2100/4]==0x80000100u);
+        CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && isr->CompletionWanted &&
+              s.Gpu[0x144/4]==kind && s.Lic[24/4]==(T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u));
+    }
+
+    /* A gate which does not shut keeps the disarm open, also across an arm
+     * which does not want the route and one which fails. */
+    completion_registers(&s);completion_select(&s);
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_open(&s));
+    TgTestStuckRegister=&s.Gpu[0x144/4];
+    CHECK(completion_disarm(&s,TRUE)==STATUS_UNSUCCESSFUL && isr->PendingRestore && isr->GpuRegs==s.Gpu && !isr->Armed);
+    isr->CompletionWanted=FALSE;
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && isr->Completion==TgGpuCompletionOff);
+    CHECK(completion_disarm(&s,TRUE)==STATUS_UNSUCCESSFUL && isr->PendingRestore && isr->GpuRegs==s.Gpu);
+    TgTestFaultLic(s.Lic,TRUE,FALSE);
+    CHECK(completion_arm(&s)==STATUS_DEVICE_DATA_ERROR && !isr->Armed && isr->PendingRestore && isr->GpuRegs==s.Gpu);
+    TgTestFaultLic(s.Lic,FALSE,FALSE);TgTestStuckRegister=NULL;
+    CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && !isr->GpuRegs && !s.Gpu[0x144/4]);
+
+    /* An epoch without the route gives back nothing of its line. */
+    completion_registers(&s);
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && completion_closed(&s,TgGpuCompletionOff));
+    s.Lic[24/4]&=~T214_GPU_LIC_NONSTALL;
+    CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && s.Lic[24/4]==(T214_GPU_LIC_STALL|8u));
+
+    /* The same life with the route and without it, in lockstep: whatever comes,
+     * the fault route does the same. */
+    UINT state=1,events=0,faults=0,opened=0,storms=0;
+    memset(&s.Engine.FaultIsr,0,sizeof(s.Engine.FaultIsr));
+    completion_registers(&s);completion_registers(&t);isr->CompletionWanted=TRUE;
+    for(UINT step=0;step<40000;++step) {
+        state=state*1664525u+1013904223u;
+        const UINT operation=state>>24,choice=state>>8&0xff;
+        NTSTATUS status[2];BOOLEAN claimed[2];
+        struct completion_side *side[2]={&s,&t};
+        const BOOLEAN was_open=TgGpuCompletionRouteOpen(isr),was_armed=isr->Armed!=0;
+        if(operation<16) {
+            for(UINT i=0;i<2;++i){completion_select(side[i]);
+                if(choice<40)TgTestFaultLic(side[i]->Lic,TRUE,FALSE);
+                if(choice>=40 && choice<60)side[i]->Gpu[0x2528/4]=0;
+                if(choice>=60 && choice<70)side[i]->Lic[24/4]=MAXULONG;
+                status[i]=completion_arm(side[i]);
+                if(choice>=60 && choice<70)side[i]->Lic[24/4]=8u;
+                side[i]->Gpu[0x2528/4]=0x80000000u;}
+            CHECK(status[0]==status[1] && completion_open(&s)==(status[0]==STATUS_SUCCESS && choice>=70));
+            opened+=completion_open(&s);completion_model.row=0;
+        } else if(operation<28) {
+            for(UINT i=0;i<2;++i){completion_select(side[i]);
+                if(choice<40)TgTestFaultLic(side[i]->Lic,FALSE,TRUE);
+                status[i]=completion_disarm(side[i],choice&1);
+                if(!(choice&1) && status[i]==STATUS_SUCCESS)completion_registers(side[i]);}
+            CHECK(status[0]==status[1] && !TgGpuCompletionRouteOpen(isr) && !isr->CompletionPending);
+        } else if(operation<44) {
+            /* A new fault, or the GPU falls off the bus, or it recovers. */
+            const ULONG source=choice<60?TG_GPU_MC_STALL_PFIFO:choice<90?TG_GPU_MC_STALL_PBUS:
+                choice<110?TG_GPU_MC_STALL_PRIV_RING:choice<120?MAXULONG:0;
+            const BOOLEAN event=was_open && !source && (s.Gpu[0x2100/4]&0x80000000u);
+            const BOOLEAN stays=was_open && !source && completion_expected(event);
+            for(UINT i=0;i<2;++i){completion_select(side[i]);side[i]->Gpu[0x100/4]=source;
+                side[i]->Gpu[0x2100/4]|=source?0x100u:0;claimed[i]=completion_interrupt(side[i]);}
+            CHECK(claimed[0]==(claimed[1] || event) && TgGpuCompletionRouteOpen(isr)==stays);
+            if(was_armed && source){CHECK(claimed[0] && isr->Faulted);++faults;}
+            if(choice&1)s.Gpu[0x100/4]=t.Gpu[0x100/4]=0;
+        } else if(operation<200) {
+            /* The GPU ends a submission. Only an open route interrupts. */
+            const ULONG other=choice&0xfu;
+            const LONG count=isr->CompletionCount;
+            s.Gpu[0x2100/4]|=0x80000000u;t.Gpu[0x2100/4]|=0x80000000u;
+            s.Gpu[0x2100/4]|=other;t.Gpu[0x2100/4]|=other;
+            if(was_open && !s.Gpu[0x100/4]) {
+                completion_select(&s);completion_clock+=choice*100;
+                CHECK(completion_expected(TRUE) && completion_interrupt(&s) && completion_open(&s) &&
+                      isr->CompletionCount==count+1);
+                CHECK(!(s.Gpu[0x2100/4]&0x80000000u));++events;
+            }
+        } else if(operation<204) {
+            /* A line without an event, for a while. */
+            for(UINT n=0;n<=choice;++n) {
+                const BOOLEAN stays=TgGpuCompletionRouteOpen(isr) && !s.Gpu[0x100/4] && completion_expected(FALSE);
+                for(UINT i=0;i<2;++i){completion_select(side[i]);side[i]->Gpu[0x2100/4]&=0x7fffffffu;
+                    claimed[i]=completion_interrupt(side[i]);}
+                CHECK(claimed[0]==claimed[1] && TgGpuCompletionRouteOpen(isr)==stays);completion_clock+=100;
+            }
+            storms+=was_open && isr->Completion==TgGpuCompletionStorm;
+        } else {
+            for(UINT i=0;i<2;++i){completion_select(side[i]);completion_dpc(side[i]);}
+        }
+        completion_clock+=choice*choice;
+        CHECK(same_fault_route(&s,&t));
+        CHECK(t.Engine.FaultIsr.Completion==TgGpuCompletionOff && !t.Gpu[0x144/4]);
+        /* Shut means shut, unless the gate was made to ignore it. */
+        if(TgGpuCompletionRouteOpen(isr))CHECK(completion_open(&s));
+        else if(isr->Armed)CHECK(!((s.Lic[0]|s.Lic[12/4])&T214_GPU_LIC_NONSTALL));
+    }
+    CHECK(events>1000 && faults>100 && opened>200 && storms>10);
+    completion_select(&s);
+    CHECK(completion_disarm(&s,FALSE)==STATUS_SUCCESS);
+    completion_select(&t);
+    CHECK(completion_disarm(&t,FALSE)==STATUS_SUCCESS);
+    TgTestFaultLic(NULL,FALSE,FALSE);TgTestFaultFifo(NULL,FALSE);
+    CHECK(TgGpuStopContextEngine(&s.Engine)==STATUS_SUCCESS);
+    CHECK(TgGpuStopContextEngine(&t.Engine)==STATUS_SUCCESS && PoolsInUse()==pools);
 }
 
 static __declspec(noinline) VOID TestFaultIsr(const DXGKRNL_INTERFACE *dxgk,
@@ -6014,6 +6351,7 @@ void start(void)
     TestQueuedProgramState(&dxgk);
     TestCommandMemory(&dxgk);
     TestFaultIsr(&dxgk,&tables);
+    TestCompletionInterrupt(&dxgk,&tables);
     trace_engine=NULL;TestSubmitGateFailure(&dxgk);
     WriteFile(GetStdHandle((ULONG)-11),pass,sizeof(pass)-1,&written,NULL);ExitProcess(0);
 }

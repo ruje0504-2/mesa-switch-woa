@@ -72,11 +72,15 @@ bool tg_gpu_prepare_submission(void *commands, size_t bytes, uint64_t physical,
 /* Optional indirect GPFIFO segment (SYNC_WAIT, USER) and continuation suffix
  * (PROCEED, USER) inside application_va..application_va+application_bytes.
  * Writes the total GPFIFO entry count (2..4) to *gp_put_out when non-NULL.
+ * With notify the completion packet also raises the channel interrupt, after
+ * SET_REFERENCE. That only tells a waiting CPU when to look: the reference in
+ * USERD remains the one proof of completion.
  * With a record of the memory only USERD and the words in use are written.
  */
 bool tg_gpu_prepare_indirect_submission(void *commands, size_t bytes, uint64_t physical,
     uint64_t internal_va, void *instance, size_t instance_bytes,
     uint64_t instance_physical, uint64_t application_va, uint32_t application_bytes,
     uint64_t indirect_va, uint32_t indirect_bytes, uint32_t suffix_offset,
-    uint32_t fence_value, uint32_t *gp_put_out, struct tg_gpu_command_memory *memory);
+    uint32_t fence_value, bool notify, uint32_t *gp_put_out,
+    struct tg_gpu_command_memory *memory);
 #endif
