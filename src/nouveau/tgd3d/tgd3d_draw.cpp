@@ -640,6 +640,31 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
       dev->vk.Binding.set_constant_buffers(cmd, SET_CB, count, buffers);
 }
 
+/* Registers have 16 bytes. The call of memcpy() alone takes as long as copying
+ * a matrix or two, and an emulated program leaves the emulation for it. */
+static inline void copy_registers(uint8_t *dst, const void *data, uint32_t bytes)
+{
+   const auto *src = static_cast<const uint8_t *>(data);
+   for (; bytes >= 64; bytes -= 64, dst += 64, src += 64) std::memcpy(dst, src, 64);
+   for (; bytes >= 16; bytes -= 16, dst += 16, src += 16) std::memcpy(dst, src, 16);
+   // Match the ordinary copy even for a reflected byte count ending mid-register.
+   if (bytes) std::memcpy(dst, src, bytes);
+}
+
+[[gnu::noinline]]
+static HRESULT constants_move(Device *dev, Resource *res, const void *data, uint32_t bytes, uint32_t room)
+{
+   Slice fresh;
+   const HRESULT hr = slice_alloc(dev, room, 256, &fresh);
+   if (FAILED(hr)) { TG_ERROR(dev, hr); return hr; }
+   std::memcpy(fresh.cpu(), data, bytes);
+   slice_release(dev, res->slice, res->sliceLastUse);
+   res->slice = fresh;
+   res->size = room;
+   res->sliceLastUse = 0;
+   return S_OK;
+}
+
 /* The contents from now on of a constant buffer of ours which no other slot
  * may have, and which is no longer than them. They go where the transient
  * uploads go, one behind the other: the registers of a Direct3D 9 shader
@@ -650,32 +675,21 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
 HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res, const void *data, uint32_t bytes)
 {
    const uint32_t room = (bytes + 255) & ~255u, bit = 1u << slot;
-   Chunk *chunk = dev->currentChunk;
+   Chunk *chunk = res->slice.chunk;
    /* No chunk is anywhere near 4 GiB; 32-bit programs notice the difference. */
-   uint32_t offset = chunk ? (uint32_t(chunk->used) + 255) & ~255u : 0;
-   if (chunk && offset + room <= uint32_t(chunk->size) && SUCCEEDED(dev->lost)) {
+   const uint32_t offset = chunk ? (uint32_t(chunk->used) + 255) & ~255u : 0;
+   if (chunk && chunk == dev->currentChunk && offset + room <= uint32_t(chunk->size) && SUCCEEDED(dev->lost)) {
+      /* Mostly the chunk just gives one slice for another. The last use of the
+       * old one stays noted here until the chunk gets one back for good. */
       chunk->used = offset + room;
-      ++chunk->live;
       ++dev->frame.sliceAlloc;
+      copy_registers(chunk->cpu + offset, data, bytes);
+      res->slice.offset = offset;
+      res->slice.size = res->size = room;
    } else {
-      Slice fresh;
-      const HRESULT hr = slice_alloc(dev, room, 256, &fresh);
-      if (FAILED(hr)) { TG_ERROR(dev, hr); return hr; }
-      chunk = fresh.chunk;
-      offset = uint32_t(fresh.offset);
+      const HRESULT hr = constants_move(dev, res, data, bytes, room);
+      if (FAILED(hr)) return hr;
    }
-   std::memcpy(chunk->cpu + offset, data, bytes);
-
-   Chunk *old = res->slice.chunk;
-   if (old && old->kind == ChunkKind::Linear && old->live > 1) {
-      old->lastUse = std::max(old->lastUse, res->sliceLastUse);
-      --old->live;
-   } else {
-      slice_release(dev, res->slice, res->sliceLastUse);
-   }
-   res->slice = {chunk, offset, room};
-   res->size = room;
-   res->sliceLastUse = 0;
    ++dev->renames;
 
    StageBindings &stage = dev->stage[s];
