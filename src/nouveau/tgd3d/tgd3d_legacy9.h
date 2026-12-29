@@ -341,6 +341,8 @@ HRESULT prepare_programmable_shaders(LegacyDevice *dev, Shader **vertex, Shader 
 // Other values for the shaders which the call above prepared, in the stages of
 // the given STALE_CONSTANTS and STALE_REGISTERS.
 HRESULT update_shader_constants(LegacyDevice *dev, const FixedShader *fixed, uint32_t stale);
+// The same for STALE_REGISTERS alone, all that changes between most draws.
+HRESULT update_registers(LegacyDevice *dev, uint32_t stale);
 // Both with STALE_SHADERS: other shaders than those of the previous draw and
 // whatever their buffers lack.
 HRESULT switch_shaders(LegacyDevice *dev, Shader **vertex, Shader **pixel, const FixedShader *fixed, bool transformed,
