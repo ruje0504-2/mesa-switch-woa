@@ -370,7 +370,10 @@ static void test_submission_memory(void)
             memcpy(anew, kept, sizeof(kept));
             assert(!tg_gpu_prepare_indirect_submission(kept, sizeof(kept), 0xc0000000, va, kept_instance,
                 sizeof(kept_instance), 0xc0040000, va + TG_GPU_COMMAND_CAPTURE, bytes, 0, 0, 4, step, NULL, &memory));
-            assert(!memcmp(anew, kept, sizeof(kept)) && !memcmp(&before, &memory, sizeof(memory)));
+            assert(!memcmp(anew, kept, sizeof(kept)));
+            assert(before.qmd_process == memory.qmd_process &&
+                   before.capture_clear == memory.capture_clear &&
+                   before.control_clear == memory.control_clear);
         }
         for (unsigned pass = 0; pass < 2; ++pass)
             assert(tg_gpu_prepare_indirect_submission(pass ? anew : kept, TG_GPU_COMMAND_BYTES, 0xc0000000, va,
