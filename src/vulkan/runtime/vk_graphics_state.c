@@ -2584,6 +2584,13 @@ vk_static_state_create(const struct vk_device *device,
                        const VkAllocationCallbacks *alloc,
                        const struct vk_dynamic_graphics_state *src)
 {
+   /* All three byte maps use the main state's size and byte-sized tags. */
+   STATIC_ASSERT(sizeof(struct vk_vertex_input_state) <=
+                 sizeof(struct vk_dynamic_graphics_state));
+   STATIC_ASSERT(sizeof(struct vk_sample_locations_state) <=
+                 sizeof(struct vk_dynamic_graphics_state));
+   STATIC_ASSERT(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX <= UINT8_MAX + 1);
+
    struct dynamic_state_fields fields;
    memset(&fields, 0, sizeof(fields));
    copy_or_note_fields(NULL, src, &fields);
@@ -2635,10 +2642,13 @@ vk_static_state_create(const struct vk_device *device,
          const uint32_t part_end = state->word_ends[k][p] - start;
          _mesa_blake3_update(&ctx, &part_end, sizeof(part_end));
       }
-      _mesa_blake3_update(&ctx, &offsets[start],
-                          (end - start) * sizeof(offsets[0]));
-      _mesa_blake3_update(&ctx, &state->words[start],
-                          (end - start) * sizeof(state->words[0]));
+      /* An entirely dynamic pipeline has no offsets allocation. */
+      if (end > start) {
+         _mesa_blake3_update(&ctx, &offsets[start],
+                             (end - start) * sizeof(offsets[0]));
+         _mesa_blake3_update(&ctx, &state->words[start],
+                             (end - start) * sizeof(state->words[0]));
+      }
 
       blake3_hash hash;
       _mesa_blake3_final(&ctx, hash);

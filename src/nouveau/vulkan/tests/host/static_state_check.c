@@ -139,9 +139,40 @@ same_content(const struct vk_static_state *a, const struct vk_static_state *b, u
          return false;
    }
    return !memcmp(a->sets[kind], b->sets[kind], sizeof(a->sets[kind])) &&
-          !memcmp(a->words + first_a, b->words + first_b, count * sizeof(a->words[0])) &&
-          !memcmp(a->offsets + first_a, b->offsets + first_b, count * sizeof(a->offsets[0])) &&
+          (!count || (!memcmp(a->words + first_a, b->words + first_b, count * sizeof(a->words[0])) &&
+                      !memcmp(a->offsets + first_a, b->offsets + first_b, count * sizeof(a->offsets[0])))) &&
           (kind != VK_STATIC_STATE_KIND_OTHER || a->rasterization_order_access == b->rasterization_order_access);
+}
+
+static void
+check_empty_state(struct vk_device *device)
+{
+   const struct vk_dynamic_graphics_state empty = {0};
+   struct vk_dynamic_graphics_state dst = {0};
+   struct vk_static_state *a = vk_static_state_create(device, NULL, &empty);
+   struct vk_static_state *b = vk_static_state_create(device, NULL, &empty);
+   CHECK(a && b);
+   vk_dynamic_graphics_state_copy_static(&dst, a);
+   vk_dynamic_graphics_state_copy_static(&dst, b);
+   for (unsigned k = 0; k < VK_STATIC_STATE_KIND_COUNT; k++) {
+      CHECK(!a->word_ends[k][VK_DYNAMIC_STATE_PART_COUNT - 1]);
+      CHECK(same_content(a, b, k));
+      CHECK(a->ids[k] && a->ids[k] == b->ids[k] && dst.static_ids[k] == a->ids[k]);
+   }
+   CHECK(!memcmp(dst.set, empty.set, sizeof(dst.set)));
+   CHECK(!memcmp(dst.dirty, empty.dirty, sizeof(dst.dirty)));
+   /* Even without any words, the metadata of the OTHER group matters. */
+   const struct vk_dynamic_graphics_state ordered = {
+      .rasterization_order_access = VK_IMAGE_ASPECT_COLOR_BIT,
+   };
+   struct vk_static_state *c = vk_static_state_create(device, NULL, &ordered);
+   CHECK(c && !same_content(a, c, VK_STATIC_STATE_KIND_OTHER));
+   CHECK(a->ids[VK_STATIC_STATE_KIND_OTHER] != c->ids[VK_STATIC_STATE_KIND_OTHER]);
+   vk_dynamic_graphics_state_copy_static(&dst, c);
+   CHECK(dst.rasterization_order_access == VK_IMAGE_ASPECT_COLOR_BIT);
+   vk_free2(&device->alloc, NULL, c);
+   vk_free2(&device->alloc, NULL, a);
+   vk_free2(&device->alloc, NULL, b);
 }
 
 static VKAPI_ATTR void *VKAPI_CALL
@@ -166,6 +197,7 @@ main(int argc, char **argv)
    static struct commands ordinary, skipping, saved[2];
    static struct vk_device device;
    device.alloc = *vk_default_allocator();
+   check_empty_state(&device);
    uint64_t binds = 0, skipped = 0, equal_ids = 0;
 
    for (unsigned sequence = 0; sequence < sequences; sequence++) {
