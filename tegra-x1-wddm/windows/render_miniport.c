@@ -83,6 +83,31 @@ static VOID record_status(PCWSTR name, NTSTATUS status)
                               name,REG_DWORD,&value,sizeof(value));
 }
 
+/* The CPU writes the command memory for each submission, while the GPU waits.
+ * How fast that is depends on the mapping: the shortest of four times for
+ * clearing all of it, and for loading one page in words of 64 bits. Nothing
+ * uses the memory before the hardware has started.
+ */
+static VOID record_command_memory(const TG_GPU_ADAPTER *a)
+{
+    const TG_GPU_PRIVATE_MEMORY *memory=&a->Engine.Commands;
+    LONGLONG clear=MAXLONGLONG,load=MAXLONGLONG;
+    LARGE_INTEGER frequency;
+    for(UINT i=0;i<4;++i) {
+        const LONGLONG start=KeQueryPerformanceCounter(&frequency).QuadPart;
+        RtlZeroMemory(memory->CpuAddress,memory->Bytes);TgGpuDataSyncBarrier();
+        const LONGLONG cleared=KeQueryPerformanceCounter(NULL).QuadPart;
+        for(UINT word=0;word<PAGE_SIZE/sizeof(UINT64);++word)
+            (VOID)((const volatile UINT64 *)memory->CpuAddress)[word];
+        TgGpuDataSyncBarrier();
+        const LONGLONG loaded=KeQueryPerformanceCounter(NULL).QuadPart;
+        clear=min(clear,cleared-start);load=min(load,loaded-cleared);
+    }
+    record_status(L"WriteCombinedMemoryRoute",(NTSTATUS)TgGpuWriteCombinedMemoryRoute());
+    record_status(L"CommandMemoryClearNs",(NTSTATUS)(clear*1000000000/frequency.QuadPart));
+    record_status(L"CommandMemoryLoadPageNs",(NTSTATUS)(load*1000000000/frequency.QuadPart));
+}
+
 #ifdef TG_GPU_PANEL_WDDM
 static VOID map_post_display(TG_GPU_ADAPTER *a)
 {
@@ -158,6 +183,7 @@ static NTSTATUS start_device(PVOID context,DXGK_START_INFO *start,
     record_status(L"ResourceStatus",status);
     TgGpuRecordStartup(a,TgGpuStartupResources,status);
     if (!NT_SUCCESS(status)) return status;
+    record_command_memory(a);
 
     /* Ordinary bring-up builds exercise paging. The explicitly gated test
      * package also exposes the native NVK submission path after startup. */

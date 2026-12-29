@@ -121,7 +121,7 @@ NTSTATUS TgGpuInitializeContextEngine(TG_GPU_CONTEXT_ENGINE *e,
     TgGpuCopyDxgkInterface(&e->Dxgk,dxgk,bytes);
     e->Tables=tables;
     KeReleaseSpinLock(&e->Lock,irql);
-    status=TgGpuAllocatePrivateMemory(&e->Dxgk,TG_GPU_COMMAND_BYTES,0x80000000,0xffffffff,&e->Commands);
+    status=TgGpuAllocateCommandMemory(&e->Dxgk,TG_GPU_COMMAND_BYTES,0x80000000,0xffffffff,&e->Commands);
     if(NT_SUCCESS(status)) {
         KeAcquireSpinLock(&e->Lock,&irql);
         e->Stopping=FALSE;
@@ -233,7 +233,7 @@ NTSTATUS APIENTRY TgGpuDdiCreateContext(HANDLE device, DXGKARG_CREATECONTEXT *a)
     if(!++e->ContextSerial)++e->ContextSerial;
     c->ContextId=e->ContextSerial;
     KeReleaseSpinLock(&e->Lock,irql);
-    status=TgGpuAllocatePrivateMemory(&e->Dxgk,d->Process?TG_GPU_CONTEXT_PRIVATE_BYTES:PAGE_SIZE,
+    status=TgGpuAllocateCommandMemory(&e->Dxgk,d->Process?TG_GPU_CONTEXT_PRIVATE_BYTES:PAGE_SIZE,
                                      0x80000000,0xffffffff,&c->Instance);
     KeAcquireSpinLock(&e->Lock,&irql);--e->Creating;
     if (!NT_SUCCESS(status)) {

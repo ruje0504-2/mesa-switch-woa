@@ -7,12 +7,13 @@
 /* Start-only allocations: retry transient pressure without shrinking the
  * advertised segment or losing a retained allocation. No delay after the
  * last attempt; all other errors retain their original failure semantics. */
-static NTSTATUS allocate_segment(const DXGKRNL_INTERFACE *Dxgk,SIZE_T Bytes,
+typedef NTSTATUS ALLOCATE_MEMORY(const DXGKRNL_INTERFACE *,SIZE_T,UINT64,UINT64,TG_GPU_PRIVATE_MEMORY *);
+static NTSTATUS retry_allocation(ALLOCATE_MEMORY *Allocate,const DXGKRNL_INTERFACE *Dxgk,SIZE_T Bytes,
     TG_GPU_PRIVATE_MEMORY *Memory)
 {
     NTSTATUS status;
     for(ULONG attempt=0;attempt<4;++attempt) {
-        status=TgGpuAllocatePrivateMemory(Dxgk,Bytes,T214_TABLE_LOW,T214_TABLE_HIGH,Memory);
+        status=Allocate(Dxgk,Bytes,T214_TABLE_LOW,T214_TABLE_HIGH,Memory);
         if((status!=STATUS_NO_MEMORY && status!=STATUS_INSUFFICIENT_RESOURCES) ||
            Memory->Handle || attempt==3)return status;
         LARGE_INTEGER delay={.QuadPart=-1000000LL}; /* 100 ms */
@@ -20,6 +21,12 @@ static NTSTATUS allocate_segment(const DXGKRNL_INTERFACE *Dxgk,SIZE_T Bytes,
         if(wait!=STATUS_SUCCESS)return NT_SUCCESS(wait)?STATUS_UNSUCCESSFUL:wait;
     }
     return status;
+}
+
+static NTSTATUS allocate_segment(const DXGKRNL_INTERFACE *Dxgk,SIZE_T Bytes,
+    TG_GPU_PRIVATE_MEMORY *Memory)
+{
+    return retry_allocation(TgGpuAllocatePrivateMemory,Dxgk,Bytes,Memory);
 }
 
 static BOOLEAN ValidContiguousMemory(const TG_GPU_PRIVATE_MEMORY *Memory)
@@ -52,7 +59,7 @@ NTSTATUS TgGpuCreateTableSegment(const DXGKRNL_INTERFACE *Dxgk,
         return STATUS_INVALID_PARAMETER;
     if (Segment->Memory.Handle || Segment->SegmentId)
         return STATUS_INVALID_DEVICE_STATE;
-    status = allocate_segment(Dxgk, Bytes, &Segment->Memory);
+    status = retry_allocation(TgGpuAllocateCommandMemory, Dxgk, Bytes, &Segment->Memory);
     if (!NT_SUCCESS(status)) return status;
     Segment->SegmentId = SegmentId;
     RtlZeroMemory((PVOID)Segment->AperturePfns, sizeof(Segment->AperturePfns));

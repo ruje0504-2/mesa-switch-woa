@@ -33,7 +33,7 @@ NTSTATUS TgGpuCreateInternalVa(const DXGKRNL_INTERFACE *dxgk, HANDLE process,
     if (!reserve.StartVirtualAddress || (reserve.StartVirtualAddress&(TG_GPU_INTERNAL_COVERAGE-1)) ||
         reserve.StartVirtualAddress>TG_GPU_VA_LIMIT-TG_GPU_INTERNAL_COVERAGE)
         return STATUS_INVALID_ADDRESS;
-    status=TgGpuAllocatePrivateMemory(dxgk,TG_GPU_TABLE_BYTES,0x80000000,0xffffffff,&v->Leaf);
+    status=TgGpuAllocateCommandMemory(dxgk,TG_GPU_TABLE_BYTES,0x80000000,0xffffffff,&v->Leaf);
     if (!NT_SUCCESS(status)) return status; /* failed process creation drops its OS reservation */
     v->Base=reserve.StartVirtualAddress;
     for (i=0;i<TG_GPU_COMMAND_BYTES/PAGE_SIZE;++i) ((volatile UINT64 *)v->Leaf.CpuAddress)[i]=entries[i];
