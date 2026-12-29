@@ -31,7 +31,9 @@ enum tgd3d_trace_event {
    /* E_PENDING is entry; the matching result is return, paired by PID/TID.
     * These events must not be counted as successful device creation/submission. */
    TGD3D_TRACE_DEVICE_STAGE,       /* arg0 creation stage 1..5, arg1 Device address */
-   TGD3D_TRACE_SHADER_PHASE,       /* arg0 phase << 32 | stage, arg1 Shader address */
+   TGD3D_TRACE_SHADER_PHASE,       /* arg0 phase << 32 | stage, arg1 Shader address. Phase 1 conversion,
+                                    * 2 code when it is created, 3 code by a thread (arg1 ShaderProgram),
+                                    * 4 a draw needs code which was not ready */
    TGD3D_TRACE_SUBMIT_PHASE,       /* arg0 phase (1 runtime signal, 2 Vulkan, 3 runtime wait), arg1 sequence */
    TGD3D_TRACE_RESOURCE_PHASE,     /* arg0 phase (0 DDI, 1 VkImage, 2 memory, 3 bind, 4 runtime bind), arg1 Resource address */
    TGD3D_TRACE_SHADER_CACHE,       /* arg0 0 miss, 1 binary hit, 2 queued write; arg1 binary bytes */

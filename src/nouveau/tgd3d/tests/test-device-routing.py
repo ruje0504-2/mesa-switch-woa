@@ -27,6 +27,7 @@ using HRESULT=int32_t;
 #define D3D11_1_DDI_INTERFACE_VERSION 1u
 #define D3DWDDM2_0_DDI_INTERFACE_VERSION 2u
 #define D3D10_0_7_DDI_INTERFACE_VERSION 3u
+#define D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION 1u
 #define TGD3D_TRACE_CREATE_DEVICE 0
 #define IS_DXGI_MULTIPLANE_OVERLAY_FUNCTIONS(i,v) false
 #define IS_DXGI1_1_BASE_FUNCTIONS(i,v) true
@@ -35,7 +36,7 @@ struct RuntimeHandle {void *handle;};
 struct Callbacks {void *pfnCreateContextVirtualCb,*pfnEvictCb,*pfnSetErrorCb,*pfnPerformAmortizedProcessingCb;};
 struct D3D10DDI_DEVICEFUNCS {};
 struct Adapter {struct {bool nvk;int caps;} vk;};
-struct Device {Adapter *adapter;RuntimeHandle hRTDevice,hRTCoreLayer;Callbacks kt{},um{};void *performAmortizedProcessing{},*createContextVirtual{},*dxgi{};unsigned interfaceVersion{};int *caps{};bool nvk{};};
+struct Device {Adapter *adapter;RuntimeHandle hRTDevice,hRTCoreLayer;Callbacks kt{},um{};void *performAmortizedProcessing{},*createContextVirtual{},*dxgi{};unsigned interfaceVersion{};int *caps{};bool nvk{};struct {unsigned limit{};} shaderCompiler;};
 struct DeviceSlot {Device *state;};
 using Retrieve=void(*)();
 struct D3D10DDIARG_CREATEDEVICE {
@@ -48,6 +49,7 @@ struct D3D10DDIARG_CREATEDEVICE {
 static unsigned initialized,released,tables;static bool used_runtime,allowed_independent,fail_init;
 static Adapter *A(Handle h){return static_cast<Adapter*>(h.pDrvPrivate);}
 static bool device_interface(Adapter*,unsigned,unsigned,unsigned){return true;}
+static unsigned shader_compiler_threads(const Adapter*,bool allowed){return allowed?3:0;}
 static unsigned GetEnvironmentVariableW(const wchar_t*,wchar_t*,unsigned){return 0;}
 template<class... T> static void trace(T...){}
 static void runtime_copy_callbacks(Callbacks *d,const Callbacks *s){*d=*s;}
@@ -78,7 +80,7 @@ int main(){
   D3D10DDIARG_CREATEDEVICE a{};a.hDrvDevice={&slot};a.hRTDevice={(void*)4};a.hRTCoreLayer={(void*)5};
   a.pKTCallbacks=a.pUMCallbacks=a.p11UMCallbacks=a.pWDDM2_0UMCallbacks=&cb;
   a.pDeviceFuncs=a.p11_1DeviceFuncs=a.pWDDM2_0DeviceFuncs=&table;
-  a.DXGIBaseDDI={(void*)1,(void*)1,(void*)1,(void*)1,(void*)1};a.Interface=version;a.ppfnRetrieveSubObject=&retrieve;
+  a.DXGIBaseDDI={(void*)1,(void*)1,(void*)1,(void*)1,(void*)1};a.Interface=version;a.Flags=version-1;a.ppfnRetrieveSubObject=&retrieve;
   initialized=released=tables=0;used_runtime=allowed_independent=false;fail_init=failure==1;
   if(failure==2)cb.pfnCreateContextVirtualCb=nullptr;
   HRESULT hr=CreateDevice({&adapter},&a);
@@ -89,7 +91,7 @@ int main(){
   else{
    assert(initialized==1 && used_runtime==native && allowed_independent==(native&&(version==1||version==3)));
    if(fails)assert(released==1&&!slot.state&&!tables);
-   else{assert(slot.state&&tables==1);assert(slot.state->hRTDevice.handle==(void*)4);assert(slot.state->performAmortizedProcessing==(version==3?nullptr:(void*)4));release_device(&slot);}
+   else{assert(slot.state&&tables==1);assert(slot.state->shaderCompiler.limit==(version==2?0u:3u));assert(slot.state->hRTDevice.handle==(void*)4);assert(slot.state->performAmortizedProcessing==(version==3?nullptr:(void*)4));release_device(&slot);}
   }
  }
  puts("PASS: production CreateDevice native DDI11.1/WDDM2/legacy routes, generic path, callback rejection and initialization rollback (18 host controls)");

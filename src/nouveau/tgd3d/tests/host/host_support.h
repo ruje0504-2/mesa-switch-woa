@@ -9,6 +9,7 @@
 
 #include "tgd3d.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -30,7 +31,18 @@ namespace host {
 extern uint64_t section_entries;
 /* What an ETW session would ask for; zero disables the provider. */
 void trace_control(uint8_t level, uint64_t keyword);
-extern uint64_t trace_enabled_queries, trace_writes;
+extern std::atomic<uint64_t> trace_enabled_queries, trace_writes, trace_events[128]; /* the last ones by number */
+/* What RtlDllShutdownInProgress() says. */
+extern bool exiting;
+/* How many processors the process seems to have: HOST_PROCESSORS or one, with
+ * which the driver has no threads of its own and does everything in order. */
+extern unsigned processors;
+/* Threads the driver has made and which have not left yet, the handles it has
+ * of them, the references to its module that it has to give back, and how many
+ * threads it can still make. */
+extern std::atomic<int> driver_threads, thread_handles, module_references, thread_budget;
+extern std::atomic<unsigned> late_wakes; /* so many waits run out just when somebody ends them */
+extern thread_local bool driver_thread; /* is this one of them? */
 
 /* ------------------------------------------------------------------ */
 /* host_vulkan.cpp                                                      */
@@ -45,8 +57,12 @@ struct VulkanConfig {
    bool dry = false;       /* nothing executes the commands; the results of queries are what their memory holds */
 };
 void vulkan_configure(const VulkanConfig &config);
+void vulkan_latency(unsigned submissions); /* the rest stays: threads of the driver may be reading it */
 PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance instance, const char *name);
 constexpr uint64_t adapter_luid = UINT64_C(0x54e9d000aa55);
+
+/* Shaders compiled by threads of the application and by those of the driver. */
+extern std::atomic<uint64_t> compiled[2];
 
 struct CallCount { const char *name; uint64_t calls; };
 const CallCount *call_counts(unsigned *count);
@@ -133,7 +149,7 @@ struct Adapter {
 
 /* A Direct3D 11.1 device over the shipped DDI table. */
 struct Device11 {
-   explicit Device11(Adapter &adapter);
+   explicit Device11(Adapter &adapter, bool threads = true); /* may the driver have some? */
    ~Device11();
    tgd3d::Device *state() const { return slot.state; }
 

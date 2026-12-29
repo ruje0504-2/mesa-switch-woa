@@ -456,6 +456,10 @@ HRESULT VulkanAdapter::open(uint64_t luid)
                               setting[0] == L'0');
    nativeShaderImport = !(GetEnvironmentVariableW(L"TGD3D_NATIVE_SHADER_IMPORT", setting, 2) == 1 &&
                          setting[0] == L'0');
+   shaderThreads = ShaderThreads::Allowed;
+   if (GetEnvironmentVariableW(L"TGD3D_SHADER_THREADS", setting, 2) == 1)
+      shaderThreads = setting[0] == L'0' ? ShaderThreads::Never :
+                      setting[0] == L'1' ? ShaderThreads::Always : ShaderThreads::Allowed;
    return S_OK;
 }
 

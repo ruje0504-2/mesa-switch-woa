@@ -309,6 +309,8 @@ struct VulkanAdapter {
    uint8_t shaderBinaryUUID[VK_UUID_SIZE] = {};
    uint32_t shaderBinaryVersion = 0;
    bool nativeShaderImport = true;
+   /* Whether shaders are compiled by threads of the driver, see ShaderCompiler. */
+   enum class ShaderThreads : uint8_t { Never, Allowed, Always } shaderThreads = ShaderThreads::Never;
    disk_cache *shaderCache = nullptr;
    /* True for the Tegra NVK ICD: runtime-owned WDDM allocations are imported
     * through the owner callbacks and the queue fence is a shared monitored
