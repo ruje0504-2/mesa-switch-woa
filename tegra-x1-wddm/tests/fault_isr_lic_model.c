@@ -49,6 +49,17 @@ static void write_fault_register(PULONG reg, ULONG value)
     }
 }
 
+/* A single failed class read after fault routing has been verified. */
+UINT TgTestBadClassRead;
+static ULONG read_fault_register(PULONG reg)
+{
+    if (lic && reg == lic + 24 / 4 && TgTestBadClassRead && !--TgTestBadClassRead)
+        return MAXULONG;
+    return READ_REGISTER_ULONG(reg);
+}
+
+#undef READ_REGISTER_ULONG
+#define READ_REGISTER_ULONG(reg) read_fault_register(reg)
 #undef WRITE_REGISTER_ULONG
 #define WRITE_REGISTER_ULONG(reg, value) write_fault_register((reg), (value))
 #include "../windows/fault_isr.c"

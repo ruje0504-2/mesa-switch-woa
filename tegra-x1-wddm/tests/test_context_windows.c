@@ -31,6 +31,7 @@ void TgTestFaultLic(PULONG registers, BOOLEAN ignore_set, BOOLEAN ignore_clear);
 void TgTestFaultFifo(PULONG registers, BOOLEAN ignore_ack);
 extern PULONG TgTestStuckRegister;
 extern BOOLEAN TgTestOpenGateMasked;
+extern UINT TgTestBadClassRead;
 
 __declspec(dllimport) void __stdcall ExitProcess(ULONG);
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(ULONG);
@@ -2734,7 +2735,7 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
          * the one of an earlier packet. */
         e.FaultIsr.Completion=turn%5;e.CompletionSignal.Header.SignalState=1;
         const bool notify=turn%5==TgGpuCompletionOpen;
-        const UINT notifies=prepare_notifies;
+        const UINT calls=prepare_calls,notifies=prepare_notifies;
         TG_GPU_CONTEXT_WORK paging={.Engine=&e,.Paging=TRUE,.SubmissionFence=400+turn,.CompletionFence=400+turn};
         const TG_GPU_CONTEXT_WORK *w=&q.Current;UINT32 encoded[TG_GPU_PAGING_DMA_MAX_WORDS];
         const void *words=packet.Words;UINT bytes=turns[turn].bytes,gp_put=0;
@@ -2769,8 +2770,8 @@ static __declspec(noinline) VOID TestCommandMemory(const DXGKRNL_INTERFACE *dxgk
         CHECK(w->Submitted && w->DmaBytes==bytes && w->Expected);
         CHECK(tg_gpu_prepare_indirect_submission(expected,sizeof(expected),physical,w->InternalVa,instance,sizeof(instance),
             0x90000000,w->DmaAddress,w->DmaBytes,0,0,0,w->Expected,notify,&gp_put,NULL) && gp_put==w->GpPut);
-        CHECK(prepare_notifies==notifies+notify && e.CompletionSignal.Header.SignalState==!notify &&
-              hw.event_at_doorbell==!notify);
+        CHECK(prepare_calls==calls+1 && prepare_notifies==notifies+notify &&
+              e.CompletionSignal.Header.SignalState==!notify && hw.event_at_doorbell==!notify);
         e.CompletionSignal.Header.SignalState=1;
         if(user==2) {
             CHECK(tg_gpu_stage_driver_packet(expected,sizeof(expected),words,bytes,NULL));
@@ -4955,6 +4956,21 @@ static __declspec(noinline) VOID TestCompletionInterrupt(const DXGKRNL_INTERFACE
         const ULONG cls=gate==2?T214_GPU_LIC_NONSTALL|8u:T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u;
         CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && s.Lic[24/4]==cls);
     }
+
+    /* Do not copy an unreadable class to the other 31 interrupt lines. */
+    completion_registers(&s);TgTestBadClassRead=3;
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && !TgTestBadClassRead &&
+          completion_closed(&s,TgGpuCompletionRefused));
+    CHECK(s.Lic[24/4]==(T214_GPU_LIC_NONSTALL|8u) && s.Lic[12/4]==(0x1234u|T214_GPU_LIC_STALL));
+    CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && s.Lic[24/4]==(T214_GPU_LIC_STALL|T214_GPU_LIC_NONSTALL|8u));
+
+    /* An inherited open gate must really be shut before changing its mask. */
+    completion_registers(&s);s.Gpu[0x144/4]=1;TgTestStuckRegister=&s.Gpu[0x144/4];
+    CHECK(completion_arm(&s)==STATUS_SUCCESS && isr->Armed && isr->Completion==TgGpuCompletionRefused);
+    CHECK(!TgTestOpenGateMasked && s.Gpu[0x644/4]==MAXULONG && s.Lic[12/4]==(0x1234u|T214_GPU_LIC_STALL));
+    CHECK(completion_disarm(&s,TRUE)==STATUS_UNSUCCESSFUL && isr->PendingRestore);
+    TgTestStuckRegister=NULL;
+    CHECK(completion_disarm(&s,TRUE)==STATUS_SUCCESS && !isr->PendingRestore && !s.Gpu[0x144/4]);
 
     /* Open. Of what was pending only the two events are gone. The gate may
      * have been left open, but not while the line is set up. */
