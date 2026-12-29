@@ -953,6 +953,12 @@ void start(void)
     TestDisplayFlip();
     TestSegment();
     TestSegmentRetries();
+    /* Allocate() requires NON_CACHED for both VidMm-visible segments even
+     * when private commands opt in. Their retries must be unchanged too. */
+    TgGpuAllowWriteCombinedMemory(TRUE);
+    TestSegmentRetries();
+    CHECK(!TgGpuWriteCombinedMemoryRoute());
+    TgGpuAllowWriteCombinedMemory(FALSE);
     TestRoot();
     TestPitchMappings();
     TestPagingBuffer();

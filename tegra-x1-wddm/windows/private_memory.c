@@ -2,9 +2,24 @@
 #include "private_memory.h"
 #include "../core/gm20b_mmu.h"
 
-NTSTATUS
-TgGpuAllocatePrivateMemory(const DXGKRNL_INTERFACE *Dxgk,
-    SIZE_T Bytes, UINT64 LowestAddress, UINT64 HighestAddress,
+static volatile LONG write_combined_allowed, write_combined_route;
+
+void
+TgGpuAllowWriteCombinedMemory(BOOLEAN Allowed)
+{
+    InterlockedExchange(&write_combined_allowed, Allowed != FALSE);
+    InterlockedExchange(&write_combined_route, 0);
+}
+
+ULONG
+TgGpuWriteCombinedMemoryRoute(void)
+{
+    return (ULONG)ReadNoFence(&write_combined_route);
+}
+
+static NTSTATUS
+allocate(const DXGKRNL_INTERFACE *Dxgk, SIZE_T Bytes,
+    UINT64 LowestAddress, UINT64 HighestAddress, DXGK_MEMORY_CACHING_TYPE Type,
     TG_GPU_PRIVATE_MEMORY *Memory)
 {
     DXGKARGCB_ALLOCATECONTIGUOUSMEMORY args = {0};
@@ -23,7 +38,7 @@ TgGpuAllocatePrivateMemory(const DXGKRNL_INTERFACE *Dxgk,
     args.NumberOfBytes = Bytes;
     args.LowestAcceptableAddress.QuadPart = (LONGLONG)LowestAddress;
     args.HighestAcceptableAddress.QuadPart = (LONGLONG)HighestAddress;
-    args.CacheType = DXGK_MEMORY_CACHING_TYPE_NON_CACHED;
+    args.CacheType = Type;
     status = Dxgk->DxgkCbAllocateContiguousMemory(Dxgk->DeviceHandle, &args);
     if (!NT_SUCCESS(status))
         return status;
@@ -34,6 +49,38 @@ TgGpuAllocatePrivateMemory(const DXGKRNL_INTERFACE *Dxgk,
     RtlZeroMemory(Memory->CpuAddress, Bytes);
     KeMemoryBarrier();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+TgGpuAllocatePrivateMemory(const DXGKRNL_INTERFACE *Dxgk,
+    SIZE_T Bytes, UINT64 LowestAddress, UINT64 HighestAddress,
+    TG_GPU_PRIVATE_MEMORY *Memory)
+{
+    return allocate(Dxgk, Bytes, LowestAddress, HighestAddress,
+                    DXGK_MEMORY_CACHING_TYPE_NON_CACHED, Memory);
+}
+
+NTSTATUS
+TgGpuAllocateCommandMemory(const DXGKRNL_INTERFACE *Dxgk,
+    SIZE_T Bytes, UINT64 LowestAddress, UINT64 HighestAddress,
+    TG_GPU_PRIVATE_MEMORY *Memory)
+{
+    const BOOLEAN wanted = ReadNoFence(&write_combined_allowed) != FALSE;
+    NTSTATUS status;
+    if (wanted) {
+        status = allocate(Dxgk, Bytes, LowestAddress, HighestAddress,
+            DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED, Memory);
+        if (NT_SUCCESS(status)) {
+            InterlockedCompareExchange(&write_combined_route, 1, 0);
+            return status;
+        }
+        /* Retry with the original attribute. Only a successful allocation
+         * counts toward the route for this activation. */
+    }
+    status = TgGpuAllocatePrivateMemory(Dxgk, Bytes, LowestAddress, HighestAddress, Memory);
+    if (wanted && NT_SUCCESS(status))
+        InterlockedExchange(&write_combined_route, 2);
+    return status;
 }
 
 NTSTATUS

@@ -83,6 +83,65 @@ void TgGpuReadSchedulingPolicy(void)
                                   settings,NULL,NULL);
 }
 
+/* Request a single, exact DWORD. An invalid unrelated scheduling value
+ * must not prevent this query. Reject malformed DWORD lengths as well. */
+static NTSTATUS NTAPI write_combined_value(PWSTR name, ULONG type, PVOID data,
+                                          ULONG bytes, PVOID context, PVOID entry)
+{
+    UNREFERENCED_PARAMETER(name);
+    UNREFERENCED_PARAMETER(entry);
+    if (type==REG_DWORD && data && bytes==sizeof(ULONG))
+        RtlCopyMemory(context,data,sizeof(ULONG));
+    return STATUS_SUCCESS;
+}
+
+void TgGpuBeginCommandMemory(TG_GPU_RECORD_STATUS *record)
+{
+    /* StartDevice may run again without DriverEntry. Invalidate the old
+     * sample before any failure or early return, including the permit gate. */
+    record(L"WriteCombinedMemoryRoute",(NTSTATUS)MAXULONG);
+    record(L"CommandMemoryClearNs",0);
+    record(L"CommandMemoryLoadPageNs",0);
+    ULONG value=0;
+    RTL_QUERY_REGISTRY_TABLE setting[]={
+        {.Flags=RTL_QUERY_REGISTRY_REQUIRED | RTL_QUERY_REGISTRY_NOEXPAND,
+         .Name=L"WriteCombinedMemory",.QueryRoutine=write_combined_value},{0}};
+    NTSTATUS status=RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,L"tegragpurender\\Parameters",
+                                           setting,&value,NULL);
+    TgGpuAllowWriteCombinedMemory(status==STATUS_SUCCESS && value==1);
+}
+
+/* Sample only the new command buffer, before starting the hardware.
+ * Four clears and four reads of one page, reporting the shortest of each.
+ * Publish the route last. A missing allocation leaves the invalid marker. */
+void TgGpuRecordCommandMemory(const TG_GPU_PRIVATE_MEMORY *memory,TG_GPU_RECORD_STATUS *record)
+{
+    if (!memory || !memory->Handle || !memory->CpuAddress || memory->Bytes!=TG_GPU_COMMAND_BYTES)
+        return;
+    LONGLONG clear=MAXLONGLONG,load=MAXLONGLONG;
+    LARGE_INTEGER frequency;
+    for (UINT i=0;i<4;++i) {
+        const LONGLONG start=KeQueryPerformanceCounter(&frequency).QuadPart;
+        RtlZeroMemory(memory->CpuAddress,memory->Bytes);
+        TgGpuDataSyncBarrier();
+        const LONGLONG cleared=KeQueryPerformanceCounter(NULL).QuadPart;
+        for (UINT word=0;word<PAGE_SIZE/sizeof(UINT64);++word)
+            (VOID)((const volatile UINT64 *)memory->CpuAddress)[word];
+        TgGpuDataSyncBarrier();
+        const LONGLONG loaded=KeQueryPerformanceCounter(NULL).QuadPart;
+        if (frequency.QuadPart<=0 || start<0 || cleared<start || loaded<cleared) return;
+        clear=min(clear,cleared-start);
+        load=min(load,loaded-cleared);
+    }
+    if (max(clear,load)>MAXLONGLONG/1000000000) return;
+    clear=clear*1000000000/frequency.QuadPart;
+    load=load*1000000000/frequency.QuadPart;
+    if (max(clear,load)>MAXULONG) return;
+    record(L"CommandMemoryClearNs",(NTSTATUS)clear);
+    record(L"CommandMemoryLoadPageNs",(NTSTATUS)load);
+    record(L"WriteCombinedMemoryRoute",(NTSTATUS)TgGpuWriteCombinedMemoryRoute());
+}
+
 BOOLEAN TgGpuCompletionInterruptPolicy(void)
 {
     return completion_interrupt!=0;

@@ -19,7 +19,8 @@ void *memcpy(void *p, const void *q, size_t n)
 
 static _Alignas(PAGE_SIZE) UCHAR pages[8][PAGE_SIZE * 2];
 static _Alignas(16) UCHAR metadata[8][256];
-static BOOLEAN pages_used[8], metadata_used[8], fail_allocate;
+static BOOLEAN pages_used[8], metadata_used[8], fail_allocate, refuse_combined;
+static DXGK_MEMORY_CACHING_TYPE last_type;
 static UINT64 physical_override;
 static HANDLE fail_free;
 static UINT allocate_calls, free_calls, frees, metadata_count;
@@ -60,9 +61,13 @@ static NTSTATUS APIENTRY Allocate(HANDLE device, DXGKARGCB_ALLOCATECONTIGUOUSMEM
     CHECK(device == (HANDLE)0x1234);
     CHECK(a->NumberOfBytes && a->NumberOfBytes <= sizeof(pages[0]) && !(a->NumberOfBytes & (PAGE_SIZE - 1)));
     CHECK(a->LowestAcceptableAddress.QuadPart == 0 && a->HighestAcceptableAddress.QuadPart == UINT32_MAX);
-    CHECK(!a->BoundaryAddressMultiple.QuadPart && a->CacheType == DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
+    CHECK(!a->BoundaryAddressMultiple.QuadPart);
+    CHECK(a->CacheType == DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED ||
+          a->CacheType == DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
+    last_type = a->CacheType;
     ++allocate_calls;
     if (fail_allocate) return STATUS_NO_MEMORY;
+    if (refuse_combined && last_type == DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED) return STATUS_NOT_SUPPORTED;
     for (UINT i = 0; i < 8; ++i) if (!pages_used[i]) {
         pages_used[i] = TRUE;
         a->hMemoryHandle = (HANDLE)(ULONG_PTR)(i + 1); a->pMemory = pages[i];
@@ -95,6 +100,7 @@ void start(void)
     CHECK(TgNvdecMemoryAllocate(&pool, 17, &first));
     CHECK(first.size == 17 && first.bus == 0x90000000 && first.cpu == pages[0]);
     CHECK(allocate_calls == 1 && metadata_count == 1);
+    CHECK(last_type == DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
     /* Finish never frees an active descriptor just to make cleanup pass. */
     CHECK(TgNvdecMemoryFinish(&pool) == STATUS_DEVICE_BUSY && !free_calls);
     CHECK(!TgNvdecMemoryAllocate(&pool, 17, &first) && allocate_calls == 1);
@@ -139,6 +145,30 @@ void start(void)
     CHECK(TgNvdecMemoryFinish(&pool) == STATUS_SUCCESS && pages_used[0]);
     TgNvdecMemoryRetire(&second, &first);
     CHECK(TgNvdecMemoryFinish(&second) == STATUS_SUCCESS && !metadata_count);
+
+    /* The CPU reads pictures from here. It works without write-combined
+     * memory as well: where the system refuses it, and where it is not wanted. */
+    CHECK(TgNvdecMemoryInit(&pool, &dxgk) == STATUS_SUCCESS);
+    TgGpuAllowWriteCombinedMemory(TRUE);
+    refuse_combined = TRUE; calls = allocate_calls;
+    CHECK(TgNvdecMemoryAllocate(&pool, 256, &first) && allocate_calls == calls + 2);
+    CHECK(last_type == DXGK_MEMORY_CACHING_TYPE_NON_CACHED && metadata_count == 1);
+    TgNvdecMemoryRetire(&pool, &first);
+    refuse_combined = FALSE; calls = allocate_calls;
+    TgGpuAllowWriteCombinedMemory(FALSE);
+    CHECK(TgNvdecMemoryAllocate(&pool, 256, &first) && allocate_calls == calls + 1);
+    CHECK(last_type == DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
+    TgNvdecMemoryRetire(&pool, &first);
+    TgGpuAllowWriteCombinedMemory(TRUE);
+    CHECK(TgNvdecMemoryAllocate(&pool, 256, &first) && allocate_calls == calls + 2);
+    CHECK(last_type == DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED);
+    TgNvdecMemoryRetire(&pool, &first);
+    fail_allocate = TRUE; calls = allocate_calls;
+    CHECK(!TgNvdecMemoryAllocate(&pool, 256, &first) && allocate_calls == calls + 2);
+    CHECK(pool.LastStatus == STATUS_NO_MEMORY && !metadata_count && !first.cpu);
+    fail_allocate = FALSE;
+    TgGpuAllowWriteCombinedMemory(FALSE);
+    CHECK(TgNvdecMemoryFinish(&pool) == STATUS_SUCCESS && !metadata_count);
 
     TG_NVDEC_MEMORY missing = {0}; DXGKRNL_INTERFACE unsupported = dxgk;
     unsupported.DxgkCbFreeContiguousMemory = NULL;

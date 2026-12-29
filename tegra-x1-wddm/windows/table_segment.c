@@ -52,6 +52,8 @@ NTSTATUS TgGpuCreateTableSegment(const DXGKRNL_INTERFACE *Dxgk,
         return STATUS_INVALID_PARAMETER;
     if (Segment->Memory.Handle || Segment->SegmentId)
         return STATUS_INVALID_DEVICE_STATE;
+    /* VidMm can map these same pages independently. Keep the established
+     * NON_CACHED attribute even when private commands opt in to WC. */
     status = allocate_segment(Dxgk, Bytes, &Segment->Memory);
     if (!NT_SUCCESS(status)) return status;
     Segment->SegmentId = SegmentId;

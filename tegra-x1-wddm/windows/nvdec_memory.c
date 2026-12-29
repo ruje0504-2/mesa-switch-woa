@@ -71,7 +71,7 @@ BOOLEAN TgNvdecMemoryAllocate(TG_NVDEC_MEMORY *pool, SIZE_T bytes, struct tg_nvd
     r = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*r), TAG);
     if (!r) { pool->LastStatus = STATUS_NO_MEMORY; return FALSE; }
     RtlZeroMemory(r, sizeof(*r));
-    status = TgGpuAllocatePrivateMemory(pool->Dxgk, aligned, 0, UINT32_MAX, &r->Memory);
+    status = TgGpuAllocateCommandMemory(pool->Dxgk, aligned, 0, UINT32_MAX, &r->Memory);
     if (!NT_SUCCESS(status)) {
         pool->LastStatus = status;
         ExFreePoolWithTag(r, TAG);

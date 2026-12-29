@@ -55,8 +55,8 @@ static void win_dma_sync(void *ctx, const struct tg_nvdec_dma *dma, bool to_devi
     UNREFERENCED_PARAMETER(ctx);
     UNREFERENCED_PARAMETER(dma);
     UNREFERENCED_PARAMETER(to_device);
-    /* Private allocations use an uncached CPU mapping. Order CPU writes
-     * before publication and device output reads after verified completion. */
+    /* Both the default non-cached mapping and optional write-combined
+     * mapping require ordering before publication and after completion. */
     KeMemoryBarrier();
 }
 

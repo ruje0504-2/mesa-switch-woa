@@ -7,6 +7,11 @@
 DXGKDDI_QUERYADAPTERINFO TgGpuDdiQueryAdapterInfo;
 DXGKDDI_QUERYADAPTERINFO TgGpuDdiQueryDisplayAdapterInfo;
 void TgGpuReadSchedulingPolicy(void);
+/* At StartDevice, before a possible gate failure, then after successful
+ * command allocation but before the hardware can use it. */
+typedef VOID TG_GPU_RECORD_STATUS(PCWSTR Name,NTSTATUS Value);
+void TgGpuBeginCommandMemory(TG_GPU_RECORD_STATUS *Record);
+void TgGpuRecordCommandMemory(const TG_GPU_PRIVATE_MEMORY *Memory,TG_GPU_RECORD_STATUS *Record);
 /* Whether the start should try the completion route of fault_isr.h. */
 BOOLEAN TgGpuCompletionInterruptPolicy(void);
 /* Whether staging surfaces, which the OS reads after a windowed blit, ask for

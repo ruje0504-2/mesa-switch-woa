@@ -141,6 +141,7 @@ static NTSTATUS start_device(PVOID context,DXGK_START_INFO *start,
     /* Startup samples only. A closed gate or failed start must not leave an
      * old successful measurement looking like this activation's result.
      */
+    TgGpuBeginCommandMemory(record_status);
     record_status(L"BootGpuTargetKhz",(NTSTATUS)TG_GPU_RENDER_KHZ);
     record_status(L"BootGpuMeasuredKhz",0);
     record_status(L"BootGpuRailUv",0);
@@ -158,6 +159,7 @@ static NTSTATUS start_device(PVOID context,DXGK_START_INFO *start,
     record_status(L"ResourceStatus",status);
     TgGpuRecordStartup(a,TgGpuStartupResources,status);
     if (!NT_SUCCESS(status)) return status;
+    TgGpuRecordCommandMemory(&a->Engine.Commands,record_status);
 
     /* Ordinary bring-up builds exercise paging. The explicitly gated test
      * package also exposes the native NVK submission path after startup. */

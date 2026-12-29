@@ -517,6 +517,22 @@ LONG (NTAPI * const __imp_KeReleaseMutex)(PRKMUTEX,BOOLEAN)=ReleaseMutex;
 static ULONG wow_opened, wow_closed, policy_vsync, policy_independent=1, policy_max_flip=1, policy_packet=1;
 static ULONG policy_completion;
 static ULONG policy_cached_staging;
+static ULONG policy_write_combined;
+static enum {WcDword,WcAbsent,WcWrongType,WcShort,WcLong,WcQueryFailure} wc_registration;
+static BOOLEAN fail_scheduling_query;
+static UINT wc_queries;
+static ULONG wc_route,wc_clear,wc_load;
+static BOOLEAN command_key(PCWSTR name,PCWSTR expected)
+{
+    while (*name && *name==*expected) { ++name;++expected; }
+    return *name==*expected;
+}
+static void command_status(PCWSTR name,NTSTATUS value)
+{
+    if (command_key(name,L"WriteCombinedMemoryRoute")) wc_route=(ULONG)value;
+    else if (command_key(name,L"CommandMemoryClearNs")) wc_clear=(ULONG)value;
+    else { CHECK(command_key(name,L"CommandMemoryLoadPageNs"));wc_load=(ULONG)value; }
+}
 static enum {WowAbsent,WowDll,WowWrongType,WowShort,WowEmpty} wow_registration;
 static NTSTATUS NTAPI open_driver_key(PDEVICE_OBJECT device, ULONG flags, ACCESS_MASK access, PHANDLE key)
 {
@@ -529,6 +545,19 @@ static NTSTATUS NTAPI registry_values(ULONG relative, PCWSTR path, PRTL_QUERY_RE
 {
     CHECK(!env && path && level==PASSIVE_LEVEL);
     if (relative==RTL_REGISTRY_SERVICES) {
+        if (table[0].QueryRoutine) {
+            CHECK(command_key(path,L"tegragpurender\\Parameters") &&
+                  command_key(table[0].Name,L"WriteCombinedMemory") && context &&
+                  table[0].Flags==(RTL_QUERY_REGISTRY_REQUIRED|RTL_QUERY_REGISTRY_NOEXPAND) &&
+                  !table[1].Flags && !table[1].Name && !table[1].QueryRoutine);
+            ++wc_queries;
+            if (wc_registration==WcAbsent) return STATUS_OBJECT_NAME_NOT_FOUND;
+            ULONG data[]={policy_write_combined,0};
+            NTSTATUS status=table[0].QueryRoutine(table[0].Name,wc_registration==WcWrongType?REG_BINARY:REG_DWORD,
+                data,wc_registration==WcShort?1:wc_registration==WcLong?sizeof(data):sizeof(ULONG),context,NULL);
+            return wc_registration==WcQueryFailure?STATUS_ACCESS_DENIED:status;
+        }
+        if (fail_scheduling_query) return STATUS_OBJECT_TYPE_MISMATCH;
         CHECK(table[0].Flags==(RTL_QUERY_REGISTRY_DIRECT|RTL_QUERY_REGISTRY_TYPECHECK));
         *(ULONG *)table[0].EntryContext=policy_vsync;
         if (table[1].EntryContext) {
@@ -685,6 +714,8 @@ static PHYSICAL_ADDRESS NTAPI Physical(PVOID address)
     CHECK(offset<sizeof(memory));p.QuadPart=0x91000000+offset;return p;
 }
 PHYSICAL_ADDRESS (NTAPI * const __imp_MmGetPhysicalAddress)(PVOID)=Physical;
+static BOOLEAN refuse_write_combined;
+static UINT write_combined_requests, noncached_requests;
 static NTSTATUS NTAPI Allocate(HANDLE device,DXGKARGCB_ALLOCATECONTIGUOUSMEMORY *a)
 {
     UINT i;CHECK(device==(HANDLE)1 && level==PASSIVE_LEVEL);
@@ -692,7 +723,16 @@ static NTSTATUS NTAPI Allocate(HANDLE device,DXGKARGCB_ALLOCATECONTIGUOUSMEMORY 
            a->NumberOfBytes==TG_GPU_TABLE_BYTES || a->NumberOfBytes==TG_GPU_ADAPTER_TABLE_BYTES ||
            a->NumberOfBytes==TG_GPU_CONTEXT_PRIVATE_BYTES ||
            (restart_fixture.active && (a->NumberOfBytes==TG_GPU_ARENA_BYTES ||
-            a->NumberOfBytes==TG_GPU_GR_CHANNEL_WORK_BYTES))) && a->CacheType==DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
+            a->NumberOfBytes==TG_GPU_GR_CHANNEL_WORK_BYTES))));
+    if(a->CacheType==DXGK_MEMORY_CACHING_TYPE_WRITE_COMBINED) {
+        CHECK(policy_write_combined==1 && a->NumberOfBytes!=TG_GPU_ADAPTER_TABLE_BYTES && !(restart_fixture.active && (a->NumberOfBytes==TG_GPU_ARENA_BYTES ||
+              a->NumberOfBytes==TG_GPU_GR_CHANNEL_WORK_BYTES)));
+        ++write_combined_requests;
+        if(refuse_write_combined)return STATUS_INVALID_PARAMETER;
+    } else {
+        CHECK(a->CacheType==DXGK_MEMORY_CACHING_TYPE_NON_CACHED);
+        ++noncached_requests;
+    }
     CHECK(a->LowestAcceptableAddress.QuadPart==0x80000000 && a->HighestAcceptableAddress.QuadPart==0xffffffff);
     if(fail_allocate) return STATUS_INSUFFICIENT_RESOURCES;
     if(memory_fail_after!=UINT32_MAX){if(!memory_fail_after)return STATUS_INSUFFICIENT_RESOURCES;--memory_fail_after;}
@@ -4859,6 +4899,129 @@ static __declspec(noinline) VOID TestQueuedProgramState(const DXGKRNL_INTERFACE 
     for(UINT i=0;i<4;++i)CHECK(!graphics_used[i]);
 }
 
+/* Each StartDevice clears previous samples even when stopped at the gate,
+ * or when the switch or the subsequent command allocation fails. */
+static __declspec(noinline) VOID TestMemoryPolicy(const DXGKRNL_INTERFACE *dxgk)
+{
+    TG_GPU_PRIVATE_MEMORY memory_block={0};
+    policy_write_combined=1;
+    for (UINT bad=WcAbsent;bad<=WcQueryFailure;++bad) {
+        wc_registration=WcDword;
+        TgGpuBeginCommandMemory(command_status);
+        CHECK(TgGpuAllocateCommandMemory(dxgk,TG_GPU_COMMAND_BYTES,0x80000000,0xffffffff,&memory_block)==STATUS_SUCCESS);
+        CHECK(TgGpuWriteCombinedMemoryRoute()==1);
+        sampling_clock=TRUE;clock_qpcs=0;clock_base=0;
+        TgGpuRecordCommandMemory(&memory_block,command_status);
+        sampling_clock=FALSE;
+        CHECK(clock_qpcs==12 && wc_route==1 && wc_clear==10000 && wc_load==10000);
+        CHECK(TgGpuFreePrivateMemory(dxgk,&memory_block)==STATUS_SUCCESS);
+        wc_registration=bad;
+        TgGpuBeginCommandMemory(command_status);
+        CHECK(!TgGpuWriteCombinedMemoryRoute() && wc_route==MAXULONG && !wc_clear && !wc_load);
+        write_combined_requests=noncached_requests=0;
+        CHECK(TgGpuAllocateCommandMemory(dxgk,PAGE_SIZE,0x80000000,0xffffffff,&memory_block)==STATUS_SUCCESS);
+        CHECK(!write_combined_requests && noncached_requests==1 && !TgGpuWriteCombinedMemoryRoute());
+        CHECK(TgGpuFreePrivateMemory(dxgk,&memory_block)==STATUS_SUCCESS);
+    }
+    wc_registration=WcDword;
+    for (UINT enabled=2;enabled--;) {
+        policy_write_combined=enabled;
+        UINT before=wc_queries;
+        fail_scheduling_query=TRUE;
+        TgGpuReadSchedulingPolicy();
+        TgGpuBeginCommandMemory(command_status);
+        fail_scheduling_query=FALSE;
+        CHECK(wc_queries==before+1);
+        CHECK(TgGpuAllocateCommandMemory(dxgk,PAGE_SIZE,0x80000000,0xffffffff,&memory_block)==STATUS_SUCCESS);
+        CHECK(TgGpuWriteCombinedMemoryRoute()==enabled && TgGpuFreePrivateMemory(dxgk,&memory_block)==STATUS_SUCCESS);
+    }
+    policy_write_combined=1;
+    TgGpuBeginCommandMemory(command_status);
+    fail_allocate=TRUE;write_combined_requests=noncached_requests=0;
+    CHECK(TgGpuAllocateCommandMemory(dxgk,TG_GPU_COMMAND_BYTES,0x80000000,0xffffffff,&memory_block)==STATUS_INSUFFICIENT_RESOURCES);
+    fail_allocate=FALSE;
+    TgGpuRecordCommandMemory(&memory_block,command_status);
+    CHECK(write_combined_requests==1 && noncached_requests==1 && !memory_block.Handle &&
+          !TgGpuWriteCombinedMemoryRoute() && wc_route==MAXULONG && !wc_clear && !wc_load);
+    /* A successful fallback remains visible after a later WC success. */
+    refuse_write_combined=TRUE;
+    CHECK(TgGpuAllocateCommandMemory(dxgk,PAGE_SIZE,0x80000000,0xffffffff,&memory_block)==STATUS_SUCCESS);
+    CHECK(TgGpuWriteCombinedMemoryRoute()==2 && TgGpuFreePrivateMemory(dxgk,&memory_block)==STATUS_SUCCESS);
+    refuse_write_combined=FALSE;
+    CHECK(TgGpuAllocateCommandMemory(dxgk,PAGE_SIZE,0x80000000,0xffffffff,&memory_block)==STATUS_SUCCESS);
+    CHECK(TgGpuWriteCombinedMemoryRoute()==2 && TgGpuFreePrivateMemory(dxgk,&memory_block)==STATUS_SUCCESS);
+}
+
+/* Only explicitly enabled private allocations may request WC. */
+static __declspec(noinline) VOID TestMemoryKinds(const DXGKRNL_INTERFACE *dxgk)
+{
+    static const struct { ULONG allowed; BOOLEAN refused; } systems[]={{1,FALSE},{1,TRUE},{0,FALSE},{0,TRUE},{2,FALSE}};
+    static TG_GPU_CONTEXT_ENGINE e;static TG_GPU_TABLE_SEGMENT segment;
+#define CHECK_KIND(allocation) do { \
+        CHECK((allocation).Handle && TgGpuWriteCombinedMemoryRoute()==route); \
+        for(SIZE_T byte=0;byte<(allocation).Bytes;byte+=dirty_step) \
+            CHECK(!((const UCHAR *)(allocation).CpuAddress)[byte]); \
+        CHECK(write_combined_requests==wanted && noncached_requests==!combined); \
+        write_combined_requests=noncached_requests=0; } while(0)
+    for(UINT i=0;i<RTL_NUMBER_OF(systems);++i) {
+        const UINT wanted=systems[i].allowed==1,dirty_step=PAGE_SIZE-1;
+        const BOOLEAN combined=wanted && !systems[i].refused;
+        const ULONG route=!wanted?0:combined?1:2;
+        DXGKARG_CREATEPROCESS process={.hDxgkProcess=(HANDLE)100};
+        DXGKARG_CREATEDEVICE device={.hDevice=(HANDLE)501};
+        DXGKARG_CREATECONTEXT create={.hContext=(HANDLE)502,.EngineAffinity=1};
+        TG_GPU_PRIVATE_MEMORY arena={0};
+        policy_write_combined=systems[i].allowed;refuse_write_combined=systems[i].refused;
+        TgGpuBeginCommandMemory(command_status);CHECK(!TgGpuWriteCombinedMemoryRoute());
+        for(UINT n=0;n<4;++n){memset(memory[n],0xa5,sizeof(memory[n]));memset(graphics_memory[n],0xa5,sizeof(graphics_memory[n]));}
+        memset(adapter_table,0xa5,sizeof(adapter_table));
+        write_combined_requests=noncached_requests=0;
+        CHECK(TgGpuCreateTableSegment(dxgk,1,TG_GPU_ADAPTER_TABLE_BYTES,&segment)==STATUS_SUCCESS);
+        CHECK(!write_combined_requests && noncached_requests==1 && !TgGpuWriteCombinedMemoryRoute());
+        CHECK(segment.Memory.Handle && !adapter_table[0] && !adapter_table[sizeof(adapter_table)-1]);
+        noncached_requests=0;
+        TgGpuInitializeContextLifetime(&e);
+        CHECK(TgGpuInitializeContextEngine(&e,dxgk,&segment)==STATUS_SUCCESS);
+        CHECK_KIND(e.Commands);
+        sampling_clock=TRUE;clock_qpcs=0;clock_base=0;
+        TgGpuRecordCommandMemory(&e.Commands,command_status);
+        sampling_clock=FALSE;
+        CHECK(wc_route==route && wc_clear==10000 && wc_load==10000);
+        CHECK(TgGpuDdiCreateProcess(&e,&process)==STATUS_SUCCESS);
+        TG_GPU_PRIVATE_MEMORY *leaf=&((TG_GPU_PROCESS *)process.hKmdProcess)->Internal.Leaf;
+        const UINT64 mapped=((const UINT64 *)leaf->CpuAddress)[0];CHECK(mapped);
+        ((UINT64 *)leaf->CpuAddress)[0]=0; /* the only entry which CHECK_KIND reads */
+        CHECK_KIND(*leaf);((UINT64 *)leaf->CpuAddress)[0]=mapped;
+        device.hKmdProcess=process.hKmdProcess;
+        CHECK(TgGpuDdiCreateDevice(&e,&device)==STATUS_SUCCESS);
+        /* Without memory of either kind there is no context. */
+        fail_allocate=TRUE;
+        CHECK(TgGpuDdiCreateContext(device.hDevice,&create)==STATUS_INSUFFICIENT_RESOURCES);
+        CHECK(write_combined_requests==wanted && noncached_requests==1);
+        fail_allocate=FALSE;write_combined_requests=noncached_requests=0;
+        CHECK(TgGpuDdiCreateContext(device.hDevice,&create)==STATUS_SUCCESS);
+        CHECK_KIND(((TG_GPU_CONTEXT *)create.hContext)->Instance);
+        TestGraphicsTemplate(&e);
+        /* One request of the two there has been made to fail. */
+        CHECK(write_combined_requests==2*wanted && noncached_requests==1u+!combined);
+        CHECK(TgGpuAllocatePrivateMemory(&e.Dxgk,PAGE_SIZE,0x80000000,0xffffffff,&arena)==STATUS_SUCCESS &&
+              write_combined_requests==2*wanted && noncached_requests==2u+!combined);
+        CHECK(TgGpuAllocateCommandMemory(&e.Dxgk,PAGE_SIZE,0x80000000,0xffffffff,&arena)==STATUS_INVALID_DEVICE_STATE &&
+              arena.Handle && write_combined_requests==2*wanted);
+        CHECK(TgGpuFreePrivateMemory(&e.Dxgk,&arena)==STATUS_SUCCESS);
+        CHECK(TgGpuAllocateCommandMemory(&e.Dxgk,PAGE_SIZE-1,0x80000000,0xffffffff,&arena)==STATUS_INVALID_PARAMETER &&
+              !arena.Handle && write_combined_requests==2*wanted);
+        CHECK(TgGpuDdiDestroyContext(create.hContext)==STATUS_SUCCESS && TgGpuDdiDestroyDevice(device.hDevice)==STATUS_SUCCESS);
+        CHECK(TgGpuDdiDestroyProcess(&e,process.hKmdProcess)==STATUS_SUCCESS && TgGpuStopContextEngine(&e)==STATUS_SUCCESS);
+        CHECK(TgGpuDestroyTableSegment(dxgk,&segment)==STATUS_SUCCESS);
+        CHECK(TgGpuWriteCombinedMemoryRoute()==route);
+    }
+#undef CHECK_KIND
+    policy_write_combined=0;refuse_write_combined=FALSE;TgGpuBeginCommandMemory(command_status);
+    for(UINT i=0;i<64;++i)CHECK(!pool_used[i] && !memory_used[i]);
+    for(UINT i=0;i<4;++i)CHECK(!graphics_used[i]);
+}
+
 static VOID TestCommandSnapshots(void)
 {
     static struct {struct tg_gpu_submit_request Header;UINT Words[TG_GPU_SUBMIT_MAX_BYTES/4];} payload;
@@ -6501,6 +6664,8 @@ void start(void)
     TestPreemption(&dxgk);
     TestQueuedProgramState(&dxgk);
     TestCommandMemory(&dxgk);
+    TestMemoryPolicy(&dxgk);
+    TestMemoryKinds(&dxgk);
     TestFaultIsr(&dxgk,&tables);
     TestCompletionInterrupt(&dxgk,&tables);
     trace_engine=NULL;TestSubmitGateFailure(&dxgk);
