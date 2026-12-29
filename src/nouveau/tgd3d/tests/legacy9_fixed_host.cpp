@@ -292,7 +292,7 @@ Color reference_pixel(const FixedPixelKey &key,const FixedInputs &in) {
          sample=in.coordinates[stage];
          if(s.projected) {const float q=sample[s.projected-1];for(auto &v:sample) v/=q;}
          if(stage && (key.stages[stage-1].color[0]==22 || key.stages[stage-1].color[0]==23)) {
-            const auto &m=in.constants[9+stage-1];sample[0]+=m[0]*previous[0]+m[1]*previous[1];sample[1]+=m[2]*previous[0]+m[3]*previous[1];
+            const auto &m=in.constants[9+stage-1];sample[0]+=m[0]*previous[0]+m[2]*previous[1];sample[1]+=m[1]*previous[0]+m[3]*previous[1];
          }
          if(s.dimension==2) sample[2]=0;sample[3]=1;
       }

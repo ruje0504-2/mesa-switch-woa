@@ -81,6 +81,17 @@ void bump_controls(const char *out) {
       check(stage);
       for(uint32_t i=0;i<6;++i) {stage[i]=-stage[i];bump.set(1,i,stage[i]);check(stage);}
    }
+   // Without a shader the stage with the texel has the matrix, for the next one.
+   for(uint32_t operation:{22u,23u}) {
+      FixedPixelKey key;key.stages[0].color={operation,2,1,1};key.stages[0].dimension=2;
+      key.stages[1].color={2,2,1,1};key.stages[1].alpha={2,2,1,1};key.stages[1].dimension=2;
+      const std::string name="bump_generated_"+std::to_string(operation);
+      Fixture f{name.c_str(),ShaderStage::Pixel,fixed_pixel_code(key)};compile_fixture(f,out);
+      FixedInputs values;values.samples[0]={.25f,-.5f,.375f,1};values.coordinates[1]={.125f,.5f,0,1};values.coordinateSamples=2;
+      values.constants[fixed_bump_register]={.5f,2,-.25f,.125f};values.constants[fixed_luminance_register]={.75f,.0625f,0,0};
+      const float l=operation==23?.375f*.75f+.0625f:1;
+      fragment_oracle(f,values,{l*(.125f+.5f*.25f+.25f*.5f),l*(.5f+2*.25f-.125f*.5f),0,l},false);
+   }
 }
 }
 
