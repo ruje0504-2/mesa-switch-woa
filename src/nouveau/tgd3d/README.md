@@ -184,6 +184,11 @@ GPU仍在使用的私有缓冲被`WRITE_DISCARD`、整体更新等操作改名�
 `TGD3D_RESOURCE_SLICE_REUSE=0`使每次改名都重新向runtime分配，仅供对照。ETW事件40在设备销毁时
 记录新建slab数、改名次数和slab内存峰值（arg0为1/2/3）。
 
+### 视频解码
+
+每个解码器复用一块与内核驱动交换帧的内存（`decode_packet()`）。驱动直接在其中拼接码流，
+从同一位置读取返回的图像并写入纹理。请求未送达或响应头校验失败时，驱动不会把请求内容当作图像读取。
+
 ## 与配套 NVK 的直接绑定
 
 `createDevice`向同一版本的NVK查询私有绑定接口（`nvk_tgd3d_binding_query`）。NVK核对版本和结构

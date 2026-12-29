@@ -8,12 +8,17 @@
 #include "nouveau/vulkan/nvkmd/windows/nvdec_escape_abi.h"
 #include "../../../../tegra-x1-wddm/windows/nvdec_control.h"
 #include <d3dkmthk.h>
+#include <malloc.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 using namespace tgd3d;
+int program_fail_new_after(int count);
+long program_live_allocations();
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 namespace {
 struct Geometry {
@@ -35,6 +40,10 @@ struct State {
    bool short_output = false;
    HRESULT error = S_OK;
    std::vector<uint8_t> freed;
+   unsigned slices = 1;
+   LONG delivery_error = 0, decode_error = 0;
+   const void *packet = nullptr;  // of the last frame
+   std::vector<uint8_t> request;  // what came in it
 } state;
 template<typename T, typename H> T *object(H h) { return (T *)(uintptr_t)h; }
 template<typename H, typename T> H handle(T *p) { return (H)(uintptr_t)p; }
@@ -56,6 +65,8 @@ extern "C" NTSTATUS APIENTRY D3DKMTEscape(const D3DKMT_ESCAPE *e)
    CHECK(e->hAdapter == 10 && e->hDevice == 20 && e->Flags.Value == 1 && !e->hContext);
    auto *h = static_cast<tg_nvdec_escape *>(e->pPrivateDriverData);
    CHECK(h->size == e->PrivateDriverDataSize);
+   CHECK(h->magic == TG_NVDEC_ESCAPE_MAGIC && h->version == TG_NVDEC_ESCAPE_VERSION && !h->result && !h->reserved);
+   CHECK(h->size == sizeof(*h) + std::max(h->input_bytes, h->output_bytes) && _msize(h) >= h->size);
    void *payload = h + 1;
    switch (h->command) {
    case TG_NVDEC_ESCAPE_LOAD: {
@@ -79,13 +90,23 @@ extern "C" NTSTATUS APIENTRY D3DKMTEscape(const D3DKMT_ESCAPE *e)
       const auto &g = state.geometry;
       const UINT frame_bytes = g.transfer_bytes();
       auto *req = static_cast<tg_nvdec_decode_request *>(payload);
-      CHECK(h->session == 31 && req->pic.curr_slot == state.expected_slot && req->slice_count == 1);
+      CHECK(h->session == 31 && req->pic.curr_slot == state.expected_slot && req->slice_count == state.slices);
       CHECK(req->pic.dpb_count == (state.expected_ref < 0 ? 0 : 1));
       if (state.expected_ref >= 0)
          CHECK(req->pic.dpb[0].slot == (unsigned)state.expected_ref && req->pic.dpb[0].is_long_term);
       CHECK(req->pic.scaling4x4[0][0] == 16 && req->output_size == frame_bytes);
+      CHECK(h->input_bytes == sizeof(*req) + req->bitstream_size + (req->slice_count + 1) * sizeof(uint32_t) &&
+            h->output_bytes == sizeof(tg_nvdec_decode_result) + frame_bytes);
+      state.packet = h;
+      state.request.assign((const uint8_t *)payload, (const uint8_t *)payload + h->input_bytes);
       ++state.decodes;
+      if (state.delivery_error) return state.delivery_error;
       auto *out = static_cast<tg_nvdec_decode_result *>(payload);
+      if (state.decode_error) { // a message, which nothing ends, and no picture
+         std::memset(payload, 0, h->output_bytes);
+         out->version = 1; h->result = out->result = state.decode_error;
+         std::memset(out->error, 'x', sizeof(out->error)); return 0;
+      }
       CHECK(req->pic.width == g.width && req->pic.height == g.sample_height &&
             req->pic.coded_width == g.width && req->pic.coded_height == g.coded_height);
       *out = {}; out->version = 1; out->width = g.width; out->height = g.sample_height;
@@ -453,6 +474,115 @@ void decode_frame(unsigned fault, bool release_target_early, Geometry geometry =
    video.pfnDestroyVideoDecoder({&dev}, decode);
    CHECK(!dev.videoSessions && state.destroys == 1 && state.closes == 1);
 }
+
+/* What one decoder exchanges with the kernel driver for its frames. Each
+ * request is exact, whatever the frame before left in the packet; a frame
+ * which does not get there or fails there changes no pixel and harms none of
+ * the next; and after the first one no memory is taken from the system. */
+void decode_packets()
+{
+   struct Part { size_t code; std::vector<uint8_t> bytes; }; // a slice behind a start code of 0, 3 or 4 bytes
+   const std::vector<Part> few = {{3, {0x65, 0xaa, 1, 2}}, {4, {0x41}}, {0, {0x41, 0, 0, 3, 7}}};
+   std::vector<Part> most(TG_NVDEC_MAX_SLICES); // the longest request: slices without start codes get them
+   size_t left = 2u << 20;
+   for (size_t i = most.size(); i--; left -= most[i].bytes.size()) {
+      most[i].bytes.resize(i ? 1 + i * 37 % 8191 : left);
+      for (size_t k = 0; k < most[i].bytes.size(); ++k) most[i].bytes[k] = uint8_t(0x41 + i * 5 + k * 3);
+   }
+   Device dev; Adapter adapter; init(dev, adapter);
+   state.expected_slot = 0; state.request.reserve(4u << 20);
+   D3D11_1DDI_VIDEODEVICEFUNCS video; video_fill_table(&video);
+   D3D11_1DDI_DEVICEFUNCS functions = {}; device_fill_table11(&functions);
+   D3D10DDI_MIPINFO mip = {}; mip.TexelWidth = mip.PhysicalWidth = hd720.width;
+   mip.TexelHeight = mip.PhysicalHeight = hd720.texture_height; mip.TexelDepth = mip.PhysicalDepth = 1;
+   D3D11DDIARG_CREATERESOURCE desc = {};
+   desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+   desc.Usage = D3D10_DDI_USAGE_DEFAULT; desc.BindFlags = D3D11_DDI_BIND_DECODER;
+   desc.Format = DXGI_FORMAT_NV12; desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
+   alignas(Resource) uint8_t target[sizeof(Resource)]; auto *res = reinterpret_cast<Resource *>(target);
+   functions.pfnCreateResource({&dev}, &desc, {res}, {(HANDLE)1});
+   const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW v = {{res}, h264, 0, 0, 1};
+   std::vector<uint8_t> view_storage(video.pfnCalcPrivateVideoDecoderOutputViewSize({&dev}, &v));
+   D3D11_1DDIARG_VIDEODECODERBEGINFRAME begin = {}; begin.hOutputView = {view_storage.data()};
+   CHECK(video.pfnCreateVideoDecoderOutputView({&dev}, &v, begin.hOutputView, {}) == S_OK);
+   const auto args = decoder_args(dev, video);
+   std::vector<uint8_t> storage(video.pfnCalcPrivateVideoDecoderSize({&dev}, &args));
+   const D3D11_1DDI_HDECODE decode = {storage.data()};
+   const long live = program_live_allocations();
+   CHECK(video.pfnCreateVideoDecoder({&dev}, &args, decode, {}) == S_OK);
+
+   tgd3d_dxva_pic_h264 pic = {};
+   pic.wFrameWidthInMbsMinus1 = hd720.width / 16 - 1; pic.wFrameHeightInMbsMinus1 = hd720.coded_height / 16 - 1;
+   pic.ContinuationFlag = 1; pic.wBitFields = 0x1050;
+   std::memset(pic.RefFrameList, 0xff, sizeof(pic.RefFrameList));
+   tgd3d_dxva_qmatrix_h264 matrix; std::memset(&matrix, 16, sizeof(matrix));
+   /* True if the picture arrives. EndFrame may allocate so many times, with -1 as it likes. */
+   const auto frame = [&](const std::vector<Part> &parts, int allocations) {
+      static const uint8_t code[] = {0,0,0,1}, end[] = {0,0,1,0x0b,0,0,0,0,0,0,1,0x0b,0,0,0,0};
+      const auto append = [](std::vector<uint8_t> &to, const void *from, size_t bytes) {
+         to.insert(to.end(), (const uint8_t *)from, (const uint8_t *)from + bytes);
+      };
+      std::vector<uint8_t> stream, sent; std::vector<uint32_t> offsets;
+      std::vector<tgd3d_dxva_slice_h264_short> slices;
+      for (const Part &p : parts) {
+         slices.push_back({uint32_t(stream.size()), uint32_t(p.code + p.bytes.size()), 0});
+         append(stream, code + sizeof(code) - p.code, p.code); append(stream, p.bytes.data(), p.bytes.size());
+         offsets.push_back(uint32_t(sent.size()));
+         append(sent, code + 1, 3); append(sent, p.bytes.data(), p.bytes.size());
+      }
+      append(sent, end, sizeof(end)); offsets.push_back(uint32_t(sent.size()));
+      append(sent, offsets.data(), offsets.size() * sizeof(uint32_t));
+      const void *data[] = {&pic, &matrix, slices.data(), stream.data()};
+      const size_t lengths[] = {sizeof(pic), sizeof(matrix), slices.size() * sizeof(slices[0]), stream.size()};
+      const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE types[] = {
+         D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,
+         D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL, D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM};
+      Resource buffers[4]; Chunk chunks[4]; D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC input[4] = {};
+      for (UINT i = 0; i < 4; ++i) {
+         chunks[i].cpu = (uint8_t *)data[i]; chunks[i].size = lengths[i];
+         buffers[i].dev = &dev; buffers[i].size = UINT(lengths[i]); buffers[i].slice = {&chunks[i], 0, lengths[i]};
+         buffers[i].bind = D3D11_DDI_BIND_DECODER;
+         input[i].hResource = {&buffers[i]}; input[i].BufferType = types[i]; input[i].DataSize = UINT(lengths[i]);
+      }
+      uint8_t *pixels = res->slice.cpu(); std::memset(pixels, 0xa5, res->size);
+      state.slices = unsigned(parts.size());
+      const unsigned decodes = state.decodes, notifications = state.notifications;
+      CHECK(video.pfnVideoDecoderBeginFrame({&dev}, decode, &begin) == S_OK);
+      CHECK(video.pfnVideoDecoderSubmitBuffers({&dev}, decode, 4, input) == S_OK);
+      program_fail_new_after(allocations);
+      video.pfnVideoDecoderEndFrame({&dev}, decode);
+      program_fail_new_after(-1);
+      const bool arrived = state.notifications == notifications;
+      CHECK(arrived || (state.notifications == notifications + 1 && FAILED(state.error)));
+      for (size_t i = 0; i < res->size; ++i)
+         CHECK(pixels[i] == (!arrived ? 0xa5 : i < hd720.width * hd720.texture_height ? 0x3d : 0x78));
+      if (state.decodes != decodes) {
+         tg_nvdec_decode_request request; CHECK(state.request.size() == sizeof(request) + sent.size());
+         std::memcpy(&request, state.request.data(), sizeof(request));
+         CHECK(state.decodes == decodes + 1 && request.version == 1 && request.bitstream_size == offsets.back());
+         CHECK(!std::memcmp(state.request.data() + sizeof(request), sent.data(), sent.size()));
+      }
+      return arrived;
+   };
+   CHECK(!frame(few, 0) && state.error == E_OUTOFMEMORY && !state.decodes); // no packet, nothing sent
+   CHECK(frame(most, -1) && state.decodes == 1);
+   const void *packet = state.packet;
+   CHECK(frame(few, 0) && state.packet == packet);
+   state.delivery_error = (LONG)0xc00000b5u;
+   CHECK(!frame(few, 0) && state.error == HRESULT_FROM_NT(0xc00000b5u));
+   CHECK(!frame(most, 0));
+   state.delivery_error = 0; state.decode_error = (LONG)0xc0000185u;
+   CHECK(!frame(few, 0) && state.error == HRESULT_FROM_NT(0xc0000185u));
+   state.decode_error = 0;
+   CHECK(frame(few, 0) && frame(most, 0) && state.packet == packet && state.decodes == 7 && state.notifications == 4);
+   video.pfnDestroyVideoDecoder({&dev}, decode);
+   CHECK(program_live_allocations() == live && !dev.videoSessions && state.closes == 1);
+   video.pfnDestroyVideoDecoderOutputView({&dev}, begin.hOutputView);
+   functions.pfnDestroyResource({&dev}, {res});
+   for (const auto *chunk : dev.chunks) CHECK(!chunk->live && !chunk->retiring);
+   upload_trim(&dev);
+   CHECK(dev.chunks.empty() && !state.buffers && !state.memories && SUCCEEDED(dev.lost));
+}
 }
 
 void video_contracts()
@@ -462,6 +592,7 @@ void video_contracts()
    retained_cleanup();
    nv12_copy_planes();
    nv12_clear_output_view();
+   decode_packets();
    decode_frame(0, false); decode_frame(0, true);
    decode_frame(0, true, hd720, 20);
    decode_frame(0, false, hd720, 20);
