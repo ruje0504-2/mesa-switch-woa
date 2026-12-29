@@ -220,7 +220,8 @@ struct Surface {
    UINT indexSize = 0; // Zero for vertex buffers, two or four bytes for index buffers.
    BufferUploadState bufferUpload;
    IndexBoundsCache indexBounds;
-   UINT lockedOffset = 0, lockedBytes = 0;
+   UINT lockedOffset = 0, lockedBytes = 0; // Of a buffer, with all of its locks.
+   UINT furtherLocks = 0; // Of a locked buffer, beyond the first.
    bool mightDrawLocked = false, allowLockedDraw = false;
    bool isBuffer() const { return format == DXGI_FORMAT_UNKNOWN; }
    BYTE *bufferData() const { return external ? external : ownedBytes.get(); }

@@ -622,6 +622,62 @@ uint32_t lock_changes(const LegacyDevice *dev, const Surface *res)
    return stale;
 }
 
+// The application gets our store, never memory which the GPU reads. It may lock
+// a buffer again before it unlocks it: once the first lock has succeeded none
+// of the others may fail, whatever it asks for. They count as one until the
+// last is gone, over all that any of them covers.
+HRESULT lock_buffer(Surface *res, D3DDDIARG_LOCK *args)
+{
+   auto *dev = res->owner;
+   const D3DDDI_LOCKFLAGS flags = args->Flags;
+   UINT start = flags.RangeValid ? args->Range.Offset : 0, bytes = flags.RangeValid ? args->Range.Size : 0;
+   if (!res->locked) {
+      D3DDDI_LOCKFLAGS allowed{};
+      allowed.RangeValid = allowed.ReadOnly = allowed.WriteOnly = allowed.Discard = allowed.NoOverwrite = 1;
+      allowed.MightDrawFromLocked = allowed.NotifyOnly = allowed.DoNotWait = 1;
+      if ((flags.Value & ~allowed.Value) || (flags.NotifyOnly && !res->external) ||
+          (flags.MightDrawFromLocked && !res->mightDrawLocked) ||
+          (flags.ReadOnly && (flags.WriteOnly || flags.Discard || flags.NoOverwrite)) ||
+          (flags.Discard && flags.NoOverwrite)) return E_INVALIDARG;
+      if (start >= res->width || bytes > res->width - start) return E_INVALIDARG;
+      dev->begin();
+      if (FAILED(dev->error)) return dev->error;
+   }
+   start = std::min(start, res->width);
+   const UINT rest = res->width - start, end = start + (bytes ? std::min(bytes, rest) : rest);
+   args->pSurfData = res->bufferData() + start;
+   args->Pitch = args->SlicePitch = res->width;
+   if (res->locked) {
+      ++res->furtherLocks;
+      const UINT last = std::max(end, res->lockedOffset + res->lockedBytes);
+      res->lockedOffset = std::min(start, res->lockedOffset);
+      res->lockedBytes = last - res->lockedOffset;
+      res->write |= !flags.ReadOnly;
+   } else {
+      res->locked = true;
+      res->lockedOffset = start;
+      res->lockedBytes = end - start;
+      res->write = !flags.ReadOnly;
+   }
+   res->allowLockedDraw |= flags.MightDrawFromLocked;
+   res->bufferUpload.locked(flags.NoOverwrite, flags.Discard);
+   return S_OK;
+}
+
+HRESULT unlock_buffer(Surface *res, const D3DDDIARG_UNLOCK *args)
+{
+   D3DDDI_UNLOCKFLAGS allowed{};
+   allowed.NotifyOnly = res->external != nullptr;
+   if (args->Flags.Value & ~allowed.Value) return E_INVALIDARG;
+   if (res->furtherLocks) {
+      --res->furtherLocks;
+      return S_OK;
+   }
+   if (res->write) res->bufferUpload.unlocked(res->lockedOffset, res->lockedBytes);
+   res->locked = res->allowLockedDraw = false;
+   return res->owner->slot.state->lost;
+}
+
 HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
 {
    if (!h || !args || !args->hResource) return E_INVALIDARG;
@@ -630,32 +686,10 @@ HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
    if (!res) return E_INVALIDARG;
    dev->stale |= lock_changes(dev, res);
    if (res->texture) return lock_texture(res, args);
-   if (args->SubResourceIndex) return E_INVALIDARG;
-   if (res->owner != dev || res->locked) return E_INVALIDARG;
+   if (args->SubResourceIndex || res->owner != dev) return E_INVALIDARG;
    if (!res->lockable) return D3DERR_INVALIDCALL;
-   if (res->isBuffer()) {
-      D3DDDI_LOCKFLAGS allowed{};
-      allowed.RangeValid = allowed.ReadOnly = allowed.WriteOnly = allowed.Discard = allowed.NoOverwrite = 1;
-      allowed.MightDrawFromLocked = allowed.NotifyOnly = allowed.DoNotWait = 1;
-      if ((args->Flags.Value & ~allowed.Value) || (args->Flags.NotifyOnly && !res->external) ||
-          (args->Flags.MightDrawFromLocked && !res->mightDrawLocked) ||
-          (args->Flags.ReadOnly && (args->Flags.WriteOnly || args->Flags.Discard || args->Flags.NoOverwrite)) ||
-          (args->Flags.Discard && args->Flags.NoOverwrite)) return E_INVALIDARG;
-      const UINT start = args->Flags.RangeValid ? args->Range.Offset : 0;
-      if (start >= res->width || (args->Flags.RangeValid && args->Range.Size > res->width - start))
-         return E_INVALIDARG;
-      dev->begin();
-      if (FAILED(dev->error)) return dev->error;
-      args->pSurfData = res->bufferData() + start;
-      args->Pitch = args->SlicePitch = res->width;
-      res->locked = true;
-      res->write = !args->Flags.ReadOnly;
-      res->lockedOffset = start;
-      res->lockedBytes = args->Flags.RangeValid && args->Range.Size ? args->Range.Size : res->width - start;
-      res->allowLockedDraw = args->Flags.MightDrawFromLocked;
-      res->bufferUpload.locked(args->Flags.NoOverwrite, args->Flags.Discard);
-      return S_OK;
-   }
+   if (res->isBuffer()) return lock_buffer(res, args);
+   if (res->locked) return E_INVALIDARG;
    D3DDDI_LOCKFLAGS allowed{}; allowed.ReadOnly=allowed.WriteOnly=allowed.Discard=allowed.AreaValid=allowed.DoNotWait=1;
    // Runtime-owned SYSTEMMEM uses notify-only Lock/Unlock. copy_color copies
    // between this CPU memory and mapped staging before returning; GPU commands
@@ -703,14 +737,7 @@ HRESULT APIENTRY unlock_surface(HANDLE h, const D3DDDIARG_UNLOCK *args)
    if (res->texture) return unlock_texture(res, args);
    if (args->SubResourceIndex) return E_INVALIDARG;
    if (res->owner!=dev || !res->locked) return E_INVALIDARG;
-   if (res->isBuffer()) {
-      D3DDDI_UNLOCKFLAGS allowed{};
-      allowed.NotifyOnly = res->external != nullptr;
-      if (args->Flags.Value & ~allowed.Value) return E_INVALIDARG;
-      if (res->write) res->bufferUpload.unlocked(res->lockedOffset, res->lockedBytes);
-      res->locked = res->allowLockedDraw = false;
-      return dev->slot.state->lost;
-   }
+   if (res->isBuffer()) return unlock_buffer(res, args);
    D3DDDI_UNLOCKFLAGS allowed{};
    allowed.NotifyOnly = res->system && res->external;
    if (args->Flags.Value & ~allowed.Value) return E_INVALIDARG;

@@ -1222,9 +1222,111 @@ void native_buffer_reuse()
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 }
 
+// An application may lock a buffer again before it unlocks it. After the first
+// lock none may fail, and the driver learns of what was written with the last
+// Unlock: anything between the first and the last byte of all the locks.
+void native_nested_locks()
+{
+   constexpr UINT size = 1024;
+   NativeFixture f;
+   auto &t = f.table;
+   HANDLE device = &f.legacy;
+   std::vector<BYTE> bytes(size, 0x11), memory(size, 0x22);
+   auto *own = native_buffer(f, bytes.data(), size), *external = native_buffer(f, memory.data(), size, true);
+   own->bufferUpload.created(size); // As if a draw had read all of it.
+   CHECK(!external->bufferUpload.ready && external->bufferData() == memory.data());
+   const auto lock = [&](Surface *buffer, D3DDDI_LOCKFLAGS flags, UINT offset, UINT count, UINT subresource = 0) {
+      D3DDDIARG_LOCK args{};
+      args.hResource = buffer;
+      args.SubResourceIndex = subresource;
+      args.Flags = flags;
+      args.Range.Offset = offset;
+      args.Range.Size = count;
+      const HRESULT hr = t.pfnLock(device, &args);
+      const UINT start = flags.RangeValid ? std::min(offset, size) : 0;
+      CHECK(SUCCEEDED(hr) ? args.pSurfData == buffer->bufferData() + start && args.Pitch == size && args.SlicePitch == size : !args.pSurfData);
+      return hr;
+   };
+   const auto unlock = [&](Surface *buffer, UINT flags = 0) {
+      D3DDDIARG_UNLOCK args{};
+      args.hResource = buffer;
+      args.Flags.Value = flags;
+      return t.pfnUnlock(device, &args);
+   };
+   D3DDDI_UNLOCKFLAGS notified{};
+   notified.NotifyOnly = 1;
+   std::minstd_rand random(45);
+   const auto pick = [&](UINT n) { return UINT(random() % n); };
+   const auto any = [&] { return UINT(random() << 16 ^ random()); };
+
+   // What the first lock refuses leaves nothing locked.
+   constexpr auto named = [](auto set) { D3DDDI_LOCKFLAGS flags{}; set(flags); return flags; };
+   const D3DDDI_LOCKFLAGS refused[]{
+      named([](auto &l) { l.ReadOnly = l.WriteOnly = 1; }), named([](auto &l) { l.ReadOnly = l.Discard = 1; }),
+      named([](auto &l) { l.ReadOnly = l.NoOverwrite = 1; }), named([](auto &l) { l.Discard = l.NoOverwrite = 1; }),
+      named([](auto &l) { l.AreaValid = 1; }), named([](auto &l) { l.BoxValid = 1; }), named([](auto &l) { l.Reserved = 1; })};
+   const auto ranged = named([](auto &l) { l.RangeValid = 1; });
+   for (Surface *buffer : {own, external}) {
+      for (const auto &flags : refused) CHECK(lock(buffer, flags, 0, 0) == E_INVALIDARG);
+      CHECK(lock(buffer, ranged, size, 0) == E_INVALIDARG && lock(buffer, ranged, 0, size + 1) == E_INVALIDARG);
+      CHECK(lock(buffer, ranged, 1, size) == E_INVALIDARG && lock(buffer, ranged, UINT_MAX, 1) == E_INVALIDARG);
+      CHECK(lock(buffer, ranged, 0, 4, 1) == E_INVALIDARG && !buffer->locked && unlock(buffer) == E_INVALIDARG);
+   }
+   CHECK(lock(own, named([](auto &l) { l.NotifyOnly = 1; }), 0, 0) == E_INVALIDARG && !own->locked && missing(own).empty());
+
+   for (UINT round = 0; round < 4000; ++round) {
+      Surface *buffer = pick(4) ? own : external;
+      const UINT locks = 1 + pick(4);
+      UINT first = size, end = 0;
+      bool write = false, discard = false;
+      const uint64_t version = buffer->bufferUpload.contentVersion;
+      for (UINT i = 0; i < locks; ++i) {
+         D3DDDI_LOCKFLAGS flags{};
+         UINT offset = pick(size), count = pick(size - offset + 1);
+         if (i) { // Anything goes, also what the first lock would refuse.
+            flags.Value = any();
+            if (!pick(3)) offset = any();
+            if (!pick(3)) count = pick(2) ? any() : UINT_MAX - pick(size);
+         } else {
+            const UINT kind = pick(5);
+            flags.RangeValid = pick(4) != 0;
+            flags.NoOverwrite = kind == 0;
+            flags.Discard = kind == 1;
+            flags.ReadOnly = kind >= 3;
+            flags.NotifyOnly = buffer == external;
+         }
+         CHECK(lock(buffer, flags, offset, count) == S_OK && buffer->locked);
+         const UINT start = flags.RangeValid ? std::min(offset, size) : 0;
+         first = std::min(first, start);
+         end = std::max(end, flags.RangeValid && count && count < size - start ? start + count : size);
+         write |= !flags.ReadOnly;
+         discard |= flags.Discard;
+      }
+      const auto before = missing(buffer);
+      CHECK(before == (discard && buffer == own ? Ranges{{0, size}} : Ranges{}));
+      for (UINT i = 0; i < locks; ++i) {
+         CHECK(buffer->locked && buffer->bufferUpload.contentVersion == version && missing(buffer) == before);
+         CHECK(unlock(buffer, ~0u) == E_INVALIDARG && (buffer == external || unlock(buffer, notified.Value) == E_INVALIDARG));
+         CHECK(unlock(buffer, buffer == external ? notified.Value : 0) == S_OK);
+      }
+      CHECK(!buffer->locked && unlock(buffer) == E_INVALIDARG && buffer->bufferUpload.contentVersion == version + write);
+      CHECK(missing(buffer) == (buffer != own ? Ranges{} : discard ? Ranges{{0, size}} : write ? Ranges{{first, end}} : Ranges{}));
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+   }
+
+   // The loss of the device stops the first lock, but not those after it.
+   CHECK(lock(own, {}, 0, 0) == S_OK);
+   f.device.lost = D3DDDIERR_DEVICEREMOVED;
+   CHECK(lock(own, ranged, 8, 8) == S_OK && lock(external, {}, 0, 0) == D3DDDIERR_DEVICEREMOVED && !external->locked);
+   CHECK(unlock(own) == S_OK && own->locked && unlock(own) == D3DDDIERR_DEVICEREMOVED && !own->locked && missing(own) == (Ranges{{0, size}}));
+   f.device.lost = S_OK;
+   own->bufferUpload.ready = false; // There is no storage which could be destroyed.
+}
+
 // Draws read their vertices when the GPU gets to them, and until then nobody
 // may change what they were given. Up to three streams, often of the same
-// buffer, which is written in every way between the draws.
+// buffer, which is written in every way between the draws, also while they
+// come: the application may hold several locks at a time.
 void native_buffer_streams(uint32_t seed)
 {
    constexpr UINT size = 4096;
@@ -1301,7 +1403,8 @@ void native_buffer_streams(uint32_t seed)
    CHECK(t.pfnCreateVertexShaderDecl(device, &decl, elements) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 
    const auto pick = [&](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
-   struct { Surface *surface; std::vector<BYTE> bytes; std::vector<std::pair<UINT, UINT>> promised; } buffers[2];
+   struct Held { BYTE *data; UINT first, bytes; bool promise, write; };
+   struct { Surface *surface; std::vector<BYTE> bytes; std::vector<std::pair<UINT, UINT>> promised; std::vector<Held> held; } buffers[2];
    const auto fill = [&](BYTE *at, UINT bytes) { while (bytes--) *at++ = BYTE(1 + pick(0x90)); }; // Neither marker.
    for (auto &b : buffers) {
       b.bytes.resize(size);
@@ -1320,30 +1423,39 @@ void native_buffer_streams(uint32_t seed)
       CHECK(t.pfnSetStreamSource(device, &args) == S_OK);
    };
    for (UINT i = 0; i < 3; ++i) bind(i);
-   UINT together = 0;
-   for (UINT step = 0; step < 6000; ++step) {
+   UINT together = 0, drawnLocked = 0, nested = 0;
+   for (UINT step = 0; step < 8000; ++step) {
       const UINT what = pick(20);
       if (what < 3) bind(what);
       else if (what < 9) {
          auto &b = buffers[pick(4) == 0];
-         const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1), kind = pick(5);
-         D3DDDIARG_LOCK lock{};
-         lock.hResource = b.surface;
-         lock.Flags.RangeValid = 1;
-         lock.Range.Offset = first;
-         lock.Range.Size = bytes;
-         lock.Flags.NoOverwrite = kind < 2;
-         lock.Flags.Discard = kind == 2;
-         CHECK(t.pfnLock(device, &lock) == S_OK && !std::memcmp(lock.pSurfData, &b.bytes[first], bytes));
-         if (kind >= 2) b.promised.clear();
-         const bool used = std::any_of(b.promised.begin(), b.promised.end(),
-                                       [&](const auto &r) { return r.first < first + bytes && first < r.second; });
-         if (!used) { // Otherwise the promise allows nothing but the same bytes.
-            fill(&b.bytes[first], bytes);
-            std::memcpy(lock.pSurfData, &b.bytes[first], bytes);
+         if (b.held.empty() || (b.held.size() < 3 && !pick(3))) {
+            const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1), kind = pick(6);
+            D3DDDIARG_LOCK lock{};
+            lock.hResource = b.surface;
+            lock.Flags.RangeValid = lock.Flags.MightDrawFromLocked = 1;
+            lock.Range.Offset = first;
+            lock.Range.Size = bytes;
+            lock.Flags.NoOverwrite = kind < 2;
+            lock.Flags.Discard = kind == 2;
+            lock.Flags.ReadOnly = kind == 5;
+            CHECK(t.pfnLock(device, &lock) == S_OK && !std::memcmp(lock.pSurfData, &b.bytes[first], bytes));
+            if (kind >= 2) b.promised.clear();
+            nested += !b.held.empty();
+            b.held.push_back({static_cast<BYTE *>(lock.pSurfData), first, bytes, kind < 2, kind != 5});
          }
-         const D3DDDIARG_UNLOCK unlock{b.surface};
-         CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+         const auto lock = b.held.begin() + pick(UINT(b.held.size()));
+         const bool used = lock->promise && std::any_of(b.promised.begin(), b.promised.end(),
+                                       [&](const auto &r) { return r.first < lock->first + lock->bytes && lock->first < r.second; });
+         if (lock->write && !used) { // Otherwise the promise allows nothing but the same bytes.
+            fill(&b.bytes[lock->first], lock->bytes);
+            std::memcpy(lock->data, &b.bytes[lock->first], lock->bytes);
+         }
+         if (pick(3)) {
+            b.held.erase(lock);
+            const D3DDDIARG_UNLOCK unlock{b.surface};
+            CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+         }
       } else if (what == 9) {
          if (pick(2)) ++f.device.submitted; // The GPU has some or all of it behind it.
          completed = f.device.submitted - pick(UINT(f.device.submitted - completed) + 1);
@@ -1364,6 +1476,7 @@ void native_buffer_streams(uint32_t seed)
                gpu.vertices[i].insert(gpu.vertices[i].end(), &b.bytes[at], &b.bytes[at] + sizes[i]);
             b.promised.emplace_back(from, last + sizes[i]);
             together += i && streams[i].buffer == streams[0].buffer;
+            drawnLocked += !b.held.empty();
          }
          const UINT draws = gpu.draws;
          if (indexed) {
@@ -1380,7 +1493,7 @@ void native_buffer_streams(uint32_t seed)
          CHECK(gpu.draws == draws + 1);
       }
    }
-   CHECK(gpu.draws > 2500 && together > 2500);
+   CHECK(gpu.draws > 2500 && together > 2500 && drawnLocked > 1000 && nested > 100);
    CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100);
    completed = completedBefore;
    f.device.submitted = 0;
@@ -7133,6 +7246,7 @@ void legacy9_shader_ddi_contracts()
    texturesAtOnce = false;
    native_resident_buffers();
    native_buffer_reuse();
+   native_nested_locks();
    for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed);
    shader_storage_rebind();
    native_index_windows(true);
