@@ -87,6 +87,7 @@ using FARPROC = INT_PTR (*)();
 #define ERROR_ACCESS_DENIED 5u
 #define ERROR_NOT_ENOUGH_MEMORY 8u
 #define ERROR_OUTOFMEMORY 14u
+#define ERROR_INSUFFICIENT_BUFFER 122u
 #define ERROR_NO_SYSTEM_RESOURCES 1450u
 #define ERROR_NONPAGED_SYSTEM_RESOURCES 1451u
 #define ERROR_PAGED_SYSTEM_RESOURCES 1452u
@@ -204,7 +205,8 @@ struct IMAGE_DEBUG_DIRECTORY { DWORD Type, SizeOfData, AddressOfRawData, Pointer
 inline void *_aligned_malloc(size_t size, size_t alignment)
 {
    void *p = nullptr;
-   return posix_memalign(&p, alignment, size) ? nullptr : p;
+   if (!alignment || (alignment & (alignment - 1))) return nullptr;
+   return posix_memalign(&p, std::max(alignment, sizeof(void *)), size) ? nullptr : p;
 }
 inline void _aligned_free(void *p) { free(p); }
 extern "C" void *disk_cache_get_aligned(struct disk_cache *, const uint8_t *key, size_t max_size,
@@ -222,8 +224,9 @@ inline BOOL IntersectRect(RECT *out, const RECT *a, const RECT *b)
 {
    const RECT r{std::max(a->left, b->left), std::max(a->top, b->top),
                 std::min(a->right, b->right), std::min(a->bottom, b->bottom)};
-   *out = r.left < r.right && r.top < r.bottom ? r : RECT{};
-   return out->right != 0;
+   const bool nonempty = r.left < r.right && r.top < r.bottom;
+   *out = nonempty ? r : RECT{};
+   return nonempty;
 }
 
 /* evntprov.h */

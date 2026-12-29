@@ -70,7 +70,7 @@ HRESULT runtime_make_resident(Device *dev, RuntimeResource *p)
    ++runtime_counters.residency_checks;
    AcquireSRWLockExclusive(&p->lock);
    const HRESULT hr = p->offered ? DXGI_ERROR_INVALID_CALL : S_OK;
-   p->resident = true;
+   if (SUCCEEDED(hr)) p->resident = true;
    ReleaseSRWLockExclusive(&p->lock);
    return hr;
 }

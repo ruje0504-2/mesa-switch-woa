@@ -217,7 +217,7 @@ BOOL CreateProcessW(LPCWSTR, WCHAR *command, SECURITY_ATTRIBUTES *, SECURITY_ATT
    const WCHAR *rest = wcsrchr(command, L'"');
    HOST_CHECK(rest && rest[1] == L' ');
    char argument[128];
-   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, rest + 2, -1, argument, sizeof argument, nullptr, nullptr) <= (int)sizeof argument);
+   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, rest + 2, -1, argument, sizeof argument, nullptr, nullptr) > 0);
    char name[] = "child", *argv[] = {name, argument, nullptr};
    pid_t pid;
    fflush(nullptr);
@@ -244,7 +244,7 @@ DWORD GetTempPathW(DWORD size, WCHAR *out)
 BOOL CreateDirectoryW(LPCWSTR name, SECURITY_ATTRIBUTES *)
 {
    char path[1024];
-   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, name, -1, path, sizeof path, nullptr, nullptr) <= (int)sizeof path);
+   HOST_CHECK(WideCharToMultiByte(CP_UTF8, 0, name, -1, path, sizeof path, nullptr, nullptr) > 0);
    return !mkdir(path, 0700);
 }
 
@@ -269,7 +269,9 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
    for (;;) {
       const uint64_t now = now_ns();
       if (object->due && now >= object->due) { object->due = 0; return WAIT_OBJECT_0; }
-      if (object->signaled) { if (!object->manual) object->signaled = 0; return WAIT_OBJECT_0; }
+      if (__atomic_load_n(&object->signaled, __ATOMIC_ACQUIRE) &&
+          (object->manual || __atomic_exchange_n(&object->signaled, 0u, __ATOMIC_ACQ_REL)))
+         return WAIT_OBJECT_0;
       if (ms != INFINITE && now >= end) return WAIT_TIMEOUT;
       usleep(100);
    }
@@ -332,13 +334,23 @@ BOOL SwitchToThread() { sched_yield(); return TRUE; }
 int MultiByteToWideChar(UINT, DWORD, LPCSTR in, int n, WCHAR *out, int size)
 {
    const int length = n < 0 ? (int)strlen(in) + 1 : n;
-   for (int i = 0; out && i < length && i < size; i++) out[i] = (unsigned char)in[i];
+   if (!size) return length;
+   if (!out || size < length) {
+      SetLastError(ERROR_INSUFFICIENT_BUFFER);
+      return 0;
+   }
+   for (int i = 0; i < length; i++) out[i] = (unsigned char)in[i];
    return length;
 }
 int WideCharToMultiByte(UINT, DWORD, LPCWSTR in, int n, char *out, int size, LPCSTR, BOOL *)
 {
    const int length = n < 0 ? (int)wcslen(in) + 1 : n;
-   for (int i = 0; out && i < length && i < size; i++) out[i] = (char)in[i];
+   if (!size) return length;
+   if (!out || size < length) {
+      SetLastError(ERROR_INSUFFICIENT_BUFFER);
+      return 0;
+   }
+   for (int i = 0; i < length; i++) out[i] = (char)in[i];
    return length;
 }
 

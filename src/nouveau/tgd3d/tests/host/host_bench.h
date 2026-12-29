@@ -19,6 +19,8 @@
 #include "host_support.h"
 
 #include <algorithm>
+#include <charconv>
+#include <climits>
 #include <linux/perf_event.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -74,7 +76,14 @@ struct BenchOptions {
          fprintf(stderr, "usage: %s <driver> [case] [--calls]\n", argv[0]);
          exit(2);
       }
-      if (const char *repeat = getenv("TGD3D_BENCH_PASSES")) passes = atoi(repeat);
+      if (const char *repeat = getenv("TGD3D_BENCH_PASSES")) {
+         const char *end = repeat + strlen(repeat);
+         const auto parsed = std::from_chars(repeat, end, passes);
+         if (parsed.ec != std::errc{} || parsed.ptr != end || !passes || passes > UINT_MAX - 3) {
+            fprintf(stderr, "TGD3D_BENCH_PASSES must be an integer from 1 to %u\n", UINT_MAX - 3);
+            exit(2);
+         }
+      }
       setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
       vulkan_configure(config);
    }

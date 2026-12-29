@@ -137,7 +137,6 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
       const auto &s = info->pSignalSemaphoreInfos[i];
       Fence *f = S(s.semaphore)->fence;
       HOST_CHECK(s.value > f->queued);
-      f->queued = s.value;
       work.signals.push_back({f, s.value});
    }
    VkSubmitInfo2 plain = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -146,6 +145,7 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
    if (hooks.submitting && info->commandBufferInfoCount) hooks.submitting(info->pCommandBufferInfos[0].commandBuffer);
    const VkResult result = driver_submit(queue, 1, &plain, VK_NULL_HANDLE);
    if (result != VK_SUCCESS) return result;
+   for (const auto &signal : work.signals) signal.first->queued = signal.second;
    work.number = ++submissions;
    render_queue.push_back(std::move(work));
    if (hooks.accepted) hooks.accepted(submissions);

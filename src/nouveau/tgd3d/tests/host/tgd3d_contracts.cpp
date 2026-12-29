@@ -86,6 +86,33 @@ static void trace_session_contract()
    std::puts("PASS: events cost no call without a session and follow its level and keyword with one");
 }
 
+static void host_windows_contract()
+{
+   RECT a{-8, 0, 0, 4}, b{-6, 0, 2, 2};
+   CHECK(IntersectRect(&a, &a, &b) && a.left == -6 && a.right == 0 && a.bottom == 2);
+   b.left = 0;
+   CHECK(!IntersectRect(&a, &a, &b) && !a.left && !a.top && !a.right && !a.bottom);
+   void *p = _aligned_malloc(13, 2);
+   CHECK(p && uintptr_t(p) % 2 == 0);
+   _aligned_free(p);
+   CHECK(!_aligned_malloc(13, 3));
+
+   WCHAR wide[3]{};
+   char bytes[3]{};
+   CHECK(MultiByteToWideChar(CP_UTF8, 0, "xy", -1, nullptr, 0) == 3);
+   CHECK(!MultiByteToWideChar(CP_UTF8, 0, "xy", -1, wide, 2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+   CHECK(MultiByteToWideChar(CP_UTF8, 0, "xy", -1, wide, 3) == 3);
+   CHECK(WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr) == 3);
+   CHECK(!WideCharToMultiByte(CP_UTF8, 0, wide, -1, bytes, 2, nullptr, nullptr) &&
+         GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+   CHECK(WideCharToMultiByte(CP_UTF8, 0, wide, -1, bytes, 3, nullptr, nullptr) == 3 && !strcmp(bytes, "xy"));
+
+   HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+   CHECK(event && SetEvent(event));
+   CHECK(WaitForSingleObject(event, 0) == WAIT_OBJECT_0 && WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+   CHECK(CloseHandle(event));
+}
+
 struct Contract { const char *name; void (*run)(); };
 #define C(name) {#name, [] { name(); }}
 static const Contract contracts[] = {
@@ -109,7 +136,7 @@ static const Contract contracts[] = {
    C(created_variant_contract), {"created_variant_contract with a disk cache", [] { created_variant_contract(true); }},
    {"shader_contract", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_contract(g_PS, false, "tgd3d-ps.spv"); }},
    {"shader_cache_contracts", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_cache_contracts(false); }},
-   C(tess_shader_contract),
+   C(tess_shader_contract), C(host_windows_contract),
 };
 #undef C
 
