@@ -6,24 +6,41 @@ Windows 11 ARM64 graphics drivers for the Nintendo Switch’s Tegra X1 GPU. The 
 
 ## Hardware status
 
-**Switch Lite (HDH-001)** · [Daily baseline](tegra-x1-wddm/docs/graphics-baseline.json) · KMD `0.1.0.165` (`375d0837`) · tgd3d and NVK [`cfdde169`](https://github.com/ruje0504-2/mesa-switch-woa/commit/cfdde169e218ecb36965ac6b4365b2f432c40a68)
+**Switch Lite (HDH-001)** · Windows 11 ARM64 · [Test details](tegra-x1-wddm/docs/STATUS.md)
 
-[Boot 162118](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/permanent-readback.json) confirmed permanent approval, GPU Code 0 and all ten component hashes. The next restart remains untested. [Recovery profile `bec0efe0`](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/previous-device-baseline.json)
+| Component | Switch Lite status |
+| --- | --- |
+| Display | [1280×720 landscape](tegra-x1-wddm/docs/ROW_SCAN_BASELINE_20261116.md) uses row scan. Desktop column scan and Independent Flip remain unverified. |
+| WDDM | The Lite reported `0.1.0.167` on 2026-12-29. The [repository baseline](tegra-x1-wddm/docs/graphics-baseline.json) is `0.1.0.165`. |
+| [tgd3d](src/nouveau/tgd3d/) | The [current source](src/nouveau/tgd3d/tgd3d_entry.cpp) offers FL11_1 by default when the backend qualifies. |
+| [Vulkan](tegra-x1-wddm/docs/VKCUBE_ACCEPTANCE_20261116.md) | ARM64 `vkcube` ran for five minutes on GM20B. Full conformance remains open. |
+| Unity DX11 | One game crashed twice with tgd3d and ran with DXVK. [Cause under investigation](tegra-x1-wddm/docs/STATUS.md). |
+| H.264 | NVDEC worked on [browser samples](tegra-x1-wddm/tools/switch-chromium/tests/acceptance.json) through 720p. [1080p playback](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json) fell back to software. |
+
+### Known issues
+
+- **Use software WebGL.** [Hardware WebGL](tegra-x1-wddm/docs/games-163-20261227/webgl-hardware-path.json) can hang or crash the device. PAL4 audio remains unresolved.
+- Before [replacing the display driver](tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json), close the boot grant, restart and confirm the service has stopped. Preserve the [fault history](tegra-x1-wddm/docs/open-faults.json).
+
+## Switch Chromium for Windows ARM64
+
+[**0.4.1**](tegra-x1-wddm/tools/switch-chromium/README.md) · H.264 via NVDEC · Software WebGL and page compositing
+
+## Test history
 
 ### Switch Lite performance
 
-| Test | Owner-reported result |
+| Test | Owner-reported result on .165 |
 | --- | --- |
 | Chinese Paladin 4 (仙剑奇侠传四) | **60+ FPS** indoors · **100+ FPS** in combat |
 | FP32 throughput | **~50%** of the throughput with NVIDIA’s proprietary driver |
 
-### Known issues
+<a id="current-desktop-components"></a>
 
-- **Use software WebGL.** [Hardware WebGL](tegra-x1-wddm/docs/games-163-20261227/webgl-hardware-path.json) can hang or crash the device.
-- [1080p H.264 playback](tegra-x1-wddm/docs/owner-baseline-165-20261227/nvdec-1080p.json) still falls back to software. PAL4 audio remains unresolved.
-- Before [replacing a running driver](tegra-x1-wddm/docs/games-163-20261227/pnp-query-remove-160704.json), close the boot grant, restart and confirm the service has stopped. Keep the [fault history](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/selection-faults.json) when restoring.
+<details>
+<summary>Published .165 desktop components and recovery</summary>
 
-### Current desktop components
+The [published manifest](tegra-x1-wddm/docs/graphics-baseline.json) pairs KMD `375d0837` with tgd3d and NVK `cfdde169`. [Boot 162118](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/permanent-readback.json) confirmed permanent approval, Code 0 and all ten hashes. [Recovery profile](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/previous-device-baseline.json)
 
 | Driver | Target | SHA-256 prefix |
 | --- | --- | --- |
@@ -37,13 +54,7 @@ Windows 11 ARM64 graphics drivers for the Nintendo Switch’s Tegra X1 GPU. The 
 
 [Qualification](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/qualification.json) · [Boot approval](tegra-x1-wddm/docs/owner-baseline-165-cfdde169-20261229/permanent-grant.json) · [Full hashes](tegra-x1-wddm/docs/graphics-baseline.json)
 
-## Switch Chromium for Windows ARM64
-
-NVDEC accelerates H.264 video. WebGL and page compositing use software.
-
-[ARM64 installer](tegra-x1-wddm/tools/switch-chromium/release/Switch-Chromium-ARM64.zip) · [Source and setup](tegra-x1-wddm/tools/switch-chromium/README.md) · [Playback tests](tegra-x1-wddm/tools/switch-chromium/tests/acceptance.json)
-
-## Test history
+</details>
 
 <details>
 <summary>Previous Switch Lite baselines and recovery</summary>
@@ -98,14 +109,12 @@ Direct Flip and full Vulkan conformance remain open. [Development handoff](tegra
 
 #### FL11_1 exposure and the open WebGL fault
 
-Desktop and ordinary application processes default to **FL11_0**, without
-advertising the WDDM 2.0 / DXGI 1.4 path. FL11_1 implementation remains in the
-source. The supplied manual WebGL launcher opts only its child environment in
-with `TGD3D_WDDM20_APPLICATION=1` and `TGD3D_FL11_1_APPLICATION=1`; it uses a
-separate browser profile and does not change machine or user settings.
-The installed desktop launcher was not updated or run during this closing task.
+The .165 profile defaulted to FL11_0. Its manual launcher requested FL11_1
+and WDDM 2.0 for the child process only. In [current source](src/nouveau/tgd3d/tgd3d_entry.cpp),
+`TGD3D_FL11_1_APPLICATION=0` caps a process at FL11_0. The WDDM 2.0 / DXGI 1.4
+interface still requires `TGD3D_WDDM20_APPLICATION=1`.
 
-Hardware WebGL was not retried for this selection. Its stop code and
+The .165 desktop test did not retry hardware WebGL. Its stop code and
 root cause are unknown. The Widgets 0x133 photograph and the 147 preemptions
 observed in Warcraft III are separate evidence.
 [Open faults](tegra-x1-wddm/docs/open-faults.json) ·

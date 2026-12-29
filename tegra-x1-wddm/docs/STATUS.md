@@ -1,6 +1,8 @@
 ## Current hardware status
 
-The [Switch Lite desktop baseline](graphics-baseline.json) pairs the signed .165 KMD from `375d0837` with tgd3d and NVK from `cfdde169`.
+The Switch Lite reported KMD `0.1.0.167` on 2026-12-29. One Unity DX11 title froze for at least ten seconds on each of two launches with tgd3d before Windows crashed. One photo shows `DPC_WATCHDOG_VIOLATION` (`0x133`). The owner reports the game works with DXVK. No matching dump was available to identify the responsible driver.
+
+The [published Switch Lite desktop baseline](graphics-baseline.json) pairs the signed .165 KMD from `375d0837` with tgd3d and NVK from `cfdde169`.
 The [readback on boot 162118](owner-baseline-165-cfdde169-20261229/permanent-readback.json) confirmed all ten component hashes, GPU Code 0 and the expected desktop modules. The owner approved permanent boot without a restart. The [`bec0efe0` profile](owner-baseline-165-cfdde169-20261229/previous-device-baseline.json) remains available for recovery.
 
 The [owner’s results](../../README.md#switch-lite-performance) on this profile are 60+ FPS indoors and 100+ FPS in combat in PAL4. The owner also reported FP32 throughput at about half that of NVIDIA’s proprietary driver.
