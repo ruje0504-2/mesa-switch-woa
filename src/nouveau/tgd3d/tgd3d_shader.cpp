@@ -566,10 +566,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
    info.setLayoutCount = compute ? 1u : caps.graphicsSetCount();
    info.pSetLayouts = compute ? &shader->computeSet : dev->setLayouts;
    auto finish = [&](VkResult result, VkShaderEXT handle, bool binaryCache = false) -> VkShaderEXT {
-      const HRESULT hr = result == VK_SUCCESS ? S_OK :
-         result == VK_ERROR_DEVICE_LOST ? D3DDDIERR_DEVICEREMOVED :
-         result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ?
-            E_OUTOFMEMORY : E_FAIL;
+      const HRESULT hr = shader_compile_status(result);
       trace(TGD3D_TRACE_SHADER_PHASE, hr, backend, identity);
       const uint64_t end = qpc_now();
       LARGE_INTEGER frequency;
@@ -1037,18 +1034,19 @@ void APIENTRY CsSetShader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER handle)
 /* The first use of a variant whose code was not there when its shader was
  * created. If there never was any, it gives up its program. */
 [[gnu::noinline]]
-static bool finish_later_variant(Shader *shader, ShaderVariant &variant)
+static HRESULT finish_later_variant(Shader *shader, ShaderVariant &variant)
 {
    Device *dev = shader->dev;
    const uint64_t phase = (UINT64_C(4) << 32) | shader->stage;
    trace(TGD3D_TRACE_SHADER_PHASE, E_PENDING, phase, (uintptr_t)shader);
    const VkResult result = finish_shader_program(dev, variant.program, &variant.shader);
-   trace(TGD3D_TRACE_SHADER_PHASE, result == VK_SUCCESS ? S_OK : E_FAIL, phase, (uintptr_t)shader);
-   if (result == VK_SUCCESS)
-      return true;
-   release_shader_program(dev, variant.program, 0);
-   variant.program = nullptr;
-   return false;
+   const HRESULT hr = shader_compile_status(result);
+   trace(TGD3D_TRACE_SHADER_PHASE, hr, phase, (uintptr_t)shader);
+   if (FAILED(hr)) {
+      release_shader_program(dev, variant.program, 0);
+      variant.program = nullptr;
+   }
+   return hr;
 }
 
 VkShaderEXT shader_variant(Shader *shader, uint64_t key, const std::shared_ptr<const StreamOutput> &capture)
@@ -1058,11 +1056,18 @@ VkShaderEXT shader_variant(Shader *shader, uint64_t key, const std::shared_ptr<c
    for (auto it = shader->variants.begin(); it != shader->variants.end(); ++it) {
       if (it->key != key || !(it->capture == capture ||
           (it->capture && capture && *it->capture == *capture))) continue;
-      if (it->shader || finish_later_variant(shader, *it))
+      const HRESULT hr = it->shader ? S_OK : finish_later_variant(shader, *it);
+      if (SUCCEEDED(hr))
          return it->shader;
-      /* As if it had never been compiled in advance: once more, and whatever
-       * goes wrong then is reported like for any other variant. */
       shader->variants.erase(it);
+      /* Only this DDI thread may notify the runtime. Never re-enter the
+       * compiler after removal, even if a second attempt could succeed. */
+      if (hr == D3DDDIERR_DEVICEREMOVED) {
+         shader->error = hr;
+         TG_ERROR(shader->dev, hr);
+         return VK_NULL_HANDLE;
+      }
+      // Retry transient failures once, as for a variant compiled on demand.
       break;
    }
    VkShaderEXT handle;

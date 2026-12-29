@@ -886,6 +886,17 @@ static void program_ddi_threads()
    // Without threads the creation itself fails, as ever.
    f.dev.shaderCompiler.limit = 0; f.stop(); f.dev.shaderProgramsClosed = false;
    backend.failures = 1; create(0); CHECK(errors == 2 && lastError == E_OUTOFMEMORY && reported() == 2);
+   // Loss is final even when a second call would succeed. Only first use
+   // reports it to the runtime, never the compiler thread.
+   f.dev.shaderCompiler.limit = 1;
+   const unsigned calls = backend.did();
+   backend.failure = VK_ERROR_DEVICE_LOST; backend.failures = 1;
+   create(0); f.until([&] { return f.resting(1); });
+   CHECK(errors == 2 && SUCCEEDED(f.dev.lost) && backend.did() == calls + 1);
+   CHECK(!first_shader_variant(at(0), 0) && errors == 3 && lastError == D3DDDIERR_DEVICEREMOVED);
+   CHECK(f.dev.lost == lastError && at(0)->error == lastError && at(0)->variants.empty());
+   CHECK(!shader_variant(at(0), 0) && errors == 3 && backend.did() == calls + 1);
+   table.pfnDestroyShader({&f.dev}, {storage[0]});
 #ifdef __linux__
    host::trace_control(0, 0);
 #endif
