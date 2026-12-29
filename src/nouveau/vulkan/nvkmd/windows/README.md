@@ -157,4 +157,4 @@ same device and KMD, run the same scene with the default settings and with
 Native offscreen Vulkan and D3D11 runtime rendering at feature level 10_0
 have physical passes on Switch Lite. Win32 Vulkan presentation, D3D runtime
 shared-resource integration and sustained DWM composition remain in
-development. [Matching KMD and hardware status](https://github.com/ruje0504-2/mesa-switch-woa/tree/main/tegra-x1-wddm)
+development. [Matching KMD and hardware status](../../../../../tegra-x1-wddm/)

@@ -1169,10 +1169,10 @@ correctness and performance are established.
 Autonomously analyze the WDDM contracts and the Mesa/NVK, Microsoft driver
 samples, lfrb/mesa `wddm2` and deko3D sources, and implement the required changes
 in the relevant upstream and downstream code. The GPU development and
-publication repository is `ruje0504-2/mesa-switch-woa`, branch `main`.
+publication repository is `ruje0504-2/mesa-switch-woa`, branch `tgd3d-vulkan`.
 Preserve upstream attribution and licensing, and update the published
 status as implementation and evidence advance.
-[Canonical GPU repository](https://github.com/ruje0504-2/mesa-switch-woa/tree/main)
+[Canonical GPU repository](https://github.com/ruje0504-2/mesa-switch-woa)
 
 WinX and Windows-for-Switch-Drivers remain companion firmware and board
 integration repositories. Their GPU integration references this project.
