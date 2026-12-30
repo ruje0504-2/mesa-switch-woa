@@ -60,6 +60,7 @@ struct fence {
    uint32_t device; /* 0: the runtime's */
    uint32_t handle;
    uint32_t references;
+   uint32_t queued; /* waits and signals outlive the public handle */
 };
 
 enum op_kind { OP_WAIT, OP_SIGNAL, OP_SUBMIT };
@@ -68,7 +69,7 @@ struct op {
    struct op *next;
    enum op_kind kind;
    uint32_t count; /* fences or bytes of commands */
-   uint32_t handles[MAX_SYNCS];
+   struct fence *fences[MAX_SYNCS];
    uint64_t values[MAX_SYNCS];
    uint64_t address;
    struct tg_gpu_submit_indirect indirect;
@@ -303,12 +304,27 @@ mapped_locked(uint64_t va, uint64_t end)
 
 /* Contexts */
 
+/* A queued operation owns a reference for each fence in its list.
+ * Closing a handle prevents new lookups, but cannot satisfy a wait.
+ */
+static void
+release_op(struct op *op)
+{
+   if (op->kind != OP_SUBMIT) {
+      for (uint32_t i = 0; i < op->count; i++) {
+         struct fence *fence = op->fences[i];
+         if (--fence->queued == 0 && !fence->handle)
+            free(fence);
+      }
+   }
+   free(op);
+}
+
 static bool
 reached(const struct op *op)
 {
    for (uint32_t i = 0; i < op->count; i++) {
-      const struct fence *fence = get_fence(op->handles[i]);
-      if (fence && fence->value < op->values[i])
+      if (op->fences[i]->value < op->values[i])
          return false;
    }
    return true;
@@ -319,11 +335,7 @@ execute(const struct context *context, const struct op *op)
 {
    if (op->kind == OP_SIGNAL) {
       for (uint32_t i = 0; i < op->count; i++) {
-         struct fence *fence = get_fence(op->handles[i]);
-         if (!fence)
-            failure("a fence was destroyed before its signal came");
-         else
-            InterlockedExchange64((volatile LONG64 *)&fence->value, op->values[i]);
+         InterlockedExchange64((volatile LONG64 *)&op->fences[i]->value, op->values[i]);
       }
       return;
    }
@@ -422,7 +434,7 @@ run(uint32_t keep)
                context->last = &context->first;
             context->pending--;
             execute(context, op);
-            free(op);
+            release_op(op);
             any = progress = true;
          }
          context->running = false;
@@ -472,7 +484,7 @@ used_by_gpu(uint32_t fence)
       const struct context *context = model.contexts.items[i];
       for (const struct op *op = context ? context->first : NULL; op; op = op->next) {
          for (uint32_t j = 0; op->kind != OP_SUBMIT && j < op->count; j++) {
-            if (op->handles[j] == fence)
+            if (op->fences[j]->handle == fence)
                return true;
          }
       }
@@ -526,14 +538,19 @@ sync_gpu(struct context *context, enum op_kind kind, uint32_t count, const uint3
    op->kind = kind;
    op->count = count;
    for (uint32_t i = 0; i < count; i++) {
-      if (!get_fence(handles[i])) {
+      op->fences[i] = get_fence(handles[i]);
+      if (!op->fences[i]) {
          failure("%s of an unknown fence %x", kind == OP_WAIT ? "wait" : "signal", handles[i]);
          free(op);
          return INVALID_HANDLE;
       }
-      op->handles[i] = handles[i];
       op->values[i] = values[i];
    }
+   /* Validate the whole list before acquiring any references. enqueue()
+    * may run the new operation and retire it before returning.
+    */
+   for (uint32_t i = 0; i < count; i++)
+      op->fences[i]->queued++;
    enqueue(context, op);
    return 0;
 }
@@ -686,7 +703,7 @@ destroy_context(struct context *context)
       failure("a context was destroyed with %u operations which nothing completes", context->pending);
    while (context->first) {
       struct op *next = context->first->next;
-      free(context->first);
+      release_op(context->first);
       context->first = next;
    }
    table_remove(&model.contexts, context->handle);
@@ -728,7 +745,9 @@ destroy_fence(struct fence *fence)
 {
    finish(fence->handle);
    table_remove(&model.fences, fence->handle);
-   free(fence);
+   fence->handle = 0;
+   if (!fence->queued)
+      free(fence);
 }
 
 /* kmt_native.h */
@@ -1588,7 +1607,7 @@ nvk_kmt_remove_device(void)
          continue;
       while (context->first) {
          struct op *next = context->first->next;
-         free(context->first);
+         release_op(context->first);
          context->first = next;
       }
       context->last = &context->first;
