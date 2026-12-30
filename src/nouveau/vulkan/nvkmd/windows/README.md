@@ -128,7 +128,10 @@ with such a frame, the next acquire or present returns the error.
 `MESA_WSI_WIN32_PRESENT_OVERLAP=false` always waits.
 `test-win32-present-overlap.exe` covers when frames overlap,
 `nvk-present-check.exe` (`tests/host`) the whole way to a window, with a model of
-the kernel. It has not been tested on hardware yet.
+the kernel. It has not been tested on hardware yet. `nvk-present-check.exe d3d11`
+does the same with `MESA_WSI_WIN32_D3D11`: the adapter of the model has no D3D11
+device, so each swapchain goes back to GDI, and a late frame of a replaced one
+must not cover the next one's.
 
 GDI reads that image with the processor, every pixel of every frame. CPU-visible
 memory is write-combined on Windows, so that each read goes to the memory on its
