@@ -2331,7 +2331,6 @@ static HRESULT APIENTRY draw_primitive(HANDLE handle, const D3DDDIARG_DRAWPRIMIT
    if (!handle || !args)
       return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
-   see_async_writes(dev);
    DrawResult result = draw_in_place(dev, *args);
    if (result.value == not_in_place)
       result = draw_from_memory<false>(dev, args->PrimitiveType, args->PrimitiveCount, args->VStart, 0);
@@ -2345,7 +2344,6 @@ static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMI
    if (!handle || !args)
       return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
-   see_async_writes(dev);
    const DrawResult result = draw_from_memory<false>(dev, args->PrimitiveType, args->PrimitiveCount, 0, args->FirstVertexOffset);
    if (result.value != not_in_place)
       return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, false, result);
@@ -2381,7 +2379,6 @@ static HRESULT APIENTRY draw_indexed(HANDLE handle, const D3DDDIARG_DRAWINDEXEDP
 {
    auto *dev = static_cast<LegacyDevice *>(handle);
    if (!dev || !args) return E_INVALIDARG;
-   see_async_writes(dev);
    const DrawResult result = draw_in_place(dev, *args);
    if (result.value != not_in_place)
       return finish_draw(dev, args->PrimitiveType, args->PrimitiveCount, true, result);
@@ -2393,7 +2390,6 @@ static HRESULT APIENTRY draw_indexed2(HANDLE handle, const D3DDDIARG_DRAWINDEXED
 {
    if (!handle || !args) return E_INVALIDARG;
    auto *dev = static_cast<LegacyDevice *>(handle);
-   see_async_writes(dev);
    const DrawResult result = draw_from_memory<true>(dev, args->PrimitiveType, args->PrimitiveCount, 0, UINT(args->BaseVertexOffset),
                                                     memory_at(data, args->StartIndexOffset), size, args->MinIndex, args->NumVertices);
    if (result.value != not_in_place)

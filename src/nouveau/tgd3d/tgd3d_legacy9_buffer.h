@@ -149,13 +149,11 @@ public:
    uint64_t contentVersion = 0;
    bool ready = false; // The GPU buffer exists.
 
-   /* With all of the store in it, or with nothing. */
-   void created(uint32_t bytes, bool filled = true) {
+   void created(uint32_t bytes) {
       ready = true;
       m_size = bytes;
-      m_uploaded = filled ? bytes : 0;
-      m_followed = !filled;
-      m_missing.assign(0, filled ? 0 : bytes);
+      m_uploaded = bytes;
+      m_missing.clear();
    }
    /* Every lock says whether it makes the promise, even one which only reads.
     * Discarding allows to write anywhere and so takes the promise back, even
@@ -226,7 +224,7 @@ public:
 
 private:
    uint32_t m_size = 0;
-   bool m_followed = false; // Draws count: from the first lock on or, if the storage began empty, all of them.
+   bool m_followed = false; // Draws count from the first lock after creation.
    ByteRanges m_missing;    // Not known to be equal in the store and the storage.
    ByteRanges m_promised;   // Read since the last lock without the promise.
    ByteRanges m_guarded;    // Read before it.

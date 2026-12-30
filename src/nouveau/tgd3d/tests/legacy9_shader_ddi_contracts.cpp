@@ -10,26 +10,19 @@
 #include "tgd3d_legacy9_blend.h"
 #include "tgd3d_legacy9_depth.h"
 #include "tgd3d_legacy9_fixed.h"
-#include "call_queue.h"
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
 #include <map>
-#include <numeric>
 #include <random>
-#include <thread>
 
 void shader_cache_fail_next_new();
-int program_fail_new_after(int count);
 
 namespace {
 using namespace tgd3d;
 using namespace tgd3d::legacy9;
-std::atomic<unsigned> checks; // Some tests have a second thread.
-unsigned creates, destroys, attempts;
+unsigned checks, creates, destroys, attempts;
 uint64_t completed;
 VkResult backendResult;
 #define CHECK(x) do { ++checks; if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::abort(); } } while (0)
@@ -104,8 +97,7 @@ struct NativeIo {
    bool failIndexMap = false, tearingDownDraw = false;
    UINT16 *changeIndexOnMap = nullptr;
    UINT samplerCreates = 0, samplerDestroys = 0, textureUploads = 0;
-   UINT residentCreateAttempts = 0, residentCreates = 0, residentDestroys = 0, emptyCreates = 0;
-   std::function<void()> duringCreate; // What the application does while the next such buffer is being made.
+   UINT residentCreateAttempts = 0, residentCreates = 0, residentDestroys = 0;
    UINT immutableVertexCreateAttempts = 0;
    UINT bufferUpdateAttempts = 0, bufferUpdates = 0, bufferRenames = 0, expectedStride = 12, expectedOffset = 0;
    uint64_t bufferUploadBytes = 0;
@@ -416,8 +408,7 @@ struct NativeFixture : Fixture {
                   desc->pMipInfoList[0].TexelWidth == sizeof(uint32_t));
             }
             CHECK((desc->BindFlags == D3D10_DDI_BIND_VERTEX_BUFFER || desc->BindFlags == D3D10_DDI_BIND_INDEX_BUFFER) &&
-               !desc->MapFlags && (desc->pInitialDataUP || desc->Usage == D3D10_DDI_USAGE_DEFAULT));
-            if (const auto meanwhile = std::exchange(nativeIo->duringCreate, nullptr)) meanwhile();
+               !desc->MapFlags && desc->pInitialDataUP);
             if (nativeIo->failBufferCreate || (desc->BindFlags == D3D10_DDI_BIND_INDEX_BUFFER && nativeIo->failIndexCreate)) {
                nativeIo->failBufferCreate = nativeIo->failIndexCreate = false;
                nativeIo->owner->error = E_OUTOFMEMORY;
@@ -432,15 +423,13 @@ struct NativeFixture : Fixture {
          r->kind = ResKind::Buffer;
          r->size = r->width = desc->pMipInfoList[0].TexelWidth;
          CHECK(r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER || r->bind == D3D10_DDI_BIND_VERTEX_BUFFER || r->bind == D3D10_DDI_BIND_INDEX_BUFFER);
-         CHECK(nativeIo->memory.emplace(r, std::vector<BYTE>(r->width, desc->Usage == D3D10_DDI_USAGE_DEFAULT ? 0xcd : 0)).second);
+         CHECK(nativeIo->memory.emplace(r, std::vector<BYTE>(r->width)).second);
          if (desc->pInitialDataUP) {
             std::memcpy(nativeIo->memory.at(r).data(), desc->pInitialDataUP->pSysMem, r->width);
             nativeIo->bufferUploadBytes += r->width;
+            ++nativeIo->residentCreates;
+            if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) ++nativeIo->indexCreates;
          }
-         if (desc->Usage == D3D10_DDI_USAGE_DYNAMIC) return;
-         nativeIo->emptyCreates += !desc->pInitialDataUP;
-         ++nativeIo->residentCreates;
-         if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) ++nativeIo->indexCreates;
       };
       legacy.graphics.pfnDestroyResource = [](D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE h) APIENTRY {
          auto *dev = D(d);
@@ -642,8 +631,7 @@ struct NativeFixture : Fixture {
    }
 };
 
-Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool external = false, UINT indexSize = 0, bool drawnLocked = true,
-                       bool dynamic = false)
+Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool external = false, UINT indexSize = 0, bool drawnLocked = true)
 {
    D3DDDI_SURFACEINFO info{};
    info.Width = size;
@@ -657,7 +645,6 @@ Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool exte
    desc.Flags.VertexBuffer = !indexSize;
    desc.Flags.IndexBuffer = indexSize != 0;
    desc.Flags.MightDrawFromLocked = drawnLocked;
-   desc.Flags.Dynamic = dynamic;
    CHECK(!f.table.pfnCreateResource && f.table.pfnCreateResource2(&f.legacy, &desc) == S_OK);
    return static_cast<Surface *>(desc.hResource);
 }
@@ -1419,15 +1406,12 @@ void native_nested_locks()
    f.device.lost = S_OK;
    own->bufferUpload.ready = false; // There is no storage which could be destroyed.
 }
-#include "legacy9_async_locks.inc"
 
 // Draws read their vertices when the GPU gets to them, and until then nobody
 // may change what they were given. Up to three streams, often of the same
 // buffer, which is written in every way between the draws, also while they
-// come: the application may hold several locks at a time. With a queue the
-// driver learns of all this later, but for the locks it can give at once. Now
-// and then a new buffer takes the place of one.
-void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
+// come: the application may hold several locks at a time.
+void native_buffer_streams(uint32_t seed)
 {
    constexpr UINT size = 4096;
    static constexpr UINT sizes[]{12, 8, 16};
@@ -1502,32 +1486,14 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
    decl.NumVertexElements = 3;
    CHECK(t.pfnCreateVertexShaderDecl(device, &decl, elements) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 
-   const bool queued = calls != CallQueue::None;
-   if (queued) install_async_functions(&t);
-   CallQueue queue(calls);
-   const auto number = [&] { seed = seed * 1103515245 + 12345; return seed >> 16; };
-   const auto pick = [&](uint32_t n) { return number() % n; };
+   const auto pick = [&](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
    struct Held { BYTE *data; UINT first, bytes; bool promise, write; };
-   struct Buffer {
-      Surface *surface;
-      std::vector<BYTE> bytes;                     // What a draw would read if it were called now.
-      std::vector<std::pair<UINT, UINT>> promised; // What earlier ones read, if none of that may change.
-      std::vector<Held> held;
-      bool async, unlocking; // How it got its locks, and whether Unlock() may still be in the queue.
-      bool fresh, drawn;     // Its first draw may still be in the queue, and one has been put there.
-      HANDLE cookie;         // Of a store which Rename() has not been told of.
-   } buffers[2]{};
+   struct { Surface *surface; std::vector<BYTE> bytes; std::vector<std::pair<UINT, UINT>> promised; std::vector<Held> held; } buffers[2];
    const auto fill = [&](BYTE *at, UINT bytes) { while (bytes--) *at++ = BYTE(1 + pick(0x90)); }; // Neither marker.
-   const auto create = [&](Buffer &b) {
-      b.surface = native_buffer(f, b.bytes.data(), size, false, 0, true, pick(2));
-      b.promised.clear();
-      b.async = b.unlocking = b.drawn = false;
-      b.fresh = true;
-   };
    for (auto &b : buffers) {
       b.bytes.resize(size);
       fill(b.bytes.data(), size);
-      create(b);
+      b.surface = native_buffer(f, b.bytes.data(), size);
    }
    std::array<UINT16, 256> numbers;
    for (UINT i = 0; i < numbers.size(); ++i) numbers[i] = UINT16(i);
@@ -1535,95 +1501,36 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
    const D3DDDIARG_SETINDICES bound{indices, 2};
    CHECK(t.pfnSetIndices(device, &bound) == S_OK);
    struct { UINT buffer, offset, stride; } streams[3];
-   const auto set = [&](UINT i) {
-      const D3DDDIARG_SETSTREAMSOURCE args{i, buffers[streams[i].buffer].surface, streams[i].offset, streams[i].stride};
-      queue.call([&, args] { CHECK(t.pfnSetStreamSource(device, &args) == S_OK); });
-   };
    const auto bind = [&](UINT i) {
       streams[i] = {pick(3) == 0, 4 * pick(256), 4 * (sizes[i] / 4 + pick(4))};
-      set(i);
+      const D3DDDIARG_SETSTREAMSOURCE args{i, buffers[streams[i].buffer].surface, streams[i].offset, streams[i].stride};
+      CHECK(t.pfnSetStreamSource(device, &args) == S_OK);
    };
    for (UINT i = 0; i < 3; ++i) bind(i);
-   const auto finish = [&] {
-      queue.finish();
-      for (auto &b : buffers) {
-         b.unlocking = false;
-         b.fresh = b.fresh && !b.drawn;
-      }
-   };
-   const auto rename = [&](Buffer &b) {
-      if (const HANDLE cookie = std::exchange(b.cookie, nullptr))
-         queue.call([&, cookie, surface = b.surface] { CHECK(rename_async(f, surface, cookie) == S_OK); });
-   };
-   const auto unlock = [&](Buffer &b) {
-      if (b.async) {
-         CHECK(unlock_async(f, b.surface) == S_OK);
-         return;
-      }
-      b.unlocking = queued;
-      const D3DDDIARG_UNLOCK args{b.surface};
-      queue.call([&, args] { CHECK(t.pfnUnlock(device, &args) == S_OK); });
-   };
-   UINT together = 0, drawnLocked = 0, nested = 0, atOnce = 0, unnamed = 0, issued = 0, stops = 0;
-   bool rests = false, stopped = false; // Whether the device grants no locks any more.
+   UINT together = 0, drawnLocked = 0, nested = 0;
    for (UINT step = 0; step < 8000; ++step) {
       const UINT what = pick(20);
       if (what < 3) bind(what);
       else if (what < 9) {
          auto &b = buffers[pick(4) == 0];
          if (b.held.empty() || (b.held.size() < 3 && !pick(3))) {
-            const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1);
             // The first lock may not ask for both D3DLOCK_DISCARD and D3DLOCK_NOOVERWRITE.
-            UINT kind = pick(b.held.empty() ? 6 : 7);
-            if (queued && kind >= 3 && pick(8)) kind = pick(3); // The queue should fill.
-            const bool promise = kind < 2 || kind == 6, discard = kind == 2 || kind == 6, inner = !b.held.empty();
-            AsyncLock lock{E_NOTIMPL, nullptr, nullptr};
-            bool forgets = kind >= 2; // Whether it allows to change what earlier draws read.
-            if (queued) {
-               UINT flags = promise * asyncPromise | discard * asyncDiscard | asyncRange;
-               if (inner && b.async && forgets) {
-                  // No driver could keep that from draws which are still in the
-                  // queue, see native_async_nested(). So it may only happen if
-                  // there are none, which the runtime says or does not say.
-                  if ((forgets = pick(2))) finish();
-                  if (forgets && pick(4)) flags |= asyncUnqueued;
-                  else stops += !std::exchange(stopped, true);
-               }
-               lock = lock_async(f, b.surface, flags, first, bytes);
-               if (inner) CHECK(SUCCEEDED(lock.result) == b.async);
-               else if (SUCCEEDED(lock.result)) CHECK(promise != discard && !stopped);
-               else CHECK(promise == discard || stopped || b.unlocking || (promise && b.fresh && calls == CallQueue::Thread));
-            }
-            if (lock.cookie) {
-               // Whatever is in the new store, the next draws may read it.
-               std::memcpy(b.bytes.data(), static_cast<const BufferStore *>(lock.cookie)->bytes.get(), size);
-               unnamed += b.cookie != nullptr;
-               b.cookie = lock.cookie;
-               if (!pick(3)) rename(b);
-            }
-            if (FAILED(lock.result)) {
-               rename(b);
-               finish();
-               D3DDDIARG_LOCK args{};
-               args.hResource = b.surface;
-               args.Flags.RangeValid = args.Flags.MightDrawFromLocked = 1;
-               args.Range.Offset = first;
-               args.Range.Size = bytes;
-               args.Flags.NoOverwrite = promise;
-               args.Flags.Discard = discard;
-               args.Flags.ReadOnly = kind == 5;
-               CHECK(t.pfnLock(device, &args) == S_OK);
-               lock.data = static_cast<BYTE *>(args.pSurfData);
-            }
-            CHECK(!std::memcmp(lock.data, &b.bytes[first], bytes));
-            if (!inner) b.async = SUCCEEDED(lock.result);
-            if (forgets) b.promised.clear();
-            nested += inner;
-            atOnce += SUCCEEDED(lock.result);
-            b.held.push_back({lock.data, first, bytes, kind < 2, kind != 5});
+            const UINT bytes = 4 * (1 + pick(200)), first = 4 * pick((size - bytes) / 4 + 1), kind = pick(b.held.empty() ? 6 : 7);
+            D3DDDIARG_LOCK lock{};
+            lock.hResource = b.surface;
+            lock.Flags.RangeValid = lock.Flags.MightDrawFromLocked = 1;
+            lock.Range.Offset = first;
+            lock.Range.Size = bytes;
+            lock.Flags.NoOverwrite = kind < 2 || kind == 6;
+            lock.Flags.Discard = kind == 2 || kind == 6;
+            lock.Flags.ReadOnly = kind == 5;
+            CHECK(t.pfnLock(device, &lock) == S_OK && !std::memcmp(lock.pSurfData, &b.bytes[first], bytes));
+            if (kind >= 2) b.promised.clear();
+            nested += !b.held.empty();
+            b.held.push_back({static_cast<BYTE *>(lock.pSurfData), first, bytes, kind < 2, kind != 5});
          }
          const auto lock = b.held.begin() + pick(UINT(b.held.size()));
-         const bool used = (lock->promise || queued) && std::any_of(b.promised.begin(), b.promised.end(),
+         const bool used = lock->promise && std::any_of(b.promised.begin(), b.promised.end(),
                                        [&](const auto &r) { return r.first < lock->first + lock->bytes && lock->first < r.second; });
          if (lock->write && !used) { // Otherwise the promise allows nothing but the same bytes.
             fill(&b.bytes[lock->first], lock->bytes);
@@ -1631,18 +1538,14 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
          }
          if (pick(3)) {
             b.held.erase(lock);
-            unlock(b);
-            if (queued && !b.async && pick(2)) finish();
-            if (queued && b.held.empty() && !pick(3)) rename(b);
+            const D3DDDIARG_UNLOCK unlock{b.surface};
+            CHECK(t.pfnUnlock(device, &unlock) == S_OK);
          }
       } else if (what == 9) {
-         const bool submits = pick(2);
-         queue.call([&, submits, behind = number()] {
-            if (submits) ++f.device.submitted; // The GPU has some or all of it behind it.
-            completed = f.device.submitted - behind % (UINT(f.device.submitted - completed) + 1);
-            gpu.reads.erase(std::remove_if(gpu.reads.begin(), gpu.reads.end(), [](const Read &r) { return r.seq <= completed; }),
-                            gpu.reads.end());
-         });
+         if (pick(2)) ++f.device.submitted; // The GPU has some or all of it behind it.
+         completed = f.device.submitted - pick(UINT(f.device.submitted - completed) + 1);
+         gpu.reads.erase(std::remove_if(gpu.reads.begin(), gpu.reads.end(), [](const Read &r) { return r.seq <= completed; }),
+                         gpu.reads.end());
       } else {
          const bool points = pick(3) == 0, indexed = !points && pick(2); // Points take the long way.
          const UINT primitives = 1 + pick(5), count = points ? primitives : 3 * primitives;
@@ -1650,82 +1553,33 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
          UINT room = UINT_MAX;
          for (UINT i = 0; i < 3; ++i) room = std::min(room, (size - streams[i].offset - sizes[i]) / streams[i].stride + 1);
          const UINT first = pick(room - count + 1);
-         std::array<std::vector<BYTE>, 3> vertices;
          for (UINT i = 0; i < 3; ++i) {
             auto &b = buffers[streams[i].buffer];
             const UINT from = streams[i].offset + first * streams[i].stride, last = from + (count - 1) * streams[i].stride;
+            gpu.vertices[i].clear();
             for (UINT at = from; at <= last; at += streams[i].stride)
-               vertices[i].insert(vertices[i].end(), &b.bytes[at], &b.bytes[at] + sizes[i]);
+               gpu.vertices[i].insert(gpu.vertices[i].end(), &b.bytes[at], &b.bytes[at] + sizes[i]);
             b.promised.emplace_back(from, last + sizes[i]);
-            b.drawn = true;
             together += i && streams[i].buffer == streams[0].buffer;
             drawnLocked += !b.held.empty();
          }
-         const UINT start = indexed ? pick(UINT(numbers.size()) - count + 1) : 0;
-         for (auto &b : buffers) rename(b);
-         ++issued;
-         queue.call([&, type, indexed, start, first, count, primitives, vertices = std::move(vertices)] {
-            const UINT draws = gpu.draws;
-            gpu.vertices = vertices;
-            if (indexed) {
-               const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{type, INT(first) - INT(start), start, count, start, primitives};
-               CHECK(t.pfnDrawIndexedPrimitive(device, &args) == S_OK);
-            } else {
-               D3DDDIARG_DRAWPRIMITIVE args{};
-               args.PrimitiveType = type;
-               args.PrimitiveCount = primitives;
-               args.VStart = first;
-               CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK);
-            }
-            CHECK(gpu.draws == draws + 1);
-         });
+         const UINT draws = gpu.draws;
+         if (indexed) {
+            const UINT start = pick(UINT(numbers.size()) - count + 1);
+            const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{type, INT(first) - INT(start), start, count, start, primitives};
+            CHECK(t.pfnDrawIndexedPrimitive(device, &args) == S_OK);
+         } else {
+            D3DDDIARG_DRAWPRIMITIVE args{};
+            args.PrimitiveType = type;
+            args.PrimitiveCount = primitives;
+            args.VStart = first;
+            CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK);
+         }
+         CHECK(gpu.draws == draws + 1);
       }
-      if (!pick(200)) {
-         auto &b = buffers[pick(2)];
-         rename(b);
-         for (; !b.held.empty(); b.held.pop_back()) unlock(b);
-         queue.call([&, old = b.surface] {
-            gpu.reads.erase(std::remove_if(gpu.reads.begin(), gpu.reads.end(), [&](const Read &r) { return r.buffer == R(old->resource()); }),
-                            gpu.reads.end());
-            CHECK(t.pfnDestroyResource(device, old) == S_OK);
-         });
-         finish(); // Before each call which returns something.
-         create(b);
-         for (UINT i = 0; i < 3; ++i)
-            if (&buffers[streams[i].buffer] == &b) set(i);
-      }
-      if (!queued) continue;
-      if (!pick(200)) { // Buffers which nobody draws from come and go.
-         finish();
-         Surface *other = native_buffer(f, nullptr, 64);
-         const AsyncLock lock = lock_async(f, other, pick(2) ? asyncDiscard : asyncPromise);
-         CHECK(lock.result == (stopped ? E_NOTIMPL : S_OK) && (stopped || pick(2) || unlock_async(f, other) == S_OK));
-         if (pick(2)) queue.call([&, other, lock] { CHECK(rename_async(f, other, lock.cookie) == S_OK); });
-         queue.call([&, other] { CHECK(t.pfnDestroyResource(device, other) == S_OK); });
-      }
-      if (stopped && !pick(15)) { // Now it is another one.
-         finish();
-         CHECK(std::exchange(f.legacy.async.stopped, false));
-         stopped = false;
-      }
-      if (!pick(50)) rests = !rests;
-      for (UINT i = rests ? 0 : pick(4); i; --i) queue.step();
    }
-   for (auto &b : buffers) rename(b);
-   finish();
-   CHECK(gpu.draws == issued && issued > 2500 && together > 2500 && drawnLocked > 1000 && nested > 100);
-   CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100 && f.io.residentCreates > 20);
-   const AsyncLocks &locks = f.legacy.async;
-   CHECK(queued ? locks.called() && !locks.waiting && locks.stopped == stopped : !locks.called() && !f.io.emptyCreates);
-   check_async(f);
-   for (const auto &b : buffers) CHECK(!std::memcmp(b.surface->ownedBytes.get(), b.bytes.data(), size));
-   if (queued)
-      std::printf("buffers locked while calls wait: %u at once, %u refused, %u renamed, %u without Rename, %u times stopped, "
-                  "%u of %u storages begun empty, up to %zu calls\n", locks.granted, locks.refused, locks.renamed, unnamed, stops,
-                  f.io.emptyCreates, f.io.residentCreates, queue.longest());
-   // How far a thread gets behind is up to the system.
-   if (calls == CallQueue::Later)
-      CHECK(atOnce > 1000 && locks.refused > 50 && locks.renamed > 100 && unnamed > 1 && stops > 10 && f.io.emptyCreates > 10 && queue.longest() > 30);
+   CHECK(gpu.draws > 2500 && together > 2500 && drawnLocked > 1000 && nested > 100);
+   CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100);
    completed = completedBefore;
    f.device.submitted = 0;
 }
@@ -2638,21 +2492,7 @@ void native_state_reuse()
    CHECK(t.pfnLock(device, &lockDepth) == D3DERR_INVALIDCALL && f.legacy.stale == STALE_ALL);
    f.changed();
    CHECK(draw() == S_OK);
-   // Storage in use would be copied here, too, so nobody draws with it.
-   install_async_functions(&t);
-   f.legacy.stale = 0;
-   for (Surface *surface : {streams[1], indices[1]}) {
-      D3DDDIARG_LOCKASYNC lock{surface};
-      lock.Flags.Discard = 1;
-      CHECK(t.pfnLockAsync(device, &lock) == S_OK);
-      const D3DDDIARG_UNLOCKASYNC unlock{surface};
-      const D3DDDIARG_RENAME renamed{surface, 0, lock.hCookie};
-      std::memcpy(lock.pSurfData, surface->bufferData(), surface->width);
-      CHECK(t.pfnUnlockAsync(device, &unlock) == S_OK && !f.legacy.stale && t.pfnRename(device, &renamed) == S_OK);
-      CHECK(f.legacy.stale == (surface == streams[1] ? STALE_STREAMS : STALE_INDICES));
-      f.legacy.stale = 0;
-   }
-   covered[SLOT(pfnLock)] = covered[SLOT(pfnUnlock)] = covered[SLOT(pfnRename)] = true;
+   covered[SLOT(pfnLock)] = covered[SLOT(pfnUnlock)] = true;
 
    // Fixed-function pixels: their constants, and what selects another shader.
    CHECK(t.pfnSetPixelShader(device, nullptr) == S_OK && stale_now() == STALE_SHADERS);
@@ -7493,12 +7333,7 @@ void legacy9_shader_ddi_contracts()
    native_buffer_reuse();
    native_locked_draws();
    native_nested_locks();
-   native_async_locks();
-   native_async_overwrites();
-   native_async_nested();
-   native_async_first_draws();
-   for (const auto calls : {CallQueue::None, CallQueue::Later, CallQueue::Thread})
-      for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed, calls);
+   for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed);
    shader_storage_rebind();
    native_index_windows(true);
    native_index_residency();
@@ -7540,5 +7375,5 @@ void legacy9_shader_ddi_contracts()
    native_system_surface_notifications();
    native_compressed_updates();
    CHECK(destroys == creates);
-   std::printf("legacy9 shader DDI: %u CPU checks passed (counting backend, no pixels)\n", checks.load());
+   std::printf("legacy9 shader DDI: %u CPU checks passed (counting backend, no pixels)\n", checks);
 }

@@ -258,7 +258,7 @@ struct Scene : D3D {
       ddi.pfnFlush(h, 0);
       HOST_CHECK(!dev.errors);
    }
-   bool prepare(const char *name)
+   void prepare(const char *name)
    {
       if (!strcmp(name, "flush_2000") && idle.empty())
          for (unsigned i = 0; i < 2000; i++) idle.push_back(buffer(256, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_DEFAULT));
@@ -267,7 +267,6 @@ struct Scene : D3D {
             idleTextures.push_back(texture({4, 4, 1, 1}));
             idleViews.push_back(srv(idleTextures.back(), {4, 4, 1, 1}));
          }
-      return true;
    }
 };
 

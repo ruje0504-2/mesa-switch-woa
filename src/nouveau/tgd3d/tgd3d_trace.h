@@ -60,10 +60,7 @@ enum tgd3d_trace_event {
                                     * 9 SetDisplayMode subresource, opaque handle; E_PENDING then result.
                                     * 10 resource sample count, full 32-bit quality (request).
                                     * 11 Blt flags, src DXGI format << 16 | dst format (0 for unknown);
-                                    * cross-format success or any failure.
-                                    * 12 LockAsync flags, subresource: the first of a device and all refused.
-                                    * 13 at the end of a device which had any: refused, granted << 32 | renamed.
-                                    * S_FALSE if it granted no more in the end, see AsyncLocks::stopped. */
+                                    * cross-format success or any failure. */
    TGD3D_TRACE_COPY_FLAGS = 32,    /* arg0 raw D3D11.1 copy/update flags; result from flag validation */
    TGD3D_TRACE_PIPELINE_LEVELS = 33, /* arg0 advertised DDI level mask, arg1 graphics UAV slots */
    TGD3D_TRACE_PRESENT1 = 34,       /* arg0 input Reserved, arg1 negotiated interface; E_PENDING entry, result return */

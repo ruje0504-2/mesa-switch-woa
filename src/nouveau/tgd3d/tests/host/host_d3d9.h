@@ -47,9 +47,8 @@ public:
    HANDLE target_texture(UINT width, UINT height, D3DDDIFORMAT format);
    /* in memory of the application, all levels of 4-byte texels in one place */
    HANDLE system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, void *data);
-   /* `locked`: draws may come while the application holds a lock */
-   HANDLE vertex_buffer(UINT bytes, bool dynamic, const void *data = nullptr, bool locked = false);
-   HANDLE index_buffer(UINT bytes, bool dynamic, const void *data = nullptr, UINT index_size = 2, bool locked = false);
+   HANDLE vertex_buffer(UINT bytes, bool dynamic, const void *data = nullptr);
+   HANDLE index_buffer(UINT bytes, bool dynamic, const void *data = nullptr, UINT index_size = 2);
    HANDLE declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements);
    HANDLE vertex_shader(const std::vector<UINT> &code);
    HANDLE pixel_shader(const std::vector<UINT> &code);
@@ -76,7 +75,7 @@ public:
    void issue(HANDLE query, bool begin);
    bool result(HANDLE query, UINT *count); /* whether it is there */
    enum Lock { Plain, NoOverwrite, Discard, ReadOnly };
-   void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind, bool drawn = false); /* while it is locked? */
+   void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind);
    void unlock(HANDLE buffer);
    void draw(UINT first_vertex, UINT triangles);
    void draw_indexed(INT base, UINT minimum, UINT vertices, UINT start, UINT triangles);
@@ -90,7 +89,7 @@ public:
    HANDLE handle = nullptr;
 
 private:
-   HANDLE buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked);
+   HANDLE buffer(UINT bytes, bool dynamic, const void *data, UINT index_size);
    D3DDDI_DEVICECALLBACKS callbacks = {};
 };
 

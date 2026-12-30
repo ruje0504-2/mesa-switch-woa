@@ -6,7 +6,6 @@
 #include "tgd3d.h"
 #include "tgd3d_legacy9_shader.h"
 #include "tgd3d_legacy9_buffer.h"
-#include "tgd3d_legacy9_async.h"
 #include "tgd3d_legacy9_texture.h"
 #include "tgd3d_legacy9_formats.h"
 #include "tgd3d_legacy9_multisample.h"
@@ -84,7 +83,7 @@ constexpr bool marks_changes(UINT slot)
       TGD3D_SLOT(pfnDrawPrimitive2), TGD3D_SLOT(pfnDrawIndexedPrimitive2),
       TGD3D_SLOT(pfnSetStreamSource), TGD3D_SLOT(pfnSetStreamSourceUm), TGD3D_SLOT(pfnSetStreamSourceFreq),
       TGD3D_SLOT(pfnSetIndices), TGD3D_SLOT(pfnSetIndicesUm),
-      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock), TGD3D_SLOT(pfnRename),
+      TGD3D_SLOT(pfnLock), TGD3D_SLOT(pfnUnlock),
       TGD3D_SLOT(pfnSetVertexShaderConst), TGD3D_SLOT(pfnSetVertexShaderConstI), TGD3D_SLOT(pfnSetVertexShaderConstB),
       TGD3D_SLOT(pfnSetPixelShaderConst), TGD3D_SLOT(pfnSetPixelShaderConstI), TGD3D_SLOT(pfnSetPixelShaderConstB),
       TGD3D_SLOT(pfnSetVertexShaderFunc), TGD3D_SLOT(pfnSetPixelShader), TGD3D_SLOT(pfnSetVertexShaderDecl),
@@ -109,7 +108,6 @@ struct LegacyDevice {
    PFND3DDDI_PRESENTCB present = nullptr;
    Surface *surfaces = nullptr;
    HandleIndex<Surface> surfaceIndex; // Addresses of `surfaces`, for handle lookup.
-   AsyncLocks async; // What LockAsync() and UnlockAsync() may use, with the list and the index above.
    std::unordered_set<LegacyQuery *> queries;
    std::array<Surface *, max_render_targets> targets{};
    std::array<UINT, max_render_targets> targetSubresources{};
@@ -221,12 +219,10 @@ struct Surface {
    UINT subresources() const { return texture ? texture_subresource_count(levels, cube) : 1; }
    UINT indexSize = 0; // Zero for vertex buffers, two or four bytes for index buffers.
    BufferUploadState bufferUpload;
-   AsyncBuffer async;
    IndexBoundsCache indexBounds;
    UINT lockedOffset = 0, lockedBytes = 0; // Of a buffer, with all of its locks.
    UINT furtherLocks = 0; // Of a locked buffer, beyond the first.
    bool mightDrawLocked = false, allowLockedDraw = false;
-   bool dynamic = false; // A buffer made to be written all the time.
    bool isBuffer() const { return format == DXGI_FORMAT_UNKNOWN; }
    BYTE *bufferData() const { return external ? external : ownedBytes.get(); }
    bool system, target, lockable, locked = false, write = false, hasShadow = false, shadowCurrent = false;
@@ -266,17 +262,12 @@ inline Surface *find_surface(LegacyDevice *dev, HANDLE handle)
 
 inline void register_surface(LegacyDevice *dev, Surface *surface)
 {
-   AsyncScope between(dev->async.mutex);
    link_first(dev->surfaces, surface);
    dev->surfaceIndex.insert(surface);
 }
 
-void forget_async(LegacyDevice *dev, Surface *buffer);
-
 inline void unregister_surface(LegacyDevice *dev, Surface *surface)
 {
-   AsyncScope between(dev->async.mutex);
-   if (surface->isBuffer()) forget_async(dev, surface);
    dev->surfaceIndex.erase(surface);
    unlink_item(dev->surfaces, surface);
 }
@@ -321,15 +312,7 @@ enum class BufferUse {
 };
 // Only a caller which can make that copy passes copyable.
 HRESULT use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use);
-// Tells bufferUpload what the application has written with asynchronous locks.
-void take_async_writes(LegacyDevice *dev);
-inline void see_async_writes(LegacyDevice *dev)
-{
-   if (__builtin_expect(dev->async.noted.load(std::memory_order_relaxed) != nullptr, 0)) take_async_writes(dev);
-}
 void install_resource_functions(D3DDDI_DEVICEFUNCS *table);
-// Makes the runtime call the driver from a thread of its own, see tgd3d_legacy9_async.h.
-void install_async_functions(D3DDDI_DEVICEFUNCS *table);
 void install_query_functions(D3DDDI_DEVICEFUNCS *table);
 HRESULT lock_texture(Surface *texture, D3DDDIARG_LOCK *args);
 HRESULT unlock_texture(Surface *texture, const D3DDDIARG_UNLOCK *args);

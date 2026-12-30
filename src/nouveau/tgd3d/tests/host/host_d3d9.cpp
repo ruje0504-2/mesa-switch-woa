@@ -159,7 +159,7 @@ HANDLE Device9::system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMA
    return d.hResource;
 }
 
-HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked)
+HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
 {
    D3DDDI_SURFACEINFO info = {bytes, 1, 1, data, bytes, bytes};
    D3DDDIARG_CREATERESOURCE2 d = {};
@@ -171,17 +171,13 @@ HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_si
    d.Flags.IndexBuffer = index_size != 0;
    d.Flags.Dynamic = dynamic;
    d.Flags.WriteOnly = 1;
-   d.Flags.MightDrawFromLocked = locked;
    check(ddi.pfnCreateResource2(handle, &d), "CreateResource(buffer)");
    return d.hResource;
 }
-HANDLE Device9::vertex_buffer(UINT bytes, bool dynamic, const void *data, bool locked)
+HANDLE Device9::vertex_buffer(UINT bytes, bool dynamic, const void *data) { return buffer(bytes, dynamic, data, 0); }
+HANDLE Device9::index_buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
 {
-   return buffer(bytes, dynamic, data, 0, locked);
-}
-HANDLE Device9::index_buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked)
-{
-   return buffer(bytes, dynamic, data, index_size, locked);
+   return buffer(bytes, dynamic, data, index_size);
 }
 
 HANDLE Device9::declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements)
@@ -323,7 +319,7 @@ bool Device9::result(HANDLE query, UINT *count)
    return hr == S_OK;
 }
 
-void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind, bool drawn)
+void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind)
 {
    D3DDDIARG_LOCK d = {};
    d.hResource = buffer;
@@ -333,7 +329,6 @@ void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind, bool draw
    d.Flags.Discard = kind == Discard;
    d.Flags.ReadOnly = kind == ReadOnly;
    d.Flags.WriteOnly = kind == NoOverwrite || kind == Discard;
-   d.Flags.MightDrawFromLocked = drawn;
    check(ddi.pfnLock(handle, &d), "Lock");
    return d.pSurfData;
 }

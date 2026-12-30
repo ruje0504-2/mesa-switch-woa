@@ -50,11 +50,11 @@ StreamCheck::set_latency(unsigned submissions)
 void
 StreamCheck::error(const char *format, ...)
 {
-   if (failed_.exchange(true))
+   if (!error_.empty())
       return;
    char text[500];
    const int prefix = snprintf(text, sizeof(text), "seed %u%s, draw %" PRIu64 " (of %u recorded): ", seed_,
-                               flushing_ ? " flushing" : "", executed_.load(), draws_.load());
+                               flushing_ ? " flushing" : "", executed_, draws_);
    va_list args;
    va_start(args, format);
    vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
@@ -587,13 +587,6 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
    /* Direct3D clips at z = 0. */
    if (draw && reg(NVB197_SET_VIEWPORT_Z_CLIP) != NVB197_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W)
       error("the near plane is at -w");
-   /* It cuts strips at the largest index there is. */
-   if (draw && model_->matters(NVB197_SET_DA_PRIMITIVE_RESTART_INDEX, draw->indexed)) {
-      const bool wide = reg(NVB197_SET_INDEX_BUFFER_E) == NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES;
-      const uint32_t cut = reg(NVB197_SET_DA_PRIMITIVE_RESTART_INDEX);
-      if (cut != (wide ? UINT32_MAX : UINT16_MAX))
-         error("strips of indices with %u bytes are cut at %x", wide ? 4 : 2, cut);
-   }
    /* What is left over depends on where a command buffer begins. */
    if (std::exchange(begun_, model_->counters.command_buffers) != model_->counters.command_buffers)
       log("event begin\n");
@@ -608,17 +601,12 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
          continue;
       const uint32_t v = reg(m.method);
       Shown &last = shown_[m.method / 4];
-      /* One driver can draw with indices where another one lays the vertices
-       * out in their order. */
-      const bool unused = m.method == NVB197_SET_DA_PRIMITIVE_RESTART_INDEX &&
-                          !(draw && model_->matters(m.method, draw->indexed));
-      if (last.unused != unused || (!unused && last.logged != v)) {
-         last.unused = unused;
+      if (last.logged != v) {
          last.logged = v;
          char text[16];
          snprintf(text, sizeof(text), "%x", v);
          log("%s%04x %s = %s\n", m.compiler ? "~" : "  ", m.method, stream_method_name(m.method),
-             unused ? "unused" : leftover ? "leftover" : text);
+             leftover ? "leftover" : text);
       }
       if (draw && !m.compiler && !m.clear && last.drawn != v) {
          last.drawn = v;
@@ -747,7 +735,6 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       return result.ec == std::errc{} && result.ptr == end && value != 0;
    };
    unsigned first = 1, last = 10, operations = 1000;
-   std::vector<const char *> others;
    if (argc < 3 || (argc > 3 && !positive(argv[3], last)) || (argc > 4 && !positive(argv[4], operations))) {
       fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [with-threads] "
               "[bind:N|constant:N|state:N]\n",
@@ -768,7 +755,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
          }
          have_first = true;
       } else if (!fault.parse(argv[i])) {
-         others.push_back(argv[i]);
+         fprintf(stderr, "unknown fault %s\n", argv[i]);
+         return 2;
       }
    }
    setenv("MESA_SHADER_CACHE_DISABLE", "1", 0);
@@ -778,12 +766,6 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    vulkan_configure(config);
    Adapter adapter;
    const auto check = create(argv[2], fault);
-   for (const char *name : others) {
-      if (!check->option(name)) {
-         fprintf(stderr, "unknown fault or option %s\n", name);
-         return 2;
-      }
-   }
    check->with_queries_ = queries;
    for (uint64_t seed = first; seed <= last && !check->failed(); seed++)
       check->run(adapter, unsigned(seed), operations);
