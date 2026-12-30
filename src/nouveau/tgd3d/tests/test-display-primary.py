@@ -44,7 +44,7 @@ using UINT=uint32_t;using LONG=int32_t;using HANDLE=void*;using HRESULT=int32_t;
 #define TRUE 1
 #define FALSE 0
 enum {D3DDDI_ROTATION_IDENTITY=1,D3DDDI_ROTATION_90=2,D3DDDI_ROTATION_180=3,D3DDDI_ROTATION_270=4};
-enum {DXGI_DDI_MODE_ROTATION_UNSPECIFIED=0,DXGI_DDI_MODE_ROTATION_IDENTITY=1,DXGI_DDI_MODE_ROTATION_ROTATE90=2,DXGI_DDI_MODE_ROTATION_ROTATE180=3,DXGI_DDI_MODE_ROTATION_ROTATE270=4};
+inline constexpr UINT DXGI_DDI_MODE_ROTATION_UNSPECIFIED=0,DXGI_DDI_MODE_ROTATION_IDENTITY=1,DXGI_DDI_MODE_ROTATION_ROTATE90=2,DXGI_DDI_MODE_ROTATION_ROTATE180=3,DXGI_DDI_MODE_ROTATION_ROTATE270=4;
 enum {D3DDDIFMT_A8R8G8B8=21,D3DDDIFMT_X8R8G8B8=22,DXGI_FORMAT_B8G8R8A8_UNORM=87,DXGI_FORMAT_B8G8R8X8_UNORM=88};
 enum {DXGI_DDI_PRIMARY_OPTIONAL=1,DXGI_DDI_PRIMARY_NONPREROTATED=2,D3D10DDIRESOURCE_TEXTURE2D=3,D3DWDDM2_0_DDI_INTERFACE_VERSION=20};
 enum {D3D10_DDI_BIND_SHADER_RESOURCE=8,D3D10_DDI_BIND_RENDER_TARGET=32,D3D10_DDI_BIND_PRESENT=64,D3D10_DDI_USAGE_DEFAULT=0,VK_IMAGE_TYPE_2D=1};
@@ -73,7 +73,8 @@ static uint64_t ready_bytes;
 static HRESULT allocate(HANDLE,D3DDDICB_ALLOCATE *a){++allocated;assert(a->NumAllocations==1&&a->pAllocationInfo2->Flags.Primary);
  a->pAllocationInfo2->hAllocation=0x55;return allocate_status;}
 static HRESULT create_owner(Device *d,D3D10DDI_HRTRESOURCE,RuntimeResource **out){
- if(create_status)return create_status;*out=new RuntimeResource();++live;(*out)->callbacks=d->kt;(*out)->device=(void*)1;return S_OK;}
+ if(create_status)return create_status;
+ *out=new RuntimeResource();++live;(*out)->callbacks=d->kt;(*out)->device=(void*)1;return S_OK;}
 static HRESULT cleanup_failed_create(RuntimeResource *p,HRESULT status){if(p->associated)++deallocated;delete p;--live;return status;}
 static HRESULT make_ready(Device*,RuntimeResource*,uint64_t bytes,HANDLE,bool){ready_bytes=bytes;return ready_status;}
 template<class...T>static void rt_trace(T...){}
@@ -81,11 +82,16 @@ static HRESULT query(HANDLE,const D3DDDICB_QUERYADAPTERINFO *q){
  ++queries;assert(q->PrivateDriverDataSize==168);auto *i=(tg_gpu_adapter_display_info*)q->pPrivateDriverData;
  auto &b=i->engines.resource.base;assert(b.version==1&&b.size==48);
  b.flags=3;b.vendor=0x10de;b.chipset=0x12e;b.luid_low=7;
- if(fault==1)return -9;if(fault==2)return S_OK;
+ if(fault==1)return -9;
+ if(fault==2)return S_OK;
  i->display={TG_DISPLAY_QUERY_ABI,16,TG_DISPLAY_QUERY_DP_SST,capability};
- if(fault==3)i->display.flags=0;if(fault==4)++i->display.version;
- if(fault==5)--i->display.size;if(fault==6)++b.luid_low;
- if(fault==7)i->display.modes=0;if(fault==8)b.flags=1;return S_OK;
+ if(fault==3)i->display.flags=0;
+ if(fault==4)++i->display.version;
+ if(fault==5)--i->display.size;
+ if(fault==6)++b.luid_low;
+ if(fault==7)i->display.modes=0;
+ if(fault==8)b.flags=1;
+ return S_OK;
 }
 enum class ResKind {Image,Buffer};
 struct Resource {Device *dev;ResKind kind{ResKind::Image};UINT imageType{1};struct {bool image{true};RuntimeResource *runtime;}storage;
