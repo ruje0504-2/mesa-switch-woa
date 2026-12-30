@@ -21,8 +21,11 @@
 #include "stream_shim.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <linux/perf_event.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -689,7 +692,18 @@ main(int argc, char **argv)
    }
    const char *filter = argc > 3 ? argv[3] : NULL;
    const char *repeat = getenv("NVK_BENCH_PASSES");
-   const unsigned passes = repeat ? atoi(repeat) : 9;
+   unsigned passes = 9;
+   if (repeat) {
+      char *end;
+      errno = 0;
+      const unsigned long n = strtoul(repeat, &end, 10);
+      /* The loop also runs a warm-up pass. */
+      if (repeat[0] < '0' || repeat[0] > '9' || *end || errno || !n || n >= UINT_MAX) {
+         fprintf(stderr, "NVK_BENCH_PASSES must be an integer from 1 to %u\n", UINT_MAX - 1);
+         return 2;
+      }
+      passes = n;
+   }
    const set_exec_fn set_exec = (set_exec_fn)dlsym(RTLD_DEFAULT, "nvk_stream_set_exec");
    struct nvk_host host;
    struct scene scene;
@@ -733,10 +747,12 @@ main(int argc, char **argv)
    b.multisampled = nvk_host_image_create(&host, VK_FORMAT_R8G8B8A8_UNORM, 64, 64, VK_SAMPLE_COUNT_4_BIT,
                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
 
+   bool matched = false;
    for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
       const struct bench_case *c = &cases[n];
       if ((filter && !strstr(c->name, filter)) || c->mode >= scene.modes)
          continue;
+      matched = true;
       b.mode = c->mode;
       if (set_exec) {
          /* What the second half of the operations adds, or a whole submission */
@@ -807,5 +823,9 @@ main(int argc, char **argv)
    nvk_host_image_finish(&host, &b.multisampled);
    scene_destroy(&scene);
    nvk_host_close(&host);
+   if (!matched) {
+      fprintf(stderr, "no supported benchmark matched %s\n", filter ? filter : "(all)");
+      return 2;
+   }
    return 0;
 }
