@@ -726,10 +726,11 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
       /* Two images of one allocation each, as if a device opened what it shares. */
       {12, 12, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4}, {12, 12, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4},
       {10, 10, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4}, {10, 10, 1, 1, 1, plain, VK_FORMAT_B8G8R8A8_UNORM, 1, 4},
-      {16, 16, 1, 2, 1, DXGI_FORMAT_BC1_UNORM, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 4, 8},
-      {16, 16, 1, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 8}};
+      {16, 16, 1, 4, 1, DXGI_FORMAT_BC1_UNORM, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 4, 8},
+      {16, 16, 1, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 8},
+      {4, 4, 1, 3, 1, DXGI_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_UINT, 1, 8}};
    constexpr UINT PLAIN = 7;
-   Thing textures[std::size(shapes)], stagings[2], buffers_[4];
+   Thing textures[std::size(shapes)], stagings[4], buffers_[4];
    for (UINT i = 0; i < std::size(shapes); ++i) {
       Thing &a = textures[i]; Resource &r = a.r; const auto &s = shapes[i];
       r.dev = &dev; r.kind = ResKind::Image; r.format = s.format; r.vkFormat = s.vk; r.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -748,16 +749,19 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
    Target targets[PLAIN][4]; // The last level, the first one, and the first and the last layer of that.
    for (UINT i = 0; i < PLAIN; ++i) for (UINT j = 0; j < 4; ++j)
       targets[i][j].init(dev, textures[i].r, j ? 0 : shapes[i].mips - 1, j == 3 ? shapes[i].layers - 1 : 0, j < 2 ? shapes[i].layers : 1);
-   for (UINT i = 0; i < 2; ++i) {
-      Thing &a = stagings[i]; Resource &r = a.r; const auto &s = shapes[i ? 2 : 0];
+   for (UINT i = 0; i < std::size(stagings); ++i) {
+      constexpr UINT image[] = {0, 2, PLAIN, PLAIN + 2};
+      Thing &a = stagings[i]; Resource &r = a.r; const auto &s = shapes[image[i]];
       r.dev = &dev; r.kind = ResKind::Staging; r.format = s.format; r.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
       r.dim = s.depth > 1 ? D3D10DDIRESOURCE_TEXTURE3D : D3D10DDIRESOURCE_TEXTURE2D;
       r.width = s.width; r.height = s.height; r.depth = s.depth; r.mips = s.mips; r.arraySize = s.layers;
       a.shape = {s.width, s.height, s.depth, {}}; a.shape.mips = s.mips; a.shape.layers = s.layers;
+      a.shape.block = s.block; a.shape.texel = s.texel;
       for (UINT sub = 0; sub < r.subresources(); ++sub) {
-         const UINT mip = sub % r.mips, pitch = r.mipWidth(mip) * 4 + 12;
-         r.layout.push_back({r.size, pitch, pitch * r.mipHeight(mip), r.mipWidth(mip), r.mipHeight(mip), r.mipDepth(mip)});
-         r.size += (VkDeviceSize)pitch * r.mipHeight(mip) * r.mipDepth(mip);
+         const UINT mip = sub % r.mips, pitch = UINT(a.shape.row(r.mipWidth(mip))) + 3 * s.texel;
+         const UINT slice = pitch * a.shape.blocks(r.mipHeight(mip));
+         r.layout.push_back({r.size, pitch, slice, r.mipWidth(mip), r.mipHeight(mip), r.mipDepth(mip)});
+         r.size += (VkDeviceSize)slice * r.mipDepth(mip);
       }
       CHECK(slice_alloc(&dev, r.size, 256, &r.slice) == S_OK);
       std::memset(r.slice.cpu(), 0, r.size); a.own.resize(r.size);
@@ -774,7 +778,8 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
    const auto at = [](const Thing &a, UINT sub, UINT x, UINT y, UINT z) {
       if (a.r.kind == ResKind::Image) return a.shape.at(sub % a.r.mips, sub / a.r.mips, x, y, z);
       const SubLayout &l = a.r.layout[sub];
-      return size_t(l.offset + (size_t)z * l.depthPitch + (size_t)y * l.rowPitch + x * 4);
+      return size_t(l.offset + (size_t)z * l.depthPitch + (size_t)(y / a.shape.block) * l.rowPitch +
+                    (x / a.shape.block) * a.shape.texel);
    };
    const auto some = [&](UINT size, UINT most, UINT step, UINT &begin, UINT &count) { // In steps, or up to the edge.
       count = 1 + pick(std::min(most, size)); begin = pick(size - count + 1);
@@ -809,10 +814,16 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
    const auto copy_texture = [&](Thing &to, Thing &from) {
       const UINT fs = from.shape.block, ts = to.shape.block; // A block here can be a texel there.
       const UINT src = pick(from.r.subresources()), dst = pick(to.r.subresources()), sm = src % from.r.mips, dm = dst % to.r.mips;
+      /* A sub-block mip can be the edge of a BC image. Avoid generating
+       * a same-format copy between that edge and a larger full block.
+       */
+      if (fs == ts && fs > 1 && from.r.mipWidth(sm) != to.r.mipWidth(dm) &&
+          (from.r.mipWidth(sm) < fs || to.r.mipWidth(dm) < ts))
+         return;
       const auto place = [&](UINT have, UINT room, UINT f, UINT u, UINT &begin, UINT &count, UINT &where) {
-         const UINT blocks = (have + f - 1) / f, places = f > u ? room / f : (room + u - 1) / u, n = 1 + pick(std::min(blocks, places));
+         const UINT blocks = (have + f - 1) / f, places = (room + u - 1) / u, n = 1 + pick(std::min(blocks, places));
          begin = pick(blocks - n + 1) * f; count = std::min(have - begin, n * f);
-         where = f > u ? pick(room - n * f + 1) : pick(places - n + 1) * u;
+         where = pick(places - n + 1) * u;
       };
       UINT x, y, z, w, h, d, dx, dy, dz;
       place(from.r.mipWidth(sm), to.r.mipWidth(dm), fs, ts, x, w, dx);
@@ -887,6 +898,59 @@ static void copies_in_a_row(uint32_t seed, bool dedup)
       for (auto &a : stagings) CHECK(same(a.cpu(), *a.want));
       for (auto &a : buffers_) CHECK(same(a.cpu(), *a.want));
    };
+   /* A single 64-bit texel holds the bytes of a 4x4 BC1 block. Exercise
+    * each direction with padding, subregions, small mips and queued reuse.
+    * The first and last copies check the entire level, including its tail.
+    */
+   for (UINT direction = 0; direction < 2; ++direction) {
+      Thing &a = stagings[2 + direction], &b = stagings[3 - direction];
+      Thing &x = textures[direction ? PLAIN : PLAIN + 2];
+      for (size_t i = 0; i < a.own.size(); ++i)
+         (*a.want)[i] = a.cpu()[i] = uint8_t(i * 5 + 1);
+      for (UINT sub = 0; sub < 3; ++sub) {
+         const UINT n = 4 >> sub;
+         const auto whole = [&](Thing &to, Thing &from) {
+            uploading = false;
+            t.pfnResourceCopyRegion({&dev}, {&to.r}, sub, 0, 0, 0, {&from.r}, sub, nullptr, 0);
+            uploading = true;
+            CHECK(!errors && SUCCEEDED(dev.lost));
+            for (UINT j = 0; j < n; j++)
+               std::copy_n(&(*from.want)[at(from, sub, 0, j * from.shape.block, 0)], n * 8,
+                           &(*to.want)[at(to, sub, 0, j * to.shape.block, 0)]);
+         };
+         whole(x, a);
+         whole(a, x);
+         for (unsigned j = 0; j < 32; j++) {
+            copy_texture(x, a);
+            copy_texture(a, x);
+         }
+         whole(a, x);
+         submit(dev);
+         while (!queued.empty()) complete(dev);
+         check();
+         /* Reinterpret a staging texture in host memory too. */
+         whole(b, a);
+         copy_texture(a, b);
+         check();
+      }
+   }
+   /* Four plain texels cannot fit the last three BC blocks. The same
+    * applies in reverse if the destination has only three texels left.
+    * Misaligned block offsets must not advance the command stream.
+    */
+   const auto reject = [&](Thing &to, UINT x, Thing &from, const D3D10_DDI_BOX *box) {
+      const size_t before = recorded.size();
+      t.pfnResourceCopyRegion({&dev}, {&to.r}, 0, x, 0, 0, {&from.r}, 0, box, 0);
+      CHECK(errors == 1 && error == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && before == recorded.size());
+      dev.lost = S_OK; // Inject each rejected copy independently.
+      errors = 0;
+   };
+   const D3D10_DDI_BOX one{0, 0, 0, 1, 1, 1}, shifted{2, 0, 0, 6, 4, 1};
+   reject(textures[PLAIN], 4, stagings[3], nullptr);
+   reject(stagings[3], 1, textures[PLAIN], nullptr);
+   reject(stagings[2], 2, textures[PLAIN + 2], &one);
+   reject(textures[PLAIN + 2], 0, stagings[2], &shifted);
+   check();
    UINT draws = 0, checks = 0;
    for (UINT step = 0; step < 1500; ++step) {
       const UINT kind = pick(17), count = pick(3) ? 1 + pick(6) : 1 + pick(30);

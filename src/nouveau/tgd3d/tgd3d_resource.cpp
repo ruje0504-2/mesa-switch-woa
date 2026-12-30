@@ -1833,18 +1833,23 @@ static VkBufferImageCopy staging_region(const Resource *staging, UINT sub, uint3
    VkBufferImageCopy region = {};
    region.bufferOffset = staging->slice.offset + l.offset + (VkDeviceSize)z * l.depthPitch +
                          (VkDeviceSize)(y / block) * l.rowPitch + (VkDeviceSize)(x / block) * info->bytes;
-   region.bufferRowLength = l.rowPitch / info->bytes * block;
-   region.bufferImageHeight = ((l.height + block - 1) / block) * block;
+   /* The byte offsets use staging coordinates. Vulkan measures the row
+    * length and image height in texels of the image, even when one
+    * staging texel represents a whole compressed block or vice versa.
+    */
+   const uint32_t image_block = block_dim(format_info(image->format));
+   region.bufferRowLength = l.rowPitch / info->bytes * image_block;
+   region.bufferImageHeight = row_count(info, l.height) * image_block;
    region.imageSubresource = layers_of(image, image_sub, copy_aspect(image));
    return region;
 }
 
-/* The bytes of such a region, from its first to its last. */
-static CopyRange staging_bytes(const Resource *staging, UINT sub, const VkBufferImageCopy &region)
+/* From the first byte to the last, using the extent in staging texels. */
+static CopyRange staging_bytes(const Resource *staging, UINT sub, const VkBufferImageCopy &region,
+                               const VkExtent3D &size)
 {
    const FormatInfo *info = format_info(staging->format);
    const SubLayout &l = staging->layout[sub];
-   const VkExtent3D &size = region.imageExtent;
    return bytes_of(staging->slice, region.bufferOffset - staging->slice.offset,
                    (VkDeviceSize)(size.depth - 1) * l.depthPitch +
                       (VkDeviceSize)(row_count(info, size.height) - 1) * l.rowPitch + row_bytes(info, size.width));
@@ -1915,8 +1920,6 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
        (UINT)box->bottom > src->mipHeight(src_mip) ||
        (UINT)box->back > src->mipDepth(src_mip) ||
        dx > dst->mipWidth(dst_mip) || dy > dst->mipHeight(dst_mip) || dz > dst->mipDepth(dst_mip) ||
-       (UINT)(box->right - box->left) > dst->mipWidth(dst_mip) - dx ||
-       (UINT)(box->bottom - box->top) > dst->mipHeight(dst_mip) - dy ||
        (UINT)(box->back - box->front) > dst->mipDepth(dst_mip) - dz) {
       TG_ERROR(dev, E_INVALIDARG); return false;
    }
@@ -1925,6 +1928,31 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
    if (!extent.width || !extent.height || !extent.depth)
       return true;
    const FormatInfo *info = format_info(src->format);
+   const FormatInfo *dst_info = format_info(dst->format);
+   if (!info || !dst_info) {
+      TG_ERROR(dev, E_INVALIDARG); return false;
+   }
+   const uint32_t src_block = block_dim(info), dst_block = block_dim(dst_info);
+   const uint32_t room_x = dst->mipWidth(dst_mip) - dx, room_y = dst->mipHeight(dst_mip) - dy;
+   VkExtent3D dst_extent = extent;
+   if (src_block != dst_block) {
+      /* D3D specifies the box in source texels and the destination
+       * offset in destination texels. Copy one equally sized block at a
+       * time. At a small mip the final block can be only partly visible.
+       */
+      const UINT cols = row_count(info, extent.width), rows = row_count(info, extent.height);
+      if (info->bytes != dst_info->bytes || box->left % src_block || box->top % src_block ||
+          dx % dst_block || dy % dst_block ||
+          (extent.width % src_block && (UINT)box->right != src->mipWidth(src_mip)) ||
+          (extent.height % src_block && (UINT)box->bottom != src->mipHeight(src_mip)) ||
+          cols > row_count(dst_info, room_x) || rows > row_count(dst_info, room_y)) {
+         TG_ERROR(dev, E_INVALIDARG); return false;
+      }
+      dst_extent.width = std::min(cols * dst_block, room_x);
+      dst_extent.height = std::min(rows * dst_block, room_y);
+   } else if (extent.width > room_x || extent.height > room_y) {
+      TG_ERROR(dev, E_INVALIDARG); return false;
+   }
    const bool same_sub = src == dst && src_sub == dst_sub;
    if (same_sub && dx == (UINT)box->left && dy == (UINT)box->top && dz == (UINT)box->front)
       return true;
@@ -2013,7 +2041,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       }
       for (uint32_t z = 0; z < extent.depth; z++)
          copy_rows(dst->slice.cpu() + dl.offset + (size_t)(dz + z) * dl.depthPitch +
-                      (size_t)(dy / block) * dl.rowPitch + (size_t)(dx / block) * info->bytes,
+                      (size_t)(dy / dst_block) * dl.rowPitch + (size_t)(dx / dst_block) * dst_info->bytes,
                    dl.rowPitch,
                    saved ? saved + (size_t)z * bytes * rows :
                    src->slice.cpu() + sl.offset + (size_t)(box->front + z) * sl.depthPitch +
@@ -2033,15 +2061,15 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
    const uint64_t bytes = (uint64_t)row_bytes(info, extent.width) * row_count(info, extent.height) *
                           extent.depth;
    /* One texel here can stand for a compressed block there and vice versa. */
-   const bool texels = dst->kind == ResKind::Image && block_dim(info) == block_dim(format_info(dst->format));
-   const CopyRange target = texels ? texels_of(dst, dst_sub, to, extent) :
+   const bool texels = dst->kind == ResKind::Image && (src->kind == ResKind::Staging || src_block == dst_block);
+   const CopyRange target = texels ? texels_of(dst, dst_sub, to, dst_extent) :
       texels_of(dst, dst_sub, {}, {dst->mipWidth(dst_mip), dst->mipHeight(dst_mip), dst->mipDepth(dst_mip)});
    if (src->kind == ResKind::Staging) {
       VkBufferImageCopy region = staging_region(src, src_sub, box->left, box->top, box->front,
                                                 dst, dst_sub);
       region.imageOffset = to;
-      region.imageExtent = extent;
-      VkCommandBuffer cmd = copy_begin(dev, &dst->storage, target, staging_bytes(src, src_sub, region));
+      region.imageExtent = dst_extent;
+      VkCommandBuffer cmd = copy_begin(dev, &dst->storage, target, staging_bytes(src, src_sub, region, extent));
       if (!cmd) return false;
       dev->vk.CmdCopyBufferToImage(cmd, src->slice.buffer(), dst->storage.image,
                                    VK_IMAGE_LAYOUT_GENERAL, 1, &region);
@@ -2054,7 +2082,7 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       VkBufferImageCopy region = staging_region(dst, dst_sub, dx, dy, dz, src, src_sub);
       region.imageOffset = from;
       region.imageExtent = extent;
-      VkCommandBuffer cmd = copy_begin(dev, nullptr, staging_bytes(dst, dst_sub, region), source);
+      VkCommandBuffer cmd = copy_begin(dev, nullptr, staging_bytes(dst, dst_sub, region, dst_extent), source);
       if (cmd) image_use(dev, src->storage, false);
       if (!cmd || FAILED(dev->lost)) return false;
       dev->vk.CmdCopyImageToBuffer(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL,
