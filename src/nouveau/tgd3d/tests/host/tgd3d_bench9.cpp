@@ -19,6 +19,7 @@ enum : unsigned {
    TARGETS = 2, TEXTURES = 32, MESHES = 32, SHADERS = 8, FRAMES = 3, QUERIES = 64,
    BATCH = 24,                     /* vertices an append adds */
    RING_VERTICES = 40000, RING_INDICES = 60000, SMALL_VERTICES = 170,
+   PIECES = 256, PIECE = 256,      /* meshes in one pair of buffers, and the vertices of each */
 };
 
 /* The objects of a small game of the time: textured meshes, geometry which is
@@ -35,6 +36,7 @@ struct Scene : Device9 {
    HANDLE pictures[2], painted, video, system;   /* render targets to sample, a picture which the CPU changes */
    std::vector<UINT> image = std::vector<UINT>(256 * 256 * 2, 0x80402010);
    std::deque<HANDLE> level;                     /* what an application loads and drops at once */
+   HANDLE pool = nullptr, pool_indices = nullptr; /* the geometry of a whole level */
 
    explicit Scene(Adapter &adapter) : Device9(adapter)
    {
@@ -100,6 +102,15 @@ struct Scene : Device9 {
       vs_constants(0, 4, m);
    }
    void draw_mesh() { draw_indexed(0, 0, 24, 0, 12); }
+
+   /* Three quarters of the meshes are in view, in an order of their own. */
+   static unsigned piece(unsigned i) { return i * 76 % PIECES / 4 * 4 + i % 3; }
+   void draw_piece(unsigned i)
+   {
+      const unsigned n = piece(i);
+      if (!i) { stream(0, pool, 0, sizeof(Vertex9)); indices(pool_indices); }
+      draw_indexed(n * PIECE, 0, PIECE, n * PIECE, PIECE / 3);
+   }
    /* As games find out what is hidden: a count for each of some objects, and
     * a look at the one of an earlier frame. The last one ends the frame. */
    void count(unsigned i)
@@ -160,6 +171,13 @@ struct Scene : Device9 {
    {
       if (!strcmp(name, "9_new_texture_2000") && level.empty())
          for (unsigned i = 0; i < 2000; i++) level.push_back(texture(4, 4, 1, D3DDDIFMT_A8R8G8B8, image.data()));
+      if (!strncmp(name, "9_pool", 6) && !pool) {
+         const std::vector<Vertex9> mesh(PIECES * PIECE, Vertex9{1, 2, 3, 0xffffffff, 0, 0});
+         std::vector<uint16_t> order(PIECES * PIECE);
+         for (size_t i = 0; i < order.size(); i++) order[i] = i % PIECE;
+         pool = vertex_buffer(mesh.size() * sizeof(Vertex9), false, mesh.data());
+         pool_indices = index_buffer(order.size() * 2, false, order.data());
+      }
    }
 };
 
@@ -199,6 +217,7 @@ const BenchCase<Scene> cases[] = {
    {"9_mesh", [](Scene &s, unsigned i) { s.mesh(i); s.draw_mesh(); }, 1000, "another vertex and index buffer"},
    {"9_mesh_part", [](Scene &s, unsigned i) { s.draw_indexed(i % 32 * 24, 0, 24, i % 32 * 36, 12); }, 1000,
     "another part of the same buffers"},
+   {"9_pool", [](Scene &s, unsigned i) { s.draw_piece(i); }, 1000, "one of 192 meshes in the same buffers"},
    {"9_append", [](Scene &s, unsigned) {
        const unsigned first = s.append_vertices();
        s.stream(0, s.ring, 0, sizeof(Vertex9)); s.draw(first, BATCH / 3); }, 1000,

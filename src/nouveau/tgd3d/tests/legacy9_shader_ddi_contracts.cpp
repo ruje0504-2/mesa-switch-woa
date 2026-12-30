@@ -18,6 +18,7 @@
 #include <random>
 
 void shader_cache_fail_next_new();
+int program_fail_new_after(int count);
 
 namespace {
 using namespace tgd3d;
@@ -181,7 +182,9 @@ bool lacks_only(const Surface *buffer, uint32_t first, uint32_t end) { return mi
 
 const IndexBounds *known_bounds(const Surface *buffer, UINT start, UINT count)
 {
-   return buffer->indexBounds.find({buffer->bufferUpload.contentVersion, start * buffer->indexSize, count});
+   const IndexBoundsCache::Window window{buffer->bufferUpload.contentVersion, start * buffer->indexSize, count};
+   const auto *known = buffer->indexBounds.find(window);
+   return known ? known : buffer->indexBounds.find_displaced(window);
 }
 
 void APIENTRY cpu_map(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE handle, UINT subresource,
@@ -869,6 +872,130 @@ void native_index_residency()
    CHECK(t.pfnSetIndices(device, &bind) == E_INVALIDARG && !f.legacy.indexStream);
    CHECK(t.pfnDestroyResource(device, vb) == S_OK && !f.legacy.vertexStreams[0] && !f.device.vb[0].buffer);
    CHECK(t.pfnSetStreamSource(device, &stream) == E_INVALIDARG && !f.legacy.vertexStreams[0]);
+}
+
+// Draws triangles whose vertices are three floats each.
+struct TriangleFixture : NativeFixture {
+   static constexpr UINT triangle = 36;
+   TriangleFixture()
+   {
+      const HANDLE device = &legacy;
+      const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff};
+      const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+      D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+      D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+      CHECK(table.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && table.pfnCreatePixelShader(device, &p, ps) == S_OK);
+      CHECK(table.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK && table.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
+      const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+      D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+      decl.NumVertexElements = 1;
+      CHECK(table.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK && table.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+      legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
+         program_fail_new_after(-1); // The driver is through, the test itself may need memory.
+         nativeIo->expectedIndexOffset = D(h)->indexOffset + 2 * start; // Wherever the indices of the application are.
+         cpu_draw(h, count, start, base, true);
+      };
+   }
+   void bind(Surface *vertices, Surface *indices = nullptr)
+   {
+      const D3DDDIARG_SETSTREAMSOURCE stream{0, vertices, 0, 12};
+      const D3DDDIARG_SETINDICES bound{indices, 2};
+      CHECK(table.pfnSetStreamSource(&legacy, &stream) == S_OK && (!indices || table.pfnSetIndices(&legacy, &bound) == S_OK));
+   }
+};
+
+// All the meshes of a level in one pair of buffers. Every frame asks for the
+// bounds of each of them, which are only known as long as nobody writes.
+void native_index_pool()
+{
+   TriangleFixture f;
+   auto &t = f.table;
+   const HANDLE device = &f.legacy;
+   constexpr UINT meshes = 700, apart = 32;
+   std::vector<FLOAT> corners;
+   for (UINT i = 0; i < 3 * meshes; ++i) corners.insert(corners.end(), {FLOAT(i / 3 % 200), FLOAT(i / 600), FLOAT(i % 3)});
+   std::vector<uint16_t> order(meshes * apart, UINT16_MAX);
+   std::vector<UINT> shown(meshes); // Whose vertices the indices of a mesh name.
+   const auto show = [&](UINT mesh, UINT other) {
+      if ((3 * other + 2) % 256 - unwritten < 3) ++other; // No test data contains the marker.
+      shown[mesh] = other;
+      for (UINT i = 0; i < 3; ++i) order[mesh * apart + i] = uint16_t(3 * other + i);
+   };
+   for (UINT i = 0; i < meshes; ++i) show(i, i);
+   auto *vertices = native_buffer(f, corners.data(), UINT(corners.size() * 4));
+   auto *indices = native_buffer(f, order.data(), UINT(order.size() * 2), false, 2);
+   f.bind(vertices, indices);
+   const auto known = [&](UINT mesh) {
+      const auto *bounds = known_bounds(indices, mesh * apart, 3);
+      CHECK(!bounds || (bounds->low == 3 * shown[mesh] && bounds->high == 3 * shown[mesh] + 2));
+      return bounds != nullptr;
+   };
+   const auto draw = [&](UINT mesh, bool memory) { // Whether that has to look at the indices.
+      const bool scans = !known(mesh);
+      D3DDDIARG_DRAWINDEXEDPRIMITIVE args{};
+      args.PrimitiveType = D3DPT_TRIANGLELIST;
+      args.PrimitiveCount = 1;
+      args.NumVertices = 3 * meshes;
+      args.StartIndex = mesh * apart;
+      std::copy_n(&corners[9 * shown[mesh]], 9, f.io.expected.begin());
+      const UINT at = mesh * apart * 2;
+#ifdef TGD3D_VERIFY_INDEX_CACHE
+      const bool idle = false; // That driver compares what it knows with them at every draw.
+#else
+      const bool idle = !scans && indices->bufferUpload.lacks(at, at + 6).empty(); // Then nobody looks at them.
+#endif
+      if (idle) std::memset(indices->bufferData() + at, 0xff, 6);
+      if (!memory) program_fail_new_after(0);
+      const HRESULT hr = t.pfnDrawIndexedPrimitive(device, &args);
+      program_fail_new_after(-1);
+      if (idle) std::memcpy(indices->bufferData() + at, &order[mesh * apart], 6);
+      CHECK(hr == S_OK && known(mesh));
+      return scans;
+   };
+   const auto frame = [&](bool memory = true) {
+      UINT scans = 0;
+      for (UINT n = 0; n < meshes; ++n) scans += draw(n * 997 % meshes, memory);
+      return scans;
+   };
+   CHECK(frame() == meshes);
+   for (UINT change = 0; change < 8; ++change) {
+      CHECK(frame() <= meshes / 20 && !frame());
+      D3DDDIARG_LOCK lock{};
+      lock.hResource = indices;
+      lock.Flags.RangeValid = lock.Flags.WriteOnly = 1;
+      const UINT first = change * 80;
+      for (UINT i = first; i < first + 80; ++i) show(i, (i * 31 + change) % meshes);
+      lock.Range = {first * apart * 2, 80 * apart * 2};
+      CHECK(t.pfnLock(device, &lock) == S_OK);
+      std::memcpy(lock.pSurfData, &order[first * apart], lock.Range.Size);
+      const D3DDDIARG_UNLOCK unlock{indices};
+      CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+      CHECK(frame() == meshes);
+   }
+   // Without memory for a table, or for a larger one, more is scanned again.
+   indices = native_buffer(f, order.data(), UINT(order.size() * 2), false, 2);
+   f.bind(vertices, indices);
+   CHECK(draw(0, true) && draw(1, false) && draw(0, false) && !draw(0, false));
+   CHECK(frame(false) == meshes - 1 && frame(false) == meshes); // Only the last one is known.
+   draw(1, true);
+   draw(0, true);
+   CHECK(known(0) && known(1));
+   CHECK(frame(false) > meshes / 2 && frame(false) > meshes / 2);
+   frame();
+   CHECK(frame() <= meshes / 20 && !frame());
+   // Here the indices themselves take less memory than a table for all of them.
+   std::vector<uint16_t> dense(3 * meshes);
+   for (UINT i = 0; i < dense.size(); ++i) dense[i] = uint16_t(i);
+   auto *few = native_buffer(f, dense.data(), UINT(dense.size() * 2), false, 2);
+   f.bind(vertices, few);
+   for (UINT i = 0; i < 3 * meshes; ++i) {
+      const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 0, 3 * meshes, i % meshes * 3, 1};
+      std::copy_n(&corners[9 * (i % meshes)], 9, f.io.expected.begin());
+      CHECK(t.pfnDrawIndexedPrimitive(device, &args) == S_OK);
+   }
+   UINT kept = 0;
+   for (UINT i = 0; i < meshes; ++i) kept += known_bounds(few, 3 * i, 3) != nullptr;
+   CHECK(kept > 64 && kept * sizeof(IndexBounds) * 3 <= dense.size() * 2);
 }
 
 void native_resident_buffers()
@@ -7374,6 +7501,7 @@ void legacy9_shader_ddi_contracts()
    }
    CHECK(destroys == creates);
    native_draw_controls();
+   native_index_pool();
    native_constant_ranges();
    render_state_groups();
    for (const bool atOnce : {false, true}) {

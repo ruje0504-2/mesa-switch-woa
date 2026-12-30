@@ -267,7 +267,8 @@ inline IndexBounds index_bounds(const uint8_t *data, uint32_t count, uint32_t si
    return size == 2 ? index_bounds<uint16_t>(data, count) : index_bounds<uint32_t>(data, count);
 }
 
-/* Bounds of windows scanned since their buffer was written. */
+/* Bounds of windows scanned since their buffer was written. All the meshes of
+ * a level may be in one buffer, and every frame asks for each of them. */
 class IndexBoundsCache {
 public:
    struct Window {
@@ -275,9 +276,16 @@ public:
       uint32_t start, count; // No draw has a zero count.
       bool operator==(const Window &w) const { return version == w.version && start == w.start && count == w.count; }
    };
+   /* Most windows are in their own place, */
    const IndexBounds *find(const Window &window) const {
       const Entry &entry = m_table ? m_table[slot(window)] : m_last;
       return entry.window == window ? &entry.bounds : nullptr;
+   }
+   /* and the others not far behind it. */
+   const IndexBounds *find_displaced(const Window &window) const {
+      for (uint32_t i = 1; m_table && i < places; ++i)
+         if (const Entry &entry = m_table[slot(window, i)]; entry.window == window) return &entry.bounds;
+      return nullptr;
    }
    void store(const Window &window, const IndexBounds &bounds, uint32_t indices) {
       /* A second window without a write in between: several meshes share the
@@ -285,16 +293,46 @@ public:
       if (!m_table && m_last.window.count && m_last.window.version == window.version) {
          uint32_t bits = 2;
          while (bits < 8 && indices >> (bits + 6)) ++bits;
-         m_table.reset(new (std::nothrow) Entry[size_t(1) << bits]{});
-         m_shift = 32 - bits;
-         if (m_table) m_table[slot(m_last.window)] = m_last;
+         resize(bits, window.version);
       }
-      (m_table ? m_table[slot(window)] : m_last) = {window, bounds};
+      Entry *entry = m_table ? free_place(window) : &m_last;
+      if (!entry) {
+         /* The table stays smaller than the buffer. */
+         const uint32_t bits = 33 - m_shift;
+         if (bits <= 12 && indices >> (bits + 4)) resize(bits, window.version);
+         entry = free_place(window);
+         if (!entry) entry = &m_table[slot(window)];
+      }
+      *entry = {window, bounds};
    }
 
 private:
    struct Entry { Window window{}; IndexBounds bounds{}; };
-   uint32_t slot(const Window &w) const { return ((w.start ^ w.count << 7) * 0x9e3779b1u) >> m_shift; }
+   static constexpr uint32_t places = 4; /* No table has less. */
+
+   uint32_t slot(const Window &w, uint32_t further = 0) const {
+      return (((w.start ^ w.count << 7) * 0x9e3779b1u) + (further << m_shift)) >> m_shift;
+   }
+   /* Nothing in it, or what was known of earlier contents. */
+   Entry *free_place(const Window &window) const {
+      for (uint32_t i = 0; i < places; ++i)
+         if (Entry &entry = m_table[slot(window, i)]; !entry.window.count || entry.window.version != window.version) return &entry;
+      return nullptr;
+   }
+   /* Without memory all stays as it is. */
+   void resize(uint32_t bits, uint64_t version) {
+      std::unique_ptr<Entry[]> table(new (std::nothrow) Entry[size_t(1) << bits]{});
+      if (!table) return;
+      const uint32_t before = m_table ? 1u << (32 - m_shift) : 1;
+      m_shift = 32 - bits;
+      table.swap(m_table);
+      for (uint32_t i = 0; i < before; ++i) {
+         const Entry &known = table ? table[i] : m_last;
+         if (!known.window.count || known.window.version != version) continue;
+         if (Entry *entry = free_place(known.window)) *entry = known;
+      }
+   }
+
    Entry m_last;
    std::unique_ptr<Entry[]> m_table;
    uint32_t m_shift = 0;

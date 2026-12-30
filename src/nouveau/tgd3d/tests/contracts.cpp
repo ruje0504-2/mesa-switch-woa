@@ -68,11 +68,13 @@ void *operator new(size_t bytes)
    throw std::bad_alloc();
 }
 
-/* As the library does it, unlike that of a sanitizer. */
+/* These lead there as those of the library do, unlike those of a sanitizer. */
 void *operator new(size_t bytes, const std::nothrow_t &) noexcept
 {
    try { return ::operator new(bytes); } catch (const std::bad_alloc &) { return nullptr; }
 }
+void *operator new[](size_t bytes) { return ::operator new(bytes); }
+void *operator new[](size_t bytes, const std::nothrow_t &none) noexcept { return ::operator new(bytes, none); }
 
 /* Observe the real vector deallocations of a failed CreateShader. Do not
  * inspect its private storage after its C++ lifetime has ended. */
@@ -89,6 +91,8 @@ void operator delete(void *p) noexcept
 }
 
 void operator delete(void *p, size_t) noexcept { ::operator delete(p); }
+void operator delete[](void *p) noexcept { ::operator delete(p); }
+void operator delete[](void *p, size_t) noexcept { ::operator delete(p); }
 
 static void init_device(Device &dev, Adapter *adapter)
 {
