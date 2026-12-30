@@ -1653,9 +1653,26 @@ void native_buffer_reuse()
    write(7, Plain);
    for (UINT i = 0; i < triangles; ++i) CHECK(draw(i) == S_OK && io.bufferRenames == finished && io.vertexMaps == snapshots);
 
-   // Copies end when they have cost as much as filling new storage.
+   // Nothing is known of new storage. If the application writes whatever it
+   // draws first, there is nothing worth a copy: it gets new storage whenever
+   // it comes to what is still in use, here after once around the buffer.
    io.drawsInFlight = true;
-   CHECK(draw(7) == S_OK && draw(200) == S_OK && draw(300) == S_OK);
+   const auto renew = [&] {
+      CHECK(draw(0) == S_OK);
+      write(0, Discard, true);
+      const UINT before = io.bufferRenames;
+      for (UINT i = 0; io.bufferRenames == before; ++i) CHECK(i < 10 && draw(0) == S_OK);
+   };
+   renew();
+   const UINT around = io.bufferRenames, kept = io.vertexMaps;
+   for (UINT i = 1; i < 8 * triangles; ++i) {
+      write(i % triangles, Plain);
+      CHECK(draw(i % triangles) == S_OK && io.vertexMaps == kept && io.bufferRenames == around + i / triangles);
+   }
+
+   // Otherwise copies end when they have cost as much as filling new storage.
+   renew();
+   for (UINT i = 0; i < 2 * triangles; ++i) CHECK(draw(i % triangles) == S_OK);
    write(7, Plain);
    UINT copies = 0;
    const UINT start = io.bufferRenames;
