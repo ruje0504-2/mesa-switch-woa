@@ -23,6 +23,8 @@
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -781,17 +783,18 @@ void constant_controls() {
       values.update(ShaderStage::Vertex, ShaderBuffer::Fog, 0, 1, raw) == ConstantUpdate::Invalid, "typed bank validation");
 }
 
-// Random operations against one flag per byte.
-void byte_ranges() {
-   constexpr uint32_t size = 97;
+// Random operations against one flag per byte. Returns how often a list of
+// `least` ranges, which grows to `most`, had to cover more than it was given.
+template<uint32_t least, uint32_t most, uint32_t size>
+uint32_t byte_ranges(uint32_t runs, uint32_t steps, uint32_t rare, uint32_t few, uint32_t seed) {
+   using List = RangeList<least, most>;
    using Flags = std::array<bool, size>;
-   uint32_t state = 1;
    const auto random = [&](uint32_t limit) {
-      state = state * 1664525u + 1013904223u;
-      return uint32_t(uint64_t(state) * limit >> 32);
+      seed = seed * 1664525u + 1013904223u;
+      return uint32_t(uint64_t(seed) * limit >> 32);
    };
    struct Model {
-      ByteRanges ranges;
+      List ranges;
       Flags exact{};
       bool overflowed = false; // Since when it has been empty or a single range.
       void set(uint32_t first, uint32_t end, bool value) {
@@ -803,7 +806,7 @@ void byte_ranges() {
          return count;
       }
       Flags check() {
-         overflowed |= pieces(exact) > ByteRanges::capacity;
+         overflowed |= pieces(exact) > most;
          Flags listed{};
          uint32_t previous = 0;
          uint64_t bytes = 0;
@@ -814,39 +817,50 @@ void byte_ranges() {
             std::fill(listed.begin() + from, listed.begin() + to, true);
          });
          for (uint32_t i = 0; i < size; ++i) {
-            require(listed[i] == exact[i] || (overflowed && listed[i]), "a full list never lacks anything");
+            require(listed[i] == exact[i] || (ranges.coalesced() && listed[i]), "a full list never lacks anything");
             require(ranges.intersects(i, i + 1) == listed[i], "single bytes");
          }
+         require(!ranges.coalesced() || (overflowed && !ranges.empty()), "it knows whether it has closed gaps");
          require(ranges.bytes() == bytes && ranges.empty() == !bytes, "listed size");
+         require(ranges.many() == (pieces(listed) >= least - least / 8), "whether it is long");
          return listed;
       }
    };
    uint32_t full = 0;
-   for (uint32_t run = 0; run < 800; ++run) {
+   for (uint32_t run = 0; run < runs; ++run) {
       Model model, other;
-      const uint32_t longest = 1 + random(run % 2 ? 6 : size);
+      const uint32_t longest = 1 + random(run % 2 ? few : size);
       uint32_t end = 0;
-      for (uint32_t step = 0; step < 60; ++step) {
-         const uint32_t first = random(3) ? random(size) : end, what = random(40); // Often where the last one ended.
+      for (uint32_t step = 0; step < steps; ++step) {
+         const uint32_t first = random(3) ? random(size) : end; // Often where the last one ended.
+         const uint32_t what = random(rare) ? 5 + random(95) : random(5);
          end = std::min(size, first + random(longest + 1));
-         if (!what) {
-            model.ranges.clear(); model.exact = {}; model.overflowed = false;
-         } else if (what == 1) {
-            model.ranges.assign(first, end); model.exact = {}; model.set(first, end, true); model.overflowed = false;
+         if (what < 2) {
+            what ? model.ranges.clear() : model.ranges.reset(); model.exact = {}; model.overflowed = false;
          } else if (what == 2) {
-            model.ranges.add(other.ranges);
-            const Flags listed = other.check(); // They come one after the other.
-            model.overflowed |= Model::pieces(model.exact) + Model::pieces(listed) > ByteRanges::capacity;
+            model.ranges.assign(first, end); model.exact = {}; model.set(first, end, true); model.overflowed = false;
+         } else if (what < 5) {
+            const Flags listed = other.check();
+            const bool coalesced = model.ranges.coalesced() || other.ranges.coalesced();
+            model.overflowed |= other.overflowed;
+            model.ranges.take(other.ranges);
+            require(!coalesced || model.ranges.coalesced(), "it says that also of what it takes");
+            require(other.ranges.empty() && !other.ranges.coalesced(), "nothing stays behind");
+            other.exact = {}; other.overflowed = false;
+            // They come one after the other.
+            model.overflowed |= Model::pieces(model.exact) + Model::pieces(listed) > most;
             for (uint32_t i = 0; i < size; ++i) model.exact[i] |= listed[i];
-         } else if (what < 16) {
+         } else if (what < 40) {
             model.ranges.remove(first, end); model.set(first, end, false);
-            require(!model.ranges.intersects(first, end), "the newest upload stays current");
+            require(!model.ranges.intersects(first, end), "nothing of it stays, however full the list is");
          } else {
-            auto &to = what < 20 ? other : model;
+            auto &to = what < 45 ? other : model;
             to.ranges.add(first, end); to.set(first, end, true);
+            to.overflowed |= Model::pieces(to.exact) > most;
          }
          const Flags listed = model.check();
          full += model.overflowed;
+         if (!random(4)) require(model.ranges.nearly_full() == (Model::pieces(listed) >= most - most / 8), "how much room there is");
          const uint32_t from = random(size), to = std::min(size, from + random(size));
          require(model.ranges.intersects(from, to) == std::any_of(listed.begin() + from, listed.begin() + to, [](bool b) { return b; }),
             "overlapping ranges");
@@ -866,9 +880,37 @@ void byte_ranges() {
             for (; begin < behind; ++begin) require(!std::exchange(visited.at(begin), true), "each part comes once");
          });
          require(visited == inside, "all parts of the range");
+         if (high) {
+            while (low && listed[low - 1]) --low;
+            while (high < size && listed[high]) ++high;
+            const auto around = model.ranges.around(cover);
+            require(around.first == low && around.end == high && around.gaps == cover.gaps, "with all of the first and the last part");
+         }
+         const uint32_t wanted = 1 + random(size);
+         uint32_t begin = 0, behind = 0, count = 0;
+         while (begin < size && !listed[begin]) ++begin;
+         for (uint32_t i = begin; i < size && count < wanted; ++i)
+            if (listed[i]) { ++count; behind = i + 1; }
+         const auto front = model.ranges.front(wanted);
+         require(front.empty() == model.ranges.empty() && (front.empty() || (front.first == begin && front.end == behind)), "the first ones");
+         require(front.gaps == (!front.empty() && !std::all_of(listed.begin() + begin, listed.begin() + behind, [](bool b) { return b; })),
+            "with what lies between them");
       }
    }
-   require(full > 1000, "full lists are covered");
+   return full;
+}
+
+void byte_ranges() {
+   // As it is used, one which is soon full, and one with more ranges than fit.
+   static_assert(std::is_same_v<ByteRanges, RangeList<8, 512>>);
+   require(!byte_ranges<8, 512, 97>(400, 60, 12, 6, 1), "enough room for all of them");
+   require(byte_ranges<3, 8, 97>(800, 60, 12, 6, 2) > 1000, "full lists are covered");
+   require(byte_ranges<2, 2, 40>(800, 60, 12, 6, 4) > 1000, "the shortest ones");
+   require(byte_ranges<8, 512, 4000>(4, 5000, 3000, 2, 3) > 1000, "large ones, too");
+   RangeList<3, 8> alike; // Meshes of one size, every other one of them.
+   for (uint32_t i = 0; i < 9; ++i) alike.add(4 * i, 4 * i + 2);
+   for (uint32_t i = 0; i < 36; i += 4) require(alike.cover(i, i + 2).end == i + 2 && !alike.cover(i, i + 2).gaps, "a full list makes room");
+   require(alike.bytes() == 9 * 2 + 4 * 2, "with half of the gaps at most");
 }
 
 // Many meshes in one buffer, drawn in an order of their own in every frame.
@@ -934,9 +976,177 @@ void index_windows() {
    }
 }
 
+/* An application which keeps the promises it makes and a GPU which is late,
+ * sometimes by a lot. Every byte knows its contents, the last submission which
+ * reads it from the storage and whether the application has locked it since it
+ * was uploaded. What a submission has still to read must not be written, not
+ * even with the same value: only a lock with the promise allows to do that. */
+struct UploadCounts {
+   uint32_t uploads, widened, avoided, needless, copies, settled, early;
+   uint32_t kept; // What the list has forgotten, and the GPU is reading.
+};
+template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps, uint32_t longest, uint32_t many, uint32_t seed) {
+   const auto random = [&](uint32_t limit) {
+      seed = seed * 1664525u + 1013904223u;
+      return uint32_t(uint64_t(seed) * limit >> 32);
+   };
+   struct Uses {
+      uint64_t reads = 0, through = 0;
+      uint64_t last() const { return reads; }
+      bool done(uint64_t submission) const { return submission <= through; }
+   };
+   UploadCounts n{};
+   for (uint32_t run = 0; run < runs; ++run) {
+      BufferUploadState state;
+      Uses uses;
+      uint64_t recording = 1;
+      std::array<uint32_t, size> store{}, storage{};
+      std::array<uint64_t, size> read{};      // By which submission, from this storage.
+      std::array<uint64_t, size> before{};    // The same as of the last lock without the promise.
+      std::array<bool, size> promised{};      // Read since then.
+      std::array<bool, size> locked{};        // Since it was uploaded.
+      uint32_t serial = 0;
+      state.created(size);
+      const auto lock = [&](uint32_t first, uint32_t end, bool promise, bool discard) {
+         if (!promise) { promised.fill(false); before = read; }
+         if (discard) locked.fill(true);
+         for (uint32_t i = first; i < end; ++i) {
+            locked[i] = true;
+            if (random(4) && !(promise && promised[i])) store[i] = ++serial;
+         }
+      };
+      const auto upload = [&](const BufferUploadState::Lack &lack) {
+         state.missing(lack, [&](uint32_t first, uint32_t end) {
+            for (uint32_t i = first; i < end; ++i) {
+               require(before[i] <= uses.through, "no draw loses what it has yet to read");
+               require(read[i] <= uses.through || (locked[i] && storage[i] == store[i]), "and nothing is written there without need");
+               storage[i] = store[i];
+               locked[i] = false;
+            }
+         });
+         state.uploaded(lack);
+         ++n.uploads;
+      };
+      // As use_buffer() does it.
+      const auto draw = [&](uint32_t first, uint32_t end) {
+         if (!state.settled()) {
+            if (const auto wanted = state.lacks(first, end); !wanted.empty()) {
+               auto lack = wanted;
+               const bool kept = state.may_rewrite(wanted);
+               if (!state.unhindered() && !state.widen_in_place(&lack, uses)) {
+                  require(lack.first == wanted.first && lack.end == wanted.end, "what does not fit is not widened");
+                  bool used = false;
+                  state.missing(lack, [&](uint32_t from, uint32_t to) {
+                     for (uint32_t i = from; i < to; ++i) used |= read[i] > uses.through;
+                  });
+                  ++(used ? n.avoided : n.needless);
+                  n.kept += used && kept;
+                  if (random(3)) { // This draw gets a copy of the store.
+                     std::fill(promised.begin() + first, promised.begin() + end, true);
+                     ++n.copies;
+                     return;
+                  }
+                  state.replaced();
+                  storage.fill(UINT32_MAX);
+                  read.fill(0);
+                  before.fill(0);
+                  uses.reads = 0;
+                  lack = state.lacks(first, end);
+               }
+               require(lack.first <= wanted.first && lack.end >= wanted.end, "a draw gets all it lacks");
+               n.widened += lack.first < first || lack.end > end;
+               upload(lack);
+               require(state.lacks(first, end).empty(), "and need not ask again");
+            } else if (state.chore()) {
+               state.release(uses);
+               if (const auto more = state.chore_lack(); more.empty()) {
+                  const bool late = uses.reads > uses.through;
+                  state.settle();
+                  ++(state.settled() ? n.settled : n.early);
+                  require(state.settled() || late, "nobody waits for a GPU which is through with everything");
+               } else if (state.fits_in_place(more, uses)) {
+                  upload(more);
+               }
+            }
+            if (!state.settled()) state.read(first, end);
+         }
+         for (uint32_t i = first; i < end; ++i) {
+            require(storage[i] == store[i], "a draw finds what the application has written");
+            read[i] = recording;
+            promised[i] = true;
+         }
+         uses.reads = recording;
+      };
+      const auto range = [&](uint32_t most) {
+         const uint32_t bytes = 1 + random(most), first = random(size - bytes + 1);
+         return std::pair(first, first + bytes);
+      };
+      const auto change = [&](uint32_t kind, uint32_t first, uint32_t end) {
+         const bool promise = kind < 3; // Of the others one discards, one only reads and one is no lock.
+         if (kind == 4) {
+            state.locked(false, false, uses);
+            lock(first, first, false, false);
+            return;
+         }
+         if (kind == 5) {
+            state.written(first, end - first, uses);
+         } else {
+            state.locked(promise, kind == 3, uses);
+            state.unlocked(first, end - first);
+         }
+         lock(first, end, promise, kind == 3);
+      };
+      for (uint32_t step = 0; step < steps; ++step) {
+         const uint32_t what = random(16);
+         if (what < 8) {
+            const auto [first, end] = range(longest);
+            draw(first, end);
+         } else if (what < 13) {
+            const auto [first, end] = range(longest * 2);
+            change(random(6), first, end);
+         } else if (what < 15) {
+            if (random(3)) ++recording;
+            if (run % 3) uses.through = recording - 1 - random(uint32_t(recording - uses.through)); // Else it stands still.
+         } else if (!random(3)) {
+            // For some time every draw wants the same.
+            const auto [first, end] = range(longest);
+            for (uint32_t i = random(1500); i; --i) draw(first, end);
+         } else if (!many) {
+            state.settle(); // It knows itself whether it may.
+         } else if (const uint32_t kind = random(6), count = random(many); random(3)) {
+            // Much changes here and there, or much is drawn.
+            const bool drawn = random(2);
+            for (uint32_t i = 0; i < count; ++i) {
+               const auto [first, end] = range(2);
+               if (drawn) draw(first, end); else change(kind, first, end);
+            }
+         } else {
+            // What lies between the parts which are drawn changes, before they are drawn again.
+            const uint32_t parts = std::min(count, size / 6), start = random(size - parts * 6 + 1);
+            for (uint32_t i = 0; i < parts; ++i) draw(start + i * 6, start + i * 6 + 2);
+            for (uint32_t i = 0; i < parts; ++i) change(kind, start + i * 6 + 3, start + i * 6 + 4);
+            for (uint32_t i = 0; i < parts; ++i) draw(start + i * 6, start + i * 6 + 2);
+         }
+      }
+   }
+   return n;
+}
+
+void upload_models() {
+   // Some bytes, for which the lists always have room.
+   auto n = upload_model<48>(300, 300, 12, 0, 7);
+   require(n.uploads > 15000 && n.avoided > 5000 && n.copies > 4000 && n.settled > 400 && n.early > 100, "all of that happens");
+   require(n.needless * 5 < n.avoided && !n.kept, "and what is taken for busy mostly is");
+   // More pieces than they have room for.
+   n = upload_model<4800>(40, 300, 40, 3000, 11);
+   require(n.uploads > 100000 && n.widened > 30000 && n.avoided > 500 && n.copies > 400 && n.settled > 50 && n.early > 50, "and here, too");
+   require(n.kept > 50, "closed gaps are not written while they are read");
+}
+
 void buffer_controls() {
    byte_ranges();
    index_windows();
+   upload_models();
    const auto lacks = [](const BufferUploadState &state, uint32_t size) {
       std::vector<std::pair<uint32_t, uint32_t>> result;
       state.missing(state.lacks(0, size), [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
@@ -946,73 +1156,279 @@ void buffer_controls() {
    const auto busy = [](const BufferUploadState &state, uint32_t first, uint32_t end) { return state.busy(state.lacks(first, end)); };
    const auto uploaded = [](BufferUploadState &state, uint32_t first, uint32_t end) { state.uploaded(state.lacks(first, end)); };
    using Ranges = std::vector<std::pair<uint32_t, uint32_t>>;
+   struct Uses {
+      uint64_t reads = 1, through = 0; // The last submission which reads the storage, and the last which the GPU has made.
+      uint64_t last() const { return reads; }
+      bool done(uint64_t submission) const { return submission <= through; }
+   } gpu;
+   // For a buffer no draw may still read from: there is nothing to ask.
+   struct Nobody {
+      uint64_t last() const { return 9; }
+      bool done(uint64_t) const { require(false, "nobody asks for a submission which does not matter"); return true; }
+   } nobody;
    for (uint32_t first : {0u, 1u, 7u, 48u, 999u}) {
       for (uint32_t bytes : {0u, 1u, 4u, 16u}) {
          BufferUploadState upload;
          require(!upload.ready && !upload.contentVersion, "buffer starts unallocated");
          upload.created(1024);
          require(upload.ready && current(upload, 0, 1024), "creation uploads the store");
-         upload.written(first, bytes);
+         require(!upload.release(nobody), "and nothing has been read before that");
+         upload.written(first, bytes, gpu);
          require(upload.contentVersion == (bytes ? 1 : 0) && lacks(upload, 1024) == (bytes ? Ranges{{first, first + bytes}} : Ranges{}),
             "exact validated write interval");
          require(busy(upload, 0, 1024) == bool(bytes), "earlier draws may have read everything");
          upload.idle();
-         require(!busy(upload, 0, 1024), "nothing is busy after the last draw completed");
+         require(!busy(upload, 0, 1024) && !upload.release(nobody), "nothing is busy after the last draw completed");
          uploaded(upload, 0, 1024);
          require(lacks(upload, 1024).empty(), "an upload completes the storage");
       }
    }
    BufferUploadState upload;
    upload.created(1024);
-   upload.locked(true, false);
+   upload.locked(true, false, gpu);
    upload.unlocked(0, 64);
    require(!busy(upload, 0, 1024), "the promise covers all draws since creation");
    uploaded(upload, 0, 64);
    upload.read(0, 64);
-   upload.locked(true, false);
+   upload.locked(true, false, gpu);
    upload.unlocked(0, 128);
    require(!busy(upload, 0, 128), "and those since the last lock without it");
    uploaded(upload, 0, 128);
    upload.read(64, 128);
-   upload.locked(false, false); // Reading breaks the promise as well.
+   upload.locked(false, false, gpu); // Reading breaks the promise as well.
    upload.unlocked(0, 0);
-   upload.locked(true, false);
+   upload.locked(true, false, gpu);
    upload.unlocked(120, 80);
    require(busy(upload, 100, 200) && !busy(upload, 200, 1024), "but not those before");
-   require(!upload.prefer_copy(1024) && upload.prefer_copy(80), "small windows are copied while storage is mostly current");
-   for (int i = 0; i < 20; ++i) require(upload.prefer_copy(944) && !upload.prefer_copy(945), "asking costs nothing");
-   upload.copied(900);
-   require(upload.prefer_copy(44) && !upload.prefer_copy(45), "but copies add up");
+   require(!upload.prefer_copy(1), "a copy costs more than filling a storage as small as this one");
    upload.replaced();
    require(!current(upload, 0, 1) && !busy(upload, 0, 1024), "new storage holds nothing and is not in use");
    uploaded(upload, 0, 1024);
    upload.read(300, 400);
-   upload.locked(false, false);
+   upload.locked(false, false, gpu);
    upload.unlocked(200, 100);
    upload.unlocked(400, 100);
    require(lacks(upload, 1024) == Ranges{{200, 300}, {400, 500}} && !busy(upload, 0, 1024) && !busy(upload, 250, 450),
       "what lies between two missing parts may be in use");
    upload.unlocked(399, 1);
    require(busy(upload, 0, 1024) && !busy(upload, 0, 399), "one byte of them may not");
-   upload.locked(false, true);
+   upload.locked(false, true, gpu);
    require(!current(upload, 0, 1) && !upload.prefer_copy(1), "a discarded, fully used storage is replaced at once");
-   // Split the last available range, then repeat the draw without writing.
-   // The evicted gap may still be in flight even without another lock.
-   BufferUploadState sparse;
-   sparse.created(1024);
-   sparse.locked(false, true);
-   sparse.unlocked(0, 1024);
-   sparse.replaced();
-   for (uint32_t i = 0; i < ByteRanges::capacity; ++i) {
-      const uint32_t first = 48 + 96 * i, end = first + 48;
-      uploaded(sparse, first, end);
-      sparse.read(first, end);
-      require(current(sparse, first, end), "repeating a sparse draw needs no upload");
+   // A full list closes older gaps, but never that of the latest upload.
+   {
+      BufferUploadState sparse;
+      constexpr uint32_t bytes = 96 * 512 + 48;
+      sparse.created(bytes);
+      sparse.locked(false, true, gpu);
+      sparse.unlocked(0, bytes);
+      sparse.replaced();
+      for (uint32_t i = 0; i < 512; ++i) {
+         const uint32_t first = 48 + 96 * i, end = first + 48;
+         uploaded(sparse, first, end);
+         sparse.read(first, end);
+         require(current(sparse, first, end), "repeating a sparse draw needs no upload");
+      }
+      require(sparse.may_rewrite(sparse.lacks(48, 96)), "a coalesced gap may still be in use");
+      require(!sparse.may_rewrite(sparse.lacks(0, 48)), "adjacent untouched bytes remain available");
+      constexpr uint32_t middle = 96 * 256; // It has closed the first half of the gaps.
+      auto lack = sparse.lacks(middle - 48, middle + 144);
+      require(lack.gaps && sparse.may_rewrite(lack), "one of several parts is enough");
+      lack = sparse.lacks(middle, middle + 144);
+      require(lack.gaps && !sparse.may_rewrite(lack), "what lies between them is not written");
+      // That holds for a short list, too, as long as it has closed any.
+      uploaded(sparse, 1000, bytes);
+      gpu = {5, 4};
+      lack = sparse.lacks(48, 96);
+      require(!sparse.unhindered() && !sparse.busy(lack), "the list itself is in the way");
+      require(!sparse.fits_in_place(lack, gpu) && !sparse.widen_in_place(&lack, gpu) && lack.first == 48 && lack.end == 96, "no draw or chore uploads it");
+      lack = sparse.lacks(0, 48);
+      require(sparse.fits_in_place(lack, gpu) && sparse.widen_in_place(&lack, gpu) && lack.end == 48, "nobody reads this");
+      gpu.through = 5;
+      lack = sparse.lacks(48, 96);
+      require(sparse.fits_in_place(lack, gpu) && sparse.widen_in_place(&lack, gpu) && lack.first == 48 && lack.end == 96, "now the GPU is through");
+      sparse.idle();
+      require(!sparse.may_rewrite(sparse.lacks(48, 96)), "completed reads are no longer protected");
+      gpu = {1, 0};
    }
-   require(sparse.may_rewrite(sparse.lacks(48, 96)), "a coalesced gap may still be in use");
-   require(!sparse.may_rewrite(sparse.lacks(0, 48)), "adjacent untouched bytes remain available");
-   sparse.idle();
-   require(!sparse.may_rewrite(sparse.lacks(48, 96)), "completed reads are no longer protected");
+   // What is missing beside an upload goes along if the list is long: if it is
+   // not larger, or if there is no room for both sides of it. Never if a draw
+   // may still read it.
+   {
+      constexpr uint32_t apart = 4000, part = 1000;
+      const auto wanted = [&](BufferUploadState &state, uint32_t first, uint32_t end) {
+         auto lack = state.lacks(first, end);
+         return std::tuple(state.widen_in_place(&lack, gpu), lack.first, lack.end);
+      };
+      const auto fits = [](uint32_t first, uint32_t end) { return std::tuple(true, first, end); };
+      for (uint32_t parts : {6u, 7u, 447u, 448u}) {
+         gpu = {1, 0};
+         BufferUploadState holes;
+         holes.created(parts * apart);
+         for (uint32_t i = 0; i < parts; ++i) {
+            holes.locked(true, false, gpu);
+            holes.unlocked(i * apart, part);
+         }
+         const bool many = parts > 6, full = parts > 447;
+         require(holes.unhindered() == !many, "a few are uploaded as they are");
+         require(wanted(holes, 0, 1000) == fits(0, 1000) && wanted(holes, 100, 101) == (full ? fits(0, 101) : fits(100, 101)), "both sides are larger");
+         require(wanted(holes, 400, 500) == (full ? fits(0, 500) : fits(400, 500)) && wanted(holes, 500, 600) == (full ? fits(500, 1000) : fits(500, 600)),
+            "the smaller side");
+         require(wanted(holes, 450, 550) == (full ? fits(0, 1000) : fits(450, 550)), "both are the same");
+         require(wanted(holes, 50, 150) == (many ? fits(0, 150) : fits(50, 150)) && wanted(holes, 900, 960) == (many ? fits(900, 1000) : fits(900, 960)),
+            "one side is not larger");
+         require(wanted(holes, 100, 800) == (many ? fits(0, 1000) : fits(100, 800)), "neither is");
+         require(wanted(holes, 900, 4100) == (many ? fits(0, 5000) : fits(900, 4100)), "beside the first and the last of several parts");
+         holes.idle();
+         holes.read(0, 50);
+         holes.locked(false, false, gpu);
+         require(!holes.unhindered(), "draws may be in the way");
+         require(wanted(holes, 50, 150) == fits(50, 150) && wanted(holes, 0, 100) == std::tuple(false, 0u, 100u), "a draw in flight reads the one side");
+         require(wanted(holes, 900, 960) == (many ? fits(900, 1000) : fits(900, 960)), "but not the other one");
+         gpu.through = 1;
+         require(wanted(holes, 50, 150) == (many ? fits(0, 150) : fits(50, 150)), "until the GPU is through");
+      }
+      gpu = {1, 0};
+   }
+   // What earlier draws read is in use until the GPU is through with the last of them.
+   {
+      BufferUploadState pool;
+      pool.created(1024);
+      gpu = {4, 0};
+      pool.written(0, 64, gpu); // Submission 4 and those before may read everything.
+      uploaded(pool, 0, 64);
+      gpu.reads = 5;
+      pool.read(100, 200);
+      pool.written(100, 100, gpu);
+      require(busy(pool, 100, 200) && !pool.release(gpu) && busy(pool, 100, 200), "nothing is through");
+      uploaded(pool, 100, 200);
+      gpu = {6, 0};
+      pool.read(300, 400);
+      pool.written(0, 1024, gpu);
+      gpu.through = 4;
+      require(busy(pool, 0, 1024) && pool.release(gpu) && busy(pool, 100, 101) && busy(pool, 399, 400), "the later two are not");
+      require(!busy(pool, 0, 100) && !busy(pool, 200, 300) && !busy(pool, 400, 1024) && !pool.release(gpu), "what only the first one had read");
+      gpu.through = 5;
+      require(!pool.release(gpu) && busy(pool, 100, 200), "both are kept as one part");
+      gpu.through = 6;
+      require(pool.release(gpu) && !busy(pool, 0, 1024) && lacks(pool, 1024) == Ranges{{0, 1024}}, "now all are");
+      // New storage is in nobody's use, whenever the old one was read.
+      BufferUploadState renewed;
+      renewed.created(1024);
+      gpu = {1, 0};
+      renewed.written(0, 1024, gpu);
+      gpu.reads = 2;
+      renewed.read(0, 100);
+      renewed.written(0, 1024, gpu);
+      require(busy(renewed, 0, 100) && busy(renewed, 200, 300), "both have been read");
+      renewed.replaced();
+      renewed.read(500, 600);
+      renewed.written(0, 1024, gpu);
+      require(busy(renewed, 500, 600) && !busy(renewed, 0, 500) && !busy(renewed, 600, 1024), "only what has been read of the new one");
+      // The same submission reads on: nothing is to be gained from two parts.
+      pool.replaced();
+      uploaded(pool, 0, 1024);
+      gpu = {8, 7};
+      for (uint32_t i = 0; i < 3; ++i) {
+         pool.read(i * 100, i * 100 + 50);
+         pool.written(i * 100, 50, gpu);
+         gpu.reads += i; // 8, 8, 9 and 11 in the end.
+      }
+      gpu.through = 8;
+      require(pool.release(gpu) && !busy(pool, 0, 150) && busy(pool, 200, 250), "two of three locks in one submission");
+      // A lock of any kind ends a quiet time. Nothing is forgotten before all is there.
+      uint32_t quiet = 0;
+      while (!pool.chore()) ++quiet;
+      require(quiet + 1 == BufferUploadState::chore_draws, "chores are rare");
+      for (uint32_t i = 0; i < 100; ++i) pool.chore();
+      pool.locked(true, false, gpu);
+      for (quiet = 0; !pool.chore(); ++quiet) { }
+      require(quiet + 1 == BufferUploadState::chore_draws, "quiet draws count from the last lock");
+      require(!pool.settled() && pool.chore_lack().first == 0 && pool.chore_lack().end == 250 && pool.chore_lack().gaps, "all that is missing");
+      uploaded(pool, 0, 1024);
+      require(pool.chore_lack().empty() && !pool.settled(), "nothing is left to do");
+      pool.settle();
+      require(!pool.settled(), "but the GPU has not made all draws from before the last lock without the promise");
+      gpu.through = gpu.reads;
+      require(pool.release(gpu) && !pool.release(nobody), "now it has");
+      pool.unlocked(30, 10);
+      pool.settle();
+      require(!pool.settled() && lacks(pool, 1024) == Ranges{{30, 40}}, "but something is missing again");
+      uploaded(pool, 30, 40);
+      pool.settle();
+      require(pool.settled() && !busy(pool, 0, 1024) && !pool.release(nobody), "nobody follows any more");
+      pool.read(500, 600);
+      pool.locked(true, false, gpu);
+      pool.unlocked(0, 100);
+      require(!pool.settled() && !busy(pool, 0, 100), "the promise covers the draws of that time");
+      pool.locked(false, false, gpu);
+      require(busy(pool, 0, 100), "which may have read everything");
+      // The next promise does not cover what was drawn before the last lock
+      // without it, however long ago that was. Submission 1 may read all, 2
+      // reads some of it before that lock and 3 something else after it.
+      for (uint64_t through = 0; through <= 3; ++through) {
+         BufferUploadState waits;
+         waits.created(1024);
+         gpu = {1, 0};
+         waits.written(900, 10, gpu);
+         uploaded(waits, 900, 910);
+         gpu.reads = 2;
+         waits.read(100, 200);
+         waits.locked(false, false, gpu);
+         gpu.reads = 3;
+         for (uint32_t i = 0; i < 3 * BufferUploadState::chore_draws; ++i) {
+            waits.read(500, 600);
+            if (!waits.chore()) continue;
+            require(waits.chore_lack().empty(), "all is there");
+            if (i > BufferUploadState::chore_draws) gpu.through = through; // Some of them come too early.
+            waits.release(gpu);
+            waits.settle();
+         }
+         require(waits.settled() == (through >= 2), "following ends once the GPU is through with 1 and 2");
+         waits.locked(true, false, gpu);
+         waits.unlocked(0, 1024);
+         require(busy(waits, 0, 100) == (through < 1) && busy(waits, 100, 200) == (through < 2) && busy(waits, 200, 1024) == (through < 1),
+            "what unfinished draws from before the last lock read is still in use");
+      }
+      // The meshes of a level: every one is uploaded once, in any order, and
+      // only those are in use which have been drawn.
+      BufferUploadState crowd;
+      constexpr uint32_t meshes = 400, bytes = 100;
+      crowd.created(meshes * bytes);
+      gpu = {1, 0};
+      crowd.locked(false, true, gpu);
+      crowd.unlocked(0, meshes * bytes);
+      crowd.replaced();
+      const auto mesh = [](uint32_t i) { return i * 147 % meshes * bytes; };
+      for (uint32_t i = 0; i < meshes; i += 2) {
+         const auto lack = crowd.lacks(mesh(i), mesh(i) + bytes);
+         require(lack.first == mesh(i) && lack.end == lack.first + bytes && !lack.gaps, "nobody has uploaded it before");
+         crowd.uploaded(lack);
+         crowd.read(mesh(i), mesh(i) + bytes);
+         for (uint32_t j = 0; j < meshes; j += 7) require(current(crowd, mesh(j), mesh(j) + bytes) == (j <= i && !(j & 1)), "and not again");
+      }
+      crowd.locked(false, false, gpu);
+      crowd.unlocked(0, meshes * bytes);
+      for (uint32_t i = 0; i < meshes; ++i) require(busy(crowd, mesh(i), mesh(i) + bytes) == !(i & 1), "drawn before the lock or not");
+      gpu.through = 1;
+      require(crowd.release(gpu) && !busy(crowd, 0, meshes * bytes), "until the GPU is through");
+      // Copies count against new storage as long as the same draws are in the way.
+      BufferUploadState copies;
+      constexpr uint32_t size = 8000, worth = size - 100 - BufferUploadState::copy_cost;
+      copies.created(size);
+      gpu = {1, 0};
+      for (uint32_t round = 0; round < 20; ++round) {
+         copies.read(0, size);
+         copies.written(0, 100, gpu);
+         for (int i = 0; i < 20; ++i)
+            require(busy(copies, 0, 100) && copies.prefer_copy(worth) && !copies.prefer_copy(worth + 1), "asking costs nothing");
+         copies.copied(600);
+         constexpr uint32_t left = worth - 600 - BufferUploadState::copy_cost;
+         require(!copies.release(gpu) && copies.prefer_copy(left) && !copies.prefer_copy(left + 1), "but copies add up");
+         gpu.through = gpu.reads++;
+         require(copies.release(gpu) && !busy(copies, 0, 100), "now they are not in the way");
+         uploaded(copies, 0, 100);
+      }
+   }
    require(resident_vertex_range(256, 16, 32) && resident_vertex_range(256, 0, 0), "direct padded/zero stride bindings");
    require(resident_vertex_range(4096, 2048, 4), "native stride boundary");
    require(!resident_vertex_range(0, 12, 0) && !resident_vertex_range(UINT32_MAX, 12, 0), "signed update-box size boundary");

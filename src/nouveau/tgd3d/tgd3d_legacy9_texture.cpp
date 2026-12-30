@@ -357,7 +357,7 @@ HRESULT update_subresource_locked(LegacyDevice *dev, const D3DDDIARG_UPDATESUBRE
    const uint64_t srcBytes = uint64_t(slices - 1) * srcSlicePitch + uint64_t(rows - 1) * srcPitch + rowBytes;
    if (buffer) {
       std::memmove(surface->bufferData() + box.Left, src, rowBytes);
-      surface->bufferUpload.written(box.Left, rowBytes);
+      surface->bufferUpload.written(box.Left, rowBytes, BufferUses{surface});
       return S_OK;
    }
 

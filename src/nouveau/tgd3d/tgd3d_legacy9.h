@@ -256,6 +256,13 @@ struct Surface {
    RECT bounds(UINT sub = 0) const { return {0, 0, LONG(subWidth(sub)), LONG(subHeight(sub))}; }
 };
 
+// What BufferUploadState wants to know of the GPU.
+struct BufferUses {
+   Surface *buffer; // Once it has GPU storage.
+   uint64_t last() const { return buffer->common()->sliceLastUse; }
+   bool done(uint64_t sequence) const { return sequence_done(buffer->owner->slot.state, sequence); }
+};
+
 // Runtime handles are compared with registered surfaces before any dereference.
 inline Surface *find_surface(LegacyDevice *dev, HANDLE handle)
 {
@@ -308,8 +315,8 @@ VkSampleCountFlags target_sample_counts(Adapter *adapter, DXGI_FORMAT format, UI
 /* How a draw gets a range of an owned buffer. */
 enum class BufferUse {
    Ready, // From the GPU buffer, which holds the range now.
-   Again, // The same, but the buffer has forgotten what this draw asked for
-          // before: its storage may lack it, a write may change it. Ask again.
+   Again, // The same, but in new storage which may lack what this draw asked
+          // for before. Ask again.
    Copy,  // The storage is in use: give this draw a copy from the CPU store
           // and tell bufferUpload.copied(). Asking again changes nothing.
 };

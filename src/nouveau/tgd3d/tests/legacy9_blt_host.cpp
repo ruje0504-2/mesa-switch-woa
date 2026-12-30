@@ -4,6 +4,7 @@
  */
 #include "../tgd3d_legacy9_texture.h"
 #include "../tgd3d_legacy9_registry.h"
+#include "../tgd3d_legacy9_buffer.h"
 #include <vulkan/vulkan_core.h>
 #include <array>
 #include <cassert>
@@ -65,6 +66,7 @@ static bool runtime_is_primary(RuntimeResource *) { return false; }
 static bool runtime_is_displayable(RuntimeResource *r) { return r != nullptr; }
 struct Device {
    HRESULT lost{}; UINT hContext{1};
+   uint64_t completed{}; // submissions the GPU is through with
    struct { HANDLE handle{}; } hRTDevice;
    struct {
       HRESULT ready{}, paced{}; UINT waits{};
@@ -72,6 +74,7 @@ struct Device {
       HRESULT finish() { ++waits; return paced; }
    } framePacer;
 };
+static bool sequence_done(Device *device, uint64_t sequence) { return sequence <= device->completed; }
 static UINT frameSamples, flushes;
 static HRESULT frameResult, flushResult;
 static HRESULT flush_present(Device *) { ++flushes; return flushResult; }
@@ -111,7 +114,16 @@ struct Surface {
    struct Level { BYTE *bytes{}; UINT pitch{}; bool cpuCurrent{}; } *texture{};
    BYTE *external{};
    BYTE *bytes{};
-   struct { UINT offset{}, size{}, calls{}; void written(UINT o, UINT n) { offset = o; size = n; ++calls; } } bufferUpload;
+   // The production state, which also remembers the last write it was told of.
+   struct : BufferUploadState {
+      UINT offset{}, size{}, calls{};
+      template<typename Uses> void written(UINT o, UINT n, const Uses &uses) {
+         offset = o; size = n; ++calls;
+         BufferUploadState::written(o, n, uses);
+      }
+   } bufferUpload;
+   struct Common { uint64_t sliceLastUse{}; } use;
+   Common *common() { return &use; }
    BYTE *bufferData() { return bytes; }
    UINT subresources() const { return 1; }
    UINT subWidth(UINT) const { return 1280; }
@@ -386,6 +398,35 @@ static void test_buffer_handles(LegacyDevice &dev, Surface &texture) {
           bad.foreign.bufferUpload.calls == 0 && bad.unlisted.bufferUpload.calls == 0);
    args.hSrcResource = &source; args.hDstResource = &target; args.SrcRange = {0,16}; args.Offset = 0;
    assert(buffer_blt(&dev,&args) == S_OK && !std::memcmp(to,from,16) && target.bufferUpload.calls == 2);
+   // Without GPU storage there was nothing to follow but the content.
+   assert(target.bufferUpload.contentVersion == 2 && !target.bufferUpload.ready && target.bufferUpload.lacks(0,16).empty());
+   // With it, the next draw has to upload exactly these bytes, but not over
+   // those which a submission still reads: the last one that uses the
+   // destination counts, not that of the source.
+   Device &device = *dev.slot.state;
+   target.bufferUpload.created(16);
+   assert(target.bufferUpload.settled());
+   target.use.sliceLastUse = 5; source.use.sliceLastUse = 9; device.completed = 4;
+   args.SrcRange = {2,8}; args.Offset = 4;
+   assert(buffer_blt(&dev,&args) == S_OK && !std::memcmp(to+4,from+2,8) && target.bufferUpload.contentVersion == 3);
+   const auto lack = target.bufferUpload.lacks(0,16);
+   assert(lack.first == 4 && lack.end == 12 && !lack.gaps && target.bufferUpload.busy(lack));
+   assert(!target.bufferUpload.release(BufferUses{&target}) && target.bufferUpload.busy(lack));
+   device.completed = 5;
+   assert(target.bufferUpload.release(BufferUses{&target}) && !target.bufferUpload.busy(lack));
+   target.bufferUpload.uploaded(lack);
+   assert(target.bufferUpload.lacks(0,16).empty());
+   // What a draw reads after that is in use again when the next copy comes. An
+   // empty or refused copy changes nothing.
+   target.bufferUpload.read(0,8); target.use.sliceLastUse = 6;
+   args.SrcRange = {2,0}; assert(buffer_blt(&dev,&args) == S_OK);
+   args.SrcRange = {10,8}; assert(buffer_blt(&dev,&args) == E_INVALIDARG);
+   target.locked = true; args.SrcRange = {2,8}; assert(buffer_blt(&dev,&args) == D3DERR_INVALIDCALL); target.locked = false;
+   assert(target.bufferUpload.contentVersion == 3 && target.bufferUpload.calls == 3 && target.bufferUpload.lacks(0,16).empty());
+   assert(buffer_blt(&dev,&args) == S_OK && target.bufferUpload.contentVersion == 4);
+   assert(target.bufferUpload.busy(target.bufferUpload.lacks(0,8)) && !target.bufferUpload.busy(target.bufferUpload.lacks(8,16)));
+   assert(!source.bufferUpload.contentVersion && !source.bufferUpload.calls);
+   device.completed = 0;
    for (auto *buffer : {&source, &target}) dev.surfaceIndex.erase(buffer);     // as destroy_resource
    dev.surfaces = listed;
 }
@@ -456,6 +497,7 @@ int main() {
    test_buffer_handles(dev,x);
    std::puts("PASS: legacy9 op5 Present/Present1 entries and early errors, op11 format/flags/HRESULT, same-format success silent");
    std::puts("PASS: legacy9 Present/Present1/BufferBlt read only this device's registered surfaces: destroyed, foreign, unlisted and interior handles are refused untouched");
+   std::puts("PASS: legacy9 BufferBlt tells the production upload state which bytes the storage lacks and which submission still reads them");
    std::puts("PASS: legacy9 windowed Present1 Blt rotating two back-buffer allocations: PresentCb status/failure/removal, device loss and destination destroy by a nested DDI, flush/pacing order, accepted-destination shadow and refused later presents");
    std::puts("PASS: production pfnBlt/copy_color and VkImage usage, full/offset/reverse, failed draw/retry, unchanged same-format copy and rejected controls");
 }
