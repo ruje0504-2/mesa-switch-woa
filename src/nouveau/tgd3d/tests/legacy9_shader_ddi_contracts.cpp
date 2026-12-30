@@ -16,15 +16,19 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
+#include <numeric>
 #include <random>
+#include <thread>
 
 void shader_cache_fail_next_new();
+int program_fail_new_after(int count);
 
 namespace {
 using namespace tgd3d;
 using namespace tgd3d::legacy9;
-std::atomic<unsigned> checks; // Of two threads in native_buffer_streams().
+std::atomic<unsigned> checks; // Some tests have a second thread.
 unsigned creates, destroys, attempts;
 uint64_t completed;
 VkResult backendResult;
@@ -100,7 +104,8 @@ struct NativeIo {
    bool failIndexMap = false, tearingDownDraw = false;
    UINT16 *changeIndexOnMap = nullptr;
    UINT samplerCreates = 0, samplerDestroys = 0, textureUploads = 0;
-   UINT residentCreateAttempts = 0, residentCreates = 0, residentDestroys = 0;
+   UINT residentCreateAttempts = 0, residentCreates = 0, residentDestroys = 0, emptyCreates = 0;
+   std::function<void()> duringCreate; // What the application does while the next such buffer is being made.
    UINT immutableVertexCreateAttempts = 0;
    UINT bufferUpdateAttempts = 0, bufferUpdates = 0, bufferRenames = 0, expectedStride = 12, expectedOffset = 0;
    uint64_t bufferUploadBytes = 0;
@@ -411,7 +416,8 @@ struct NativeFixture : Fixture {
                   desc->pMipInfoList[0].TexelWidth == sizeof(uint32_t));
             }
             CHECK((desc->BindFlags == D3D10_DDI_BIND_VERTEX_BUFFER || desc->BindFlags == D3D10_DDI_BIND_INDEX_BUFFER) &&
-               !desc->MapFlags && desc->pInitialDataUP);
+               !desc->MapFlags && (desc->pInitialDataUP || desc->Usage == D3D10_DDI_USAGE_DEFAULT));
+            if (const auto meanwhile = std::exchange(nativeIo->duringCreate, nullptr)) meanwhile();
             if (nativeIo->failBufferCreate || (desc->BindFlags == D3D10_DDI_BIND_INDEX_BUFFER && nativeIo->failIndexCreate)) {
                nativeIo->failBufferCreate = nativeIo->failIndexCreate = false;
                nativeIo->owner->error = E_OUTOFMEMORY;
@@ -426,13 +432,15 @@ struct NativeFixture : Fixture {
          r->kind = ResKind::Buffer;
          r->size = r->width = desc->pMipInfoList[0].TexelWidth;
          CHECK(r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER || r->bind == D3D10_DDI_BIND_VERTEX_BUFFER || r->bind == D3D10_DDI_BIND_INDEX_BUFFER);
-         CHECK(nativeIo->memory.emplace(r, std::vector<BYTE>(r->width)).second);
+         CHECK(nativeIo->memory.emplace(r, std::vector<BYTE>(r->width, desc->Usage == D3D10_DDI_USAGE_DEFAULT ? 0xcd : 0)).second);
          if (desc->pInitialDataUP) {
             std::memcpy(nativeIo->memory.at(r).data(), desc->pInitialDataUP->pSysMem, r->width);
             nativeIo->bufferUploadBytes += r->width;
-            ++nativeIo->residentCreates;
-            if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) ++nativeIo->indexCreates;
          }
+         if (desc->Usage == D3D10_DDI_USAGE_DYNAMIC) return;
+         nativeIo->emptyCreates += !desc->pInitialDataUP;
+         ++nativeIo->residentCreates;
+         if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) ++nativeIo->indexCreates;
       };
       legacy.graphics.pfnDestroyResource = [](D3D10DDI_HDEVICE d, D3D10DDI_HRESOURCE h) APIENTRY {
          auto *dev = D(d);
@@ -634,7 +642,8 @@ struct NativeFixture : Fixture {
    }
 };
 
-Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool external = false, UINT indexSize = 0, bool drawnLocked = true)
+Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool external = false, UINT indexSize = 0, bool drawnLocked = true,
+                       bool dynamic = false)
 {
    D3DDDI_SURFACEINFO info{};
    info.Width = size;
@@ -648,6 +657,7 @@ Surface *native_buffer(NativeFixture &f, const void *bytes, UINT size, bool exte
    desc.Flags.VertexBuffer = !indexSize;
    desc.Flags.IndexBuffer = indexSize != 0;
    desc.Flags.MightDrawFromLocked = drawnLocked;
+   desc.Flags.Dynamic = dynamic;
    CHECK(!f.table.pfnCreateResource && f.table.pfnCreateResource2(&f.legacy, &desc) == S_OK);
    return static_cast<Surface *>(desc.hResource);
 }
@@ -1415,7 +1425,8 @@ void native_nested_locks()
 // may change what they were given. Up to three streams, often of the same
 // buffer, which is written in every way between the draws, also while they
 // come: the application may hold several locks at a time. With a queue the
-// driver learns of all this later, but for the locks it can give at once.
+// driver learns of all this later, but for the locks it can give at once. Now
+// and then a new buffer takes the place of one.
 void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
 {
    constexpr UINT size = 4096;
@@ -1503,13 +1514,20 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
       std::vector<std::pair<UINT, UINT>> promised; // What earlier ones read, if none of that may change.
       std::vector<Held> held;
       bool async, unlocking; // How it got its locks, and whether Unlock() may still be in the queue.
+      bool fresh, drawn;     // Its first draw may still be in the queue, and one has been put there.
       HANDLE cookie;         // Of a store which Rename() has not been told of.
    } buffers[2]{};
    const auto fill = [&](BYTE *at, UINT bytes) { while (bytes--) *at++ = BYTE(1 + pick(0x90)); }; // Neither marker.
+   const auto create = [&](Buffer &b) {
+      b.surface = native_buffer(f, b.bytes.data(), size, false, 0, true, pick(2));
+      b.promised.clear();
+      b.async = b.unlocking = b.drawn = false;
+      b.fresh = true;
+   };
    for (auto &b : buffers) {
       b.bytes.resize(size);
       fill(b.bytes.data(), size);
-      b.surface = native_buffer(f, b.bytes.data(), size);
+      create(b);
    }
    std::array<UINT16, 256> numbers;
    for (UINT i = 0; i < numbers.size(); ++i) numbers[i] = UINT16(i);
@@ -1517,22 +1535,37 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
    const D3DDDIARG_SETINDICES bound{indices, 2};
    CHECK(t.pfnSetIndices(device, &bound) == S_OK);
    struct { UINT buffer, offset, stride; } streams[3];
-   const auto bind = [&](UINT i) {
-      streams[i] = {pick(3) == 0, 4 * pick(256), 4 * (sizes[i] / 4 + pick(4))};
+   const auto set = [&](UINT i) {
       const D3DDDIARG_SETSTREAMSOURCE args{i, buffers[streams[i].buffer].surface, streams[i].offset, streams[i].stride};
       queue.call([&, args] { CHECK(t.pfnSetStreamSource(device, &args) == S_OK); });
+   };
+   const auto bind = [&](UINT i) {
+      streams[i] = {pick(3) == 0, 4 * pick(256), 4 * (sizes[i] / 4 + pick(4))};
+      set(i);
    };
    for (UINT i = 0; i < 3; ++i) bind(i);
    const auto finish = [&] {
       queue.finish();
-      for (auto &b : buffers) b.unlocking = false;
+      for (auto &b : buffers) {
+         b.unlocking = false;
+         b.fresh = b.fresh && !b.drawn;
+      }
    };
    const auto rename = [&](Buffer &b) {
       if (const HANDLE cookie = std::exchange(b.cookie, nullptr))
          queue.call([&, cookie, surface = b.surface] { CHECK(rename_async(f, surface, cookie) == S_OK); });
    };
-   UINT together = 0, drawnLocked = 0, nested = 0, atOnce = 0, unnamed = 0, issued = 0;
-   bool rests = false;
+   const auto unlock = [&](Buffer &b) {
+      if (b.async) {
+         CHECK(unlock_async(f, b.surface) == S_OK);
+         return;
+      }
+      b.unlocking = queued;
+      const D3DDDIARG_UNLOCK args{b.surface};
+      queue.call([&, args] { CHECK(t.pfnUnlock(device, &args) == S_OK); });
+   };
+   UINT together = 0, drawnLocked = 0, nested = 0, atOnce = 0, unnamed = 0, issued = 0, stops = 0;
+   bool rests = false, stopped = false; // Whether the device grants no locks any more.
    for (UINT step = 0; step < 8000; ++step) {
       const UINT what = pick(20);
       if (what < 3) bind(what);
@@ -1547,14 +1580,23 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
             AsyncLock lock{E_NOTIMPL, nullptr, nullptr};
             bool forgets = kind >= 2; // Whether it allows to change what earlier draws read.
             if (queued) {
-               // No driver could keep that from draws which are still in the queue.
-               if (inner && b.async && (forgets = forgets && pick(2))) finish();
-               lock = lock_async(f, b.surface, promise * asyncPromise | discard * asyncDiscard | asyncRange, first, bytes);
+               UINT flags = promise * asyncPromise | discard * asyncDiscard | asyncRange;
+               if (inner && b.async && forgets) {
+                  // No driver could keep that from draws which are still in the
+                  // queue, see native_async_nested(). So it may only happen if
+                  // there are none, which the runtime says or does not say.
+                  if ((forgets = pick(2))) finish();
+                  if (forgets && pick(4)) flags |= asyncUnqueued;
+                  else stops += !std::exchange(stopped, true);
+               }
+               lock = lock_async(f, b.surface, flags, first, bytes);
                if (inner) CHECK(SUCCEEDED(lock.result) == b.async);
-               else CHECK(SUCCEEDED(lock.result) ? promise != discard : promise == discard || b.unlocking);
+               else if (SUCCEEDED(lock.result)) CHECK(promise != discard && !stopped);
+               else CHECK(promise == discard || stopped || b.unlocking || (promise && b.fresh && calls == CallQueue::Thread));
             }
             if (lock.cookie) {
-               std::memcpy(b.bytes.data(), lock.data - first, size); // Of the next draws, whatever it is.
+               // Whatever is in the new store, the next draws may read it.
+               std::memcpy(b.bytes.data(), static_cast<const BufferStore *>(lock.cookie)->bytes.get(), size);
                unnamed += b.cookie != nullptr;
                b.cookie = lock.cookie;
                if (!pick(3)) rename(b);
@@ -1589,14 +1631,8 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
          }
          if (pick(3)) {
             b.held.erase(lock);
-            const D3DDDIARG_UNLOCK unlock{b.surface};
-            if (b.async) {
-               CHECK(unlock_async(f, b.surface) == S_OK);
-            } else {
-               b.unlocking = queued;
-               queue.call([&, unlock] { CHECK(t.pfnUnlock(device, &unlock) == S_OK); });
-               if (queued && pick(2)) finish();
-            }
+            unlock(b);
+            if (queued && !b.async && pick(2)) finish();
             if (queued && b.held.empty() && !pick(3)) rename(b);
          }
       } else if (what == 9) {
@@ -1621,6 +1657,7 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
             for (UINT at = from; at <= last; at += streams[i].stride)
                vertices[i].insert(vertices[i].end(), &b.bytes[at], &b.bytes[at] + sizes[i]);
             b.promised.emplace_back(from, last + sizes[i]);
+            b.drawn = true;
             together += i && streams[i].buffer == streams[0].buffer;
             drawnLocked += !b.held.empty();
          }
@@ -1643,14 +1680,33 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
             CHECK(gpu.draws == draws + 1);
          });
       }
+      if (!pick(200)) {
+         auto &b = buffers[pick(2)];
+         rename(b);
+         for (; !b.held.empty(); b.held.pop_back()) unlock(b);
+         queue.call([&, old = b.surface] {
+            gpu.reads.erase(std::remove_if(gpu.reads.begin(), gpu.reads.end(), [&](const Read &r) { return r.buffer == R(old->resource()); }),
+                            gpu.reads.end());
+            CHECK(t.pfnDestroyResource(device, old) == S_OK);
+         });
+         finish(); // Before each call which returns something.
+         create(b);
+         for (UINT i = 0; i < 3; ++i)
+            if (&buffers[streams[i].buffer] == &b) set(i);
+      }
       if (!queued) continue;
       if (!pick(200)) { // Buffers which nobody draws from come and go.
          finish();
          Surface *other = native_buffer(f, nullptr, 64);
          const AsyncLock lock = lock_async(f, other, pick(2) ? asyncDiscard : asyncPromise);
-         CHECK(lock.result == S_OK && (pick(2) || unlock_async(f, other) == S_OK));
+         CHECK(lock.result == (stopped ? E_NOTIMPL : S_OK) && (stopped || pick(2) || unlock_async(f, other) == S_OK));
          if (pick(2)) queue.call([&, other, lock] { CHECK(rename_async(f, other, lock.cookie) == S_OK); });
          queue.call([&, other] { CHECK(t.pfnDestroyResource(device, other) == S_OK); });
+      }
+      if (stopped && !pick(15)) { // Now it is another one.
+         finish();
+         CHECK(std::exchange(f.legacy.async.stopped, false));
+         stopped = false;
       }
       if (!pick(50)) rests = !rests;
       for (UINT i = rests ? 0 : pick(4); i; --i) queue.step();
@@ -1658,15 +1714,18 @@ void native_buffer_streams(uint32_t seed, CallQueue::Kind calls)
    for (auto &b : buffers) rename(b);
    finish();
    CHECK(gpu.draws == issued && issued > 2500 && together > 2500 && drawnLocked > 1000 && nested > 100);
-   CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100);
-   if (queued) {
-      const AsyncLocks &locks = f.legacy.async;
-      std::printf("buffers locked while calls wait: %u at once, %u refused, %u renamed, %u without Rename, up to %zu calls\n",
-                  locks.granted, locks.refused, locks.renamed, unnamed, queue.longest());
-      check_async(f);
-      CHECK(!locks.waiting && atOnce > 1000 && locks.refused > 50 && locks.renamed > 100 && unnamed > 1 && queue.longest() > 30);
-      for (const auto &b : buffers) CHECK(!std::memcmp(b.surface->ownedBytes.get(), b.bytes.data(), size));
-   }
+   CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100 && f.io.residentCreates > 20);
+   const AsyncLocks &locks = f.legacy.async;
+   CHECK(queued ? locks.called() && !locks.waiting && locks.stopped == stopped : !locks.called() && !f.io.emptyCreates);
+   check_async(f);
+   for (const auto &b : buffers) CHECK(!std::memcmp(b.surface->ownedBytes.get(), b.bytes.data(), size));
+   if (queued)
+      std::printf("buffers locked while calls wait: %u at once, %u refused, %u renamed, %u without Rename, %u times stopped, "
+                  "%u of %u storages begun empty, up to %zu calls\n", locks.granted, locks.refused, locks.renamed, unnamed, stops,
+                  f.io.emptyCreates, f.io.residentCreates, queue.longest());
+   // How far a thread gets behind is up to the system.
+   if (calls == CallQueue::Later)
+      CHECK(atOnce > 1000 && locks.refused > 50 && locks.renamed > 100 && unnamed > 1 && stops > 10 && f.io.emptyCreates > 10 && queue.longest() > 30);
    completed = completedBefore;
    f.device.submitted = 0;
 }
@@ -7436,6 +7495,8 @@ void legacy9_shader_ddi_contracts()
    native_nested_locks();
    native_async_locks();
    native_async_overwrites();
+   native_async_nested();
+   native_async_first_draws();
    for (const auto calls : {CallQueue::None, CallQueue::Later, CallQueue::Thread})
       for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed, calls);
    shader_storage_rebind();

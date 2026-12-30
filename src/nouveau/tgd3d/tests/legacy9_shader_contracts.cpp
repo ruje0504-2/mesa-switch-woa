@@ -931,6 +931,22 @@ void buffer_controls() {
    require(busy(upload, 0, 1024) && !busy(upload, 0, 399), "one byte of them may not");
    upload.locked(false, true);
    require(!current(upload, 0, 1) && !upload.prefer_copy(1), "a discarded, fully used storage is replaced at once");
+   // Storage which begins empty gets its bytes draw by draw, so what they read
+   // counts from the first one on and not only from the first lock.
+   BufferUploadState empty;
+   empty.created(1024, false);
+   require(empty.ready && !empty.settled() && !empty.contentVersion && lacks(empty, 1024) == Ranges{{0, 1024}} && !busy(empty, 0, 1024),
+      "an empty storage lacks everything and nobody uses it");
+   uploaded(empty, 64, 128);
+   empty.read(64, 128);
+   require(lacks(empty, 1024) == Ranges{{0, 64}, {128, 1024}} && !empty.settled(), "a draw uploads its own part");
+   require(empty.prefer_copy(128) && !empty.prefer_copy(129), "another storage would cost an allocation and that part");
+   empty.locked(true, false);
+   empty.unlocked(0, 1024);
+   require(!busy(empty, 0, 1024), "which the promise covers");
+   empty.locked(false, false);
+   require(busy(empty, 0, 1024) && busy(empty, 127, 128) && !busy(empty, 0, 64) && !busy(empty, 128, 1024),
+      "and without it that part alone is in use");
    require(resident_vertex_range(256, 16, 32) && resident_vertex_range(256, 0, 0), "direct padded/zero stride bindings");
    require(resident_vertex_range(4096, 2048, 4), "native stride boundary");
    require(!resident_vertex_range(0, 12, 0) && !resident_vertex_range(UINT32_MAX, 12, 0), "signed update-box size boundary");

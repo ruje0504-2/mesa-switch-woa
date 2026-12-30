@@ -64,7 +64,7 @@ void check_async(const NativeFixture &f)
       noted += buffer.noted;
       CHECK(!buffer.waiting == !buffer.newest && (!buffer.newest || !buffer.newest->next));
       CHECK(res->isBuffer() || (!buffer.locks && !buffer.noted && !buffer.waiting && !buffer.spare));
-      CHECK(buffer.noted || buffer.written.empty());
+      CHECK(!buffer.claimed && (buffer.noted || (buffer.written.empty() && !buffer.overwrites)));
       for (const auto *list : {buffer.waiting, buffer.spare})
          for (; list; list = list->next) CHECK(list->bytes && list->bytes != res->ownedBytes);
    }
@@ -158,6 +158,25 @@ void native_async_locks()
    own->system = true; // In the pool for system memory, but with a store of the driver.
    CHECK(refuses(own, asyncNotice | asyncUnqueued) && untouched(external));
    own->system = false;
+   {
+      // For a buffer there is a count, so it has to be a lock like any other.
+      // While Lock() has the buffer all locks are left to that one's count.
+      constexpr UINT notice = asyncNotice | asyncUnqueued;
+      for (UINT also : {8u, 0x10u, 0x80u, UINT(asyncPromise | asyncDiscard)}) CHECK(refuses(external, notice | also));
+      CHECK(refuses(external, notice | asyncRange, size) && refuses(external, notice | asyncRange, 1, size));
+      external->lockable = false;
+      CHECK(refuses(external, notice));
+      external->lockable = true;
+      D3DDDIARG_LOCK lock{external};
+      D3DDDIARG_UNLOCK unlock{external};
+      lock.Flags.NotifyOnly = unlock.Flags.NotifyOnly = 1;
+      CHECK(t.pfnLock(device, &lock) == S_OK && refuses(external, notice) && refuses(external, notice | asyncPromise));
+      CHECK(t.pfnLock(device, &lock) == S_OK && external->furtherLocks == 1 && refuses(external, notice));
+      CHECK(t.pfnUnlock(device, &unlock) == S_OK && refuses(external, notice) && t.pfnUnlock(device, &unlock) == S_OK && !external->locked);
+      for (UINT kind : {0u, UINT(asyncPromise), UINT(asyncDiscard), UINT(asyncRange)})
+         CHECK(lock_async(f, external, notice | kind, 8, 8).result == S_OK && unlock_async(f, external, 1) == S_OK);
+      CHECK(untouched(external) && !locks.stopped);
+   }
 
    // Appending: the store which draws use, and every draw looks for what came
    // since the one before, as long as the lock is held.
@@ -232,6 +251,18 @@ void native_async_locks()
       check_async(f);
    }
 
+   // A draw looks once more for what was written before the store which the
+   // application has now, however long it keeps that one locked.
+   CHECK(lock_async(f, own, asyncPromise | asyncRange, 64, 64).result == S_OK && unlock_async(f, own) == S_OK);
+   {
+      const AsyncLock kept = lock_async(f, own, asyncDiscard);
+      CHECK(kept.cookie && look(STALE_STREAMS) && lacks_only(own, 64, 128) && !locks.noted);
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      CHECK(look(0) && missing(own).empty() && unlock_async(f, own) == S_OK && rename_async(f, own, kept.cookie) == S_OK);
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      drop_spares(f, own);
+   }
+
    // Several at once. Their order is that of the locks, and one which the
    // runtime has left out is not wanted any more.
    {
@@ -259,6 +290,67 @@ void native_async_locks()
       own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
    }
 
+   // What was written into the store before a Rename is nothing that the next
+   // draw should look for, even if a later store is waiting already.
+   for (const bool last : {false, true}) {
+      for (Surface *buffer : {last ? indices : own, last ? own : indices}) {
+         for (UINT kind : {asyncPromise, asyncUnqueued}) CHECK(lock_async(f, buffer, kind | asyncRange, 64, 64).result == S_OK);
+         CHECK(unlock_async(f, buffer) == S_OK && unlock_async(f, buffer) == S_OK && buffer->async.overwrites);
+      }
+      AsyncLock given[2];
+      for (auto &lock : given) {
+         lock = lock_async(f, own, asyncDiscard);
+         CHECK(lock.cookie && unlock_async(f, own) == S_OK && own->async.noted);
+      }
+      CHECK(rename_async(f, own, given[0].cookie) == S_OK && own->async.waiting && !own->async.noted && locks.noted == indices);
+      check_async(f);
+      CHECK(lacks_only(own, 0, size));
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      CHECK(look(STALE_INDICES) && missing(own).empty() && lacks_only(indices, 64, 128) && !locks.noted);
+      indices->bufferUpload.uploaded(indices->bufferUpload.lacks(0, size));
+      CHECK(rename_async(f, own, given[1].cookie) == S_OK && look(0) && lacks_only(own, 0, size));
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+   }
+
+   // A lock which promises nothing concerns the store it is for. As long as that
+   // one waits for Rename, nobody overwrites what draws have read.
+   const auto overwritten = [&] { // Of the first 16 bytes, which a draw has read.
+      BufferUploadState upload = own->bufferUpload;
+      upload.unlocked(0, 16);
+      return upload.busy(upload.lacks(0, 16));
+   };
+   {
+      own->bufferUpload.idle();
+      own->bufferUpload.read(0, 16);
+      const AsyncLock whole = lock_async(f, own, asyncDiscard);
+      CHECK(whole.cookie && !locks.stopped && lock_async(f, own, 0).data == whole.data && locks.stopped && !locks.noted);
+      CHECK(look(0) && !overwritten() && rename_async(f, own, whole.cookie) == S_OK);
+      own->bufferUpload.idle();
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      own->bufferUpload.read(0, 16);
+      CHECK(!overwritten() && look(STALE_STREAMS) && overwritten());
+      CHECK(unlock_async(f, own) == S_OK && unlock_async(f, own) == S_OK && look(STALE_STREAMS));
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      // The device has stopped to grant locks, but for the memory of the runtime.
+      const uint32_t granted = locks.granted, refused = locks.refused;
+      for (Surface *buffer : {own, indices})
+         for (UINT kind : {asyncPromise, asyncDiscard}) CHECK(refuses(buffer, kind) && refuses(buffer, kind | asyncUnqueued | asyncRange, 8, 8));
+      CHECK(untouched(own) && untouched(indices) && locks.granted == granted && locks.refused == refused + 8);
+      CHECK(lock_async(f, external, asyncNotice | asyncUnqueued).result == S_OK && lock_async(f, external, 0).result == S_OK);
+      CHECK(unlock_async(f, external) == S_OK && unlock_async(f, external) == S_OK);
+      locks.stopped = false;
+      // It does not if nothing is in the queue which could want the old bytes,
+      // or if they are the runtime's own.
+      own->bufferUpload.idle();
+      own->bufferUpload.read(0, 16);
+      CHECK(!overwritten());
+      CHECK(lock_async(f, own, asyncPromise).result == S_OK && lock_async(f, own, asyncUnqueued).result == S_OK && !locks.stopped);
+      CHECK(unlock_async(f, own) == S_OK && unlock_async(f, own) == S_OK && look(STALE_STREAMS) && overwritten());
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      CHECK(lock_async(f, external, asyncNotice | asyncUnqueued).result == S_OK && lock_async(f, external, 0).result == S_OK && !locks.stopped);
+      CHECK(unlock_async(f, external) == S_OK && unlock_async(f, external) == S_OK);
+   }
+
    // After the first lock none may fail, whatever it asks for, and there is no
    // second store. A draw or Rename may come at any time between them.
    std::minstd_rand random(9);
@@ -284,6 +376,7 @@ void native_async_locks()
       BYTE *const before = own->ownedBytes.get(), *data = before;
       HANDLE cookie = nullptr;
       UINT first = size, end = 0;
+      bool stopped = false, unpromised = false;
       const auto rename = [&] {
          CHECK(own->ownedBytes.get() == before && rename_async(f, own, cookie) == S_OK && own->ownedBytes.get() == data);
          CHECK(lacks_only(own, 0, size) && !own->async.waiting);
@@ -304,6 +397,11 @@ void native_async_locks()
             CHECK(data != before);
          }
          CHECK(lock.data == data + start && missing(own).empty());
+         if (i && (flags & (asyncPromise | asyncDiscard)) != asyncPromise) {
+            unpromised = true; // Until the last lock is gone.
+            stopped |= !(flags & asyncUnqueued);
+         }
+         CHECK(locks.stopped == stopped);
          first = std::min(first, start);
          end = std::max(end, stop);
          if (own->ownedBytes.get() == data) writes(start, stop);
@@ -313,7 +411,10 @@ void native_async_locks()
          }
          if (i == looks) {
             const bool changes = locks.noted;
+            own->bufferUpload.idle();
+            own->bufferUpload.read(0, 16);
             CHECK(look(changes ? STALE_STREAMS : 0) && taken() == changes && changes == (!discard || i >= renamed));
+            CHECK(overwritten() == (changes && unpromised));
             if (changes) writes(first, end); // Whoever looks before the end has to look again.
          }
       }
@@ -323,7 +424,15 @@ void native_async_locks()
          CHECK(!locks.noted);
          rename();
       }
-      CHECK(look(locks.noted ? STALE_STREAMS : 0) && taken() == (!discard || renamed < count) && !locks.noted);
+      own->bufferUpload.idle();
+      own->bufferUpload.read(0, 16);
+      const bool changes = locks.noted;
+      CHECK(look(changes ? STALE_STREAMS : 0) && taken() == changes && changes == (!discard || renamed < count) && !locks.noted);
+      CHECK(overwritten() == (changes && unpromised));
+      CHECK(lock_async(f, own, asyncPromise).result == (stopped ? E_NOTIMPL : S_OK) && unlock_async(f, own) == (stopped ? E_INVALIDARG : S_OK));
+      CHECK(look(stopped ? 0 : STALE_STREAMS) && locks.stopped == stopped);
+      own->bufferUpload.uploaded(own->bufferUpload.lacks(0, size));
+      locks.stopped = false; // As if it were another device.
    }
 
    // The loss of the device does not concern the store.
@@ -336,8 +445,13 @@ void native_async_locks()
 
    // Without memory for another store Lock() has to do, which needs none.
    drop_spares(f, own);
-   shader_cache_fail_next_new();
-   CHECK(lock_async(f, own, asyncDiscard).result == D3DDDIERR_WASSTILLDRAWING && untouched(own));
+   for (int left : {0, 1}) { // Not for its entry in the list, or not for the bytes.
+      const uint32_t granted = locks.granted, refused = locks.refused;
+      CHECK(program_fail_new_after(left) == -1);
+      const HRESULT result = lock_async(f, own, asyncDiscard).result;
+      CHECK(program_fail_new_after(-1) == 0 && result == D3DDDIERR_WASSTILLDRAWING && untouched(own));
+      CHECK(locks.granted == granted && locks.refused == refused + 1);
+   }
    CHECK(lock_async(f, own, asyncDiscard).result == S_OK && unlock_async(f, own) == S_OK);
 
    // The application may not get ahead without end, and with a buffer larger
@@ -378,34 +492,52 @@ void native_async_locks()
    own->bufferUpload.ready = indices->bufferUpload.ready = false; // There is no storage which could be destroyed.
 }
 
+// Draws triangles whose vertices are three floats each.
+struct TriangleFixture : NativeFixture {
+   static constexpr UINT triangle = 36;
+   TriangleFixture()
+   {
+      const HANDLE device = &legacy;
+      install_async_functions(&table);
+      const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff};
+      const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+      D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+      D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+      CHECK(table.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && table.pfnCreatePixelShader(device, &p, ps) == S_OK);
+      CHECK(table.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK && table.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
+      const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+      D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
+      decl.NumVertexElements = 1;
+      CHECK(table.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK && table.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+      legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
+         nativeIo->expectedIndexOffset = D(h)->indexOffset + 2 * start; // Wherever the indices of the application are.
+         cpu_draw(h, count, start, base, true);
+      };
+   }
+   void bind(Surface *vertices, Surface *indices = nullptr)
+   {
+      const D3DDDIARG_SETSTREAMSOURCE stream{0, vertices, 0, 12};
+      const D3DDDIARG_SETINDICES bound{indices, 2};
+      CHECK(table.pfnSetStreamSource(&legacy, &stream) == S_OK && (!indices || table.pfnSetIndices(&legacy, &bound) == S_OK));
+   }
+};
+
 // A lock without the promise can only be one inside of another one: the first
 // would have been refused. It gets the same store all the same, and then the
 // application may change what the GPU still reads.
 void native_async_overwrites()
 {
-   constexpr UINT triangle = 36;
-   NativeFixture f;
+   TriangleFixture f;
+   constexpr UINT triangle = f.triangle;
    auto &t = f.table;
    auto &io = f.io;
    HANDLE device = &f.legacy;
-   install_async_functions(&t);
-   const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff};
-   const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
-   D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
-   D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
-   CHECK(t.pfnCreateVertexShaderFunc(device, &v, vs) == S_OK && t.pfnCreatePixelShader(device, &p, ps) == S_OK);
-   CHECK(t.pfnSetVertexShaderFunc(device, v.ShaderHandle) == S_OK && t.pfnSetPixelShader(device, p.ShaderHandle) == S_OK);
-   const D3DDDIVERTEXELEMENT element{0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
-   D3DDDIARG_CREATEVERTEXSHADERDECL decl{};
-   decl.NumVertexElements = 1;
-   CHECK(t.pfnCreateVertexShaderDecl(device, &decl, &element) == S_OK && t.pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
    std::array<FLOAT, 18> model{1, 2, 3, 4, 5, 6, 7, 8, 9};
    auto *buffer = native_buffer(f, model.data(), sizeof(model));
-   const D3DDDIARG_SETSTREAMSOURCE stream{0, buffer, 0, 12};
    D3DDDIARG_DRAWPRIMITIVE args{};
    args.PrimitiveType = D3DPT_TRIANGLELIST;
    args.PrimitiveCount = 1;
-   CHECK(t.pfnSetStreamSource(device, &stream) == S_OK);
+   f.bind(buffer);
    const auto draw = [&] {
       std::copy_n(model.begin(), 9, io.expected.begin());
       return t.pfnDrawPrimitive(device, &args, nullptr) == S_OK;
@@ -421,6 +553,7 @@ void native_async_overwrites()
          CHECK(inner.result == S_OK && inner.data == buffer->ownedBytes.get() && !inner.cookie);
          if (drawn == 2) CHECK(draw());
          const bool promise = (flags & asyncPromise) && !(flags & asyncDiscard);
+         CHECK(std::exchange(f.legacy.async.stopped, false) == !promise); // Go on as if it had not been noticed.
          const UINT seen = io.vertexMaps, changed = io.bufferRenames, updates = io.bufferUpdates;
          if (!promise) { // Otherwise only the same bytes once more.
             for (UINT i = 0; i < 9; ++i) model[i] += 1;
@@ -438,6 +571,7 @@ void native_async_overwrites()
    for (const bool promise : {false, true}) {
       const AsyncLock whole = lock_async(f, buffer, asyncDiscard), inner = lock_async(f, buffer, promise ? asyncPromise : 0u);
       CHECK(whole.cookie && inner.result == S_OK && inner.data == whole.data && !inner.cookie);
+      CHECK(std::exchange(f.legacy.async.stopped, false) == !promise);
       std::memcpy(whole.data, model.data(), sizeof(model));
       CHECK(rename_async(f, buffer, whole.cookie) == S_OK);
       do CHECK(draw());
@@ -455,12 +589,7 @@ void native_async_overwrites()
    std::array<FLOAT, 45> several{}; // Five triangles, one after the other.
    const UINT16 numbers[]{0, 1, 2};
    auto *triangles = native_buffer(f, several.data(), sizeof(several)), *indices = native_buffer(f, numbers, sizeof(numbers), false, 2);
-   const D3DDDIARG_SETINDICES bound{indices, 2};
-   CHECK(t.pfnSetIndices(device, &bound) == S_OK);
-   f.legacy.graphics.pfnDrawIndexed = [](D3D10DDI_HDEVICE h, UINT count, UINT start, INT base) APIENTRY {
-      nativeIo->expectedIndexOffset = D(h)->indexOffset + 2 * start; // Wherever the indices of the application are.
-      cpu_draw(h, count, start, base, true);
-   };
+   f.bind(triangles, indices);
    const D3DDDIARG_DRAWPRIMITIVE2 args2{D3DPT_TRIANGLELIST, 0, 1};
    const D3DDDIARG_DRAWINDEXEDPRIMITIVE indexed{D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1};
    D3DDDIARG_DRAWINDEXEDPRIMITIVE2 indexed2{};
@@ -480,5 +609,295 @@ void native_async_overwrites()
              i == 3 ? t.pfnDrawIndexedPrimitive(device, &indexed) : t.pfnDrawIndexedPrimitive2(device, &indexed2, 2, numbers, nullptr)) == S_OK);
       CHECK(io.draws == draws + 1 && !f.legacy.async.noted && missing(triangles).empty() && f.device.vb[0].buffer == R(triangles->resource()));
    }
-   CHECK(t.pfnDestroyResource(device, buffer) == S_OK && t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+   CHECK(t.pfnDestroyResource(device, buffer) == S_OK);
+}
+
+// An application goes round and round in a buffer with D3DLOCK_NOOVERWRITE and
+// draws what it has written. One lock is still held when it locks once more to
+// write over the beginning, which a draw in the queue has yet to read. That
+// second lock must not be refused, and it is of the same memory. The driver
+// cannot keep the old bytes for the draw: neither function tells where in the
+// queue it is. So this one draw gets the new ones, as it would from any other
+// driver. But from then on locks are left to Lock(), for which the runtime
+// empties its queue, and every draw gets what it was given.
+void native_async_nested()
+{
+   for (UINT flags : {0u, UINT(asyncRange), UINT(asyncDiscard), UINT(asyncPromise | asyncDiscard)}) {
+      for (const bool waits : {true, false}) {
+         TriangleFixture f;
+         auto &t = f.table;
+         const HANDLE device = &f.legacy;
+         const AsyncLocks &locks = f.legacy.async;
+         f.io.drawsInFlight = true;
+         CallQueue queue(CallQueue::Later);
+         std::array<FLOAT, 18> model;
+         std::iota(model.begin(), model.end(), 1.f);
+         auto *buffer = native_buffer(f, model.data(), sizeof(model), false, 0, false, true);
+         auto *other = native_buffer(f, model.data(), sizeof(model));
+         f.bind(buffer);
+         UINT made = 0, atOnce = 0;
+         FLOAT behind = 0; // By how much a draw finds other vertices than it was given.
+         const auto draw = [&](UINT n) { // One of the two triangles, with the vertices that the application has now.
+            std::array<FLOAT, 9> vertices;
+            std::copy_n(&model[9 * n], 9, vertices.begin());
+            queue.call([&, n, vertices] {
+               for (UINT i = 0; i < 9; ++i) f.io.expected[i] = vertices[i] + behind;
+               f.io.expectedOffset = n * f.triangle;
+               D3DDDIARG_DRAWPRIMITIVE args{};
+               args.PrimitiveType = D3DPT_TRIANGLELIST;
+               args.PrimitiveCount = 1;
+               args.VStart = 3 * n;
+               CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK);
+               ++made;
+            });
+         };
+         // As the runtime does it: Lock() if LockAsync() refuses, behind all calls so far.
+         const auto lock = [&](UINT kind, UINT n) {
+            const AsyncLock result = lock_async(f, buffer, kind, n * f.triangle, f.triangle);
+            atOnce += SUCCEEDED(result.result);
+            if (result.cookie) queue.call([&, result] { CHECK(rename_async(f, buffer, result.cookie) == S_OK); });
+            if (SUCCEEDED(result.result)) return result;
+            queue.finish();
+            D3DDDIARG_LOCK args{};
+            args.hResource = buffer;
+            args.Flags.NoOverwrite = kind & asyncPromise ? 1 : 0;
+            args.Flags.Discard = kind & asyncDiscard ? 1 : 0;
+            args.Flags.RangeValid = kind & asyncRange ? 1 : 0;
+            args.Range.Offset = n * f.triangle;
+            args.Range.Size = f.triangle;
+            CHECK(t.pfnLock(device, &args) == S_OK);
+            return AsyncLock{E_NOTIMPL, static_cast<BYTE *>(args.pSurfData), nullptr};
+         };
+         const auto unlock = [&](const AsyncLock &held) {
+            if (SUCCEEDED(held.result)) {
+               CHECK(unlock_async(f, buffer) == S_OK);
+               return;
+            }
+            const D3DDDIARG_UNLOCK args{buffer};
+            queue.call([&, args] { CHECK(t.pfnUnlock(device, &args) == S_OK); });
+         };
+         const auto write = [&](BYTE *at, UINT n) {
+            for (UINT i = 9 * n; i < 9 * n + 9; ++i) model[i] += 9;
+            std::memcpy(at, &model[9 * n], f.triangle);
+         };
+
+         draw(0);
+         if (!waits) queue.finish();
+         AsyncLock second = lock(asyncPromise | asyncRange, 1);
+         CHECK(second.result == S_OK && second.data == buffer->ownedBytes.get() + f.triangle);
+         write(second.data, 1);
+         const AsyncLock again = lock(flags | (waits ? 0u : UINT(asyncUnqueued)), 0);
+         CHECK(again.result == S_OK && !again.cookie && again.data == buffer->ownedBytes.get() && !buffer->async.waiting);
+         CHECK(locks.stopped == waits && atOnce == 2);
+         write(again.data, 0);
+         unlock(again);
+         unlock(second);
+         if (waits) {
+            behind = 9;
+            CHECK(queue.step() && made == 1);
+            behind = 0;
+         }
+         draw(0);
+         draw(1);
+
+         // The same over and over again, and the runtime asks each time.
+         atOnce = 0;
+         const uint32_t refused = locks.refused;
+         for (UINT round = 0; round < 6; ++round) {
+            if (!waits) queue.finish(); // It says then that no call refers to the buffer.
+            if (round == 3) { // Now with all of the buffer.
+               second = lock(asyncDiscard, 0);
+               write(second.data, 0);
+               write(second.data + f.triangle, 1);
+            } else {
+               second = lock(asyncPromise | asyncRange, 1);
+               write(second.data, 1);
+            }
+            const AsyncLock inner = lock(flags | (waits ? 0u : UINT(asyncUnqueued)), 0);
+            write(inner.data, 0);
+            unlock(inner);
+            unlock(second);
+            draw(0);
+            draw(1);
+         }
+         CHECK(locks.stopped == waits && atOnce == (waits ? 0 : 12) && locks.refused - refused == (waits ? 12 : 0));
+         for (UINT kind : {asyncPromise, asyncDiscard})
+            CHECK(lock_async(f, other, kind).result == (waits ? E_NOTIMPL : S_OK) && unlock_async(f, other) == (waits ? E_INVALIDARG : S_OK));
+         queue.finish();
+         CHECK(made == 15 && !buffer->locked && !buffer->async.locks);
+      }
+   }
+}
+
+// The first draw makes the storage of a buffer and may fill all of it, unless
+// the application can be writing somewhere else in the store, which it may do
+// with its promise. Then that and every later draw gets what it reads.
+void native_async_first_draws()
+{
+   using Bytes = std::vector<BYTE>;
+   constexpr UINT count = 8;
+   for (const bool indexed : {false, true}) {
+      TriangleFixture f;
+      auto &t = f.table;
+      auto &io = f.io;
+      const HANDLE device = &f.legacy;
+      AsyncLocks &locks = f.legacy.async;
+      std::array<FLOAT, 9 * count> model;
+      std::iota(model.begin(), model.end(), 100.f);
+      std::array<UINT16, 3 * count> numbers;
+      std::iota(numbers.begin(), numbers.end(), UINT16(0));
+      // What is drawn lies in one buffer, or the indices of it do.
+      auto *vertices = indexed ? native_buffer(f, model.data(), sizeof(model)) : nullptr;
+      const UINT part = indexed ? 6 : f.triangle, size = part * count;
+      Bytes data(size);
+      std::memcpy(data.data(), indexed ? static_cast<const void *>(numbers.data()) : model.data(), size);
+      Surface *buffer = nullptr;
+      const auto renew = [&](bool dynamic) {
+         if (buffer) CHECK(t.pfnDestroyResource(device, buffer) == S_OK);
+         buffer = native_buffer(f, data.data(), size, false, indexed ? 2 : 0, true, dynamic);
+         f.bind(indexed ? vertices : buffer, indexed ? buffer : nullptr);
+      };
+      const auto draw = [&](UINT n) {
+         std::copy_n(&model[9 * n], 9, io.expected.begin());
+         io.expectedOffset = indexed ? 0 : n * f.triangle;
+         const UINT draws = io.draws;
+         HRESULT hr;
+         if (indexed) {
+            const D3DDDIARG_DRAWINDEXEDPRIMITIVE args{D3DPT_TRIANGLELIST, 0, 0, 3 * count, 3 * n, 1};
+            hr = t.pfnDrawIndexedPrimitive(device, &args);
+         } else {
+            D3DDDIARG_DRAWPRIMITIVE args{};
+            args.PrimitiveType = D3DPT_TRIANGLELIST;
+            args.PrimitiveCount = 1;
+            args.VStart = 3 * n;
+            hr = t.pfnDrawPrimitive(device, &args, nullptr);
+         }
+         CHECK(io.draws == draws + SUCCEEDED(hr) && !buffer->async.claimed);
+         return hr;
+      };
+      const auto lock = [&](UINT kind, UINT n) { return lock_async(f, buffer, kind | asyncRange, n * part, part); };
+      const auto unlock = [&] { return unlock_async(f, buffer) == S_OK; };
+      // Whether the storage has these parts of the store and nothing else.
+      const auto has = [&](std::initializer_list<UINT> parts) {
+         const Bytes &storage = io.memory.at(R(buffer->resource()));
+         for (UINT i = 0; i < size; ++i) {
+            const bool given = std::find(parts.begin(), parts.end(), i / part) != parts.end();
+            if (storage[i] != (given ? buffer->ownedBytes[i] : 0xcd)) return false;
+         }
+         return true;
+      };
+      const std::initializer_list<UINT> all{0, 1, 2, 3, 4, 5, 6, 7};
+      const auto filled = [&] { return has(all) && missing(buffer).empty(); };
+      UINT creates = 0, empty = 0;
+      const auto created = [&](UINT with, UINT without) { // Since one asked last.
+         creates += with + without;
+         empty += without;
+         return io.residentCreates == creates && io.emptyCreates == empty;
+      };
+
+      // The runtime does not use LockAsync, or has not needed it so far.
+      for (const bool dynamic : {false, true}) {
+         renew(dynamic);
+         CHECK(draw(3) == S_OK && created(1 + (indexed && !dynamic), 0) && filled() && buffer->bufferUpload.settled());
+         CHECK(draw(4) == S_OK && !io.bufferUpdates && created(0, 0) && !locks.called());
+      }
+
+      // Now it does, whatever comes of it. Dynamic buffers begin empty from now
+      // on. The application can have its locks during that, too.
+      CHECK(lock_async(f, buffer, 0).result == E_NOTIMPL && locks.called() && !locks.granted);
+      renew(true);
+      io.duringCreate = [&] { // On its thread, in the middle of the draw.
+         const AsyncLock held = lock(asyncPromise, 6);
+         CHECK(held.result == S_OK && held.data == buffer->ownedBytes.get() + 6 * part);
+         std::memset(held.data, 0x7f, part);
+      };
+      CHECK(draw(2) == S_OK && created(0, 1) && has({2}) && missing(buffer) == (Ranges{{0, 2 * part}, {3 * part, size}}));
+      std::memcpy(&buffer->ownedBytes[6 * part], &data[6 * part], part);
+      CHECK(draw(6) == S_OK && has({2, 6}) && draw(1) == S_OK && has({1, 2, 6}) && unlock());
+      for (UINT n : all) CHECK(draw(n) == S_OK);
+      CHECK(filled() && created(0, 0) && !io.bufferRenames && !io.vertexMaps && !buffer->bufferUpload.settled());
+      // Which parts draws have read is known from the first one on.
+      renew(true);
+      io.drawsInFlight = true;
+      CHECK(draw(1) == S_OK && created(0, 1) && draw(2) == S_OK && has({1, 2}));
+      const auto busy = [&](UINT n) {
+         BufferUploadState upload = buffer->bufferUpload;
+         upload.written(n * part, part);
+         return upload.busy(upload.lacks(n * part, (n + 1) * part));
+      };
+      CHECK(!busy(0) && busy(1) && busy(2) && !busy(3));
+      io.drawsInFlight = false;
+
+      // Any other buffer gets everything at once. Only while that is being read
+      // the application has to do without this store, but may have another one.
+      renew(false);
+      uint32_t refused = locks.refused;
+      HANDLE cookie = nullptr;
+      io.duringCreate = [&] {
+         CHECK(lock(asyncPromise, 6).result == E_NOTIMPL && locks.refused == refused + 1);
+         const AsyncLock whole = lock_async(f, buffer, asyncDiscard);
+         CHECK(whole.result == S_OK && (cookie = whole.cookie) != nullptr);
+         std::memcpy(whole.data, data.data(), size);
+         CHECK(unlock() && lock(asyncPromise, 5).data == whole.data + 5 * part && unlock());
+      };
+      CHECK(draw(2) == S_OK && created(1, 0) && filled() && buffer->bufferUpload.settled() && !buffer->async.noted);
+      CHECK(rename_async(f, buffer, cookie) == S_OK && draw(6) == S_OK && created(0, 0));
+      renew(false);
+      io.duringCreate = [&] { CHECK(lock(asyncPromise, 6).result == E_NOTIMPL && unlock_async(f, buffer) == E_INVALIDARG); };
+      CHECK(draw(2) == S_OK && created(1, 0) && filled());
+      const AsyncLock after = lock(asyncPromise, 6);
+      CHECK(after.data == buffer->ownedBytes.get() + 6 * part && unlock() && draw(6) == S_OK);
+
+      // But not if a lock of this store is held already.
+      renew(false);
+      const AsyncLock held = lock(asyncPromise, 6);
+      CHECK(held.result == S_OK);
+      std::memset(held.data, 0x7f, part);
+      io.duringCreate = [&] { CHECK(lock(asyncPromise, 7).result == S_OK && unlock()); };
+      CHECK(draw(2) == S_OK && created(0, 1) && has({2}));
+      std::memcpy(held.data, &data[6 * part], part);
+      CHECK(unlock() && draw(6) == S_OK && has({2, 6}));
+      // A lock of one which is still waiting does not matter.
+      renew(false);
+      const AsyncLock later = lock_async(f, buffer, asyncDiscard);
+      CHECK(later.cookie && draw(2) == S_OK && created(1, 0) && filled());
+      std::memcpy(later.data, data.data(), size);
+      CHECK(unlock() && rename_async(f, buffer, later.cookie) == S_OK && draw(3) == S_OK);
+
+      // A failure leaves nothing behind that would keep the application or the
+      // next draw from it.
+      for (const bool dynamic : {false, true}) {
+         renew(dynamic);
+         (indexed ? io.failIndexCreate : io.failBufferCreate) = true;
+         CHECK(draw(2) == E_OUTOFMEMORY && !buffer->bufferUpload.ready && created(0, 0));
+         CHECK(lock(asyncPromise, 6).result == S_OK && unlock() && draw(2) == S_OK && created(!dynamic, dynamic));
+         CHECK(dynamic ? has({2}) : filled());
+      }
+      renew(true);
+      (indexed ? io.failIndexUpload : io.failBufferUpload) = true;
+      CHECK(draw(2) == E_OUTOFMEMORY && buffer->bufferUpload.ready && created(0, 1) && has({}) && lacks_only(buffer, 0, size));
+      CHECK(draw(2) == S_OK && created(0, 0) && has({2}));
+
+      // Both threads at the same time. A sanitizer sees whether the draw reads
+      // what the application writes, for nothing orders the two: the flags only
+      // make sure that they meet.
+      for (const bool dynamic : {true, false}) {
+         renew(dynamic);
+         std::atomic<bool> making{false}, tried{false};
+         io.duringCreate = [&] {
+            making.store(true, std::memory_order_relaxed);
+            while (!tried.load(std::memory_order_relaxed)) std::this_thread::yield();
+         };
+         CallQueue queue(CallQueue::Thread);
+         queue.call([&] { CHECK(draw(2) == S_OK); });
+         while (!making.load(std::memory_order_relaxed)) std::this_thread::yield();
+         const AsyncLock meanwhile = lock(asyncPromise, 6);
+         CHECK(meanwhile.result == (dynamic ? S_OK : E_NOTIMPL));
+         if (dynamic) std::memset(meanwhile.data, 0x7f, part);
+         tried.store(true, std::memory_order_relaxed);
+         queue.finish();
+         CHECK(created(!dynamic, dynamic) && (dynamic ? has({2}) && unlock() : filled()));
+      }
+      check_async(f);
+   }
 }

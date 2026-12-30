@@ -952,6 +952,8 @@ static void legacy9_initialization_contract()
 
 // The runtime calls the driver from a thread of its own if there are LockAsync,
 // UnlockAsync and Rename.
+int program_fail_new_after(int count);
+
 static void legacy9_runtime_worker_contract()
 {
    using namespace legacy9;
@@ -992,6 +994,11 @@ static void legacy9_runtime_worker_contract()
          unlock.hResource = buffer.hResource;
          D3DDDIARG_RENAME rename{};
          rename.hResource = buffer.hResource;
+         // A device tells at its end how it went if there was a single call, even
+         // one that failed for want of memory.
+         CHECK(!locks.called() && program_fail_new_after(0) == -1);
+         const HRESULT failed = table.pfnLockAsync(device, &lock);
+         CHECK(program_fail_new_after(-1) == 0 && failed == D3DDDIERR_WASSTILLDRAWING && locks.called() && locks.refused == 1);
          for (UINT i = 0; i < 2; ++i) {
             CHECK(table.pfnLockAsync(device, &lock) == S_OK && lock.pSurfData && lock.hCookie && locks.waiting == 256);
             CHECK(lock.Pitch == 256 && lock.SlicePitch == 256 && table.pfnUnlockAsync(device, &unlock) == S_OK);
@@ -1001,7 +1008,7 @@ static void legacy9_runtime_worker_contract()
             CHECK(table.pfnFlush1(device, 0) == S_OK && locks.spare == 256);
             if (i) CHECK(table.pfnFlush1(device, D3DDDI_TRIM_MEMORY) == S_OK && !locks.spare);
          }
-         CHECK(locks.granted == 2 && locks.renamed == 2 && !locks.refused);
+         CHECK(locks.granted == 2 && locks.renamed == 2 && locks.refused == 1);
          // The device goes with stores of every kind and a lock.
          CHECK(table.pfnLockAsync(device, &lock) == S_OK && (rename.hCookie = lock.hCookie) != nullptr && table.pfnUnlockAsync(device, &unlock) == S_OK);
          CHECK(table.pfnRename(device, &rename) == S_OK && table.pfnLockAsync(device, &lock) == S_OK && lock.hCookie == rename.hCookie);

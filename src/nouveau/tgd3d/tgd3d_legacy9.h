@@ -226,6 +226,7 @@ struct Surface {
    UINT lockedOffset = 0, lockedBytes = 0; // Of a buffer, with all of its locks.
    UINT furtherLocks = 0; // Of a locked buffer, beyond the first.
    bool mightDrawLocked = false, allowLockedDraw = false;
+   bool dynamic = false; // A buffer made to be written all the time.
    bool isBuffer() const { return format == DXGI_FORMAT_UNKNOWN; }
    BYTE *bufferData() const { return external ? external : ownedBytes.get(); }
    bool system, target, lockable, locked = false, write = false, hasShadow = false, shadowCurrent = false;

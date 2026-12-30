@@ -18,6 +18,16 @@
  *
  * Any other lock has to wait until the queue is empty. LockAsync refuses it,
  * whereupon the runtime empties the queue and calls Lock.
+ *
+ * A buffer which is locked already is another matter. A driver must not refuse
+ * a further lock then ("Handling Multiple Locks" in the WDK documentation), and
+ * all of them have the same memory: Microsoft's own driver for this interface
+ * (D3D9On12) ignores the flags of such a lock, goes by those of the first one
+ * and returns no cookie. So if an application uses it to overwrite what a draw
+ * in the queue has yet to read, no driver can help that draw. It gets no chance
+ * to refuse, does not know the queue and is not told when the draw is through.
+ * Lock() has none of these problems. The first time that this could happen we
+ * stop to grant locks to this application, see AsyncLocks::stopped.
  */
 #pragma once
 #include "tgd3d_legacy9_buffer.h"
@@ -74,11 +84,16 @@ struct BufferStore {
 struct AsyncBuffer {
    BufferStore *waiting = nullptr, *newest = nullptr; /* the first and the last one which wait for Rename */
    BufferStore *spare = nullptr;                      /* for the next D3DLOCK_DISCARD */
-   uint32_t locks = 0, first = 0, end = 0;            /* how many are held, and what they cover together */
+   /* How many locks are held and what they cover together. They are locks of
+    * the newest store: of the one which draws use if none is waiting. */
+   uint32_t locks = 0, first = 0, end = 0;
+   bool unpromised = false; /* one of them may change what draws before it read */
+   bool claimed = false;    /* a draw is reading all of the store which draws use */
    /* What the application may have written into the store which draws use, since
-    * one looked there. AsyncLocks::noted leads to all buffers with such notes. */
+    * one looked there. AsyncLocks::noted leads to the buffers with such notes
+    * and to no others. */
    ByteRanges written;
-   bool overwrites = false; /* without having promised to keep what draws before it read */
+   bool overwrites = false; /* some of that with a lock which was unpromised */
    bool noted = false;
    Surface *nextNoted = nullptr;
 
@@ -101,7 +116,13 @@ struct AsyncLocks {
    AsyncMutex mutex;
    std::atomic<Surface *> noted{nullptr};
    size_t waiting = 0, spare = 0;                  /* bytes of all buffers */
-   uint32_t granted = 0, renamed = 0, refused = 0; /* how often, for the trace */
+   uint32_t granted = 0, renamed = 0, refused = 0; /* how often */
+   /* An application has locked a buffer once more, without the promise to keep
+    * what draws read and while the queue may have such draws. From then on the
+    * device grants no first lock any more, so that the queue is always empty
+    * when that application writes. */
+   bool stopped = false;
+   bool called() const { return granted | refused; } /* the runtime uses LockAsync */
 };
 
 }

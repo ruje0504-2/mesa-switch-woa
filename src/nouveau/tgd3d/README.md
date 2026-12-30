@@ -215,18 +215,26 @@ DDI调用放入队列，由runtime的一个线程按顺序调用驱动，设置�
   `take_async_writes()`转告`BufferUploadState`。锁仍被持有时每次绘制都重新上传它的范围，应用可以边写边画。
 - 其他锁（包括纹理的锁）返回`E_NOTIMPL`，由`Lock`处理。等待`Rename`的存储合计超过32 MiB或内存不足时返回
   `D3DDDIERR_WASSTILLDRAWING`，runtime同样改用`Lock`。保留备用的存储也以32 MiB为限，系统要求裁减内存时释放。
-- 缓冲已经锁定时，后续的锁不会失败，并得到同一份存储。其中没有承诺`NO_OVERWRITE`的，在全部解锁之前都视为可能
-  改写GPU正在读取的顶点。
 - 绘制不因这样的锁被拒绝：它可能在锁定之前就已排入队列，驱动无从分辨。
+- 缓冲已经锁定时，后续的锁不能失败
+  （[Handling Multiple Locks](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/handling-multiple-locks)），
+  并得到同一份存储。其中没有承诺`NO_OVERWRITE`的，在全部解锁之前都视为可能改写GPU正在读取的顶点。
+- 如果应用用这样的锁改写了队列中绘制尚未读取的内容，那一次绘制会读到新内容。驱动既不能拒绝这个锁，也无从得知它
+  在队列中的位置和绘制何时执行完，因此无法替绘制保留原值；微软自己的同类驱动D3D9On12也只按第一个锁的标志处理。
+  所以设备第一次遇到这种锁就停止授予新的异步锁（`AsyncLocks::stopped`），此后的锁都由`Lock`在队列执行完之后
+  处理，每次绘制都读到当时的内容。runtime注明队列中没有引用（`NoExistingReferences`）时不受影响。
+- 缓冲第一次用于绘制时才创建GPU存储，而应用可能正按`NO_OVERWRITE`写同一份存储的其他区间。没有锁时，绘制先登记
+  （`claim_store()`）再一次上传全部内容，在此期间拒绝新的`NO_OVERWRITE`锁，由`Lock`等绘制完成。锁已经被持有，
+  或者缓冲是动态的而runtime在用`LockAsync`时，存储从空开始，每次绘制只读取和上传自己用到的区间。
 
-该文档还要求自行处理多处理器优化的驱动不提供这三个函数。前述编译着色器的线程既不处理DDI调用，也不调用runtime
-回调，不属于这种情况，两者并存。runtime启用自己的线程时是否仍置位`AllowMultithreading`，公开文档没有说明；若不
-置位，着色器照旧在创建调用中编译，可用`TGD3D_SHADER_THREADS=1`对照。
+关于多处理器的那份文档还要求自行处理这种优化的驱动不提供这三个函数。前述编译着色器的线程既不处理DDI调用，也不
+调用runtime回调，不属于这种情况，两者并存。runtime启用自己的线程时是否仍置位`AllowMultithreading`，公开文档没有
+说明；若不置位，着色器照旧在创建调用中编译，可用`TGD3D_SHADER_THREADS=1`对照。
 
 `TGD3D_RUNTIME_WORKER=0`不提供这三个函数，恢复原来的调用方式，供对照。ETW事件`LEGACY9`的操作12记录设备的第一次
-和所有被拒绝的`LockAsync`，操作13在设备销毁时记录拒绝、成功和`Rename`的次数；没有操作13说明runtime没有使用
-它们。契约测试见`tests/legacy9_async_locks.inc`，其中的队列`tests/call_queue.h`按微软文档编写，也以真实线程运行；
-真正的runtime和实机尚未验证。
+和所有被拒绝的`LockAsync`，操作13在设备销毁时记录拒绝、成功和`Rename`的次数，结果为`S_FALSE`表示设备后来停止
+授予异步锁；没有操作13说明runtime没有使用它们。契约测试见`tests/legacy9_async_locks.inc`，其中的队列
+`tests/call_queue.h`按微软文档编写，也以真实线程运行；真正的runtime和实机尚未验证。
 
 ## 与配套 NVK 的直接绑定
 

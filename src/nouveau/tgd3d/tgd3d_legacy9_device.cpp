@@ -126,6 +126,7 @@ HRESULT create_buffer(LegacyDevice *dev, D3DDDIARG_CREATERESOURCE *args, bool di
    res->system = system;
    res->lockable = !args->Flags.NotLockable;
    res->mightDrawLocked = args->Flags.MightDrawFromLocked;
+   res->dynamic = args->Flags.Dynamic;
    if (args->Pool == D3DDDIPOOL_SYSTEMMEM && desc.pSysMem) {
       res->external = static_cast<BYTE *>(const_cast<void *>(desc.pSysMem));
    } else {
@@ -705,18 +706,34 @@ bool runtime_memory(const Surface *res, UINT sub)
    return res->system && sub < res->subresources() && (res->texture ? !res->texture[sub].owned : res->external != nullptr);
 }
 
+// The functions which get AsyncLocks need its mutex.
+
 // From now on the application may write there into the store which draws use.
 void note_writes(AsyncLocks &locks, Surface *res, UINT first, UINT end)
 {
    AsyncBuffer &buffer = res->async;
    buffer.written.add(first, end);
+   buffer.overwrites |= buffer.unpromised;
    if (std::exchange(buffer.noted, true)) return;
    buffer.nextNoted = locks.noted.load(std::memory_order_relaxed);
    locks.noted.store(res, std::memory_order_relaxed);
 }
 
-// Called with the mutex. If there is no store for D3DLOCK_DISCARD it tells the
-// size of the one it needs and wants to be called again with that.
+// Draws have nothing to look for there any more.
+void drop_notes(AsyncLocks &locks, Surface *res)
+{
+   AsyncBuffer &buffer = res->async;
+   buffer.written.clear();
+   buffer.overwrites = false;
+   if (!std::exchange(buffer.noted, false)) return;
+   Surface *before = nullptr;
+   for (Surface *at = locks.noted.load(std::memory_order_relaxed); at != res; at = at->async.nextNoted) before = at;
+   if (before) before->async.nextNoted = buffer.nextNoted;
+   else locks.noted.store(buffer.nextNoted, std::memory_order_relaxed);
+}
+
+// If there is no store for D3DLOCK_DISCARD this tells the size of the one it
+// needs and wants to be called again with that.
 HRESULT lock_with_mutex(LegacyDevice *dev, D3DDDIARG_LOCKASYNC *args, std::unique_ptr<BufferStore> &fresh, UINT *wanted)
 {
    AsyncLocks &locks = dev->async;
@@ -734,12 +751,20 @@ HRESULT lock_with_mutex(LegacyDevice *dev, D3DDDIARG_LOCKASYNC *args, std::uniqu
       // After the first one none may fail, and all of them get the same store.
       buffer.first = std::min(buffer.first, range.first);
       buffer.end = std::max(buffer.end, range.end);
-      buffer.overwrites |= !flags.NoOverwrite || flags.Discard;
+      if (!flags.NoOverwrite || flags.Discard) {
+         buffer.unpromised = true;
+         // Draws in the queue may still need what this one overwrites.
+         locks.stopped |= !flags.NoExistingReferences && !res->external;
+      }
    } else {
       D3DDDI_LOCKASYNCFLAGS known{};
       known.NoOverwrite = known.Discard = known.RangeValid = known.NoExistingReferences = 1;
-      if (!notice && ((flags.Value & ~known.Value) || flags.NoOverwrite == flags.Discard || !range_exists(res, *args) ||
-          res->external || !res->lockable || __atomic_load_n(&res->locked, __ATOMIC_RELAXED))) return E_NOTIMPL;
+      known.NotifyOnly = notice;
+      // Lock() has the buffer already, or has to say what is wrong.
+      if ((flags.Value & ~known.Value) || (flags.NoOverwrite && flags.Discard) || !range_exists(res, *args) ||
+          !res->lockable || __atomic_load_n(&res->locked, __ATOMIC_RELAXED)) return E_NOTIMPL;
+      if (!notice && (locks.stopped || res->external || !(flags.NoOverwrite || flags.Discard) ||
+          (flags.NoOverwrite && buffer.claimed && !buffer.waiting))) return E_NOTIMPL;
       if (!notice && flags.Discard) {
          if (res->width > AsyncLocks::most_waiting - locks.waiting) return D3DDDIERR_WASSTILLDRAWING;
          BufferStore *store = buffer.spare;
@@ -758,6 +783,7 @@ HRESULT lock_with_mutex(LegacyDevice *dev, D3DDDIARG_LOCKASYNC *args, std::uniqu
       }
       buffer.first = range.first;
       buffer.end = range.end;
+      buffer.unpromised = false;
    }
    ++buffer.locks;
    if (!buffer.waiting && !res->external) note_writes(locks, res, range.first, range.end);
@@ -779,14 +805,17 @@ HRESULT APIENTRY lock_async(HANDLE h, D3DDDIARG_LOCKASYNC *args)
       UINT wanted = 0;
       {
          AsyncScope between(locks.mutex);
-         first = !(locks.granted | locks.refused);
+         first = !locks.called();
          hr = lock_with_mutex(static_cast<LegacyDevice *>(h), args, fresh, &wanted);
          if (!wanted) ++(SUCCEEDED(hr) ? locks.granted : locks.refused);
       }
       if (!wanted) break;
       fresh.reset(new (std::nothrow) BufferStore{});
       if (fresh) fresh->bytes.reset(new (std::nothrow) BYTE[wanted]());
-      if (!fresh || !fresh->bytes) break; // Lock() gets by without.
+      if (fresh && fresh->bytes) continue;
+      AsyncScope between(locks.mutex);
+      ++locks.refused; // Lock() gets by without.
+      break;
    }
    if (first || FAILED(hr)) trace(TGD3D_TRACE_LEGACY9, hr, (UINT64_C(12) << 32) | args->Flags.Value, args->SubResourceIndex);
    return hr;
@@ -836,9 +865,8 @@ HRESULT APIENTRY rename_buffer(HANDLE h, const D3DDDIARG_RENAME *args)
          old->next = list;
          list = old;
       }
-      // The notes tell of the store before.
-      buffer.written.clear();
-      buffer.overwrites = buffer.overwrites && buffer.locks;
+      // What has been noted is about the store before.
+      drop_notes(locks, res);
       if (!buffer.waiting) {
          buffer.newest = nullptr;
          if (buffer.locks) note_writes(locks, res, buffer.first, buffer.end);
@@ -1265,8 +1293,9 @@ HRESULT APIENTRY destroy_device(HANDLE h)
       dev->surfaceIndex.clear();
       while (dev->surfaces) destroy_resource(dev, dev->surfaces);
    }, dev);
-   if (const AsyncLocks &locks = dev->async; locks.granted | locks.refused)
-      trace(TGD3D_TRACE_LEGACY9, S_OK, (UINT64_C(13) << 32) | locks.refused, uint64_t(locks.granted) << 32 | locks.renamed);
+   if (const AsyncLocks &locks = dev->async; locks.called())
+      trace(TGD3D_TRACE_LEGACY9, locks.stopped ? S_FALSE : S_OK, (UINT64_C(13) << 32) | locks.refused,
+            uint64_t(locks.granted) << 32 | locks.renamed);
    delete dev;
    return S_OK;
 }
@@ -1425,6 +1454,24 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
    return dev->error;
 }
 
+// Whether a draw may read everything in the store. The application can write
+// there within the locks which it holds, and within one that it gets while the
+// draw is at it. Such a lock is refused until the draw returns the store. A
+// buffer which is probably being locked all the time is not worth that.
+static bool claim_store(AsyncLocks &locks, Surface *buffer)
+{
+   AsyncScope between(locks.mutex);
+   AsyncBuffer &async = buffer->async;
+   const bool held = async.locks && !async.waiting;
+   return async.claimed = !held && !(buffer->dynamic && locks.called());
+}
+
+static void return_store(AsyncLocks &locks, Surface *buffer)
+{
+   AsyncScope between(locks.mutex);
+   buffer->async.claimed = false;
+}
+
 HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use)
 {
    if (!buffer || !buffer->isBuffer() || buffer->external || buffer->locked || first >= end || end > buffer->width ||
@@ -1436,6 +1483,9 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
    auto &table = dev->graphics;
    *use = BufferUse::Ready;
    if (!upload.ready) {
+      // Everything at once saves later draws the trouble. Otherwise each one
+      // uploads what it reads, where the application has promised not to write.
+      const bool whole = claim_store(dev->async, buffer);
       D3D10DDI_MIPINFO mip{buffer->width, 1, 1, buffer->width, 1, 1};
       const D3D10_DDIARG_SUBRESOURCE_UP initial{buffer->bufferData(), buffer->width, buffer->width};
       D3D10DDIARG_CREATERESOURCE desc{};
@@ -1443,12 +1493,14 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       desc.Usage = D3D10_DDI_USAGE_DEFAULT;
       desc.BindFlags = buffer->indexSize ? D3D10_DDI_BIND_INDEX_BUFFER : D3D10_DDI_BIND_VERTEX_BUFFER;
       desc.pMipInfoList = &mip;
-      desc.pInitialDataUP = &initial;
+      desc.pInitialDataUP = whole ? &initial : nullptr;
       desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
       table.pfnCreateResource(dev->handle(), &desc, buffer->resource(), {});
+      if (whole) return_store(dev->async, buffer);
       if (FAILED(dev->error)) return dev->error;
-      upload.created(buffer->width);
-   } else if (auto lack = upload.lacks(first, end); !lack.empty()) {
+      upload.created(buffer->width, whole);
+   }
+   if (auto lack = upload.lacks(first, end); !lack.empty()) {
       bool busy = upload.busy(lack);
       if (busy && sequence_done(dev->slot.state, buffer->common()->sliceLastUse)) {
          upload.idle();
@@ -1493,7 +1545,7 @@ void tgd3d::legacy9::take_async_writes(LegacyDevice *dev)
       AsyncBuffer &buffer = res->async;
       Surface *const next = buffer.nextNoted;
       res->bufferUpload.locked(!buffer.overwrites, false);
-      buffer.overwrites = buffer.overwrites && buffer.locks; // It can go on with that.
+      buffer.overwrites = false;
       buffer.written.parts(buffer.written.cover(0, res->width),
                            [&](UINT first, UINT end) { res->bufferUpload.unlocked(first, end - first); });
       buffer.written.clear();
@@ -1502,6 +1554,7 @@ void tgd3d::legacy9::take_async_writes(LegacyDevice *dev)
       if (buffer.noted) {
          // It may be writing right now. The next draw has to look again.
          buffer.written.assign(buffer.first, buffer.end);
+         buffer.overwrites = buffer.unpromised;
          buffer.nextNoted = still;
          still = res;
       }
@@ -1514,14 +1567,9 @@ void tgd3d::legacy9::take_async_writes(LegacyDevice *dev)
 void tgd3d::legacy9::forget_async(LegacyDevice *dev, Surface *res)
 {
    AsyncLocks &locks = dev->async;
-   AsyncBuffer &buffer = res->async;
-   for (const BufferStore *store = buffer.waiting; store; store = store->next) locks.waiting -= res->width;
-   for (const BufferStore *store = buffer.spare; store; store = store->next) locks.spare -= res->width;
-   if (!std::exchange(buffer.noted, false)) return;
-   Surface *before = nullptr;
-   for (Surface *at = locks.noted.load(std::memory_order_relaxed); at != res; at = at->async.nextNoted) before = at;
-   if (before) before->async.nextNoted = buffer.nextNoted;
-   else locks.noted.store(buffer.nextNoted, std::memory_order_relaxed);
+   for (const BufferStore *store = res->async.waiting; store; store = store->next) locks.waiting -= res->width;
+   for (const BufferStore *store = res->async.spare; store; store = store->next) locks.spare -= res->width;
+   drop_notes(locks, res);
 }
 
 void tgd3d::legacy9::install_async_functions(D3DDDI_DEVICEFUNCS *table)

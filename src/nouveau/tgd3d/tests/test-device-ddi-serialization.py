@@ -27,7 +27,7 @@ legacy_sources = "\n".join(p.read_text() for p in root.glob("tgd3d_legacy9*.cpp"
 assert re.findall(r"table->(pfn\w+)\s*=", legacy_sources) == ["pfnLockAsync", "pfnUnlockAsync", "pfnDestroyDevice"]
 at_once = legacy_sources[legacy_sources.index("bool runtime_memory("):legacy_sources.index("HRESULT APIENTRY rename_buffer(")]
 at_once = re.sub(r"//.*", "", at_once)
-assert at_once.count("AsyncScope between(") == 2 and "APIENTRY lock_async(" in at_once and "APIENTRY unlock_async(" in at_once
+assert at_once.count("AsyncScope between(") == 3 and "APIENTRY lock_async(" in at_once and "APIENTRY unlock_async(" in at_once
 assert not re.search(r"\b(slot|error|stale|graphics|bufferUpload|begin)\b", at_once)
 assert "TGD3D_DEVICE_ENTRY(" not in legacy_sources
 assert "DeviceDdiScope scope(" not in legacy_sources
