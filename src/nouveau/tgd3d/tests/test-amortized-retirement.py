@@ -1086,6 +1086,44 @@ int main() {
       CHECK(dev.barrierDedup == (std::wcscmp(test.first, L"0") != 0));
    }
    latencySetting = dedupSetting = L"";
+   // Flush at the in-flight limit must use the fresh retirement sample.
+   // Below the target, check both progress before sleep and a real wait.
+   {
+      static unsigned reads, waits;
+      Device dev; setup_device(dev, adapter);
+      dev.submitted = TGD3D_MAX_IN_FLIGHT + 3;
+      dev.vk.GetSemaphoreCounterValue = [](VkDevice, VkSemaphore, uint64_t *v) -> VkResult {
+         ++reads;
+         *v = g_completed;
+         return VK_SUCCESS;
+      };
+      dev.vk.WaitSemaphores = [](VkDevice, const VkSemaphoreWaitInfo *w, uint64_t) -> VkResult {
+         ++waits;
+         CHECK(w->semaphoreCount == 1 && *w->pValues == 4);
+         g_completed = *w->pValues;
+         return VK_SUCCESS;
+      };
+      g_completed = 3;
+      CHECK(flush(&dev, true) == S_OK && reads == 1 && !waits && dev.completedCache == 3);
+      ++dev.submitted;
+      CHECK(flush(&dev, false) == S_OK && reads == 2 && !waits);
+      CHECK(flush(&dev, true) == S_OK && waits == 1 && dev.completedCache == 4);
+      ++dev.submitted;
+      reads = 0;
+      dev.vk.GetSemaphoreCounterValue = [](VkDevice, VkSemaphore, uint64_t *v) -> VkResult {
+         *v = ++reads == 1 ? 4 : 5;
+         return VK_SUCCESS;
+      };
+      CHECK(flush(&dev, true) == S_OK && waits == 1 && dev.completedCache == 5);
+      ++dev.submitted;
+      reads = 0;
+      dev.vk.GetSemaphoreCounterValue = [](VkDevice, VkSemaphore, uint64_t *v) -> VkResult {
+         *v = ++reads == 1 ? 5 : UINT64_MAX;
+         return VK_SUCCESS;
+      };
+      CHECK(flush(&dev, true) == DXGI_ERROR_DEVICE_REMOVED && reads == 2 && waits == 1);
+      g_completed = 0;
+   }
    // A successful empty Present polls in retire once. Both known callback loss
    // and a removal sentinel observed by flush must still reach the caller.
    for (unsigned mode = 0; mode < 6; ++mode) {

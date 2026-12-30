@@ -1025,11 +1025,11 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
    }
 #else
    if (waitForSpace && SUCCEEDED(hr) && dev->submitted > TGD3D_MAX_IN_FLIGHT) {
-      const uint64_t completed = dev->completed();
-      if (FAILED(dev->lost))
-         return dev->lost;
-      if (completed < dev->submitted - TGD3D_MAX_IN_FLIGHT) {
-         hr = wait_cpu(dev, dev->submitted - TGD3D_MAX_IN_FLIGHT, TGD3D_WAIT_BACKPRESSURE);
+      // retire() just sampled the submission fence. If space is still
+      // tight, wait_cpu() rechecks completion before it sleeps.
+      const uint64_t target = dev->submitted - TGD3D_MAX_IN_FLIGHT;
+      if (dev->completedCache < target) {
+         hr = wait_cpu(dev, target, TGD3D_WAIT_BACKPRESSURE);
          if (FAILED(hr))
             return hr;
          retire(dev);
