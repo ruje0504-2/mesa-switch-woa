@@ -707,7 +707,7 @@ static uint64_t frameValues[6];
 static inline void trace_timing(int kind, HRESULT, uint64_t, uint64_t, const uint64_t *, const uint64_t *values) {
    if (kind == TGD3D_TIMING_PRESENT) {
       ++presentEvents;
-      CHECK(values[3] == 999);
+      CHECK(values[3] == 31); // Previous wait, not the enabled callback below.
    }
    if (kind == TGD3D_TIMING_FRAME) {
       ++frameEvents;
@@ -1184,7 +1184,7 @@ int main() {
       DXGI_DDI_BASE_CALLBACKS cb{[](HANDLE h, DXGIDDICB_PRESENT *) -> HRESULT {
          auto *d = static_cast<Device *>(h);
          CHECK(!d->stats.backpressureNs);
-         d->stats.backpressureNs += 999; // Model a nested DDI waiting during PresentCb.
+         d->stats.backpressureNs += timingEnabled ? 999 : 31; // Distinguish successive nested waits.
          return S_OK;
       }};
       dev.dxgi = &cb; dev.hContext = (HANDLE)1;
@@ -1203,7 +1203,7 @@ int main() {
          }
          CHECK(Present(&present) == S_OK);
          CHECK(presentEvents == unsigned(enabled));
-         CHECK(dev.stats.backpressureNs == 999);
+         CHECK(dev.stats.backpressureNs == (enabled ? 999u : 31u));
          CHECK(frameEvents == unsigned(enabled));
          if (enabled) {
             CHECK(frameValues[0] == 2 && frameValues[1] == 4 && frameValues[2] == 6);

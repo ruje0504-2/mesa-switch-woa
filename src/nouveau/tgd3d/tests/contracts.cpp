@@ -1853,18 +1853,40 @@ static void completion_failure_propagates()
       verify_quiescent(dev, hr, 1);
    }
 
+   constexpr unsigned overLimit = 9; // One more than the command queue limit.
+   // A fresh submission crosses the limit, but the first sample already
+   // covers it. A later removal must still be detected on the very first
+   // read even when the previous sample would have allowed progress.
+   {
+      reset(); Device dev; init_device(dev, &adapter);
+      for (unsigned i = 0; i + 1 < overLimit; ++i) {
+         CHECK(cmd_begin(&dev) && flush(&dev, false) == S_OK);
+      }
+      CHECK(cmd_begin(&dev));
+      completedValue = dev.submitted + 1;
+      completionReads = 0; completionFailureRead = UINT_MAX;
+      hook_counter(dev);
+      CHECK(flush(&dev, true) == S_OK && !cpuWaits && !setErrorCalls);
+      CHECK(dev.submitted == completedValue && dev.completedCache == completedValue);
+#ifndef TGD3D_CPU_SYNC_CONTROL
+      CHECK(completionReads == 1);
+#endif
+      completionReads = 0; completionFailureRead = 1;
+      CHECK(flush(&dev, true) == DXGI_ERROR_DEVICE_REMOVED && dev.lost == DXGI_ERROR_DEVICE_REMOVED);
+      CHECK(completionReads == 1 && !cpuWaits && setErrorCalls == 1);
+      cmd_destroy(&dev);
+   }
+
    /* Real backpressure / sync-control flush(true) with > MAX_IN_FLIGHT queued
     * submissions: test every completion-read site without duplicate SetErrorCb
     * or post-failure retirement. */
-#ifdef TGD3D_CPU_SYNC_CONTROL
+   // In both modes the samples are retirement, wait entry, wait completion
+   // and final retirement. Flush reuses the first sample for backpressure.
    const unsigned flushReads = 4, waitStartRead = 3;
-#else
-   const unsigned flushReads = 5, waitStartRead = 4;
-#endif
    D3D10DDI_DEVICEFUNCS devTable = {}; device_fill_table(&devTable);
    for (unsigned failRead = 1; failRead <= flushReads; ++failRead) {
       reset(); Device dev; init_device(dev, &adapter);
-      for (unsigned s = 0; s < 9; ++s) {
+      for (unsigned s = 0; s < overLimit; ++s) {
          CHECK(cmd_begin(&dev)); CHECK(flush(&dev, false) == S_OK);
       }
       defer(&dev, DeferredType::ImageView, 0x500, 1);
@@ -1876,7 +1898,7 @@ static void completion_failure_propagates()
       CHECK(completionReads == failRead);
       CHECK(cpuWaits == (failRead >= waitStartRead ? 1u : 0u));
       CHECK(!cpuSignals && !viewsDestroyed);
-      CHECK(dev.submittedCommands.size() == 9 && dev.deferred.size() == 1);
+      CHECK(dev.submittedCommands.size() == overLimit && dev.deferred.size() == 1);
       verify_quiescent(dev, hr, failRead);
       devTable.pfnFlush({&dev});
       CHECK(setErrorCalls == 2 && lastError == D3DDDIERR_DEVICEREMOVED);
