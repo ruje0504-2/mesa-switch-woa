@@ -1036,7 +1036,7 @@ case_replaced(void)
          create_target(0, round ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 3);
       for (uint32_t i = 0; i < 4; i++) {
          const uint32_t newer = 1 + i % 2; /* frames before the late one */
-         uint32_t early, late, image;
+         uint32_t early, late;
          draw_frames(t, (round + i) % 3, &heavy);
          NVK_HOST_VK(acquire(t, 0, second, &early));
          NVK_HOST_VK(acquire(t, 1 + newer, second, &late));
@@ -1062,14 +1062,34 @@ case_replaced(void)
          draw_frames(t, newer, &heavy);
          check_window(t, "with the next swapchain");
 
+         /* The old chain is retired. We may still present the image acquired
+          * above, but must not acquire from it again (VUID 01285).
+          * look_at() also checks frame order at each composition.
+          */
          t->chain = before;
          const VkResult result = draw_images(&t, &late, 1, &heavy);
          CHECK(result == (with_d3d11 ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS), "a late frame ends with %d", result);
-         check_window(t, "after a late frame");
-         if (with_d3d11) {
-            const VkResult again = acquire(t, 1, 0, &image);
-            CHECK(again == VK_ERROR_OUT_OF_DATE_KHR, "a replaced swapchain has another image: %d", again);
+         if (result != VK_SUCCESS) {
+            /* A rejected present need not wait for its copy. The two chains
+             * share command buffers and semaphores by image index. Finish
+             * queued work before destroying the old chain or reusing either.
+             */
+            NVK_HOST_VK(host.DeviceWaitIdle(host.device));
+            lock_display();
+            if (expected_count) {
+               /* A rejection before submitting the copy leaves just its
+                * expectation and potentially the render signal behind. */
+               const struct expected *e = &expected[expected_first];
+               NVK_HOST_CHECK(expected_count == 1 && e->kind == COPY && e->count == 1 &&
+                              e->images[0].chain == before && e->images[0].image == late);
+               expected_count = 0;
+            }
+            unlock_display();
+            const VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            host.DestroySemaphore(host.device, t->rendered[late], NULL);
+            NVK_HOST_VK(host.CreateSemaphore(host.device, &info, NULL, &t->rendered[late]));
          }
+         check_window(t, "after a late frame");
 
          t->chain = next;
          if (i % 3)
