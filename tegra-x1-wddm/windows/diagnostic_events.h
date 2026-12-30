@@ -209,6 +209,18 @@ typedef struct _TG_GPU_DISPLAY_EVENT {
 } TG_GPU_DISPLAY_EVENT;
 C_ASSERT(sizeof(TG_GPU_DISPLAY_EVENT)==52);
 
+/* Event 15/v1, verbose keyword 2. One completed encoding of an ordinary
+ * window copy. These are the actual allocation descriptors used for the
+ * packet, not a read of the policy or proof that the GPU has finished. */
+typedef struct _TG_GPU_WINDOW_COPY_EVENT {
+    ULONG Width, Height, SourcePitch, DestinationPitch;
+    ULONG SourceFormat, DestinationFormat, SourceFlags, DestinationFlags;
+    ULONG SubRects, Packets;
+} TG_GPU_WINDOW_COPY_EVENT;
+C_ASSERT(sizeof(TG_GPU_WINDOW_COPY_EVENT)==40);
+BOOLEAN TgGpuTraceWindowCopyEnabled(VOID);
+VOID TgGpuTraceWindowCopy(const TG_GPU_WINDOW_COPY_EVENT *record);
+
 /* Event 14/version 1 records the miniport's adapter capability reply. */
 typedef struct _TG_GPU_DISPLAY_CAPS_EVENT {
     LUID AdapterLuid;

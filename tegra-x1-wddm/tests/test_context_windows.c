@@ -401,6 +401,16 @@ VOID TgGpuTraceTdr(const TG_GPU_TDR_EVENT *record)
 BOOLEAN TgGpuTraceResetPacketEnabled(VOID){return packet_trace_enabled;}
 VOID TgGpuTraceDisplay(const TG_GPU_DISPLAY_EVENT *record){(VOID)record;}
 static UINT display_caps_bytes;
+static TG_GPU_WINDOW_COPY_EVENT window_copy;
+static BOOLEAN trace_window_copy;
+static UINT window_copy_events;
+BOOLEAN TgGpuTraceWindowCopyEnabled(VOID) {return trace_window_copy;}
+VOID TgGpuTraceWindowCopy(const TG_GPU_WINDOW_COPY_EVENT *record)
+{
+    CHECK(trace_window_copy);
+    window_copy=*record;
+    ++window_copy_events;
+}
 VOID TgGpuTraceDisplayCaps(const TG_GPU_DISPLAY_CAPS_EVENT *record){display_caps_bytes=record->OutputBytes;}
 VOID TgGpuTraceStartupDiagnostic(const TG_GPU_STARTUP_DIAGNOSTIC_EVENT *record){(VOID)record;}
 VOID TgGpuTraceResetPacket(const TG_GPU_RESET_PACKET_EVENT *record,const VOID *commands)
@@ -1107,13 +1117,26 @@ __declspec(noinline) static void TestWindowSizedPresent(TG_GPU_ADAPTER *adapter,
         present.pDstSubRects=&present.DstRect;
     }
     const DXGKARG_PRESENT request=present;
+    window_copy_events=0;
+    trace_window_copy=TRUE;
     if(rgba && ordinary) {
         present.DmaSize=13*sizeof(UINT);
         CHECK(TgGpuDdiPresent(cc.hContext,&present)==STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER &&
             present.pDmaBuffer==words && !present.MultipassOffset && !words[0]);
         present=request;
     }
+    CHECK(!window_copy_events); /* A short DMA buffer produced no copy. */
     NTSTATUS hr=TgGpuDdiPresent(cc.hContext,&present);
+    trace_window_copy=FALSE;
+    CHECK(window_copy_events == (ordinary ? 1u : 0u));
+    if (ordinary) {
+        CHECK(window_copy.Width==640 && window_copy.Height==360 &&
+              window_copy.SourcePitch==desc[0].Pitch && window_copy.DestinationPitch==desc[1].Pitch);
+        CHECK(window_copy.SourceFormat==desc[0].Format && window_copy.DestinationFormat==desc[1].Format);
+        CHECK(window_copy.SourceFlags==desc[0].Buffer.flags && window_copy.DestinationFlags==desc[1].Buffer.flags);
+        CHECK(!!(window_copy.DestinationFlags&TG_GPU_ALLOCATION_CPU_CACHED)==!!policy_cached_staging);
+        CHECK(window_copy.SubRects==1 && window_copy.Packets==1);
+    }
     if(rgba && !ordinary) {
         CHECK(hr==STATUS_NOT_SUPPORTED && present.pDmaBuffer==words && !present.MultipassOffset && !words[0]);
         goto close_present;
@@ -1166,6 +1189,22 @@ __declspec(noinline) static void TestWindowSizedPresent(TG_GPU_ADAPTER *adapter,
         CHECK(TgGpuResetWorkQueue(&queue,NULL,NULL,NULL)==STATUS_SUCCESS && TgGpuStopWorkQueue(&queue)==STATUS_SUCCESS);
         engine->UserdBar1Ready=saved_bar1;
         engine->HardwareOwner=NULL;
+        /* Two rectangles, one packet per pass. Only the final pass counts. */
+        RECT halves[2]={{0,0,640,180},{0,180,640,360}};
+        present=request;
+        present.SubRectCnt=2;
+        present.pDstSubRects=halves;
+        trace_window_copy=TRUE;
+        CHECK(TgGpuDdiPresent(cc.hContext,&present)==STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+        CHECK(present.MultipassOffset==1 && window_copy_events==1);
+        present.pDmaBuffer=words;
+        present.pDmaBufferPrivateData=&private_data;
+        CHECK(TgGpuDdiPresent(cc.hContext,&present)==STATUS_SUCCESS);
+        CHECK(present.MultipassOffset==2 && window_copy_events==2 &&
+              window_copy.Packets==2 && window_copy.SubRects==2);
+        trace_window_copy=FALSE;
+        present=request;
+        CHECK(TgGpuDdiPresent(cc.hContext,&present)==STATUS_SUCCESS && window_copy_events==2);
         present=request;
         present.DmaBufferPrivateDataSize=used-1;
         CHECK(TgGpuDdiPresent(cc.hContext,&present)==STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER && present.pDmaBuffer==words);

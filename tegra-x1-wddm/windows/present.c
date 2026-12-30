@@ -3,6 +3,7 @@
  * copy engine; VidMm owns the virtual mappings and allocation residency.
  */
 #include "present.h"
+#include "diagnostic_events.h"
 #include "allocation.h"
 #include "adapter.h"
 #include "work_queue.h"
@@ -175,6 +176,17 @@ encoded:
         a->pDmaBuffer=p;
         a->pDmaBufferPrivateData=private_data+private_used;
         a->MultipassOffset=next;
+        /* Earlier passes can return for more DMA space. Count this Blt once. */
+        if (window && next == total && TgGpuTraceWindowCopyEnabled()) {
+            const TG_GPU_WINDOW_COPY_EVENT event = {
+                .Width=destination.Width, .Height=destination.Height,
+                .SourcePitch=source.Pitch, .DestinationPitch=destination.Pitch,
+                .SourceFormat=source.Format, .DestinationFormat=destination.Format,
+                .SourceFlags=source.Buffer.flags, .DestinationFlags=destination.Buffer.flags,
+                .SubRects=a->SubRectCnt, .Packets=next
+            };
+            TgGpuTraceWindowCopy(&event);
+        }
     }
     return next==total?STATUS_SUCCESS:STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }

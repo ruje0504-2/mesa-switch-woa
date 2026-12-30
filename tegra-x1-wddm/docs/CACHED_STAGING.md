@@ -23,6 +23,16 @@ reg add HKLM\SYSTEM\CurrentControlSet\Services\tegragpurender\Parameters /v Cach
 
 删除该值或改为 0，重启后恢复写合并内存。
 
+## 如何核对窗口复制的目标
+
+开启 KMD 的 ETW 提供程序 `c27c1f9b-62e8-4e21-b29b-6bb2d585c6d0`，级别 5，关键字 2。
+事件 15 版本 1 在普通窗口 Blt 编码完成时记录一条。多次提交编码时只在最后一次记录，GDI 和 Flip 路径不记录。
+仅在同一进程和线程、同一 Present 时间段内匹配唯一的窗口复制，并核对宽高、行距、格式。无法唯一配对时保留为未确认。
+
+载荷按顺序为 10 个 32 位无符号整数，分别表示宽、高、源行距、目标行距、源格式、目标格式、
+源分配标志、目标分配标志、子矩形数及编码的复制包总数。核对目标标志中的 `TG_GPU_ALLOCATION_CPU_CACHED` 位。
+这能确认本次复制使用的目标分配申请了缓存。GPU 完成、CPU 读取的一致性和实际耗时仍需分别验证。
+
 ## 分配标志
 
 `TG_GPU_ALLOCATION_CPU_CACHED`（`src/nouveau/vulkan/nvkmd/windows/allocation_abi.h`）让用户态驱动为处理器只读回的缓冲

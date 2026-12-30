@@ -66,6 +66,15 @@ VOID TgGpuTraceResetPacket(const TG_GPU_RESET_PACKET_EVENT *record,const VOID *c
     (VOID)EtwWrite(provider,&reset_packet_event,NULL,record->ChunkBytes?2:1,data);
 }
 
+static const EVENT_DESCRIPTOR window_copy_event={.Id=15,.Version=1,.Level=5,.Keyword=2};
+BOOLEAN TgGpuTraceWindowCopyEnabled(VOID)
+{return provider && EtwEventEnabled(provider,&window_copy_event);}
+VOID TgGpuTraceWindowCopy(const TG_GPU_WINDOW_COPY_EVENT *record)
+{
+    EVENT_DATA_DESCRIPTOR data={.Ptr=(ULONGLONG)(ULONG_PTR)record,.Size=sizeof(*record)};
+    (VOID)EtwWrite(provider,&window_copy_event,NULL,1,&data);
+}
+
 static const EVENT_DESCRIPTOR timing_event={.Id=13,.Version=1,.Level=5,.Keyword=2};
 ULONGLONG TgGpuTimingClock(VOID)
 {return (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;}
