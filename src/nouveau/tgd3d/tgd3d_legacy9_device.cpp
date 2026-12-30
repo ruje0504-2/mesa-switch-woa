@@ -1029,7 +1029,9 @@ HRESULT APIENTRY get_query_data(HANDLE h, const D3DDDIARG_GETQUERYDATA *args)
    dev->begin();
    if (FAILED(dev->error)) return dev->error;
    auto *common = query->common();
-   if (common->state == QueryState::Active) return D3DERR_INVALIDCALL;
+   // The runtime does not ask before the application has ended the query. If it
+   // has queued that call, the driver may not know of it yet.
+   if (common->state == QueryState::Active) return S_FALSE;
    union { UINT64 wide; BOOL event; D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT clock; } data{};
    const bool clock = query->type == D3DDDIQUERYTYPE_TIMESTAMPDISJOINT || query->type == D3DDDIQUERYTYPE_TIMESTAMPFREQ;
    const UINT bytes = clock ? sizeof(data.clock) : query->type == D3DDDIQUERYTYPE_EVENT ? sizeof(BOOL) : sizeof(UINT64);

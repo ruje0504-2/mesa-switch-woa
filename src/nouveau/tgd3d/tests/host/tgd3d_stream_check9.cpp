@@ -1012,7 +1012,7 @@ Check9::look_at(const QueryRef &q)
    DWORD samples = 0xcdcdcdcd;
    const D3DDDIARG_GETQUERYDATA args = {q.handle, &samples};
    const HRESULT hr = d3d_->ddi.pfnGetQueryData(d3d_->handle, &args);
-   if (hr != (q.active ? D3DERR_INVALIDCALL : S_OK) && (q.active || hr != S_FALSE))
+   if (hr != S_FALSE && (q.active || hr != S_OK))
       error("a query which %s reported 0x%08x", q.active ? "is active" : "has ended", unsigned(hr));
    if (hr != S_OK) return false;
    if (executed_ < q.draws)

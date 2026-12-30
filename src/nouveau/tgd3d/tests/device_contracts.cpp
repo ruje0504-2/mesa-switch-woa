@@ -602,7 +602,15 @@ static void legacy9_query_contracts()
       issue.Flags.End=0;
       const bool bracket=type==D3DDDIQUERYTYPE_OCCLUSION || type==D3DDDIQUERYTYPE_TIMESTAMPDISJOINT;
       CHECK(table.pfnIssueQuery(&device,&issue)==(bracket?S_OK:D3DERR_INVALIDCALL));
-      if(bracket){CHECK(table.pfnGetQueryData(&device,&get)==D3DERR_INVALIDCALL);CHECK(table.pfnIssueQuery(&device,&issue)==S_OK);}
+      if(bracket){ // Not ready before it has ended, nor when it begins again.
+         const UINT asked=seen.gets;
+         for(UINT i=0;i<2;++i){
+            std::memset(output.bytes,0xa5,sizeof(output.bytes));
+            CHECK(table.pfnGetQueryData(&device,&get)==S_FALSE && seen.gets==asked);
+            for(BYTE v:output.bytes) CHECK(v==0xa5);
+            CHECK(table.pfnIssueQuery(&device,&issue)==S_OK);
+         }
+      }
       issue.Flags.Begin=0;issue.Flags.End=1;
       CHECK(table.pfnIssueQuery(&device,&issue)==S_OK);
       const auto prior=static_cast<LegacyQuery *>(query)->common()->seq;
