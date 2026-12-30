@@ -660,7 +660,7 @@ HRESULT lock_buffer(Surface *res, D3DDDIARG_LOCK *args)
       res->write = !flags.ReadOnly;
    }
    res->allowLockedDraw |= flags.MightDrawFromLocked && res->mightDrawLocked;
-   res->bufferUpload.locked(flags.NoOverwrite, flags.Discard);
+   res->bufferUpload.locked(flags.NoOverwrite, flags.Discard, BufferUses{res});
    return S_OK;
 }
 
@@ -768,7 +768,7 @@ HRESULT APIENTRY buffer_blt(HANDLE h, const D3DDDIARG_BUFFERBLT1 *args)
    if (FAILED(dev->slot.state->lost)) return dev->slot.state->lost;
    if (size) {
       std::memmove(dst->bufferData() + args->Offset, src->bufferData() + begin, size);
-      dst->bufferUpload.written(args->Offset, size);
+      dst->bufferUpload.written(args->Offset, size, BufferUses{dst});
    }
    return S_OK;
 }
@@ -1233,6 +1233,39 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
    return dev->error;
 }
 
+static void copy_lack(const Surface *buffer, const BufferUploadState::Lack &lack, void *storage)
+{
+   const BYTE *store = buffer->bufferData();
+   buffer->bufferUpload.missing(lack, [&](UINT from, UINT to) {
+      std::memcpy(static_cast<BYTE *>(storage) + from, store + from, to - from);
+   });
+}
+
+// There has not been a lock for many draws. The one which does this needs
+// nothing of it, so only a lost device matters to it.
+[[gnu::noinline]]
+static HRESULT do_chore(Surface *buffer)
+{
+   auto *dev = buffer->owner;
+   auto &upload = buffer->bufferUpload;
+   const auto lack = upload.chore_lack();
+   if (lack.empty()) {
+      upload.settle();
+      return S_OK;
+   }
+   upload.release(BufferUses{buffer});
+   if (upload.busy(lack)) return S_OK;
+   D3D10DDI_MAPPED_SUBRESOURCE map{};
+   dev->graphics.pfnDynamicIABufferMapNoOverwrite(dev->handle(), buffer->resource(), 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &map);
+   if (SUCCEEDED(dev->error) && map.pData) {
+      copy_lack(buffer, lack, map.pData);
+      dev->graphics.pfnDynamicIABufferUnmap(dev->handle(), buffer->resource(), 0);
+      if (SUCCEEDED(dev->error)) upload.uploaded(lack);
+   }
+   dev->begin();
+   return dev->error;
+}
+
 HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use)
 {
    if (!buffer || !buffer->isBuffer() || buffer->external || buffer->locked || first >= end || end > buffer->width ||
@@ -1258,11 +1291,7 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       upload.created(buffer->width);
    } else if (auto lack = upload.lacks(first, end); !lack.empty()) {
       bool busy = upload.busy(lack);
-      if (busy && sequence_done(dev->slot.state, buffer->common()->sliceLastUse)) {
-         upload.idle();
-         busy = false;
-         *use = BufferUse::Again;
-      }
+      if (busy && upload.release(BufferUses{buffer})) busy = upload.busy(lack);
       if (busy && copyable && upload.prefer_copy(end - first)) {
          *use = BufferUse::Copy;
          return S_OK;
@@ -1280,13 +1309,13 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
          lack = upload.lacks(first, end);
          *use = BufferUse::Again;
       }
-      const BYTE *store = buffer->bufferData();
-      upload.missing(lack, [&](UINT from, UINT to) {
-         std::memcpy(static_cast<BYTE *>(map.pData) + from, store + from, to - from);
-      });
+      copy_lack(buffer, lack, map.pData);
       table.pfnDynamicIABufferUnmap(dev->handle(), buffer->resource(), 0);
       if (FAILED(dev->error)) return dev->error;
       upload.uploaded(lack);
+   } else if (upload.chore()) {
+      const HRESULT hr = do_chore(buffer);
+      if (FAILED(hr)) return hr;
    }
    upload.read(first, end);
    return S_OK;

@@ -9,14 +9,25 @@
 
 namespace tgd3d::legacy9 {
 
-/* Sorted, disjoint byte ranges in a fixed amount of space. A full list can no
- * longer be exact: it then covers more than it was given. */
-class ByteRanges {
+/* Sorted, disjoint byte ranges. Nearly every buffer needs only a few of them.
+ * One which has the geometry of a whole level, drawn in any order, may need
+ * some hundred: the list grows, up to a limit and as long as there is memory.
+ * After that it can no longer be exact and covers more than it was given. */
+template<uint32_t few, uint32_t most> class RangeList {
 public:
-   static constexpr uint32_t capacity = 8;
+   RangeList() = default;
+   RangeList(const RangeList &) = delete;
+   RangeList &operator=(const RangeList &) = delete;
 
    bool empty() const { return !m_count; }
    void clear() { m_count = 0; }
+   /* Also gives back what it has grown by. */
+   void reset() {
+      m_many.reset();
+      m_ranges = m_few;
+      m_capacity = few;
+      m_count = 0;
+   }
    void assign(uint32_t first, uint32_t end) {
       m_ranges[0] = {first, end};
       m_count = first < end;
@@ -27,9 +38,8 @@ public:
       return sum;
    }
    bool intersects(uint32_t first, uint32_t end) const {
-      for (uint32_t i = 0; i < m_count && m_ranges[i].first < end; ++i)
-         if (first < m_ranges[i].end) return first < end;
-      return false;
+      const uint32_t at = skip([first](const Range &range) { return range.end <= first; });
+      return at < m_count && m_ranges[at].first < end && first < end;
    }
    /* Covers what is listed of a range: nearly always one part. Several have
     * gaps between them. */
@@ -47,9 +57,21 @@ public:
    template<typename Visit> void parts(const Cover &cover, Visit &&visit) const {
       if (cover.empty()) return;
       if (!cover.gaps) { visit(cover.first, cover.end); return; }
-      for (uint32_t i = 0; i < m_count && m_ranges[i].first < cover.end; ++i)
-         if (m_ranges[i].end > cover.first)
-            visit(std::max(cover.first, m_ranges[i].first), std::min(cover.end, m_ranges[i].end));
+      for (uint32_t i = skip([&](const Range &range) { return range.end <= cover.first; });
+           i < m_count && m_ranges[i].first < cover.end; ++i)
+         visit(std::max(cover.first, m_ranges[i].first), std::min(cover.end, m_ranges[i].end));
+   }
+   /* The first ones, up to so many bytes of them. */
+   Cover front(uint32_t bytes) const {
+      Cover result;
+      for (uint32_t i = 0; i < m_count && bytes; ++i) {
+         const uint32_t part = std::min(bytes, m_ranges[i].end - m_ranges[i].first);
+         if (!i) result.first = m_ranges[i].first;
+         result.end = m_ranges[i].first + part;
+         result.gaps = i > 0;
+         bytes -= part;
+      }
+      return result;
    }
 
    /* Buffers are mostly filled from front to back: the first range, or one
@@ -61,8 +83,11 @@ public:
       if (first >= last.first && first <= last.end) last.end = std::max(last.end, end);
       else add_anywhere(first, end);
    }
-   void add(const ByteRanges &other) {
-      for (uint32_t i = 0; i < other.m_count; ++i) add(other.m_ranges[i].first, other.m_ranges[i].end);
+   /* Adds all of another list, which is empty afterwards. */
+   void take(RangeList &other) {
+      if (other.m_count > 1) { take_all(other); return; }
+      if (other.m_count) add(other.m_ranges[0].first, other.m_ranges[0].end);
+      other.m_count = 0;
    }
    /* What a full list cannot do without stays in it. */
    void remove(uint32_t first, uint32_t end) {
@@ -75,41 +100,71 @@ public:
 
 private:
    struct Range { uint32_t first, end; };
-   Range m_ranges[capacity + 1];
-   uint32_t m_count = 0;
+   Range *m_ranges = m_few;
+   uint32_t m_count = 0, m_capacity = few;
+   Range m_few[few];
+   std::unique_ptr<Range[]> m_many;
+
+   [[gnu::noinline]] void take_all(RangeList &other) {
+      if (m_count) {
+         for (uint32_t i = 0; i < other.m_count; ++i) add(other.m_ranges[i].first, other.m_ranges[i].end);
+      } else if (other.m_many) {
+         std::swap(m_many, other.m_many);
+         std::swap(m_capacity, other.m_capacity);
+         m_ranges = m_many.get();
+         other.m_ranges = other.m_many ? other.m_many.get() : other.m_few;
+         m_count = other.m_count;
+      } else {
+         std::copy_n(other.m_ranges, other.m_count, m_ranges);
+         m_count = other.m_count;
+      }
+      other.m_count = 0;
+   }
+
+   /* How many of the first ranges are like that, as no later one is. */
+   template<typename Before> uint32_t skip(Before &&before) const {
+      uint32_t at = 0;
+      for (uint32_t rest = m_count; rest > 4;) {
+         const uint32_t half = rest / 2;
+         if (before(m_ranges[at + half - 1])) at += half;
+         rest -= half;
+      }
+      while (at < m_count && before(m_ranges[at])) ++at;
+      return at;
+   }
 
    [[gnu::noinline]] Cover cover_anywhere(uint32_t first, uint32_t end) const {
-      Cover result;
-      for (uint32_t i = 0; i < m_count && m_ranges[i].first < end; ++i) {
-         if (result.empty()) result.first = std::max(first, m_ranges[i].first);
-         else result.gaps = true;
-         result.end = std::min(end, m_ranges[i].end); // Still empty if that is no more than first.
+      uint32_t at = skip([first](const Range &range) { return range.end <= first; });
+      if (at == m_count || m_ranges[at].first >= end) return {};
+      Cover result{std::max(first, m_ranges[at].first), std::min(end, m_ranges[at].end)};
+      while (++at < m_count && m_ranges[at].first < end) {
+         result.gaps = true;
+         result.end = std::min(end, m_ranges[at].end);
       }
       return result;
    }
    [[gnu::noinline]] void add_anywhere(uint32_t first, uint32_t end) {
-      uint32_t at = 0;
-      while (at < m_count && m_ranges[at].end < first) ++at;
+      if (first > m_ranges[m_count - 1].end && m_count < m_capacity) {
+         m_ranges[m_count++] = {first, end};
+         return;
+      }
+      const uint32_t at = skip([first](const Range &range) { return range.end < first; });
       uint32_t next = at; // The first range behind all that overlap or touch.
       while (next < m_count && m_ranges[next].first <= end) ++next;
       if (next > at) {
          m_ranges[at] = {std::min(first, m_ranges[at].first), std::max(end, m_ranges[next - 1].end)};
          erase(at + 1, next);
-         return;
+      } else if (m_count < m_capacity || grow()) {
+         insert(at, {first, end});
+      } else {
+         close_gaps();
+         add(first, end);
       }
-      insert(at, {first, end});
-      if (m_count <= capacity) return;
-      uint32_t closest = 0;
-      for (uint32_t i = 1; i + 1 < m_count; ++i)
-         if (m_ranges[i + 1].first - m_ranges[i].end < m_ranges[closest + 1].first - m_ranges[closest].end) closest = i;
-      m_ranges[closest].end = m_ranges[closest + 1].end;
-      erase(closest + 1, closest + 2);
    }
    [[gnu::noinline]] void remove_anywhere(uint32_t first, uint32_t end) {
-      uint32_t at = 0;
-      while (at < m_count && m_ranges[at].end <= first) ++at;
+      uint32_t at = skip([first](const Range &range) { return range.end <= first; });
       if (at < m_count && m_ranges[at].first < first && m_ranges[at].end > end) {
-         if (m_count == capacity) return;
+         if (m_count == m_capacity && !grow()) return;
          insert(at, {m_ranges[at].first, first});
          m_ranges[at + 1].first = end;
          return;
@@ -121,6 +176,33 @@ private:
       erase(at, next);
    }
 
+   bool grow() {
+      if (m_capacity >= most) return false;
+      const uint32_t capacity = std::min(most, m_capacity * 8);
+      std::unique_ptr<Range[]> many(new (std::nothrow) Range[capacity]);
+      if (!many) return false;
+      std::copy_n(m_ranges, m_count, many.get());
+      m_many = std::move(many);
+      m_ranges = m_many.get();
+      m_capacity = capacity;
+      return true;
+   }
+   /* Those which are no longer than the average, but at most half of them. */
+   void close_gaps() {
+      uint64_t sum = 0;
+      for (uint32_t i = 1; i < m_count; ++i) sum += m_ranges[i].first - m_ranges[i - 1].end;
+      const uint32_t average = uint32_t(sum / (m_count - 1));
+      uint32_t last = 0, closed = 0;
+      for (uint32_t i = 1; i < m_count; ++i) {
+         if (closed < m_count / 2 && m_ranges[i].first - m_ranges[last].end <= average) {
+            m_ranges[last].end = m_ranges[i].end;
+            ++closed;
+         } else {
+            m_ranges[++last] = m_ranges[i];
+         }
+      }
+      m_count = last + 1;
+   }
    void insert(uint32_t at, Range range) {
       std::copy_backward(m_ranges + at, m_ranges + m_count, m_ranges + m_count + 1);
       m_ranges[at] = range;
@@ -132,6 +214,7 @@ private:
       m_count -= next - at;
    }
 };
+using ByteRanges = RangeList<8, 512>;
 
 /* Applications lock a CPU store. This follows what the GPU storage of the
  * buffer holds of it and what recorded or executing draws may read there. A
@@ -157,17 +240,23 @@ public:
    }
    /* Every lock says whether it makes the promise, even one which only reads.
     * Discarding allows to write anywhere and so takes the promise back, even
-    * for a lock inside another one, which may ask for both. */
-   void locked(bool promise, bool discard) {
+    * for a lock inside another one, which may ask for both.
+    *
+    * uses.last() is the last submission which reads the storage so far, and
+    * uses.done(submission) tells whether the GPU is through with one. */
+   template<typename Uses> [[gnu::always_inline]] void locked(bool promise, bool discard, const Uses &uses) {
       if (!ready) return;
       promise = promise && !discard;
+      m_quiet = 0;
       if (!m_followed) {
          // Assume that the draws so far have read everything.
          m_followed = true;
-         (promise ? m_promised : m_guarded).assign(0, m_size);
-      } else if (!promise) {
-         m_guarded.add(m_promised);
-         m_promised.clear();
+         m_promised.assign(0, m_size);
+      }
+      if (!promise && !m_promised.empty()) {
+         if (!m_guarded.empty()) set_apart(uses);
+         m_guarded.take(m_promised);
+         m_guardedLast = uses.last();
       }
       if (discard) m_missing.assign(0, m_size); // Changing the storage loses nothing.
    }
@@ -177,9 +266,9 @@ public:
       if (ready) m_missing.add(offset, offset + bytes);
    }
    /* A write from outside a lock promises nothing. */
-   void written(uint32_t offset, uint32_t bytes) {
+   template<typename Uses> void written(uint32_t offset, uint32_t bytes, const Uses &uses) {
       if (!bytes) return;
-      locked(false, false);
+      locked(false, false, uses);
       unlocked(offset, bytes);
    }
 
@@ -191,23 +280,44 @@ public:
    Lack lacks(uint32_t first, uint32_t end) const { return m_missing.cover(first, end); }
    template<typename Visit> void missing(const Lack &lack, Visit &&visit) const { m_missing.parts(lack, visit); }
    /* Whether uploading that could change data in use. */
-   bool busy(const Lack &lack) const {
-      if (m_guarded.empty()) return false;
-      bool result = false;
-      missing(lack, [&](uint32_t from, uint32_t to) { result |= m_guarded.intersects(from, to); });
-      return result;
+   bool busy(const Lack &lack) const { return !m_guarded.empty() && in_use(lack); }
+   /* Forgets draws which the GPU is through with, and tells if there are any. */
+   template<typename Uses> bool release(const Uses &uses) {
+      const bool all = uses.done(m_guardedLast);
+      if (!all && (m_earlier.empty() || !uses.done(m_earlierLast))) return false;
+      if (all) m_guarded.clear();
+      m_earlier.clear();
+      m_copied = 0;
+      return true;
    }
+
+   /* Draws have to look for what they lack and to say what they read, as long
+    * as anything is missing and for some time after a lock. If there are many
+    * without one, now and then one of them gets a chore: to upload some more,
+    * until there is nothing left and nobody has to follow any more. */
+   static constexpr uint32_t chore_draws = 256, chore_bytes = 16384;
+   bool chore() { return !(++m_quiet % chore_draws); }
+   Lack chore_lack() const { return m_missing.front(chore_bytes); }
+   void settle() {
+      for (ByteRanges *list : {&m_missing, &m_promised, &m_guarded, &m_earlier}) list->reset();
+      m_followed = false;
+   }
+
    /* New storage has to be allocated and filled again, a copy of just the
-    * range serves one draw. Changes storage once copies have cost as much,
-    * which is never worse than twice the better choice. */
+    * range serves one draw. Changes storage once copies have cost as much
+    * since the GPU was last through with some of the draws, which is never
+    * worse than twice the better choice. All costs are in bytes, also those of
+    * a copy which do not depend on its size: finding a place for it and binding
+    * that instead of the buffer. */
+   static constexpr uint32_t copy_cost = 1024;
    bool prefer_copy(uint32_t bytes) const {
       const uint64_t allocation = m_size / 8;
       const uint64_t loss = m_size - m_missing.bytes() + (m_uploaded < allocation ? allocation - m_uploaded : 0);
-      return m_copied + bytes <= loss;
+      return m_copied + copy_cost + bytes <= loss;
    }
-   void copied(uint32_t bytes) { m_copied += bytes; }
+   void copied(uint32_t bytes) { m_copied += copy_cost + bytes; }
 
-   void idle() { m_guarded.clear(); m_promised.clear(); }
+   void idle() { m_guarded.clear(); m_earlier.clear(); m_promised.clear(); }
    void replaced() {
       idle();
       m_missing.assign(0, m_size);
@@ -223,11 +333,30 @@ public:
    }
 
 private:
+   [[gnu::noinline]] bool in_use(const Lack &lack) const {
+      if (!lack.gaps) return m_guarded.intersects(lack.first, lack.end) || m_earlier.intersects(lack.first, lack.end);
+      bool result = false;
+      missing(lack, [&](uint32_t from, uint32_t to) { result |= m_guarded.intersects(from, to) || m_earlier.intersects(from, to); });
+      return result;
+   }
+   /* The GPU gets through with one submission after the other. Two parts of
+    * what is guarded are enough to notice that even if there are locks in
+    * every frame. */
+   template<typename Uses> [[gnu::noinline]] void set_apart(const Uses &uses) {
+      if (m_guardedLast == uses.last() || !(m_earlier.empty() || uses.done(m_earlierLast))) return;
+      m_earlier.clear();
+      m_earlier.take(m_guarded);
+      m_earlierLast = m_guardedLast;
+   }
+
    uint32_t m_size = 0;
-   bool m_followed = false; // Draws count from the first lock after creation.
+   uint32_t m_quiet = 0;    // Draws since the last lock which lacked nothing.
+   bool m_followed = false; // Draws count from the first lock after creation or after all had settled.
    ByteRanges m_missing;    // Not known to be equal in the store and the storage.
    ByteRanges m_promised;   // Read since the last lock without the promise.
    ByteRanges m_guarded;    // Read before it.
+   ByteRanges m_earlier;    // Read before that, in submissions which are not through yet. Empty if m_guarded is.
+   uint64_t m_guardedLast = 0, m_earlierLast = 0; // The last submissions which did.
    uint64_t m_uploaded = 0, m_copied = 0; // For the current storage.
 };
 

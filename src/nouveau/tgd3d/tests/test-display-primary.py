@@ -160,11 +160,13 @@ with tempfile.TemporaryDirectory(prefix='tgd3d-display-') as tmp:
 
     # Exercise the real pfnBlt and copy_color with CPU DDI/backend substitutes.
     legacy = (root/'tgd3d_legacy9_device.cpp').read_text()
+    header = (root/'tgd3d_legacy9.h').read_text()
     (out/'legacy_blt.inc').write_text('\n'.join(function(legacy, name) for name in (
         'bool valid_rect(', 'HRESULT tgd3d::legacy9::copy_color(', 'HRESULT APIENTRY blt(')))
-    (out/'legacy_present.inc').write_text('\n'.join(function(legacy, name) for name in (
+    (out/'legacy_present.inc').write_text('\n'.join([function(header, 'struct BufferUses {')] + [
+        function(legacy, name) for name in (
         'HRESULT APIENTRY buffer_blt(', 'static HRESULT present_rejected(', 'static HRESULT present_single(',
-        'HRESULT APIENTRY present(', 'HRESULT APIENTRY present1(')))
+        'HRESULT APIENTRY present(', 'HRESULT APIENTRY present1(')]))
     image = function((root/'tgd3d_resource.cpp').read_text(), 'HRESULT image_create(')
     (out/'image_usage.inc').write_text(image[image.index('ici.usage ='):image.index('ici.sharingMode =')])
     subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',

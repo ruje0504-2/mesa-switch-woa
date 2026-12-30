@@ -37,6 +37,7 @@ struct Scene : Device9 {
    std::vector<UINT> image = std::vector<UINT>(256 * 256 * 2, 0x80402010);
    std::deque<HANDLE> level;                     /* what an application loads and drops at once */
    HANDLE pool = nullptr, pool_indices = nullptr; /* the geometry of a whole level */
+   std::vector<Vertex9> geometry;
 
    explicit Scene(Adapter &adapter) : Device9(adapter)
    {
@@ -111,6 +112,12 @@ struct Scene : Device9 {
       if (!i) { stream(0, pool, 0, sizeof(Vertex9)); indices(pool_indices); }
       draw_indexed(n * PIECE, 0, PIECE, n * PIECE, PIECE / 3);
    }
+   void write_pieces(unsigned first, unsigned count, Lock how)
+   {
+      const UINT bytes = count * PIECE * sizeof(Vertex9);
+      memcpy(lock(pool, first * PIECE * sizeof(Vertex9), bytes, how), geometry.data(), bytes);
+      unlock(pool);
+   }
    /* As games find out what is hidden: a count for each of some objects, and
     * a look at the one of an earlier frame. The last one ends the frame. */
    void count(unsigned i)
@@ -172,10 +179,10 @@ struct Scene : Device9 {
       if (!strcmp(name, "9_new_texture_2000") && level.empty())
          for (unsigned i = 0; i < 2000; i++) level.push_back(texture(4, 4, 1, D3DDDIFMT_A8R8G8B8, image.data()));
       if (!strncmp(name, "9_pool", 6) && !pool) {
-         const std::vector<Vertex9> mesh(PIECES * PIECE, Vertex9{1, 2, 3, 0xffffffff, 0, 0});
+         geometry.assign(PIECES * PIECE, Vertex9{1, 2, 3, 0xffffffff, 0, 0});
          std::vector<uint16_t> order(PIECES * PIECE);
          for (size_t i = 0; i < order.size(); i++) order[i] = i % PIECE;
-         pool = vertex_buffer(mesh.size() * sizeof(Vertex9), false, mesh.data());
+         pool = vertex_buffer(geometry.size() * sizeof(Vertex9), true, geometry.data());
          pool_indices = index_buffer(order.size() * 2, false, order.data());
       }
    }
@@ -218,6 +225,15 @@ const BenchCase<Scene> cases[] = {
    {"9_mesh_part", [](Scene &s, unsigned i) { s.draw_indexed(i % 32 * 24, 0, 24, i % 32 * 36, 12); }, 1000,
     "another part of the same buffers"},
    {"9_pool", [](Scene &s, unsigned i) { s.draw_piece(i); }, 1000, "one of 192 meshes in the same buffers"},
+   {"9_pool_changed", [](Scene &s, unsigned i) {
+       if (i == 500) s.write_pieces(Scene::piece(i), 1, Device9::Plain);
+       s.draw_piece(i); }, 1000, "the same, one of them changes once in 1000 draws"},
+   {"9_pool_written", [](Scene &s, unsigned i) {
+       if (i % 50 == 0) s.write_pieces(Scene::piece(i), 1, Device9::Plain);
+       s.draw_piece(i); }, 1000, "the same, one changes in every 50 draws"},
+   {"9_pool_filled", [](Scene &s, unsigned i) {
+       if (!i) s.write_pieces(0, PIECES, Device9::Discard);
+       s.draw_piece(i); }, 1000, "the same, all of them are replaced once in 1000 draws"},
    {"9_append", [](Scene &s, unsigned) {
        const unsigned first = s.append_vertices();
        s.stream(0, s.ring, 0, sizeof(Vertex9)); s.draw(first, BATCH / 3); }, 1000,

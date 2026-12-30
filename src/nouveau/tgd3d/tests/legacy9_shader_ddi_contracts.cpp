@@ -105,7 +105,7 @@ struct NativeIo {
    std::vector<std::pair<UINT, UINT>> bufferBoxes; // Of each update, first to last byte.
    std::unordered_map<Resource *, std::vector<BYTE>> mappedBuffers;
    bool drawsInFlight = false; // Otherwise the GPU is done with each draw at once.
-   bool failBufferCreate = false, failBufferUpload = false;
+   bool failBufferCreate = false, failBufferUpload = false, failBufferUnmap = false;
    UINT indexedDraws = 0, indexCreates = 0, indexDestroys = 0, indexUpdates = 0;
    UINT expectedIndexSize = 2, expectedIndexOffset = 0;
    INT expectedIndexBase = 0;
@@ -152,6 +152,12 @@ void APIENTRY unmap_buffer(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE h, UINT)
    CHECK(nativeIo->memory.count(r));
    const auto it = nativeIo->mappedBuffers.find(r);
    if (it == nativeIo->mappedBuffers.end()) return;
+   if (nativeIo->failBufferUnmap) { // Nothing arrives.
+      nativeIo->failBufferUnmap = false;
+      nativeIo->mappedBuffers.erase(it);
+      nativeIo->owner->error = E_OUTOFMEMORY;
+      return;
+   }
    auto &bytes = nativeIo->memory.at(r);
    UINT first = UINT_MAX, end = 0;
    for (size_t i = 0; i < bytes.size(); ++i) {
@@ -998,6 +1004,187 @@ void native_index_pool()
    CHECK(kept > 64 && kept * sizeof(IndexBounds) * 3 <= dense.size() * 2);
 }
 
+// Many meshes in one buffer, most of which never change once they are there.
+void native_buffer_pool()
+{
+   constexpr UINT meshes = 3000, triangle = TriangleFixture::triangle, size = meshes * triangle;
+   TriangleFixture f;
+   auto &t = f.table;
+   auto &io = f.io;
+   const HANDLE device = &f.legacy;
+   const uint64_t completedBefore = completed;
+   completed = 0;
+   f.device.submitted = 10;
+   io.drawsInFlight = true; // Until the submission is counted as completed.
+   std::vector<FLOAT> model(9 * meshes);
+   UINT serial = 0;
+   const auto renew = [&](UINT mesh) {
+      ++serial;
+      for (UINT i = 0; i < 9; ++i) model[9 * mesh + i] = FLOAT(i == 0 ? mesh % 250 : i == 1 ? mesh / 250 : i == 2 ? serial % 250 : i);
+   };
+   for (UINT i = 0; i < meshes; ++i) renew(i);
+   auto *buffer = native_buffer(f, model.data(), size);
+   const auto &upload = buffer->bufferUpload;
+   f.bind(buffer);
+   enum { Plain, Promise, Discard };
+   const auto write = [&](UINT mesh, UINT count, int kind) {
+      D3DDDIARG_LOCK lock{};
+      lock.hResource = buffer;
+      lock.Flags.RangeValid = lock.Flags.WriteOnly = 1;
+      lock.Flags.NoOverwrite = kind == Promise;
+      lock.Flags.Discard = kind == Discard;
+      lock.Range = {mesh * triangle, count * triangle};
+      CHECK(t.pfnLock(device, &lock) == S_OK);
+      for (UINT i = mesh; i < mesh + count; ++i) renew(i);
+      std::memcpy(lock.pSurfData, &model[9 * mesh], count * triangle);
+      const D3DDDIARG_UNLOCK unlock{buffer};
+      CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+   };
+   const auto draw = [&](UINT mesh) {
+      D3DDDIARG_DRAWPRIMITIVE args{};
+      args.PrimitiveType = D3DPT_TRIANGLELIST;
+      args.PrimitiveCount = 1;
+      args.VStart = 3 * mesh;
+      std::copy_n(&model[9 * mesh], 9, io.expected.begin());
+      io.expectedOffset = mesh * triangle;
+      const HRESULT hr = t.pfnDrawPrimitive(device, &args, nullptr);
+      CHECK(hr != S_OK || upload.lacks(mesh * triangle, (mesh + 1) * triangle).empty() || !upload.settled());
+      return hr;
+   };
+   const auto draws = [&](UINT first, UINT count) { for (UINT i = 0; i < count; ++i) CHECK(draw(first + i % 200) == S_OK); };
+   constexpr UINT often = BufferUploadState::chore_draws;
+   CHECK(draw(0) == S_OK && io.residentCreates == 1 && upload.settled());
+
+   // One mesh changes. That must not cost all draws from then on something.
+   write(5, 1, Plain);
+   CHECK(!upload.settled());
+   draws(100, 4 * often);
+   CHECK(!upload.settled() && !io.bufferUpdates); // The draw before may still read what has changed.
+   completed = ++f.device.submitted;
+   auto before = io.bufferUploadBytes;
+   draws(100, often - 1);
+   CHECK(!upload.settled() && !io.bufferUpdates);
+   io.failBufferUpload = true; // The draws need nothing of what is uploaded for others.
+   draws(100, 1);
+   CHECK(!io.failBufferUpload && !upload.settled() && !io.bufferUpdates);
+   io.failBufferUnmap = true;
+   draws(100, often);
+   CHECK(!io.failBufferUnmap && !io.bufferUpdates && lacks_only(buffer, 5 * triangle, 6 * triangle));
+   draws(100, often);
+   CHECK(!upload.settled() && io.bufferUpdates == 1 && io.bufferUploadBytes == before + triangle && missing(buffer).empty());
+   draws(100, often);
+   CHECK(upload.settled() && io.bufferUpdates == 1 && draw(5) == S_OK && io.bufferUpdates == 1);
+   // Nobody knows any more what the draws have read.
+   write(2500, 1, Plain);
+   CHECK(!upload.settled() && upload.busy(upload.lacks(0, size)));
+   completed = ++f.device.submitted;
+   io.failBufferUnmap = true;
+   CHECK(draw(2500) == E_OUTOFMEMORY && lacks_only(buffer, 2500 * triangle, 2501 * triangle));
+   CHECK(draw(2500) == S_OK && !io.vertexMaps && !io.bufferRenames && io.bufferUpdates == 2);
+
+   // A device which is lost meanwhile is found by the draw which has the chore.
+   write(6, 1, Plain);
+   completed = ++f.device.submitted;
+   draws(100, often - 1);
+   f.legacy.graphics.pfnDynamicIABufferMapNoOverwrite = [](D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE, UINT, D3D10_DDI_MAP, UINT, D3D10DDI_MAPPED_SUBRESOURCE *) APIENTRY {
+      nativeIo->owner->error = D(h)->lost = D3DDDIERR_DEVICEREMOVED;
+   };
+   CHECK(draw(100) == D3DDDIERR_DEVICEREMOVED && io.bufferUpdates == 2 && !upload.settled());
+   f.device.lost = S_OK;
+   f.legacy.graphics.pfnDynamicIABufferMapNoOverwrite = cpu_map;
+   draws(100, 3 * often);
+   CHECK(upload.settled() && io.bufferUpdates == 3);
+
+   // All of it is written, then drawn in an order which leaves many holes.
+   // Every draw uploads what it reads if none has done so before.
+   completed = ++f.device.submitted;
+   write(0, meshes, Discard);
+   before = io.bufferUploadBytes;
+   for (UINT i = 0; i < 2 * often; ++i) {
+      CHECK(draw(i * 77 % often * 11) == S_OK);
+      CHECK(io.bufferUploadBytes - before == std::min(i + 1, often) * triangle + (i + 1 == 2 * often) * BufferUploadState::chore_bytes);
+   }
+   draws(0, 8 * often);
+   CHECK(upload.settled() && io.bufferUploadBytes - before == size && !io.vertexMaps && !io.bufferRenames);
+
+   // More holes than the list has room for, or there is no memory for a longer
+   // one: what does not fit is uploaded again.
+   static bool refuses;
+   f.legacy.graphics.pfnDynamicIABufferMapNoOverwrite = [](D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT sub, D3D10_DDI_MAP mode, UINT flags,
+                                                           D3D10DDI_MAPPED_SUBRESOURCE *map) APIENTRY {
+      program_fail_new_after(-1); // The test itself has memory.
+      cpu_map(h, r, sub, mode, flags, map);
+      if (refuses) program_fail_new_after(0);
+   };
+   f.legacy.graphics.pfnDynamicIABufferUnmap = [](D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT sub) APIENTRY {
+      program_fail_new_after(-1);
+      unmap_buffer(h, r, sub);
+      if (refuses) program_fail_new_after(0);
+   };
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE h, UINT count, UINT start) APIENTRY {
+      program_fail_new_after(-1);
+      cpu_draw(h, count, start, 0, false);
+   };
+   for (const UINT drawn : {600u, 100u}) {
+      completed = ++f.device.submitted;
+      write(0, meshes, Discard);
+      before = io.bufferUploadBytes;
+      const bool memory = drawn != 100;
+      refuses = !memory;
+      uint64_t uploaded[3];
+      for (uint64_t &bytes : uploaded) {
+         for (UINT i = 0; i < drawn; ++i) {
+            if (refuses) program_fail_new_after(0);
+            CHECK(draw(i * 77 % drawn * 5) == S_OK);
+         }
+         bytes = io.bufferUploadBytes - before;
+      }
+      refuses = false;
+      CHECK(uploaded[0] == drawn * triangle && uploaded[1] > uploaded[0] && uploaded[2] > uploaded[1]);
+      CHECK(uploaded[2] <= (memory ? drawn + 2 * (drawn - 511) : 3 * drawn) * triangle + 3 * drawn / often * BufferUploadState::chore_bytes);
+      draws(0, 24 * often);
+      CHECK(upload.settled());
+   }
+   f.legacy.graphics.pfnDynamicIABufferMapNoOverwrite = cpu_map;
+   f.legacy.graphics.pfnDynamicIABufferUnmap = unmap_buffer;
+
+   // What comes from another buffer may change what a draw in flight reads,
+   // whoever uses that one.
+   auto *source = native_buffer(f, model.data(), size, true);
+   f.legacy.graphics.pfnDraw = [](D3D10DDI_HDEVICE h, UINT count, UINT start) APIENTRY {
+      if (D(h)->vb[0].buffer->usage == D3D10_DDI_USAGE_DYNAMIC) nativeIo->expectedOffset = 0; // A copy in the ring.
+      cpu_draw(h, count, start, 0, false);
+   };
+   completed = ++f.device.submitted;
+   for (UINT i = 0; i < 2; ++i) {
+      CHECK(draw(40) == S_OK);
+      renew(40);
+      D3DDDIARG_BUFFERBLT1 blt{};
+      blt.hSrcResource = source;
+      blt.hDstResource = buffer;
+      blt.Offset = 40 * triangle;
+      blt.SrcRange = {40 * triangle, triangle};
+      CHECK(t.pfnBufBlt1(device, &blt) == S_OK);
+      const UINT others = io.vertexMaps + io.bufferRenames;
+      CHECK(draw(40) == S_OK && io.vertexMaps + io.bufferRenames == others + 1);
+   }
+
+   // Every frame changes a mesh which none of the frames in flight has drawn
+   // since: neither another storage nor copies are needed.
+   for (UINT frame = 0, visits = 0; frame < 600; ++frame) {
+      CHECK(draw(1000 + frame % 8) == S_OK);
+      write(1000 + (frame + 4) % 8, 1, Plain);
+      for (UINT i = 0; i < 40; ++i) CHECK(draw(2000 + (frame + i) % 50) == S_OK);
+      ++f.device.submitted;
+      completed = f.device.submitted - 2;
+      if (frame == 10) CHECK(io.bufferRenames <= 1);
+      if (frame == 10) visits = io.vertexMaps + io.bufferRenames;
+      CHECK(frame < 10 || io.vertexMaps + io.bufferRenames == visits);
+   }
+   completed = completedBefore;
+   f.device.submitted = 0;
+}
+
 void native_resident_buffers()
 {
    NativeFixture f;
@@ -1249,7 +1436,7 @@ void native_buffer_reuse()
    // A lock of the whole buffer under the promise says nothing about how much
    // was changed. Drawn ranges may be sent again, their bytes are the same.
    write(40, Promise, true);
-   for (UINT i = 0; i <= 40; ++i) CHECK(draw(i) == S_OK && !io.bufferRenames && !io.vertexMaps);
+   for (UINT i = 0; i < triangles; ++i) CHECK(draw(i) == S_OK && !io.bufferRenames && !io.vertexMaps);
    // Without the promise the draws above keep what they were given.
    const UINT updates = io.bufferUpdates;
    write(3, Plain);
@@ -1287,14 +1474,15 @@ void native_buffer_reuse()
       args.PrimitiveCount = 1;
       CHECK(t.pfnDrawPrimitive(device, &args, nullptr) == S_OK);
    }
-   CHECK(io.bufferRenames - renames <= 100 * triangle * 8 / (triangles * triangle) + 1 && io.vertexMaps > maps + 90);
+   constexpr UINT copy = BufferUploadState::copy_cost + triangle; // What each of them is taken to cost.
+   CHECK(io.bufferRenames - renames <= 100 * copy * 8 / (triangles * triangle) + 1 && io.vertexMaps > maps + 60);
    // Once the GPU is done, everything may be written in place again.
    io.drawsInFlight = false;
+   const uint64_t completedBefore = std::exchange(completed, ++f.device.submitted);
    CHECK(draw(0) == S_OK);
-   R(buffer->resource())->sliceLastUse = 0;
    const UINT finished = io.bufferRenames, snapshots = io.vertexMaps;
    write(7, Plain);
-   CHECK(draw(7) == S_OK && draw(200) == S_OK && io.bufferRenames == finished && io.vertexMaps == snapshots);
+   for (UINT i = 0; i < triangles; ++i) CHECK(draw(i) == S_OK && io.bufferRenames == finished && io.vertexMaps == snapshots);
 
    // Copies end when they have cost as much as filling new storage.
    io.drawsInFlight = true;
@@ -1319,7 +1507,7 @@ void native_buffer_reuse()
    }
    CHECK(copies > 1);
    // So do copies of indices.
-   std::vector<UINT16> numbers(3 * 64);
+   std::vector<UINT16> numbers(3 * 2048);
    for (UINT i = 0; i < numbers.size(); ++i) numbers[i] = UINT16(i);
    auto *indices = native_buffer(f, numbers.data(), UINT(numbers.size() * sizeof(numbers[0])), false, 2);
    const D3DDDIARG_SETINDICES bound{indices, 2};
@@ -1330,7 +1518,7 @@ void native_buffer_reuse()
       cpu_draw(h, count, start, base, true);
    };
    std::copy_n(&model[9 * 1], 9, io.expected.begin());
-   const D3DDDIARG_DRAWINDEXEDPRIMITIVE second{D3DPT_TRIANGLELIST, 0, 0, UINT(numbers.size()), 3, 1};
+   const D3DDDIARG_DRAWINDEXEDPRIMITIVE second{D3DPT_TRIANGLELIST, 0, 0, 3 * triangles, 3, 1};
    CHECK(t.pfnDrawIndexedPrimitive(device, &second) == S_OK && f.device.indexBuffer == R(indices->resource()));
    D3DDDIARG_LOCK lock{indices};
    lock.Flags.WriteOnly = lock.Flags.RangeValid = 1;
@@ -1371,6 +1559,8 @@ void native_buffer_reuse()
    }
    CHECK(t.pfnDestroyResource(device, buffer) == S_OK && io.mappedBuffers.empty());
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+   completed = completedBefore;
+   f.device.submitted = 0;
 }
 
 // The runtime says when it creates a buffer whether the application may draw
@@ -1540,7 +1730,8 @@ void native_nested_locks()
 // come: the application may hold several locks at a time.
 void native_buffer_streams(uint32_t seed)
 {
-   constexpr UINT size = 4096;
+   // Those of a pool are larger than what a chore uploads at once.
+   const UINT size = seed % 2 ? 4096 : 3 * BufferUploadState::chore_bytes, spread = seed % 2 ? 256 : size / 5;
    static constexpr UINT sizes[]{12, 8, 16};
    struct Read { uint64_t seq; const Resource *buffer; size_t at; std::vector<BYTE> bytes; };
    static struct {
@@ -1629,14 +1820,29 @@ void native_buffer_streams(uint32_t seed)
    CHECK(t.pfnSetIndices(device, &bound) == S_OK);
    struct { UINT buffer, offset, stride; } streams[3];
    const auto bind = [&](UINT i) {
-      streams[i] = {pick(3) == 0, 4 * pick(256), 4 * (sizes[i] / 4 + pick(4))};
+      streams[i] = {pick(3) == 0, 4 * pick(spread), 4 * (sizes[i] / 4 + pick(4))};
       const D3DDDIARG_SETSTREAMSOURCE args{i, buffers[streams[i].buffer].surface, streams[i].offset, streams[i].stride};
       CHECK(t.pfnSetStreamSource(device, &args) == S_OK);
    };
    for (UINT i = 0; i < 3; ++i) bind(i);
-   UINT together = 0, drawnLocked = 0, nested = 0;
-   for (UINT step = 0; step < 8000; ++step) {
-      const UINT what = pick(20);
+   UINT together = 0, drawnLocked = 0, nested = 0, settled = 0, resumed = 0;
+   bool quiet[2]{};
+   for (UINT step = 0; step < 12000; ++step) {
+      // For some time nobody has or asks for a lock.
+      const bool locks = step / 1000 % 3 != 2;
+      const UINT what = locks ? pick(20) : pick(20) ? 9 + pick(11) : pick(3);
+      for (auto &b : buffers)
+         for (; !locks && !b.held.empty(); b.held.pop_back()) {
+            const D3DDDIARG_UNLOCK unlock{b.surface};
+            CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+         }
+      for (UINT i = 0; i < 2; ++i) {
+         const bool now = buffers[i].surface->bufferUpload.settled();
+         CHECK(!now || missing(buffers[i].surface).empty());
+         settled += now && !quiet[i];
+         resumed += !now && quiet[i];
+         quiet[i] = now;
+      }
       if (what < 3) bind(what);
       else if (what < 9) {
          auto &b = buffers[pick(4) == 0];
@@ -1705,7 +1911,7 @@ void native_buffer_streams(uint32_t seed)
          CHECK(gpu.draws == draws + 1);
       }
    }
-   CHECK(gpu.draws > 2500 && together > 2500 && drawnLocked > 1000 && nested > 100);
+   CHECK(gpu.draws > 2500 && together > 2500 && drawnLocked > 1000 && nested > 100 && settled > 1 && resumed > 1);
    CHECK(f.io.bufferUpdates > 300 && f.io.bufferRenames > 20 && f.io.vertexMaps > 100);
    completed = completedBefore;
    f.device.submitted = 0;
@@ -7445,6 +7651,7 @@ void legacy9_shader_ddi_contracts()
    CHECK(destroys == creates);
    native_draw_controls();
    native_index_pool();
+   native_buffer_pool();
    native_constant_ranges();
    render_state_groups();
    for (const bool atOnce : {false, true}) {
