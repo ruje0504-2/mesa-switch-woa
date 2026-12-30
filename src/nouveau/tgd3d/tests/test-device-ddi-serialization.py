@@ -14,7 +14,7 @@ mutex = header[header.index("struct DeviceDdiMutex {"):header.index("struct Fram
 scope = header[header.index("struct AmortizedToken {"):header.index("static inline Resource *R(")]
 amortized = device_cpp[
     device_cpp.index("void mark_amortized_processing("):
-    device_cpp.index("static void APIENTRY DestroyDevice(")
+    device_cpp.index("void device_fill_table(")
 ]
 
 # A new runtime entry must pass the same boundary as a draw, including optional
@@ -83,6 +83,12 @@ struct Adapter {
  Device *undrainedDevices = nullptr;
 };
 static inline std::atomic<int> device_destructions{0};
+static inline std::atomic<int> destroy_traces{0};
+constexpr int TGD3D_TRACE_DESTROY_DEVICE = 1;
+void trace(int event, HRESULT hr, uint64_t submitted, uint64_t completed) {
+ assert(event == TGD3D_TRACE_DESTROY_DEVICE && hr == S_OK && submitted == 23 && completed == 17);
+ ++destroy_traces;
+}
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
 static void ddi_lock_poll(unsigned) { std::this_thread::yield(); }
@@ -99,12 +105,22 @@ struct Device {
  Device *nextUndrained = nullptr;
  bool allowTeardown = true;
  int value = 0;
+ uint64_t submitted = 23;
+ uint64_t completed() {
+  assert(ddiMutex.held() && destroying && !ddiMutex.inAmortized);
+  return 17;
+ }
  ~Device() { ++device_destructions; }
 };
 struct DeviceSlot { Device *state = nullptr; };
 static bool device_teardown(Device *dev) { return dev->allowTeardown; }
 static void seal_runtime_owners(Device *) {}
-Device *D(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
+// Ordinary test handles are direct pointers. DestroyDevice takes a real slot.
+thread_local DeviceSlot *destroy_slot = nullptr;
+Device *D(D3D10DDI_HDEVICE h) {
+ if (destroy_slot && h.pDrvPrivate == destroy_slot) return destroy_slot->state;
+ return static_cast<Device *>(h.pDrvPrivate);
+}
 struct Args { Device *hDevice; };
 Device *DD(Device *h) { return h; }
 
@@ -255,6 +271,7 @@ int main() {
 
  // Amortized processing: same thread, outside lock, reentrant DDI, nested single-shot.
  // The thread comes in by the section, or without it by a grant.
+ for (bool real_destroy : {false, true})
  for (unsigned calls : {0u, 2 * DeviceDdiMutex::FIRST_GRANT_ENTRIES}) {
  static Device *cb_dev = nullptr;
  static Table *cb_table = nullptr;
@@ -300,14 +317,21 @@ int main() {
   *p_in = true;
   bounded_wait(*p_go);
  };
+ destroy_traces = 0;
  DeviceSlot slot{c};
  std::thread dtor_thread([&]{
   bounded_wait(in_cb);
   dtor_started = true;
-  release_device(&slot, [](void *owner) {
-   auto *dev = static_cast<Device *>(owner);
-   assert(dev->destroying && dev->ddiMutex.depth == 1 && !dev->ddiMutex.inAmortized);
-  }, c);
+  if (real_destroy) {
+   destroy_slot = &slot;
+   DestroyDevice({&slot});
+   destroy_slot = nullptr;
+  } else {
+   release_device(&slot, [](void *owner) {
+    auto *dev = static_cast<Device *>(owner);
+    assert(dev->destroying && dev->ddiMutex.depth == 1 && !dev->ddiMutex.inAmortized);
+   }, c);
+  }
  });
  std::thread releaser_thread([&]{
   bounded_wait(dtor_started);
@@ -319,6 +343,7 @@ int main() {
  dtor_thread.join();
  releaser_thread.join();
  assert(!slot.state && device_destructions == 1 && !adapter.undrainedDevices);
+ assert(destroy_traces == int(real_destroy));
  }
 
  // Undrained device_teardown keeps dev alive on adapter.undrainedDevices.

@@ -283,9 +283,15 @@ void release_device(DeviceSlot *slot)
 
 static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
-   Device *dev = D(hDevice);
-   trace(TGD3D_TRACE_DESTROY_DEVICE, dev->lost, dev->submitted, dev->completed());
-   release_device(static_cast<DeviceSlot *>(hDevice.pDrvPrivate));
+   auto *slot = static_cast<DeviceSlot *>(hDevice.pDrvPrivate);
+   /* completed() updates the cache and can report device removal. Read it
+    * under the closing DDI lock, after outstanding callbacks have returned.
+    */
+   release_device(slot, [](void *owner) {
+      auto *dev = static_cast<Device *>(owner);
+      const uint64_t completed = dev->completed();
+      trace(TGD3D_TRACE_DESTROY_DEVICE, dev->lost, dev->submitted, completed);
+   }, slot->state);
 }
 
 void device_fill_table(D3D10DDI_DEVICEFUNCS *table)
