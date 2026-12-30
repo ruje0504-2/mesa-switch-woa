@@ -35,6 +35,8 @@ if with_platform_windows
       'tests/win32_pacing.c'), suite : ['wsi'])
     test('win32_present_overlap', executable('test-win32-present-overlap',
       'tests/win32_present_overlap.c'), suite : ['wsi'])
+    test('win32_d3d11', executable('test-win32-d3d11',
+      'tests/win32_d3d11.c', include_directories : [inc_include]), suite : ['wsi'])
     test('win32_direct_dib', executable('test-win32-direct-dib',
       'tests/win32_direct_dib.c', dependencies : [cc.find_library('gdi32')]),
       suite : ['wsi'])

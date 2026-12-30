@@ -35,6 +35,9 @@
 #include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_queue.h"
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+#include "wsi_win32_d3d11_sync.h"
+#endif
 #include "vk_semaphore.h"
 #include "vk_sync.h"
 #include "vk_sync_dummy.h"
@@ -2480,6 +2483,12 @@ wsi_common_queue_present(const struct wsi_device *wsi,
    uint32_t current_frame = p_atomic_fetch_add(&dev->current_frame, 1);
    VkResult final_result = handle_trace(queue, dev, current_frame);
 
+   uint32_t wait_count = pPresentInfo->waitSemaphoreCount;
+   uint32_t extra_syncs = 0;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   if (pPresentInfo->swapchainCount > UINT32_MAX - wait_count)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+#endif
    STACK_ARRAY(VkResult, results, pPresentInfo->swapchainCount);
    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++)
       results[i] = VK_SUCCESS;
@@ -2489,6 +2498,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
       uint32_t image_index = pPresentInfo->pImageIndices[i];
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+      if (swapchain->get_wsi_image(swapchain, image_index)->blit.d3d11_fence)
+         extra_syncs++;
+#endif
       if (swapchain->fences[image_index] == VK_NULL_HANDLE) {
          const VkFenceCreateInfo fence_info = {
             .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
@@ -2516,7 +2529,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 
    /* Gather up all the semaphores we need to wait on */
    STACK_ARRAY(VkSemaphoreSubmitInfo, semaphore_wait_infos,
-               pPresentInfo->waitSemaphoreCount);
+               wait_count + extra_syncs);
    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++) {
       semaphore_wait_infos[i] = (VkSemaphoreSubmitInfo) {
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -2728,7 +2741,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                   pPresentInfo->swapchainCount * 2);
       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
                   pPresentInfo->swapchainCount *
-                  ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
+                  ARRAY_SIZE(image_signal_infos[0].semaphore_infos) + extra_syncs);
       STACK_ARRAY(VkFence, fences,
                   pPresentInfo->swapchainCount *
                   ARRAY_SIZE(image_signal_infos[0].fences));
@@ -2785,6 +2798,22 @@ wsi_common_queue_present(const struct wsi_device *wsi,
             continue;
          }
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+         if (image->blit.d3d11_fence) {
+            assert(extra_syncs && swapchain->blit.type == WSI_SWAPCHAIN_IMAGE_BLIT);
+            /* The first use has no wait. Reuse waits for D3D11's copy to
+             * finish before overwriting this private texture. Only append
+             * the ready signal when actually submitting the image copy. */
+            if (!wsi_d3d11_submit_sync(image->blit.d3d11_fence,
+                                        image->blit.d3d11_release,
+                                        semaphore_wait_infos, &wait_count,
+                                        signal_semaphore_infos,
+                                        &signal_semaphore_count)) {
+               results[i] = VK_ERROR_OUT_OF_DATE_KHR;
+               continue;
+            }
+         }
+#endif
          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
@@ -2803,7 +2832,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 
       const VkSubmitInfo2 submit_info = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-         .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,
+         .waitSemaphoreInfoCount = wait_count,
          .pWaitSemaphoreInfos = semaphore_wait_infos,
          .commandBufferInfoCount = command_buffer_count,
          .pCommandBufferInfos = command_buffer_infos,
@@ -3351,7 +3380,7 @@ static void
 wsi_cmd_blit_image_to_image(VkCommandBuffer cmd_buffer,
                             const struct wsi_device *wsi,
                             const struct wsi_image_info *info,
-                            struct wsi_image *image)
+                            struct wsi_image *image, UNUSED uint32_t family)
 {
    assert(info->image_type == WSI_IMAGE_TYPE_DXGI);
 
@@ -3393,6 +3422,15 @@ wsi_cmd_blit_image_to_image(VkCommandBuffer cmd_buffer,
          },
       },
    };
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   if (image->blit.d3d11_fence) {
+      /* We always replace the full image. The external device only reads
+       * the texture and returns it after its GPU copy. */
+      img_mem_barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      img_mem_barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      img_mem_barriers[1].dstQueueFamilyIndex = family;
+   }
+#endif
    wsi->CmdPipelineBarrier(cmd_buffer,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -3433,6 +3471,13 @@ wsi_cmd_blit_image_to_image(VkCommandBuffer cmd_buffer,
    img_mem_barriers[1].dstAccessMask = 0;
    img_mem_barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
    img_mem_barriers[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   if (image->blit.d3d11_fence) {
+      img_mem_barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      img_mem_barriers[1].srcQueueFamilyIndex = family;
+      img_mem_barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+   }
+#endif
    wsi->CmdPipelineBarrier(cmd_buffer,
                            VK_PIPELINE_STAGE_TRANSFER_BIT,
                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3493,7 +3538,8 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
          break;
       }
       case WSI_SWAPCHAIN_IMAGE_BLIT:
-         wsi_cmd_blit_image_to_image(cmd_buffer, wsi, info, image);
+         wsi_cmd_blit_image_to_image(cmd_buffer, wsi, info, image,
+            chain->blit.queue ? chain->blit.queue->queue_family_index : i);
          break;
       default:
          UNREACHABLE("Invalid wsi_swapchain_blit_type");

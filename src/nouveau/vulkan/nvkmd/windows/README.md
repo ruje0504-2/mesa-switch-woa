@@ -117,7 +117,31 @@ from it, so its diagnostic records show the same address for each submission.
 `test-nvk-win32-sync.exe` covers how pushes are put together, which words arrive
 and what happens on errors.
 
-A Win32 swapchain copies each frame to a host-visible image and from there to
+### Win32 presentation
+
+`MESA_WSI_WIN32_D3D11=true` opts the Windows NVK ICD into a D3D11
+presentation experiment for opaque, single-layer FIFO swapchains. The
+embedded NVK instance inside tgd3d does not use this path. Both devices
+must select the same adapter LUID. A shared texture for each Vulkan
+image carries the full frame in the TGSR v1 linear layout. NVK copies
+to it and signals an odd fence value. D3D11 waits, copies to back
+buffer zero and signals the next even value before the next reuse.
+DXGI presents with FLIP_SEQUENTIAL through DirectComposition. The CPU
+does not read pixels. Each frame still requires two GPU copies.
+
+If construction fails before presenting, WSI can recreate the swapchain
+with the normal GDI backend. A failed submitted frame returns an error.
+Recoverable presentation failures select GDI at the next swapchain
+creation on the same surface. Device loss must be handled by the client.
+
+Use `MESA_VK_WSI_DEBUG=win32` for per-process and per-chain counters.
+Check increasing `dxgi` with zero `gdi`, the loaded ICD and tgd3d,
+correct orientation and pixels, alt-tab and recreation on the device.
+Compare the same native Vulkan and DXVK scenes with the option unset.
+Turn diagnostics off for frame timing. These counters cannot establish
+Independent Flip. Check its present mode in ETW separately.
+
+The default Win32 swapchain copies each frame to a host-visible image and from there to
 the window with GDI, and waits for the next composition
 (`src/vulkan/wsi/wsi_common_win32.cpp`). As long as frames make it from one
 present to the next in one display period, `vkQueuePresentKHR()` does all of

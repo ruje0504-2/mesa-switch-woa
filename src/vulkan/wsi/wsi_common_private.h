@@ -172,6 +172,11 @@ struct wsi_image {
        * with the compositor instead of being mapped via vkMapMemory locally.
        */
       bool to_foreign_queue;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+      /* Per-image timeline shared with a private D3D11 texture. */
+      VkSemaphore d3d11_fence;
+      uint64_t d3d11_release;
+#endif
    } blit;
    /* Whether or not the image has been acquired
     * on the CPU side via acquire_next_image.

@@ -9,6 +9,10 @@
 #include "nvkmd/nvkmd.h"
 #include "wsi_common.h"
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+#include "nvkmd/windows/nvkmd_windows.h"
+#endif
+
 #ifdef __SWITCH__
 #include "nvk_switch_wsi.h"
 #include "nvkmd/switch/nvkmd_switch.h"
@@ -62,17 +66,17 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
 
    pdev->wsi_device.supports_scanout = false;
 #ifdef VK_USE_PLATFORM_WIN32_KHR
-   /* NVK exposes no D3D12 command queue, so the Win32 WSI cannot use the
-    * DXGI/DirectComposition direct-flip entry and presents through the GDI
-    * path instead: one GPU staging copy moves each finished frame into a
-    * host-visible linear image (every present waits for its fence before it
-    * reads a pixel), and GDI submits the mapped pixels. Do not declare DXGI
-    * support or drop that GPU wait to fake a zero-readback path. GDI itself
-    * does not throttle the producer even with FIFO selected, so enable a
-    * 60 Hz producer cap whose deadline phase-locks to the measured compositor
-    * cadence (DwmFlush) instead of free-running. Frames which take longer than
-    * that overlap with the presentation of the one before, see
-    * wsi_win32_present_overlap.h. */
+   /* tgd3d creates a second NVK instance for the D3D11 device. Never
+    * let that instance start another frontend, even with WSI opted in.
+    * The Windows backend has already validated the Tegra KMD and LUID. */
+   if (!nvk_physical_device_instance(pdev)->allow_embedded_gm20b &&
+       pdev->nvkmd->kmd_info.has_win32_memory) {
+      const struct tg_gpu_adapter_info *adapter = nvkmd_windows_adapter(pdev->nvkmd);
+      const uint64_t luid = ((uint64_t)(uint32_t)adapter->luid_high << 32) | adapter->luid_low;
+      wsi_win32_enable_shared_texture(&pdev->wsi_device, luid, nvk_wsi_proc_addr);
+   }
+   /* Keep GDI as the default and as a construction-time fallback.
+    * Its producer cap is not applied to DXGI. */
    pdev->wsi_device.win32.cpu_present_fps = 60;
 #endif
    pdev->wsi_device.supports_modifiers =

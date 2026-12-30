@@ -260,6 +260,11 @@ struct wsi_device {
 
 typedef PFN_vkVoidFunction (VKAPI_PTR *WSI_FN_GetPhysicalDeviceProcAddr)(VkPhysicalDevice physicalDevice, const char* pName);
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+void wsi_win32_enable_shared_texture(struct wsi_device *wsi, uint64_t luid,
+                                     WSI_FN_GetPhysicalDeviceProcAddr proc_addr);
+#endif
+
 struct wsi_device_options {
    bool sw_device;
    bool extra_xwayland_image;
