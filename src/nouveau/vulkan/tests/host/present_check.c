@@ -1428,8 +1428,13 @@ case_memory(void)
       VkDeviceMemory memory;
       const VkResult result = allocate_readback(&memory);
       const struct nvk_kmt_counts after = nvk_kmt_get_counts();
-      CHECK(nvk_kmt_failed(NVK_KMT_GPU_SIGNAL) == (signal || both), "signal injection %u", i);
-      CHECK(nvk_kmt_failed(NVK_KMT_CPU_WAIT) == (!signal || both), "wait injection %u", i);
+      /* nvk_kmt_failed reports the last fault armed for that call, even
+       * across devices. Check only the injections made in this iteration.
+       */
+      if (signal || both)
+         CHECK(nvk_kmt_failed(NVK_KMT_GPU_SIGNAL), "signal injection %u", i);
+      if (!signal || both)
+         CHECK(nvk_kmt_failed(NVK_KMT_CPU_WAIT), "wait injection %u", i);
       CHECK(after.gpu_signals == before.gpu_signals + 2, "missing independent idle fence %u", i);
       CHECK(after.allocations == before.allocations + (both ? 1 : 2), "unexpected fallback %u", i);
       CHECK(result == (both ? VK_ERROR_DEVICE_LOST : VK_SUCCESS), "completion failure %u returned %d", i, result);
@@ -1568,6 +1573,13 @@ main(int argc, char **argv)
          return 2;
       }
    }
+   /* A failed allocation while deserializing a cached blit shader can
+    * be retried by compiling the shader in the same swapchain. That is
+    * unrelated to the readback fallback exercised by case_memory. Give
+    * every fault index the same cold shader path, even after a prior run.
+    */
+   NVK_HOST_CHECK(_putenv("MESA_SHADER_CACHE_DISABLE=true") == 0);
+
    /* The driver only looks once. */
    if (never_overlaps)
       _putenv("MESA_WSI_WIN32_PRESENT_OVERLAP=false");
