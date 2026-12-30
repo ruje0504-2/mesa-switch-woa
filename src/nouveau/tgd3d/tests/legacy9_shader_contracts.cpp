@@ -977,15 +977,15 @@ void index_windows() {
 }
 
 /* An application which keeps the promises it makes and a GPU which is late,
- * sometimes by a lot. Every byte knows its contents, the last submission which
+ * sometimes by a lot. Every piece knows its contents, the last submission which
  * reads it from the storage and whether the application has locked it since it
  * was uploaded. What a submission has still to read must not be written, not
  * even with the same value: only a lock with the promise allows to do that. */
 struct UploadCounts {
-   uint32_t uploads, widened, avoided, needless, copies, settled, early;
+   uint32_t uploads, widened, avoided, needless, renewed, copies, settled, early;
    uint32_t kept; // What the list has forgotten, and the GPU is reading.
 };
-template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps, uint32_t longest, uint32_t many, uint32_t seed) {
+template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps, uint32_t longest, uint32_t many, uint32_t seed, bool asks = false) {
    const auto random = [&](uint32_t limit) {
       seed = seed * 1664525u + 1013904223u;
       return uint32_t(uint64_t(seed) * limit >> 32);
@@ -997,6 +997,8 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
    };
    UploadCounts n{};
    for (uint32_t run = 0; run < runs; ++run) {
+      // Any draw may get a copy, or as many as the state wants to give.
+      const uint32_t piece = asks ? 64u << random(7) : 1, all = size * piece;
       BufferUploadState state;
       Uses uses;
       uint64_t recording = 1;
@@ -1006,10 +1008,14 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
       std::array<bool, size> promised{};      // Read since then.
       std::array<bool, size> locked{};        // Since it was uploaded.
       uint32_t serial = 0;
-      state.created(size);
+      // In bytes, for the current storage. Discarding counts as writing all,
+      // and whenever following begins the storage may be worth all it has.
+      uint64_t sent = 0, written = all, copied = 0;
+      state.created(all);
       const auto lock = [&](uint32_t first, uint32_t end, bool promise, bool discard) {
          if (!promise) { promised.fill(false); before = read; }
          if (discard) locked.fill(true);
+         written += (end - first) * piece + (discard ? all : 0);
          for (uint32_t i = first; i < end; ++i) {
             locked[i] = true;
             if (random(4) && !(promise && promised[i])) store[i] = ++serial;
@@ -1017,7 +1023,7 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
       };
       const auto upload = [&](const BufferUploadState::Lack &lack) {
          state.missing(lack, [&](uint32_t first, uint32_t end) {
-            for (uint32_t i = first; i < end; ++i) {
+            for (uint32_t i = first / piece; i < end / piece; ++i) {
                require(before[i] <= uses.through, "no draw loses what it has yet to read");
                require(read[i] <= uses.through || (locked[i] && storage[i] == store[i]), "and nothing is written there without need");
                storage[i] = store[i];
@@ -1029,34 +1035,41 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
       };
       // As use_buffer() does it.
       const auto draw = [&](uint32_t first, uint32_t end) {
+         const uint32_t from = first * piece, to = end * piece;
          if (!state.settled()) {
-            if (const auto wanted = state.lacks(first, end); !wanted.empty()) {
+            if (const auto wanted = state.lacks(from, to); !wanted.empty()) {
                auto lack = wanted;
                const bool kept = state.may_rewrite(wanted);
                if (!state.unhindered() && !state.widen_in_place(&lack, uses)) {
                   require(lack.first == wanted.first && lack.end == wanted.end, "what does not fit is not widened");
                   bool used = false;
-                  state.missing(lack, [&](uint32_t from, uint32_t to) {
-                     for (uint32_t i = from; i < to; ++i) used |= read[i] > uses.through;
+                  state.missing(lack, [&](uint32_t a, uint32_t b) {
+                     for (uint32_t i = a / piece; i < b / piece; ++i) used |= read[i] > uses.through;
                   });
                   ++(used ? n.avoided : n.needless);
                   n.kept += used && kept;
-                  if (random(3)) { // This draw gets a copy of the store.
+                  if (asks ? state.prefer_copy(to - from) : random(3)) { // This draw gets a copy of the store.
                      std::fill(promised.begin() + first, promised.begin() + end, true);
+                     state.copied(to - from);
+                     copied += BufferUploadState::copy_cost + (to - from);
                      ++n.copies;
                      return;
                   }
+                  require(!asks || sent <= written + copied + BufferUploadState::copy_cost + (to - from),
+                     "draws do not need more sent than the application writes and copies would cost");
                   state.replaced();
                   storage.fill(UINT32_MAX);
                   read.fill(0);
                   before.fill(0);
-                  uses.reads = 0;
-                  lack = state.lacks(first, end);
+                  uses.reads = sent = written = copied = 0;
+                  ++n.renewed;
+                  lack = state.lacks(from, to);
                }
                require(lack.first <= wanted.first && lack.end >= wanted.end, "a draw gets all it lacks");
-               n.widened += lack.first < first || lack.end > end;
+               n.widened += lack.first < from || lack.end > to;
+               state.missing(state.lacks(from, to), [&](uint32_t a, uint32_t b) { sent += b - a; });
                upload(lack);
-               require(state.lacks(first, end).empty(), "and need not ask again");
+               require(state.lacks(from, to).empty(), "and need not ask again");
             } else if (state.chore()) {
                state.release(uses);
                if (const auto more = state.chore_lack(); more.empty()) {
@@ -1064,11 +1077,12 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
                   state.settle();
                   ++(state.settled() ? n.settled : n.early);
                   require(state.settled() || late, "nobody waits for a GPU which is through with everything");
+                  if (state.settled()) written += all;
                } else if (state.fits_in_place(more, uses)) {
                   upload(more);
                }
             }
-            if (!state.settled()) state.read(first, end);
+            if (!state.settled()) state.read(from, to);
          }
          for (uint32_t i = first; i < end; ++i) {
             require(storage[i] == store[i], "a draw finds what the application has written");
@@ -1078,8 +1092,8 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
          uses.reads = recording;
       };
       const auto range = [&](uint32_t most) {
-         const uint32_t bytes = 1 + random(most), first = random(size - bytes + 1);
-         return std::pair(first, first + bytes);
+         const uint32_t pieces = 1 + random(most), first = random(size - pieces + 1);
+         return std::pair(first, first + pieces);
       };
       const auto change = [&](uint32_t kind, uint32_t first, uint32_t end) {
          const bool promise = kind < 3; // Of the others one discards, one only reads and one is no lock.
@@ -1089,10 +1103,10 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
             return;
          }
          if (kind == 5) {
-            state.written(first, end - first, uses);
+            state.written(first * piece, (end - first) * piece, uses);
          } else {
             state.locked(promise, kind == 3, uses);
-            state.unlocked(first, end - first);
+            state.unlocked(first * piece, (end - first) * piece);
          }
          lock(first, end, promise, kind == 3);
       };
@@ -1112,7 +1126,9 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
             const auto [first, end] = range(longest);
             for (uint32_t i = random(1500); i; --i) draw(first, end);
          } else if (!many) {
+            const bool settled = state.settled();
             state.settle(); // It knows itself whether it may.
+            if (state.settled() && !settled) written += all;
          } else if (const uint32_t kind = random(6), count = random(many); random(3)) {
             // Much changes here and there, or much is drawn.
             const bool drawn = random(2);
@@ -1133,11 +1149,13 @@ template<uint32_t size> UploadCounts upload_model(uint32_t runs, uint32_t steps,
 }
 
 void upload_models() {
-   // Some bytes, for which the lists always have room.
+   // Some pieces, for which the lists always have room.
    auto n = upload_model<48>(300, 300, 12, 0, 7);
    require(n.uploads > 15000 && n.avoided > 5000 && n.copies > 4000 && n.settled > 400 && n.early > 100, "all of that happens");
    require(n.needless * 5 < n.avoided && !n.kept, "and what is taken for busy mostly is");
-   // More pieces than they have room for.
+   n = upload_model<48>(100, 300, 12, 0, 13, true);
+   require(n.uploads > 4000 && n.renewed > 500 && n.copies > 500, "copies and new storage are chosen");
+   // More than they have room for.
    n = upload_model<4800>(40, 300, 40, 3000, 11);
    require(n.uploads > 100000 && n.widened > 30000 && n.avoided > 500 && n.copies > 400 && n.settled > 50 && n.early > 50, "and here, too");
    require(n.kept > 50, "closed gaps are not written while they are read");
@@ -1428,6 +1446,38 @@ void buffer_controls() {
          require(copies.release(gpu) && !busy(copies, 0, 100), "now they are not in the way");
          uploaded(copies, 0, 100);
       }
+      // What the application writes again before each draw is worth nothing to
+      // the next one. Of the storage it finds at first nobody knows that.
+      BufferUploadState ring;
+      constexpr uint32_t part = 1000, parts = 64, some = 62 * part - BufferUploadState::copy_cost;
+      ring.created(part * parts);
+      gpu = {1, 1};
+      for (uint32_t i = 0; i < 5 * parts; ++i) {
+         const uint32_t first = i % parts * part;
+         ring.written(first, part, gpu);
+         if (!i) require(ring.release(gpu), "the draws from before are made");
+         gpu.reads = 2; // These are not.
+         const bool again = i >= parts && !(i % parts);
+         require(busy(ring, first, first + part) == again, "in use is what has been drawn from this storage");
+         if (again) {
+            require(ring.prefer_copy(part) == (i == parts), "only the first one may be worth something");
+            ring.replaced();
+         }
+         uploaded(ring, first, first + part);
+         ring.read(first, first + part);
+      }
+      ring.written(0, 2 * part, gpu);
+      require(busy(ring, 0, part) && !ring.prefer_copy(1), "as before");
+      for (uint32_t i = 0; i < 2 * parts; ++i) ring.read(20 * part, 21 * part);
+      require(ring.prefer_copy(some) && !ring.prefer_copy(some + 1), "now others draw from it, but it is not worth more than it holds");
+      // The same once more, after nobody has counted for a while.
+      gpu.through = 2;
+      require(ring.release(gpu), "all of them are made");
+      uploaded(ring, 0, 2 * part);
+      ring.settle();
+      require(ring.settled(), "it has all");
+      ring.written(0, 2 * part, gpu);
+      require(ring.prefer_copy(some) && !ring.prefer_copy(some + 1), "again it may be worth all it holds");
    }
    require(resident_vertex_range(256, 16, 32) && resident_vertex_range(256, 0, 0), "direct padded/zero stride bindings");
    require(resident_vertex_range(4096, 2048, 4), "native stride boundary");

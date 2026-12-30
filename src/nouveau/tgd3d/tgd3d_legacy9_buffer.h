@@ -275,9 +275,11 @@ public:
       promise = promise && !discard;
       m_quiet = 0;
       if (!m_followed) {
-         // Assume that the draws so far have read everything.
+         // Assume that the draws so far have read everything, and will again.
          m_followed = true;
          m_promised.assign(0, m_size);
+         m_read = m_size;
+         m_written = 0;
       }
       if (!promise && !m_promised.empty()) {
          if (!m_guarded.empty()) set_apart(uses);
@@ -289,7 +291,9 @@ public:
    void unlocked(uint32_t offset, uint32_t bytes) {
       if (!bytes) return;
       ++contentVersion;
-      if (ready) m_missing.add(offset, offset + bytes);
+      if (!ready) return;
+      m_written += bytes;
+      m_missing.add(offset, offset + bytes);
    }
    /* A write from outside a lock promises nothing. */
    template<typename Uses> void written(uint32_t offset, uint32_t bytes, const Uses &uses) {
@@ -363,12 +367,19 @@ public:
     * since the GPU was last through with some of the draws, which is never
     * worse than twice the better choice. All costs are in bytes, also those of
     * a copy which do not depend on its size: finding a place for it and binding
-    * that instead of the buffer. */
+    * that instead of the buffer.
+    *
+    * What the storage holds is lost only if a draw reads it again. That takes
+    * draws which read more than the application writes: if it renews all it
+    * draws, the old contents are worth nothing. So draws never need more
+    * uploads than the application has written itself and copies have cost,
+    * however often the storage changes. */
    static constexpr uint32_t copy_cost = 1024;
    bool prefer_copy(uint32_t bytes) const {
-      const uint64_t allocation = m_size / 8;
-      const uint64_t loss = m_size - m_missing.bytes() + (m_uploaded < allocation ? allocation - m_uploaded : 0);
-      return m_copied + copy_cost + bytes <= loss;
+      const uint64_t cost = m_copied + copy_cost + bytes, allocation = m_size / 8;
+      const uint64_t unused = m_uploaded < allocation ? allocation - m_uploaded : 0;
+      const uint64_t again = m_read > m_written ? m_read - m_written : 0;
+      return cost <= unused + again && cost <= unused + m_size - m_missing.bytes();
    }
    void copied(uint32_t bytes) { m_copied += copy_cost + bytes; }
 
@@ -376,7 +387,7 @@ public:
    void replaced() {
       idle();
       m_missing.assign(0, m_size);
-      m_uploaded = m_copied = 0;
+      m_uploaded = m_copied = m_read = m_written = 0;
    }
    void uploaded(const Lack &lack) {
       missing(lack, [&](uint32_t from, uint32_t to) { m_uploaded += to - from; });
@@ -384,7 +395,9 @@ public:
    }
    /* Before a draw which reads this range from the storage. */
    void read(uint32_t first, uint32_t end) {
-      if (m_followed) m_promised.add(first, end);
+      if (!m_followed) return;
+      m_read += end - first;
+      m_promised.add(first, end);
    }
 
 private:
@@ -432,6 +445,7 @@ private:
    ByteRanges m_earlier;    // Read before that, in submissions which are not through yet. Empty if m_guarded is.
    uint64_t m_guardedLast = 0, m_earlierLast = 0; // The last submissions which did.
    uint64_t m_uploaded = 0, m_copied = 0; // For the current storage.
+   uint64_t m_read = 0, m_written = 0;    // By draws and by the application, since following began or it is current.
 };
 
 /* The range of values in an index window. */
