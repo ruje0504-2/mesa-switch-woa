@@ -76,6 +76,8 @@ nvk_host_open_instance(struct nvk_host *host, const char *library)
    host->library = handle;
 }
 
+bool nvk_host_as_application;
+
 void
 nvk_host_init_instance(struct nvk_host *host, PFN_vkGetInstanceProcAddr driver,
                        uint32_t extension_count, const char *const *extensions)
@@ -98,7 +100,7 @@ nvk_host_init_instance(struct nvk_host *host, PFN_vkGetInstanceProcAddr driver,
    };
    NVK_HOST_VK(host->CreateInstance(&(VkInstanceCreateInfo) {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-      .pNext = &embedded,
+      .pNext = nvk_host_as_application ? NULL : &embedded,
       .pApplicationInfo = &app,
       .enabledExtensionCount = extension_count,
       .ppEnabledExtensionNames = extensions,

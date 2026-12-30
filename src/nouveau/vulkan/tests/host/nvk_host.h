@@ -221,6 +221,9 @@ void nvk_host_open_instance(struct nvk_host *host, const char *library);
 /* The same for a driver which is part of the program */
 void nvk_host_init_instance(struct nvk_host *host, PFN_vkGetInstanceProcAddr driver,
                             uint32_t extension_count, const char *const *extensions);
+/* Whether the next instance is one of an application, and not one like tgd3d's,
+ * which the driver knows by a mark */
+extern bool nvk_host_as_application;
 VkResult nvk_host_create_device(struct nvk_host *host, const void *pNext);
 void nvk_host_destroy_device(struct nvk_host *host);
 void nvk_host_close_instance(struct nvk_host *host);

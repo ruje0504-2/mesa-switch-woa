@@ -12,11 +12,14 @@
  * shows it in the wrong order shows a wrong colour in the window.  So does
  * whoever reads old lines of the cache, or lets them get back to the memory.
  *
- * nvk-present-check [sync] [uncached] [case]
+ * nvk-present-check [sync] [uncached] [d3d11] [case]
  *
  * With "sync", presents must not overlap.  With "uncached", the driver may not
- * use memory which the CPU maps through its cache.  Times are only compared if
- * the compositor itself has been on time, and with plenty of room.
+ * use memory which the CPU maps through its cache.  With "d3d11", it is asked to
+ * present with D3D11 (MESA_WSI_WIN32_D3D11).  There is no such device for the
+ * adapter of the model, so that every swapchain has to go back to GDI.  Times are
+ * only compared if the compositor itself has been on time, and with plenty of
+ * room.
  */
 #include <windows.h>
 #undef CreateSemaphore /* it is a function of Vulkan as well */
@@ -71,7 +74,7 @@ static struct {
 #undef X
 } vk;
 
-static bool never_overlaps, never_cached;
+static bool never_overlaps, never_cached, with_d3d11;
 static const char *case_name = "";
 static volatile LONG failures;
 
@@ -1002,6 +1005,84 @@ case_swapchains(void)
    }
 }
 
+/* What has been presented last is in the window, and nothing else comes. */
+static void
+check_window(const struct target *t, const char *when)
+{
+   const uint32_t w = t - targets;
+   lock_display();
+   for (uint32_t i = 0; i < 2 || (i < 10 && display.shown[w] != t->presented); i++) {
+      const uint32_t generation = display.generation;
+      while (display.generation == generation)
+         SleepConditionVariableCS(&display.composed, &display.lock, INFINITE);
+   }
+   CHECK(display.shown[w] == t->presented, "%s: window %u shows frame %u instead of %u", when, w, display.shown[w],
+         t->presented);
+   unlock_display();
+}
+
+/* An image of a swapchain only comes when the next one has already been on the
+ * screen.  By default it gets there as well.  With "d3d11" the swapchains of a
+ * window have an order, those which go back to GDI and the very first one too,
+ * and an older one must not cover a newer one again.
+ */
+static void
+case_replaced(void)
+{
+   static const struct load heavy = {0, 20, 0};
+   static const uint64_t second = 1000000000;
+   for (uint32_t round = 0; round < 2; round++) {
+      struct target *t =
+         create_target(0, round ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM, 64, 48, 3);
+      for (uint32_t i = 0; i < 4; i++) {
+         const uint32_t newer = 1 + i % 2; /* frames before the late one */
+         uint32_t early, late, image;
+         draw_frames(t, (round + i) % 3, &heavy);
+         NVK_HOST_VK(acquire(t, 0, second, &early));
+         NVK_HOST_VK(acquire(t, 1 + newer, second, &late));
+
+         /* One which has not shown anything yet does not count, and never
+          * will if it goes away like that. */
+         const VkSwapchainKHR before = t->chain;
+         create_chain_after(t, before, 3);
+         if (i & 2) {
+            vk.DestroySwapchainKHR(host.device, t->chain, NULL);
+            t->chain = VK_NULL_HANDLE;
+         }
+         VkSwapchainKHR next = t->chain;
+         t->chain = before;
+         NVK_HOST_VK(draw_images(&t, &early, 1, &heavy));
+         check_window(t, "before the next swapchain shows anything");
+
+         if (next == VK_NULL_HANDLE) {
+            create_chain_after(t, VK_NULL_HANDLE, 3);
+            next = t->chain;
+         }
+         t->chain = next;
+         draw_frames(t, newer, &heavy);
+         check_window(t, "with the next swapchain");
+
+         t->chain = before;
+         const VkResult result = draw_images(&t, &late, 1, &heavy);
+         CHECK(result == (with_d3d11 ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS), "a late frame ends with %d", result);
+         check_window(t, "after a late frame");
+         if (with_d3d11) {
+            const VkResult again = acquire(t, 1, 0, &image);
+            CHECK(again == VK_ERROR_OUT_OF_DATE_KHR, "a replaced swapchain has another image: %d", again);
+         }
+
+         t->chain = next;
+         if (i % 3)
+            vk.DestroySwapchainKHR(host.device, before, NULL);
+         draw_frames(t, 2, &heavy);
+         check_window(t, "after the frames which follow");
+         if (!(i % 3))
+            vk.DestroySwapchainKHR(host.device, before, NULL);
+      }
+      destroy_target(t, true);
+   }
+}
+
 /* Two windows, with a present for both of them */
 static void
 case_windows(void)
@@ -1554,6 +1635,7 @@ static const struct {
    {"swapchains", case_swapchains}, {"windows", case_windows}, {"acquire", case_acquire},
    {"errors", case_errors},         {"no_thread", case_no_thread}, {"idle", case_idle},
    {"lost_device", case_lost_device}, {"memory", case_memory},
+   {"replaced", case_replaced},
 };
 
 int
@@ -1564,12 +1646,14 @@ main(int argc, char **argv)
    arg += never_overlaps;
    never_cached = arg < argc && !strcmp(argv[arg], "uncached");
    arg += never_cached;
+   with_d3d11 = arg < argc && !strcmp(argv[arg], "d3d11");
+   arg += with_d3d11;
    if (arg < argc) {
       uint32_t i = 0;
       while (i < ARRAYSIZE(cases) && strcmp(argv[arg], cases[i].name))
          i++;
       if (i == ARRAYSIZE(cases) || arg + 1 != argc) {
-         fprintf(stderr, "usage: %s [sync] [uncached] [case]\n", argv[0]);
+         fprintf(stderr, "usage: %s [sync] [uncached] [d3d11] [case]\n", argv[0]);
          return 2;
       }
    }
@@ -1585,6 +1669,9 @@ main(int argc, char **argv)
       _putenv("MESA_WSI_WIN32_PRESENT_OVERLAP=false");
    if (never_cached)
       _putenv("MESA_WSI_WIN32_CACHED_READBACK=false");
+   if (with_d3d11)
+      _putenv("MESA_WSI_WIN32_D3D11=true");
+   nvk_host_as_application = with_d3d11; /* tgd3d's own instance does without. */
 
    LARGE_INTEGER now;
    QueryPerformanceFrequency(&now);
