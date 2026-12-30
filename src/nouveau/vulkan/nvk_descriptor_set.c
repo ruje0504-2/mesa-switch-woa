@@ -183,6 +183,21 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
    }
 }
 
+/* An update may spill into consecutive bindings. Immutable sampler
+ * arrays are per binding, even when the descriptor storage is contiguous.
+ */
+static inline const struct nvk_descriptor_set_binding_layout *
+image_binding_at(const struct nvk_descriptor_set_layout *layout,
+                 uint32_t *binding, uint32_t *elem)
+{
+   while (unlikely(*elem >= layout->binding[*binding].array_size)) {
+      *elem -= layout->binding[*binding].array_size;
+      (*binding)++;
+      assert(*binding < layout->binding_count);
+   }
+   return &layout->binding[*binding];
+}
+
 static void
 write_sampled_image_view_desc(struct nvk_descriptor_writer *w,
                               const VkDescriptorImageInfo *const _info,
@@ -196,6 +211,7 @@ write_sampled_image_view_desc(struct nvk_descriptor_writer *w,
    if ((descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
         descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
        binding_layout->immutable_samplers != NULL) {
+      binding_layout = image_binding_at(w->layout, &binding, &elem);
       info.sampler = nvk_sampler_to_handle(
          binding_layout->immutable_samplers[elem]);
 
@@ -740,6 +756,34 @@ write_api_descs(const struct nvk_physical_device *pdev,
    }
 }
 
+/* The sampler is part of the destination layout. Copy only the image
+ * indices and encode the sampler again, without reading the destination.
+ */
+static void
+copy_immutable_images(struct nvk_descriptor_writer *w,
+                      struct nvk_descriptor_writer *r,
+                      const VkCopyDescriptorSet *copy)
+{
+   uint32_t sb = copy->srcBinding, se = copy->srcArrayElement;
+   uint32_t db = copy->dstBinding, de = copy->dstArrayElement;
+   for (uint32_t i = 0; i < copy->descriptorCount; i++, se++, de++) {
+      const struct nvk_descriptor_set_binding_layout *src =
+         image_binding_at(r->layout, &sb, &se);
+      const struct nvk_descriptor_set_binding_layout *dst =
+         image_binding_at(w->layout, &db, &de);
+      const struct nvk_sampler *sampler = dst->immutable_samplers[de];
+      struct nvk_sampled_image_descriptor desc[NVK_MAX_IMAGE_PLANES];
+      const uint32_t size = MIN2(src->stride, dst->stride);
+      assert(size <= sizeof(desc) && size % sizeof(desc[0]) == 0);
+      memcpy(desc, desc_ubo_data(r, sb, se, size), size);
+      for (unsigned p = 0; p < size / sizeof(desc[0]); p++) {
+         const unsigned plane = MIN2(p, sampler->plane_count - 1);
+         desc[p].sampler_index = sampler->planes[plane].desc_index;
+      }
+      write_desc(w, db, de, desc, size);
+   }
+}
+
 static void
 copy_descriptor_sets(const struct nvk_physical_device *pdev,
                      uint32_t copy_count, const VkCopyDescriptorSet *copies)
@@ -762,6 +806,12 @@ copy_descriptor_sets(const struct nvk_physical_device *pdev,
          &src->layout->binding[copy->srcBinding];
       const struct nvk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
+
+      if (dst_binding_layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+          dst_binding_layout->immutable_samplers) {
+         copy_immutable_images(&w, &r, copy);
+         continue;
+      }
 
       if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
          for (uint32_t j = 0; j < copy->descriptorCount; j++) {

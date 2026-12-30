@@ -1352,15 +1352,8 @@ random_copy(const struct set *from, const struct set *to, VkCopyDescriptorSet *c
    if (sb->type != db->type || sb->planar != db->planar || sb->type_count != db->type_count ||
        (sb->type_count && memcmp(sb->types, db->types, sizeof(sb->types))))
       return false;
-   /* The samplers of the target don't change.  The driver copies all of the
-    * descriptor, so that takes the same ones. */
-   if (sb->immutable || db->immutable) {
-      if (from->layout->like != to->layout->like || sp.binding != dp.binding || sp.element != dp.element ||
-          sb->immutable != db->immutable || memcmp(sb->samplers, db->samplers, sizeof(sb->samplers)))
-         return false;
-   }
    uint32_t count = MIN2(source_count, target_count);
-   if (sb->immutable)
+   if (sb->immutable || db->immutable)
       count = MIN2(count, MIN2(element_count(&s, sp.binding) - sp.element, element_count(&d, dp.binding) - dp.element));
 
    /* They must not overlap. */
@@ -1393,7 +1386,19 @@ random_copy(const struct set *from, const struct set *to, VkCopyDescriptorSet *c
          d.buffers[target->dynamic_buffer_index + dp.element] = s.buffers[source->dynamic_buffer_index + sp.element];
       } else {
          const uint8_t *descriptor = s.bytes + source->offset + sp.element * source->stride;
-         memcpy(d.bytes + target->offset + dp.element * target->stride, descriptor, target->stride);
+         uint8_t *dest = d.bytes + target->offset + dp.element * target->stride;
+         memcpy(dest, descriptor, target->stride);
+         if (db->immutable) {
+            CHECK(db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            VK_FROM_HANDLE(nvk_sampler, sampler, db->samplers[dp.element]);
+            for (unsigned p = 0; p < target->stride / 4; p++) {
+               uint32_t word;
+               memcpy(&word, dest + 4 * p, sizeof(word));
+               const unsigned plane = MIN2(p, sampler->plane_count - 1);
+               word = (word & 0xfffff) | (sampler->planes[plane].desc_index << 20);
+               memcpy(dest + 4 * p, &word, sizeof(word));
+            }
+         }
          if (target->ubo_copy_index)
             memcpy(&d.buffers[target->ubo_copy_index - 1 + dp.element], descriptor, sizeof(d.buffers[0]));
       }
@@ -2483,6 +2488,91 @@ run_seed(uint32_t operations)
    private_slot = VK_NULL_HANDLE;
 }
 
+/* Copy between different immutable samplers, including an update
+ * spanning bindings. Each pair of consecutive bindings uses the same
+ * immutable sampler array. The image comes from the source, while the
+ * sampler always comes from the destination layout.
+ */
+static void
+check_immutable_copy(void)
+{
+   const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+   VkDescriptorSetLayoutBinding bindings[5];
+   for (unsigned i = 0; i < ARRAY_SIZE(bindings); i++) {
+      bindings[i] = (VkDescriptorSetLayoutBinding) {
+         .binding = i, .descriptorType = type, .descriptorCount = 2,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .pImmutableSamplers = i == 0 ? NULL : &samplers[i < 3 ? 0 : 2],
+      };
+   }
+
+   VkDescriptorSetLayout layout;
+   NVK_HOST_VK(host.CreateDescriptorSetLayout(host.device, &(VkDescriptorSetLayoutCreateInfo) {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(bindings), .pBindings = bindings,
+   }, NULL, &layout));
+   VkDescriptorPool pool;
+   NVK_HOST_VK(host.CreateDescriptorPool(host.device, &(VkDescriptorPoolCreateInfo) {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1, .poolSizeCount = 1,
+      .pPoolSizes = &(VkDescriptorPoolSize) {type, 2 * ARRAY_SIZE(bindings)},
+   }, NULL, &pool));
+   VkDescriptorSet set;
+   NVK_HOST_VK(host.AllocateDescriptorSets(host.device, &(VkDescriptorSetAllocateInfo) {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout,
+   }, &set));
+
+   VkDescriptorImageInfo info[2];
+   for (unsigned i = 0; i < 2; i++) {
+      info[i] = (VkDescriptorImageInfo) {
+         .sampler = samplers[4], .imageView = images[i].view,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+   }
+   VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set, .descriptorCount = 2, .descriptorType = type, .pImageInfo = info,
+   };
+   VkCopyDescriptorSet copies[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .descriptorCount = 2,
+         .srcSet = set, .srcBinding = 0,
+         .dstSet = set, .dstBinding = 1, .dstArrayElement = 1,
+      }, {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .descriptorCount = 2,
+         .srcSet = set, .srcBinding = 1, .srcArrayElement = 1,
+         .dstSet = set, .dstBinding = 3, .dstArrayElement = 1,
+      },
+   };
+   VK_FROM_HANDLE(nvk_descriptor_set, driver, set);
+   for (unsigned pass = 0; pass < 2; pass++) {
+      if (pass == 0) {
+         host.UpdateDescriptorSets(host.device, 1, &write, 2, copies);
+      } else {
+         write.dstBinding = 1;
+         write.dstArrayElement = 1;
+         info[0].imageView = images[1].view;
+         info[1].imageView = images[0].view;
+         host.UpdateDescriptorSets(host.device, 1, &write, 1, &copies[1]);
+      }
+      for (unsigned b = 1; b < ARRAY_SIZE(bindings); b++) {
+         const unsigned elem = b & 1;
+         const struct nvk_descriptor_set_binding_layout *place = &driver->layout->binding[b];
+         VK_FROM_HANDLE(nvk_image_view, view, info[1 - elem].imageView);
+         VK_FROM_HANDLE(nvk_sampler, sampler, bindings[b].pImmutableSamplers[elem]);
+         const uint32_t expected = view->planes[0].sampled_desc_index |
+                                   (sampler->planes[0].desc_index << 20);
+         uint32_t word;
+         memcpy(&word, (const uint8_t *)driver->map + place->offset + elem * place->stride, sizeof(word));
+         if (word != expected)
+            FAIL("immutable copy pass %u binding %u: %#x instead of %#x", pass, b, word, expected);
+      }
+   }
+   host.DestroyDescriptorPool(host.device, pool, NULL);
+   host.DestroyDescriptorSetLayout(host.device, layout, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2514,6 +2604,8 @@ main(int argc, char **argv)
       CHECK_DEVICE_FUNCS(X)
 #undef X
       create_objects();
+      if (!seed_number)
+         check_immutable_copy();
       const int64_t live = memory_live;
       run_seed(operations);
       const int64_t left = memory_live - live;
