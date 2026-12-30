@@ -2497,19 +2497,27 @@ static void
 check_immutable_copy(void)
 {
    const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-   VkDescriptorSetLayoutBinding bindings[5];
+   /* The starting bindings are live. Both immutable ranges span an
+    * empty binding, and the input array need not be in binding order.
+    */
+   const unsigned slot[] = {0, 1, 3, 4, 6};
+   VkDescriptorSetLayoutBinding bindings[ARRAY_SIZE(slot)];
    for (unsigned i = 0; i < ARRAY_SIZE(bindings); i++) {
       bindings[i] = (VkDescriptorSetLayoutBinding) {
-         .binding = i, .descriptorType = type, .descriptorCount = 2,
+         .binding = slot[i], .descriptorType = type, .descriptorCount = 2,
          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
          .pImmutableSamplers = i == 0 ? NULL : &samplers[i < 3 ? 0 : 2],
       };
    }
 
+   const VkDescriptorSetLayoutBinding order[] = {
+      bindings[4], bindings[0], {.binding = 2, .descriptorType = type},
+      bindings[3], bindings[2], {.binding = 5, .descriptorType = type}, bindings[1],
+   };
    VkDescriptorSetLayout layout;
    NVK_HOST_VK(host.CreateDescriptorSetLayout(host.device, &(VkDescriptorSetLayoutCreateInfo) {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = ARRAY_SIZE(bindings), .pBindings = bindings,
+      .bindingCount = ARRAY_SIZE(order), .pBindings = order,
    }, NULL, &layout));
    VkDescriptorPool pool;
    NVK_HOST_VK(host.CreateDescriptorPool(host.device, &(VkDescriptorPoolCreateInfo) {
@@ -2542,7 +2550,7 @@ check_immutable_copy(void)
       }, {
          .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .descriptorCount = 2,
          .srcSet = set, .srcBinding = 1, .srcArrayElement = 1,
-         .dstSet = set, .dstBinding = 3, .dstArrayElement = 1,
+         .dstSet = set, .dstBinding = 4, .dstArrayElement = 1,
       },
    };
    VK_FROM_HANDLE(nvk_descriptor_set, driver, set);
@@ -2558,7 +2566,7 @@ check_immutable_copy(void)
       }
       for (unsigned b = 1; b < ARRAY_SIZE(bindings); b++) {
          const unsigned elem = b & 1;
-         const struct nvk_descriptor_set_binding_layout *place = &driver->layout->binding[b];
+         const struct nvk_descriptor_set_binding_layout *place = &driver->layout->binding[slot[b]];
          VK_FROM_HANDLE(nvk_image_view, view, info[1 - elem].imageView);
          VK_FROM_HANDLE(nvk_sampler, sampler, bindings[b].pImmutableSamplers[elem]);
          const uint32_t expected = view->planes[0].sampled_desc_index |
@@ -2566,7 +2574,7 @@ check_immutable_copy(void)
          uint32_t word;
          memcpy(&word, (const uint8_t *)driver->map + place->offset + elem * place->stride, sizeof(word));
          if (word != expected)
-            FAIL("immutable copy pass %u binding %u: %#x instead of %#x", pass, b, word, expected);
+            FAIL("immutable copy pass %u binding %u: %#x instead of %#x", pass, slot[b], word, expected);
       }
    }
    host.DestroyDescriptorPool(host.device, pool, NULL);
