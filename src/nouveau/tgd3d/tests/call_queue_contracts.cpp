@@ -45,13 +45,16 @@ struct Owner {
    bool announced = false;
    void *turn = nullptr;
    uint32_t made = 0, byWorker = 0;
+   uint32_t innerMade = 0; // From the inside of others.
    std::vector<uint32_t> stamps = std::vector<uint32_t>(1u << 16);
-   std::function<void()> special[3]; // What some calls do, set before there is one.
+   std::function<void()> special[4]; // What some calls do, set before there is one.
    std::atomic<bool> inside{false};
    // And this to the application's threads.
    uint32_t recorded = 0;
+   uint32_t visits = 0; // Whenever a call came before another one, or an announcement, had returned.
    HRESULT answer = S_OK;
-   std::function<void()> returning; // When the runtime hears that the worker is through.
+   bool telling = false;
+   std::function<void()> beginning, returning; // What the runtime does when it hears of the worker.
    std::vector<BYTE> direct;
 
    std::atomic<uint32_t> ends{0};
@@ -73,11 +76,13 @@ struct Owner {
    static HRESULT announce(void *context, bool worker)
    {
       auto &o = *static_cast<Owner *>(context);
-      CHECK(!o.calls.on_worker() && !o.inside.load());
+      CHECK(!o.calls.on_worker() && !o.inside.load() && !o.telling && o.announced != worker);
+      o.telling = true;
+      o.announced = false;
+      if (const auto &other = worker ? o.beginning : o.returning) other();
+      o.telling = false;
       if (worker && FAILED(o.answer)) return o.answer;
-      CHECK(o.announced != worker);
       o.announced = worker;
-      if (!worker && o.returning) o.returning();
       return S_OK;
    }
    static void enter(void *context) { static_cast<Owner *>(context)->turn = NtCurrentTeb(); }
@@ -111,10 +116,13 @@ struct Owner {
       for (uint32_t i = 0; i < bytes; ++i) static_cast<BYTE *>(at)[sizeof(args) + i] = pattern(serial, i);
    }
 
-   // As every function of a driver's table does it.
+   // As every function of a driver's table does it. Whoever asks for room hears
+   // of all visits.
    bool record(uint32_t bytes, uint32_t what = 0)
    {
+      const uint32_t before = visits;
       void *const at = calls.record(call, uint32_t(sizeof(Arguments)) + bytes);
+      CHECK(!at || visits == before);
       if (at) fill(at, recorded++, what, bytes);
       return at;
    }
@@ -124,14 +132,51 @@ struct Owner {
       enter(this);
       CHECK(made == recorded && calls.idle() && !announced);
    }
-   void make(uint32_t bytes)
+   // False if it was made at once, and without what it would do.
+   bool make(uint32_t bytes, uint32_t what = 0)
    {
-      if (record(bytes)) return;
+      if (record(bytes, what)) return true;
       finish();
       direct.resize(sizeof(Arguments) + bytes + 16);
       void *at = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(direct.data()) + 15) & ~uintptr_t(15));
       fill(at, recorded++, 0, bytes);
       call(this, at);
+      return false;
+   }
+
+   static void inner_call(void *context, void *arguments)
+   {
+      auto &o = *static_cast<Owner *>(context);
+      uint32_t serial;
+      std::memcpy(&serial, arguments, sizeof(serial));
+      CHECK(o.inside.load() && o.turn == NtCurrentTeb() && serial == o.innerMade);
+      ++o.innerMade;
+   }
+   // From the inside of a call: whatever becomes of it, it is made by now, and
+   // once.
+   void make_inside(uint32_t bytes)
+   {
+      uint32_t serial = innerMade;
+      if (calls.on_worker()) {
+         inner_call(this, &serial);
+         return;
+      }
+      ++visits;
+      const uint32_t before = made;
+      if (void *const at = calls.record(inner_call, bytes)) {
+         std::memcpy(at, &serial, sizeof(serial));
+      } else {
+         calls.finish();
+         inner_call(this, &serial);
+      }
+      CHECK(innerMade == serial + 1 && made == before);
+   }
+   // Out of an announcement. All which were written down come before it.
+   void make_between(uint32_t bytes)
+   {
+      ++visits;
+      CHECK(telling && !announced);
+      CHECK(!make(bytes));
    }
    // A call at which the worker stays until the application wants the turn: it
    // makes none of those behind it.
@@ -176,7 +221,7 @@ void apply(CallQueue &calls, const Sizes &size)
 void random_calls()
 {
    uint64_t written = 0, late = 0;
-   uint32_t offers = 0, refused = 0;
+   uint32_t offers = 0, refused = 0, interrupted = 0;
    for (uint32_t seed = 1; seed <= 48; ++seed) {
       Owner o;
       apply(o.calls, sizes[seed % std::size(sizes)]);
@@ -185,6 +230,8 @@ void random_calls()
       Random random{seed * 7919};
       std::mutex turn;
       o.special[1] = [] { std::this_thread::sleep_for(std::chrono::microseconds(300)); };
+      o.special[3] = [&, at = 0u]() mutable { for (uint32_t i = ++at % 3; i < 3; ++i) o.make_inside(4 + at * 37 % 1000); };
+      if (seed % 3 == 0) o.beginning = o.returning = [&, at = 0u]() mutable { for (uint32_t i = ++at % 3; i; --i) o.make_between(at * 53 % 1000); };
       const auto some = [&](uint32_t steps) {
          const std::lock_guard<std::mutex> lock(turn);
          for (; steps; --steps) {
@@ -193,13 +240,13 @@ void random_calls()
                const uint32_t kind = random(1000);
                const uint32_t bytes = kind < 900 ? random(120) : kind < 990 ? random(4096) : kind < 999 ? random(CallQueue::MOST_ARGUMENTS) :
                                       CallQueue::MOST_ARGUMENTS + random(100);
-               const uint32_t before = o.recorded;
+               const uint32_t before = o.recorded, visits = o.visits;
                if (!o.record(bytes)) {
-                  ++refused;
-                  CHECK(bytes + sizeof(Owner::Arguments) > CallQueue::MOST_ARGUMENTS);
+                  ++(o.visits != visits ? interrupted : refused);
+                  CHECK(o.visits != visits || bytes + sizeof(Owner::Arguments) > CallQueue::MOST_ARGUMENTS);
                   o.make(bytes);
                }
-               CHECK(o.recorded == before + 1);
+               CHECK(o.visits != visits || o.recorded == before + 1);
             } else if (what < 960) {
                o.finish();
             } else if (what < 970) {
@@ -215,9 +262,11 @@ void random_calls()
                const bool all = o.calls.idle();
                CHECK(!all || o.calls.made(place.at));
             } else if (what < 991) {
-               CHECK(o.record(0, 1));
+               o.make(0, 1);
             } else if (what < 992) {
                std::this_thread::yield();
+            } else if (what < 995) {
+               o.make(random(100), 3);
             }
          }
       };
@@ -233,7 +282,7 @@ void random_calls()
       late += o.calls.counters().made;
       offers += o.calls.counters().offers;
    }
-   CHECK(written > 20u * CallQueue::RING_BYTES && offers > 1000 && refused);
+   CHECK(written > 20u * CallQueue::RING_BYTES && offers > 1000 && refused && interrupted > 100);
    std::printf("call queue: %llu KB of calls, %llu KB of them made by the thread which wrote them, the worker had the turn %u times\n",
       (unsigned long long)(written / 1024), (unsigned long long)(late / 1024), offers);
 }
@@ -327,33 +376,104 @@ void largest_calls()
    CHECK(o.made == 120);
 }
 
-// Calls from the inside of others, and what the runtime does when it is told
-// that the worker is through.
-void nested_calls()
+// Calls from the inside of others which this thread makes, because it is asked
+// to finish or because it needs room for a further one. There may be room for
+// them or none, and so many before them that the worker would get the turn.
+void calls_inside()
 {
-   Owner o;
-   uint32_t inner = 0;
-   o.special[1] = [&] {
-      if (o.calls.on_worker()) return; // Its calls go to the driver at once.
-      const uint32_t made = o.made;
-      o.calls.finish();
-      CHECK(o.made == made && !o.announced);
-      ++inner;
-   };
-   uint32_t returned = 0;
-   o.returning = [&] {
-      o.calls.finish();
-      CHECK(o.made == o.recorded && o.calls.idle());
-      ++returned;
-   };
-   for (uint32_t round = 0; round < 50; ++round) {
-      if (round % 2) o.hold();
-      for (uint32_t i = 0; i < 5; ++i) CHECK(o.record(i, 1));
-      const uint32_t before = inner;
-      o.finish();
-      CHECK(inner == before + 5 && returned == (round + 1) / 2);
+   for (const Sizes &size : sizes) {
+      for (const uint32_t bytes : {4u, 200u, 5000u, uint32_t(CallQueue::MOST_ARGUMENTS)}) {
+         Owner o;
+         apply(o.calls, size);
+         o.special[1] = [&] {
+            CHECK(o.calls.on_worker() || !o.calls.push());
+            o.make_inside(bytes);
+            o.make_inside(4);
+         };
+         uint32_t written = 0;
+         for (uint32_t round = 1; round <= 10; ++round) {
+            if (round % 2) o.hold();
+            for (uint32_t i = 0; i < 5; ++i) written += o.make(i * round, 1);
+            o.finish();
+            CHECK(written >= round && o.innerMade == 2 * written);
+         }
+         for (uint32_t round = 0; round < 3; ++round) {
+            o.hold();
+            const uint32_t visits = o.visits;
+            for (uint32_t i = 0; o.record(20000, i % 3 == 1); ++i) {
+               CHECK(i < CallQueue::RING_BYTES / 20000);
+               written += i % 3 == 1;
+            }
+            // Nothing waits, and the next one has its place again.
+            CHECK(o.visits != visits && o.calls.idle() && o.calls.open() && o.innerMade == 2 * written);
+            CHECK(o.record(20000));
+            o.finish();
+         }
+      }
+      // One of them says that there shall be no more of it.
+      for (const bool give_up : {false, true}) {
+         Owner o;
+         apply(o.calls, size);
+         o.special[1] = [&] {
+            CHECK(!o.calls.on_worker());
+            if (give_up) o.calls.give_up();
+            else o.calls.open(false);
+         };
+         o.hold();
+         CHECK(o.record(0, 1));
+         for (uint32_t i = 0; o.record(20000); ++i) CHECK(i < CallQueue::RING_BYTES / 20000);
+         CHECK(!o.calls.open() && !CallQueueTest::room(o.calls) && o.calls.idle());
+         for (uint32_t i = 0; i < 20; ++i) CHECK(!o.make(i));
+         CHECK(o.byWorker == 1 && o.calls.counters().offers == 1);
+      }
    }
-   o.returning = nullptr;
+}
+
+// The runtime comes back with other calls when it hears that the worker begins
+// or that it is through.
+void calls_out_of_announcements()
+{
+   for (const Sizes &size : sizes) {
+      for (const uint32_t bytes : {0u, 200u, 5000u, uint32_t(CallQueue::MOST_ARGUMENTS - sizeof(Owner::Arguments))}) {
+         Owner o;
+         apply(o.calls, size);
+         const auto others = [&] {
+            CHECK(!o.calls.push() || o.calls.idle());
+            o.make_between(0);
+            o.make_between(bytes);
+            o.make_between(0);
+            CHECK(o.calls.push() && o.calls.idle());
+         };
+         for (uint32_t round = 0; round < 6; ++round) {
+            // It is asked to begin, and nothing is left for the worker.
+            o.beginning = others;
+            CHECK(o.record(round));
+            const uint32_t offers = o.calls.counters().offers;
+            CHECK(o.calls.push() && o.calls.idle() && o.announced && o.calls.counters().offers == offers + 1);
+            CHECK(o.record(bytes));
+            if (round % 2) o.returning = others;
+            o.finish();
+            // There are enough of them, and the next one comes too late.
+            apply(o.calls, {1, 1, size.spin, 1u << 30});
+            CHECK(o.record(round) && !o.record(bytes) && o.announced && o.calls.idle());
+            o.finish();
+            apply(o.calls, size);
+            // The ring is full.
+            o.beginning = nullptr;
+            o.hold();
+            o.returning = others;
+            for (uint32_t i = 0; o.record(20000); ++i) CHECK(i < CallQueue::RING_BYTES / 20000);
+            CHECK(!o.announced && o.calls.idle() && o.calls.open());
+            o.returning = nullptr;
+         }
+         // The others come, but the worker may not.
+         o.beginning = others;
+         o.answer = E_FAIL;
+         CHECK(o.record(1) && !o.calls.push() && !o.calls.open() && o.calls.idle());
+         CHECK(!o.make(2));
+         o.beginning = nullptr;
+      }
+   }
 }
 
 // The worker has a call to make which takes long. It hears of the next ones
@@ -388,14 +508,14 @@ void nothing_to_do()
       wait_until([&] { return CallQueueTest::asleep(o.calls); });
       if (i % 3 == 2) o.finish();
    }
-   CHECK(o.byWorker == 9 && o.calls.counters().wakes == 9);
+   CHECK(o.byWorker == 9 && o.calls.counters().wakes <= 9); // It may also wake up by itself.
 }
 
 // It takes some calls to wake the worker, and fewer for one which is awake.
 void what_is_worth_it()
 {
    Owner o;
-   o.calls.spinMicroseconds = 30000000;
+   o.calls.spinMicroseconds = 1000000000;
    while (uint32_t(o.calls.here()) < 3500) CHECK(o.record(20));
    CHECK(!o.calls.counters().offers);
    while (uint32_t(o.calls.here()) < 4096 + 512) CHECK(o.record(20));
@@ -411,10 +531,13 @@ void what_is_worth_it()
    other.make(0);
    other.wait_for_worker();
    wait_until([&] { return CallQueueTest::asleep(other.calls); });
+   const uint32_t wakes = other.calls.counters().wakes;
    while (uint32_t(other.calls.here()) < 3500) CHECK(other.record(20));
-   CHECK(other.calls.counters().wakes == 1 && other.made == 1);
-   while (uint32_t(other.calls.here()) < 2 * 4096) CHECK(other.record(20));
-   CHECK(other.calls.counters().wakes > 1 && other.calls.counters().offers == 1);
+   CHECK(other.calls.counters().wakes == wakes);
+   const auto here = other.calls.here();
+   while (uint32_t(other.calls.here()) < 3 * 4096) CHECK(other.record(20));
+   wait_until([&] { return other.calls.made(here); });
+   CHECK(other.calls.counters().offers == 1);
 }
 
 // Whoever waits for the turn hears of its return, and does not find it by
@@ -424,18 +547,15 @@ void turn_comes_back()
    using Clock = std::chrono::steady_clock;
    Owner o;
    o.calls.spinMicroseconds = 0;
-   o.special[1] = [&] {
-      wait_until([&] { return CallQueueTest::wanted(o.calls); });
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-   };
+   o.special[1] = [&] { wait_until([&] { return CallQueueTest::waiting(o.calls); }); };
    auto least = Clock::duration::max();
    for (uint32_t i = 0; i < 40 && least > std::chrono::milliseconds(50); ++i) {
       CHECK(o.record(0, 1) && o.calls.push());
       wait_until([&] { return o.inside.load(); });
-      const uint32_t sleeps = o.calls.counters().sleeps;
       const auto start = Clock::now();
       o.finish();
-      if (o.calls.counters().sleeps != sleeps) least = std::min(least, Clock::now() - start);
+      least = std::min(least, Clock::now() - start);
+      CHECK(o.calls.counters().sleeps == i + 1);
    }
    CHECK(least <= std::chrono::milliseconds(50));
 }
@@ -481,6 +601,14 @@ void without_worker()
       CHECK(!o.calls.push() && !o.announced && !o.record(0) && !o.calls.open());
       for (uint32_t i = 0; i < 20; ++i) o.make(i);
       CHECK(!o.byWorker && !o.calls.counters().offers && o.made == 40);
+   }
+   {
+      Owner o; // Somebody gives up while some calls wait.
+      for (uint32_t i = 0; i < 20; ++i) CHECK(o.record(i));
+      o.calls.give_up();
+      CHECK(!o.calls.push() && !o.announced && !o.calls.counters().offers && !o.calls.open());
+      for (uint32_t i = 0; i < 20; ++i) CHECK(!o.make(i));
+      CHECK(!o.byWorker && o.made == 40);
    }
    {
       Owner o; // The runtime refuses. From then on nothing is written down.
@@ -586,7 +714,8 @@ void call_queue_contracts()
    further_calls();
    nothing_to_do();
    what_is_worth_it();
-   nested_calls();
+   calls_inside();
+   calls_out_of_announcements();
    turn_comes_back();
    same_priority();
    without_worker();

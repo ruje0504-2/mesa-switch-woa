@@ -30,7 +30,22 @@ namespace tgd3d {
  *
  * They are written into a ring as one record each. Positions in it only grow,
  * until finish() has nothing left to do and begins the ring anew: a program
- * which keeps up needs little of the memory and finds it in its cache. */
+ * which keeps up needs little of the memory and finds it in its cache.
+ *
+ * The runtime may come back to the driver, on the same thread, before a call
+ * has returned. Nothing of that is written down, it is made at once:
+ *
+ *  - From the inside of a call which finish() makes, record() returns null and
+ *    a further finish() does nothing: the calls behind that one come later.
+ *  - From the inside of `announce`, record() returns null, and finish() makes
+ *    all calls written down before, as it always does.
+ *  - From the inside of a call which the worker makes, the worker goes to the
+ *    driver, since it has the turn. Only on_worker() and give_up() are for it.
+ *
+ * If one of the first two happens while record() makes room, that returns null,
+ * too: what its caller took for granted may have changed. Of the calls which
+ * the owner makes without the queue, after finish(), nothing is known here: he
+ * has to see himself to what comes from the inside of those. */
 class CallQueue {
 public:
    /* Makes the call whose arguments were written down. */
@@ -104,15 +119,13 @@ public:
    const void *memory() { return m_ring || allocate() ? m_ring : nullptr; }
 
    /* Has the worker make all calls without waiting for more of them. False if
-    * there is no worker. */
+    * they stay here. */
    bool push()
    {
       if (!position())
          return true;
-      if (!m_shared) {
-         hand_over(position());
-         return m_shared;
-      }
+      if (!m_shared)
+         return hand_over();
       publish(position(), 1);
       return true;
    }
@@ -198,7 +211,9 @@ private:
    uint32_t m_stop = 0; /* the position where that ends */
    uint32_t m_rings = 1;
    bool m_open = true, m_shared = false /* the turn is not Ours */, m_worker_started = false;
-   bool m_making = false; /* calls after all */
+   /* This thread is making the calls after all, or in `announce`. */
+   bool m_making = false, m_telling = false;
+   bool m_visited = false; /* and somebody came from there with another call */
    uint32_t m_told = 0; /* up to where the worker may go */
    Counters m_counters;
    /* For both, and nearly never changed. */
@@ -270,26 +285,28 @@ private:
       return bytes;
    }
 
-   __attribute__((noinline)) bool make_room(uint32_t bytes)
+   /* Whether calls may be written down at this time. */
+   bool may_write()
    {
       if (__builtin_expect(m_given_up.load(std::memory_order_relaxed), false))
          open(false);
-      if (!m_open || bytes > MOST_ARGUMENTS || (!m_ring && !allocate()))
+      return m_open && !m_making && !m_telling;
+   }
+
+   __attribute__((noinline)) bool make_room(uint32_t bytes)
+   {
+      if (!may_write() || bytes > MOST_ARGUMENTS || (!m_ring && !allocate()))
          return false;
       const uint32_t whole = whole_record(bytes);
-      uint32_t at = position();
-      if (__builtin_expect(at >= restartBytes, false)) {
+      m_visited = false;
+      if (__builtin_expect(position() >= restartBytes, false))
          finish_slow();
-         at = 0;
-      }
       if (m_shared)
-         publish(at, wakeBytes);
-      else if (at >= (m_asleep.load(std::memory_order_relaxed) ? wakeBytes : batchBytes))
-         hand_over(at);
-      if (!m_open)
-         return false;
-      for (;;) {
-         const uint32_t done = m_done.load(std::memory_order_acquire);
+         publish(position(), wakeBytes);
+      else if (position() >= (m_asleep.load(std::memory_order_relaxed) ? wakeBytes : batchBytes))
+         hand_over();
+      while (may_write() && !m_visited) {
+         const uint32_t at = position(), done = m_done.load(std::memory_order_acquire);
          fence();
          const uint32_t free = RING_BYTES - (at - done), tail = RING_BYTES - (at & (RING_BYTES - 1));
          if (whole <= std::min(free, tail)) {
@@ -303,14 +320,12 @@ private:
             Record *const rest = reinterpret_cast<Record *>(m_ring + (at & (RING_BYTES - 1)));
             rest->make = nothing;
             rest->bytes = tail;
-            at += tail;
-            continue;
+            room(at + tail, 0);
+         } else {
+            finish_slow(); /* the worker is that far behind */
          }
-         /* The worker is that far behind. */
-         room(at, 0);
-         finish_slow();
-         at = 0;
       }
+      return false;
    }
 
    bool allocate()
@@ -338,20 +353,32 @@ private:
          wake();
    }
 
-   __attribute__((noinline)) void hand_over(uint32_t at)
+   __attribute__((noinline)) bool hand_over()
    {
-      if (!m_open || (!m_worker_started && !start()) || FAILED(m_hooks.announce(m_context, true))) {
+      if (!may_write())
+         return false;
+      if ((!m_worker_started && !start()) || FAILED(tell(true))) {
          open(false);
-         return;
+         return false;
       }
       ++m_counters.offers;
       m_shared = true;
-      m_told = at;
-      m_published.store(at, std::memory_order_relaxed);
+      m_told = position(); /* only now: all of them may have been made in there */
+      m_published.store(m_told, std::memory_order_relaxed);
       m_turn.store(Offered);
       fence();
       if (m_asleep.load())
          wake();
+      return true;
+   }
+
+   HRESULT tell(bool worker)
+   {
+      room(position(), 0);
+      m_telling = true;
+      const HRESULT hr = m_hooks.announce(m_context, worker);
+      m_telling = false;
+      return hr;
    }
 
    void wake()
@@ -365,6 +392,7 @@ private:
 
    __attribute__((noinline)) void finish_slow()
    {
+      m_visited = m_visited || m_making || m_telling;
       if (m_making)
          return;
       const bool shared = m_shared;
@@ -378,11 +406,12 @@ private:
       }
       m_hooks.enter(m_context);
       if (shared)
-         m_hooks.announce(m_context, false); /* which may come back to here */
+         tell(false);
       const uint32_t end = position();
       uint32_t at = m_done.load(std::memory_order_relaxed);
       m_counters.written += end;
       m_counters.made += end - at;
+      room(end, 0);
       m_making = true;
       while (at != end)
          at += make(at);
