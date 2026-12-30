@@ -2180,8 +2180,8 @@ run_checks(int argc, char **argv)
           ", internal dispatches %" PRIu64 "\n",
           check.dispatches().direct, check.dispatches().indirect, check.dispatches().queries, check.transfers(),
           check.internal_dispatches);
-   printf("queries checked for availability only (include indirect dispatches): %" PRIu64 "\n",
-          check.dispatches().availability_only);
+   printf("counted queries including indirect dispatches: %" PRIu64 "\n",
+          check.dispatches().indirect_queries);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check.fault_points()[StreamFault::BIND], check.fault_points()[StreamFault::CONSTANT],
           check.fault_points()[StreamFault::STATE]);

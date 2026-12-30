@@ -439,6 +439,7 @@ Dispatches::begin_query()
    vk_.CmdBeginQuery(cmd_, query_pool_, invocations_.size(), 0);
    invocations_.push_back(0);
    counting_ = true;
+   includes_indirect_ = false;
 }
 
 void
@@ -448,10 +449,9 @@ Dispatches::end_query()
       return;
    vk_.CmdEndQuery(cmd_, query_pool_, invocations_.size() - 1);
    counting_ = false;
-   if (invocations_.back() != UNKNOWN)
-      queries++;
-   else
-      availability_only++;
+   queries++;
+   if (includes_indirect_)
+      indirect_queries++;
 }
 
 std::string
@@ -463,7 +463,7 @@ Dispatches::check_queries() const
                                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
       if (r != VK_SUCCESS || !result[1])
          return text("query %u is not available", i);
-      if (invocations_[i] != UNKNOWN && result[0] != invocations_[i])
+      if (result[0] != invocations_[i])
          return text("query %u counted %llu invocations instead of %llu", i, (unsigned long long)result[0],
                      (unsigned long long)invocations_[i]);
    }
@@ -492,10 +492,12 @@ Dispatches::dispatch(bool require_nonzero_direct)
       n = pick(3) ? 1 + pick(9) : 1;
    if (!require_nonzero_direct && !pick(40))
       d.groups[pick(3)] = 0;
+   if (counting_)
+      invocations_.back() += (uint64_t)now_.shader->invocations * d.groups[0] * d.groups[1] * d.groups[2];
    if (!require_nonzero_direct && next_arguments_ < ARGUMENTS && !pick(4)) {
       d.indirect = true;
       if (counting_)
-         invocations_.back() = UNKNOWN;
+         includes_indirect_ = true;
       const uint32_t offset = next_arguments_++ * ARGUMENT_BYTES;
       memcpy(static_cast<char *>(arguments_.map) + offset, d.groups, sizeof(d.groups));
       vk_.CmdDispatchIndirect(cmd_, arguments_.handle, offset);
@@ -503,8 +505,6 @@ Dispatches::dispatch(bool require_nonzero_direct)
       return d;
    }
    direct++;
-   if (counting_ && invocations_.back() != UNKNOWN)
-      invocations_.back() += (uint64_t)now_.shader->invocations * d.groups[0] * d.groups[1] * d.groups[2];
    if ((reads & CS_GROUP) && pick(3)) {
       for (uint32_t &n : d.base)
          n = pick(4);

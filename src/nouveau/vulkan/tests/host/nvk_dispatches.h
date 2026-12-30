@@ -88,7 +88,7 @@ public:
 
    const std::vector<ComputeShader> &shaders() const { return shaders_; }
    const nvk_host_buffer &arguments() const { return arguments_; }
-   uint64_t direct = 0, indirect = 0, queries = 0, availability_only = 0;
+   uint64_t direct = 0, indirect = 0, queries = 0, indirect_queries = 0;
 
 private:
    enum { SETS = 6, QUERIES = 256 };
@@ -130,10 +130,7 @@ private:
    nvk_host_buffer arguments_;
    uint32_t next_arguments_ = 0;
    VkQueryPool query_pool_;
-   /* Before Turing the macro for indirect dispatches multiplies into registers which it has not cleared
-    * (mme_fermi_umul_32x64_64_to_free_srcs), so what it counts depends on what ran before. The kernel driver
-    * compares the macros word for word, so only both can correct this together. */
-   static constexpr uint64_t UNKNOWN = ~0ull;
+   bool includes_indirect_ = false;
    std::vector<uint64_t> invocations_; /* by query */
    bool counting_ = false;
    ComputeState now_;
