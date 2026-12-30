@@ -1248,13 +1248,13 @@ static HRESULT do_chore(Surface *buffer)
 {
    auto *dev = buffer->owner;
    auto &upload = buffer->bufferUpload;
+   upload.release(BufferUses{buffer});
    const auto lack = upload.chore_lack();
    if (lack.empty()) {
       upload.settle();
-      return S_OK;
+      return dev->error;
    }
-   upload.release(BufferUses{buffer});
-   if (upload.busy(lack)) return S_OK;
+   if (upload.busy(lack)) return dev->error;
    D3D10DDI_MAPPED_SUBRESOURCE map{};
    dev->graphics.pfnDynamicIABufferMapNoOverwrite(dev->handle(), buffer->resource(), 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &map);
    if (SUCCEEDED(dev->error) && map.pData) {

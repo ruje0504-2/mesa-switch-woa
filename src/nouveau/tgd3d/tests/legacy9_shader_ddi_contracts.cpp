@@ -1040,6 +1040,14 @@ void native_buffer_pool()
       const D3DDDIARG_UNLOCK unlock{buffer};
       CHECK(t.pfnUnlock(device, &unlock) == S_OK);
    };
+   const auto look = [&] {
+      D3DDDIARG_LOCK lock{};
+      lock.hResource = buffer;
+      lock.Flags.ReadOnly = 1;
+      CHECK(t.pfnLock(device, &lock) == S_OK);
+      const D3DDDIARG_UNLOCK unlock{buffer};
+      CHECK(t.pfnUnlock(device, &unlock) == S_OK);
+   };
    const auto draw = [&](UINT mesh) {
       D3DDDIARG_DRAWPRIMITIVE args{};
       args.PrimitiveType = D3DPT_TRIANGLELIST;
@@ -1094,6 +1102,26 @@ void native_buffer_pool()
    f.legacy.graphics.pfnDynamicIABufferMapNoOverwrite = cpu_map;
    draws(100, 3 * often);
    CHECK(upload.settled() && io.bufferUpdates == 3);
+   // It may find that when it asks what the GPU is through with, too. Then it
+   // draws nothing, whether there is anything to upload or not.
+   const auto report = std::exchange(f.device.um.pfnSetErrorCb,
+      [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { nativeIo->owner->error = hr; });
+   for (UINT written = 0; written < 2; ++written) {
+      CHECK(draw(7) == S_OK);
+      if (written) write(7, 1, Plain);
+      else look();
+      ++f.device.submitted;
+      draws(100, often - 1);
+      completed = UINT64_MAX;
+      const UINT drawn = io.draws;
+      CHECK(draw(100) == D3DDDIERR_DEVICEREMOVED && FAILED(f.device.lost) && io.draws == drawn);
+      CHECK(!upload.settled() && io.bufferUpdates == 3);
+      f.device.lost = S_OK;
+      completed = f.device.submitted;
+      draws(100, 3 * often);
+      CHECK(upload.settled() && io.bufferUpdates == 3 + written);
+   }
+   f.device.um.pfnSetErrorCb = report;
 
    // All of it is written, then drawn in an order which leaves many holes.
    // Every draw uploads what it reads if none has done so before.
@@ -1180,6 +1208,36 @@ void native_buffer_pool()
       if (frame == 10) CHECK(io.bufferRenames <= 1);
       if (frame == 10) visits = io.vertexMaps + io.bufferRenames;
       CHECK(frame < 10 || io.vertexMaps + io.bufferRenames == visits);
+   }
+
+   // The promise of a lock covers the draws since the last lock without it.
+   // What was drawn before that one stays in use until the GPU has made it,
+   // even if nobody has locked the buffer for a long time.
+   for (UINT through = 0; through <= 2; ++through) {
+      completed = ++f.device.submitted;
+      draws(100, 24 * often);
+      CHECK(upload.settled());
+      CHECK(draw(20) == S_OK); // In the first submission,
+      look();
+      ++f.device.submitted;
+      CHECK(draw(21) == S_OK); // and this in the second one.
+      look();
+      ++f.device.submitted;
+      draws(100, 2 * often);
+      CHECK(!upload.settled());
+      completed += through;
+      draws(100, 2 * often);
+      CHECK(upload.settled() == (through == 2));
+      write(20, 2, Promise);
+      for (UINT i = 0; i < 2; ++i) {
+         const bool made = i < through;
+         const UINT others = io.vertexMaps + io.bufferRenames, updates = io.bufferUpdates;
+         const auto &storage = io.memory.at(R(buffer->resource()));
+         const std::vector<BYTE> old(&storage[(20 + i) * triangle], &storage[(20 + i) * triangle] + triangle);
+         CHECK(draw(20 + i) == S_OK);
+         CHECK(io.vertexMaps + io.bufferRenames == others + !made && io.bufferUpdates == updates + made);
+         CHECK(made != !std::memcmp(old.data(), &storage[(20 + i) * triangle], triangle));
+      }
    }
    completed = completedBefore;
    f.device.submitted = 0;

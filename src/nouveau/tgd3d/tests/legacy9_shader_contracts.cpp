@@ -957,9 +957,133 @@ void index_windows() {
    }
 }
 
+/* A buffer of a few bytes, an application which keeps the promises it makes and
+ * a GPU which is late, sometimes by a lot. Every byte knows its contents and
+ * the last submission which reads it from the storage: nothing else may be
+ * written there before the GPU is through with that one. */
+void upload_model() {
+   constexpr uint32_t size = 48;
+   uint32_t seed = 7;
+   const auto random = [&](uint32_t limit) {
+      seed = seed * 1664525u + 1013904223u;
+      return uint32_t(uint64_t(seed) * limit >> 32);
+   };
+   struct Uses {
+      uint64_t reads = 0, through = 0;
+      uint64_t last() const { return reads; }
+      bool done(uint64_t submission) const { return submission <= through; }
+   };
+   uint32_t uploads = 0, avoided = 0, needless = 0, copies = 0, settled = 0, early = 0;
+   for (uint32_t run = 0; run < 300; ++run) {
+      BufferUploadState state;
+      Uses uses;
+      uint64_t recording = 1;
+      std::array<uint32_t, size> store{}, storage{};
+      std::array<uint64_t, size> read{};      // By which submission, from this storage.
+      std::array<bool, size> promised{};      // Read since the last lock without the promise.
+      uint32_t serial = 0;
+      state.created(size);
+      const auto write = [&](uint32_t first, uint32_t end, bool promise) {
+         for (uint32_t i = first; i < end; ++i)
+            if (random(4) && !(promise && promised[i])) store[i] = ++serial;
+      };
+      const auto upload = [&](const BufferUploadState::Lack &lack) {
+         state.missing(lack, [&](uint32_t first, uint32_t end) {
+            for (uint32_t i = first; i < end; ++i) {
+               require(storage[i] == store[i] || read[i] <= uses.through, "no draw loses what it has yet to read");
+               storage[i] = store[i];
+            }
+         });
+         state.uploaded(lack);
+         ++uploads;
+      };
+      // As use_buffer() does it.
+      const auto draw = [&](uint32_t first, uint32_t end) {
+         if (!state.settled()) {
+            if (auto lack = state.lacks(first, end); !lack.empty()) {
+               bool busy = state.busy(lack);
+               if (busy && state.release(uses)) busy = state.busy(lack);
+               if (busy) {
+                  bool used = false;
+                  state.missing(lack, [&](uint32_t from, uint32_t to) {
+                     for (uint32_t i = from; i < to; ++i) used |= read[i] > uses.through;
+                  });
+                  ++(used ? avoided : needless);
+                  if (random(3)) { // This draw gets a copy of the store.
+                     std::fill(promised.begin() + first, promised.begin() + end, true);
+                     ++copies;
+                     return;
+                  }
+                  state.replaced();
+                  storage.fill(UINT32_MAX);
+                  read.fill(0);
+                  uses.reads = 0;
+                  lack = state.lacks(first, end);
+               }
+               upload(lack);
+            } else if (state.chore()) {
+               state.release(uses);
+               if (const auto more = state.chore_lack(); more.empty()) {
+                  const bool late = uses.reads > uses.through;
+                  state.settle();
+                  ++(state.settled() ? settled : early);
+                  require(state.settled() || late, "nobody waits for a GPU which is through with everything");
+               } else if (!state.busy(more)) {
+                  upload(more);
+               }
+            }
+            if (!state.settled()) state.read(first, end);
+         }
+         for (uint32_t i = first; i < end; ++i) {
+            require(storage[i] == store[i], "a draw finds what the application has written");
+            read[i] = recording;
+            promised[i] = true;
+         }
+         uses.reads = recording;
+      };
+      const auto range = [&](uint32_t longest) {
+         const uint32_t bytes = 1 + random(longest), first = random(size - bytes + 1);
+         return std::pair(first, first + bytes);
+      };
+      for (uint32_t step = 0; step < 300; ++step) {
+         const uint32_t what = random(16);
+         if (what < 8) {
+            const auto [first, end] = range(12);
+            draw(first, end);
+         } else if (what < 13) {
+            const auto [first, end] = range(20);
+            const uint32_t kind = random(6); // Three promise, one discards, one only reads and one is no lock.
+            const bool promise = kind < 3;
+            if (!promise) promised.fill(false);
+            if (kind == 5) {
+               write(first, end, false);
+               state.written(first, end - first, uses);
+               continue;
+            }
+            state.locked(promise, kind == 3, uses);
+            if (kind == 4) continue;
+            write(first, end, promise);
+            state.unlocked(first, end - first);
+         } else if (what < 15) {
+            if (random(3)) ++recording;
+            if (run % 3) uses.through = recording - 1 - random(uint32_t(recording - uses.through)); // Else it stands still.
+         } else if (!random(3)) {
+            // For some time every draw wants the same.
+            const auto [first, end] = range(6);
+            for (uint32_t i = random(1500); i; --i) draw(first, end);
+         } else {
+            state.settle(); // It knows itself whether it may.
+         }
+      }
+   }
+   require(uploads > 15000 && avoided > 5000 && copies > 4000 && settled > 400 && early > 100, "all of that happens");
+   require(needless * 5 < avoided, "and what is taken for busy mostly is");
+}
+
 void buffer_controls() {
    byte_ranges();
    index_windows();
+   upload_model();
    const auto lacks = [](const BufferUploadState &state, uint32_t size) {
       std::vector<std::pair<uint32_t, uint32_t>> result;
       state.missing(state.lacks(0, size), [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });
@@ -974,18 +1098,24 @@ void buffer_controls() {
       uint64_t last() const { return reads; }
       bool done(uint64_t submission) const { return submission <= through; }
    } gpu;
+   // For a buffer no draw may still read from: there is nothing to ask.
+   struct Nobody {
+      uint64_t last() const { return 9; }
+      bool done(uint64_t) const { require(false, "nobody asks for a submission which does not matter"); return true; }
+   } nobody;
    for (uint32_t first : {0u, 1u, 7u, 48u, 999u}) {
       for (uint32_t bytes : {0u, 1u, 4u, 16u}) {
          BufferUploadState upload;
          require(!upload.ready && !upload.contentVersion, "buffer starts unallocated");
          upload.created(1024);
          require(upload.ready && current(upload, 0, 1024), "creation uploads the store");
+         require(!upload.release(nobody), "and nothing has been read before that");
          upload.written(first, bytes, gpu);
          require(upload.contentVersion == (bytes ? 1 : 0) && lacks(upload, 1024) == (bytes ? Ranges{{first, first + bytes}} : Ranges{}),
             "exact validated write interval");
          require(busy(upload, 0, 1024) == bool(bytes), "earlier draws may have read everything");
          upload.idle();
-         require(!busy(upload, 0, 1024), "nothing is busy after the last draw completed");
+         require(!busy(upload, 0, 1024) && !upload.release(nobody), "nothing is busy after the last draw completed");
          uploaded(upload, 0, 1024);
          require(lacks(upload, 1024).empty(), "an upload completes the storage");
       }
@@ -1079,13 +1209,48 @@ void buffer_controls() {
       uploaded(pool, 0, 1024);
       require(pool.chore_lack().empty() && !pool.settled(), "nothing is left to do");
       pool.settle();
-      require(pool.settled() && !busy(pool, 0, 1024), "nobody follows any more");
+      require(!pool.settled(), "but the GPU has not made all draws from before the last lock without the promise");
+      gpu.through = gpu.reads;
+      require(pool.release(gpu) && !pool.release(nobody), "now it has");
+      pool.unlocked(30, 10);
+      pool.settle();
+      require(!pool.settled() && lacks(pool, 1024) == Ranges{{30, 40}}, "but something is missing again");
+      uploaded(pool, 30, 40);
+      pool.settle();
+      require(pool.settled() && !busy(pool, 0, 1024) && !pool.release(nobody), "nobody follows any more");
       pool.read(500, 600);
       pool.locked(true, false, gpu);
       pool.unlocked(0, 100);
       require(!pool.settled() && !busy(pool, 0, 100), "the promise covers the draws of that time");
       pool.locked(false, false, gpu);
       require(busy(pool, 0, 100), "which may have read everything");
+      // The next promise does not cover what was drawn before the last lock
+      // without it, however long ago that was. Submission 1 may read all, 2
+      // reads some of it before that lock and 3 something else after it.
+      for (uint64_t through = 0; through <= 3; ++through) {
+         BufferUploadState waits;
+         waits.created(1024);
+         gpu = {1, 0};
+         waits.written(900, 10, gpu);
+         uploaded(waits, 900, 910);
+         gpu.reads = 2;
+         waits.read(100, 200);
+         waits.locked(false, false, gpu);
+         gpu.reads = 3;
+         for (uint32_t i = 0; i < 3 * BufferUploadState::chore_draws; ++i) {
+            waits.read(500, 600);
+            if (!waits.chore()) continue;
+            require(waits.chore_lack().empty(), "all is there");
+            if (i > BufferUploadState::chore_draws) gpu.through = through; // Some of them come too early.
+            waits.release(gpu);
+            waits.settle();
+         }
+         require(waits.settled() == (through >= 2), "following ends once the GPU is through with 1 and 2");
+         waits.locked(true, false, gpu);
+         waits.unlocked(0, 1024);
+         require(busy(waits, 0, 100) == (through < 1) && busy(waits, 100, 200) == (through < 2) && busy(waits, 200, 1024) == (through < 1),
+            "what unfinished draws from before the last lock read is still in use");
+      }
       // The meshes of a level: every one is uploaded once, in any order, and
       // only those are in use which have been drawn.
       BufferUploadState crowd;

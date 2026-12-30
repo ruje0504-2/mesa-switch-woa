@@ -281,8 +281,9 @@ public:
    template<typename Visit> void missing(const Lack &lack, Visit &&visit) const { m_missing.parts(lack, visit); }
    /* Whether uploading that could change data in use. */
    bool busy(const Lack &lack) const { return !m_guarded.empty() && in_use(lack); }
-   /* Forgets draws which the GPU is through with, and tells if there are any. */
+   /* Forgets draws which the GPU is through with, and tells if there were any. */
    template<typename Uses> bool release(const Uses &uses) {
+      if (m_guarded.empty()) return false;
       const bool all = uses.done(m_guardedLast);
       if (!all && (m_earlier.empty() || !uses.done(m_earlierLast))) return false;
       if (all) m_guarded.clear();
@@ -294,11 +295,16 @@ public:
    /* Draws have to look for what they lack and to say what they read, as long
     * as anything is missing and for some time after a lock. If there are many
     * without one, now and then one of them gets a chore: to upload some more,
-    * until there is nothing left and nobody has to follow any more. */
+    * until there is nothing left and nobody has to follow any more.
+    *
+    * That also takes a GPU which is through with all that was drawn before the
+    * last lock without the promise. The next lock which makes it does not mean
+    * those draws, but by then nobody could tell them from the later ones. */
    static constexpr uint32_t chore_draws = 256, chore_bytes = 16384;
    bool chore() { return !(++m_quiet % chore_draws); }
    Lack chore_lack() const { return m_missing.front(chore_bytes); }
    void settle() {
+      if (!m_missing.empty() || !m_guarded.empty()) return;
       for (ByteRanges *list : {&m_missing, &m_promised, &m_guarded, &m_earlier}) list->reset();
       m_followed = false;
    }
