@@ -12,6 +12,8 @@
 #include <ctime>
 #include <linux/futex.h>
 #include <linux/membarrier.h>
+#include <map>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
@@ -61,6 +63,7 @@ struct Object {
    uint64_t due = 0; /* timers: absolute nanoseconds, zero if not set */
    bool manual = false;
    bool thread = false;
+   unsigned number = 0; /* of the thread */
    DWORD status = 0; /* of a process which has ended */
 };
 
@@ -371,12 +374,19 @@ BOOL GetProcessAffinityMask(HANDLE, uintptr_t *process, uintptr_t *system)
    *system = ~uintptr_t(0); /* the machine always has more */
    return TRUE;
 }
-struct ThreadStart { LPTHREAD_START_ROUTINE routine; void *context; };
+/* Threads with another priority than the usual one. */
+static std::mutex priority_lock;
+static std::map<unsigned, int> priorities;
+static std::atomic<unsigned> thread_numbers;
+static thread_local unsigned thread_number;
+
+struct ThreadStart { LPTHREAD_START_ROUTINE routine; void *context; unsigned number; };
 static void *thread_main(void *arg)
 {
    const ThreadStart start = *static_cast<ThreadStart *>(arg);
    delete static_cast<ThreadStart *>(arg);
    driver_thread = true;
+   thread_number = start.number;
    start.routine(start.context);
    HOST_CHECK(!"a thread of the driver has to leave through FreeLibraryAndExitThread()");
    return nullptr;
@@ -385,11 +395,13 @@ HANDLE CreateThread(SECURITY_ATTRIBUTES *, SIZE_T stack, LPTHREAD_START_ROUTINE 
 {
    HOST_CHECK(flags == STACK_SIZE_PARAM_IS_A_RESERVATION && !id);
    if (thread_budget <= 0) return nullptr;
-   std::unique_ptr<ThreadStart> start(new (std::nothrow) ThreadStart{routine, context});
+   const unsigned number = ++thread_numbers;
+   std::unique_ptr<ThreadStart> start(new (std::nothrow) ThreadStart{routine, context, number});
    std::unique_ptr<Object> handle(new (std::nothrow) Object);
    if (!start || !handle) return nullptr;
    --thread_budget;
    handle->thread = true;
+   handle->number = number;
    ++thread_handles;
    pthread_attr_t attributes;
    pthread_attr_init(&attributes);
@@ -400,6 +412,31 @@ HANDLE CreateThread(SECURITY_ATTRIBUTES *, SIZE_T stack, LPTHREAD_START_ROUTINE 
    HOST_CHECK(!pthread_create(&thread, &attributes, thread_main, start.release()));
    pthread_attr_destroy(&attributes);
    return handle.release();
+}
+
+/* Priorities are only remembered. */
+HANDLE GetCurrentThread() { return reinterpret_cast<HANDLE>(intptr_t(-2)); }
+static unsigned number_of(HANDLE handle)
+{
+   if (handle != GetCurrentThread()) {
+      HOST_CHECK(static_cast<Object *>(handle)->thread);
+      return static_cast<Object *>(handle)->number;
+   }
+   if (!thread_number) thread_number = ++thread_numbers;
+   return thread_number;
+}
+int GetThreadPriority(HANDLE handle)
+{
+   const std::lock_guard<std::mutex> lock(priority_lock);
+   const auto found = priorities.find(number_of(handle));
+   return found == priorities.end() ? 0 : found->second;
+}
+BOOL SetThreadPriority(HANDLE handle, int priority)
+{
+   const std::lock_guard<std::mutex> lock(priority_lock);
+   if (priority) priorities[number_of(handle)] = priority;
+   else priorities.erase(number_of(handle));
+   return TRUE;
 }
 
 int MultiByteToWideChar(UINT, DWORD, LPCSTR in, int n, WCHAR *out, int size)

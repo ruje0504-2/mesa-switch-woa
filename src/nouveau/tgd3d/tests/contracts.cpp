@@ -6300,6 +6300,7 @@ void overlap_contracts();
 void offer_contracts();
 void video_contracts();
 void frame_pacing_contracts();
+void call_queue_contracts();
 
 int main(int argc, char **argv)
 {
@@ -6330,6 +6331,7 @@ int main(int argc, char **argv)
    legacy9_shader_contracts();
    legacy9_shader_ddi_contracts();
    frame_pacing_contracts();
+   call_queue_contracts();
    submission_record_contract();
    recycle_failure_contract();
    residency_use_contract();

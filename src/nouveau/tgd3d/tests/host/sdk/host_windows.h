@@ -131,6 +131,15 @@ void WakeAllConditionVariable(CONDITION_VARIABLE *);
 using LPTHREAD_START_ROUTINE = DWORD (WINAPI *)(void *);
 #define STACK_SIZE_PARAM_IS_A_RESERVATION 0x10000u
 HANDLE CreateThread(SECURITY_ATTRIBUTES *, SIZE_T, LPTHREAD_START_ROUTINE, void *, DWORD, DWORD *);
+HANDLE GetCurrentThread();
+#define THREAD_PRIORITY_ABOVE_NORMAL 1
+int GetThreadPriority(HANDLE);
+BOOL SetThreadPriority(HANDLE, int);
+#if defined(__i386__) || defined(__x86_64__)
+#define YieldProcessor() __builtin_ia32_pause()
+#else
+#define YieldProcessor() __asm__ volatile("yield")
+#endif
 BOOL GetProcessAffinityMask(HANDLE, DWORD_PTR *, DWORD_PTR *);
 DWORD GetCurrentThreadId();
 DWORD GetCurrentProcessId();
@@ -168,8 +177,13 @@ BOOL SetEvent(HANDLE);
 BOOL GetHandleInformation(HANDLE, DWORD *);
 void Sleep(DWORD);
 BOOL SwitchToThread();
-/* Only its address counts. */
-inline struct _TEB *NtCurrentTeb() { static thread_local char teb; return reinterpret_cast<struct _TEB *>(&teb); }
+/* Only its address counts. It is found without a call, as under Windows: the
+ * compiler would otherwise save registers for that in every entry. */
+inline struct _TEB *NtCurrentTeb()
+{
+   static thread_local __attribute__((tls_model("initial-exec"))) char teb;
+   return reinterpret_cast<struct _TEB *>(&teb);
+}
 #define CSTR_EQUAL 2
 int CompareStringOrdinal(LPCWSTR, int, LPCWSTR, int, BOOL);
 UINT GetSystemDirectoryW(WCHAR *, UINT);

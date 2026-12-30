@@ -719,6 +719,13 @@ struct DeviceDdiMutex {
    /* Returns what leave() needs to know. */
    Grant *enter()
    {
+      Grant *const own = enter_by_grant();
+      return __builtin_expect(own != nullptr, true) ? own : enter_slow();
+   }
+
+   /* The usual way in, which is always the outermost entry. Null: enter(). */
+   Grant *enter_by_grant()
+   {
       Grant *own = current.load(std::memory_order_relaxed);
       if (__builtin_expect(own->thread.load(std::memory_order_relaxed) == NtCurrentTeb() &&
                            own->inside.load(std::memory_order_relaxed) == OUTSIDE, true)) {
@@ -728,7 +735,7 @@ struct DeviceDdiMutex {
             return own;
          own->inside.store(OUTSIDE, std::memory_order_relaxed);
       }
-      return enter_slow();
+      return nullptr;
    }
 
    void leave(Grant *by)
@@ -776,6 +783,20 @@ struct DeviceDdiMutex {
          own->inside.store(INSIDE_FOR_MORE, std::memory_order_relaxed);
    }
 
+   /* For threads which take turns by other means, see legacy9::QueuedDevice:
+    * the one which has the turn gets the grant. Nobody else is inside or about
+    * to enter, and what it wrote can be seen here already. */
+   void grant_to_this_thread()
+   {
+      Grant *own = current.load(std::memory_order_relaxed);
+      if (own == &nobody) {
+         own = &grants[0];
+         own->valid.store(true, std::memory_order_relaxed);
+         current.store(own, std::memory_order_relaxed);
+      }
+      own->thread.store(NtCurrentTeb(), std::memory_order_relaxed);
+   }
+
    /* Holds the section itself, which waiting on a condition variable needs,
     * and has everyone else take it too from now on. */
    Grant *enter_to_close()
@@ -785,13 +806,14 @@ struct DeviceDdiMutex {
       return &bySection;
    }
 
-private:
+   /* For an entry which came in by a grant and has left nothing to do. */
    static void lower_flag(Grant *own)
    {
       std::atomic_signal_fence(std::memory_order_seq_cst); /* the compiler keeps the order */
       own->inside.store(OUTSIDE, std::memory_order_relaxed);
    }
 
+private:
    __attribute__((noinline)) Grant *enter_slow()
    {
       Grant *own = current.load(std::memory_order_relaxed);
