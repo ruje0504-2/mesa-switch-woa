@@ -12,25 +12,31 @@ namespace tgd3d::legacy9 {
 /* Sorted, disjoint byte ranges. Nearly every buffer needs only a few of them.
  * One which has the geometry of a whole level, drawn in any order, may need
  * some hundred: the list grows, up to a limit and as long as there is memory.
- * After that it can no longer be exact and covers more than it was given. */
+ * After that it closes gaps, and so covers more than it was given. */
 template<uint32_t few, uint32_t most> class RangeList {
+   static_assert(few >= 2 && few <= most && most <= UINT16_MAX);
+
 public:
    RangeList() = default;
    RangeList(const RangeList &) = delete;
    RangeList &operator=(const RangeList &) = delete;
 
    bool empty() const { return !m_count; }
-   void clear() { m_count = 0; }
+   /* Whether it has closed gaps since it was empty or assigned: what is listed
+    * may have been removed, or never been added. */
+   bool coalesced() const { return m_coalesced; }
+   void clear() { m_count = 0; m_coalesced = false; }
    /* Also gives back what it has grown by. */
    void reset() {
       m_many.reset();
       m_ranges = m_few;
       m_capacity = few;
-      m_count = 0;
+      clear();
    }
    void assign(uint32_t first, uint32_t end) {
       m_ranges[0] = {first, end};
       m_count = first < end;
+      m_coalesced = false;
    }
    uint32_t bytes() const {
       uint32_t sum = 0;
@@ -73,6 +79,18 @@ public:
       }
       return result;
    }
+   /* The same with all of the ranges in which it begins and ends. */
+   Cover around(Cover cover) const {
+      uint32_t at = skip([&](const Range &range) { return range.end <= cover.first; });
+      cover.first = m_ranges[at].first;
+      while (m_ranges[at].end < cover.end) ++at;
+      cover.end = m_ranges[at].end;
+      return cover;
+   }
+   /* Whether a look at it is no longer a quick one. */
+   bool many() const { return m_count >= few - few / 8; }
+   /* Whether it will soon have to close gaps. */
+   bool nearly_full() { return m_count >= m_capacity - m_capacity / 8u && !grow(); }
 
    /* Buffers are mostly filled from front to back: the first range, or one
     * that begins where the last one ends. */
@@ -85,23 +103,27 @@ public:
    }
    /* Adds all of another list, which is empty afterwards. */
    void take(RangeList &other) {
-      if (other.m_count > 1) { take_all(other); return; }
-      if (other.m_count) add(other.m_ranges[0].first, other.m_ranges[0].end);
-      other.m_count = 0;
+      if (other.m_count > 1) take_all(other);
+      else if (other.m_count) add(other.m_ranges[0].first, other.m_ranges[0].end);
+      m_coalesced |= other.m_coalesced;
+      other.clear();
    }
-   /* What a full list cannot do without stays in it. */
+   /* Nothing of this stays: if it leaves a gap for which there is no room,
+    * others are closed. */
    void remove(uint32_t first, uint32_t end) {
       if (!m_count || first >= end) return;
       Range &only = m_ranges[0];
       if (m_count > 1 || first > only.first) remove_anywhere(first, end);
-      else if (end >= only.end) m_count = 0;
+      else if (end >= only.end) clear();
       else only.first = std::max(only.first, end);
    }
 
 private:
    struct Range { uint32_t first, end; };
    Range *m_ranges = m_few;
-   uint32_t m_count = 0, m_capacity = few;
+   uint32_t m_count = 0;
+   uint16_t m_capacity = few;
+   bool m_coalesced = false;
    Range m_few[few];
    std::unique_ptr<Range[]> m_many;
 
@@ -118,7 +140,6 @@ private:
          std::copy_n(other.m_ranges, other.m_count, m_ranges);
          m_count = other.m_count;
       }
-      other.m_count = 0;
    }
 
    /* How many of the first ranges are like that, as no later one is. */
@@ -164,7 +185,10 @@ private:
    [[gnu::noinline]] void remove_anywhere(uint32_t first, uint32_t end) {
       uint32_t at = skip([first](const Range &range) { return range.end <= first; });
       if (at < m_count && m_ranges[at].first < first && m_ranges[at].end > end) {
-         if (m_count == m_capacity && !grow()) return;
+         if (m_count == m_capacity && !grow()) {
+            close_gaps();
+            at = skip([first](const Range &range) { return range.end <= first; });
+         }
          insert(at, {m_ranges[at].first, first});
          m_ranges[at + 1].first = end;
          return;
@@ -178,7 +202,7 @@ private:
 
    bool grow() {
       if (m_capacity >= most) return false;
-      const uint32_t capacity = std::min(most, m_capacity * 8);
+      const uint32_t capacity = std::min(most, m_capacity * 8u);
       std::unique_ptr<Range[]> many(new (std::nothrow) Range[capacity]);
       if (!many) return false;
       std::copy_n(m_ranges, m_count, many.get());
@@ -202,6 +226,7 @@ private:
          }
       }
       m_count = last + 1;
+      m_coalesced = true;
    }
    void insert(uint32_t at, Range range) {
       std::copy_backward(m_ranges + at, m_ranges + m_count, m_ranges + m_count + 1);
@@ -212,6 +237,7 @@ private:
       if (at == next) return;
       std::copy(m_ranges + next, m_ranges + m_count, m_ranges + at);
       m_count -= next - at;
+      if (!m_count) m_coalesced = false;
    }
 };
 using ByteRanges = RangeList<8, 512>;
@@ -281,6 +307,10 @@ public:
    template<typename Visit> void missing(const Lack &lack, Visit &&visit) const { m_missing.parts(lack, visit); }
    /* Whether uploading that could change data in use. */
    bool busy(const Lack &lack) const { return !m_guarded.empty() && in_use(lack); }
+   /* Whether that would write again what draws have read since the last lock
+    * without the promise. The application keeps the promise, but it does not
+    * know which gaps the list has closed. */
+   bool may_rewrite(const Lack &lack) const { return m_missing.coalesced() && promised(lack); }
    /* Forgets draws which the GPU is through with, and tells if there were any. */
    template<typename Uses> bool release(const Uses &uses) {
       if (m_guarded.empty()) return false;
@@ -290,6 +320,25 @@ public:
       m_earlier.clear();
       m_copied = 0;
       return true;
+   }
+
+   /* Whether everything can be uploaded in place as it is, without asking
+    * anybody. If not, these two tell whether that can be, because no draw may
+    * still read what this writes to. Asking the GPU can find the device lost:
+    * the caller has to look at that before it uploads anything, whatever the
+    * answer is. */
+   bool unhindered() const { return m_guarded.empty() && !m_missing.coalesced() && !m_missing.many(); }
+   template<typename Uses> [[gnu::noinline]] bool fits_in_place(const Lack &lack, const Uses &uses) {
+      if (busy(lack) && !(release(uses) && !busy(lack))) return false;
+      return !may_rewrite(lack) || uses.done(uses.last());
+   }
+   /* For what a draw lacks. If much is missing here and there, this had better
+    * not leave more of that: every draw has to search the list, and a full one
+    * closes gaps. So what is missing right before and behind it goes along if it
+    * is not larger. When the list is nearly full the smaller part always does,
+    * so that no range becomes two. */
+   template<typename Uses> bool widen_in_place(Lack *lack, const Uses &uses) {
+      return m_missing.many() ? widen(lack, uses) : fits_in_place(*lack, uses);
    }
 
    /* Draws have to look for what they lack and to say what they read, as long
@@ -339,10 +388,29 @@ public:
    }
 
 private:
+   template<typename Uses> [[gnu::noinline]] bool widen(Lack *lack, const Uses &uses) {
+      const Lack all = m_missing.around(*lack);
+      const uint32_t bytes = lack->end - lack->first, before = lack->first - all.first, behind = all.end - lack->end;
+      uint32_t limit = bytes;
+      if (std::min(before, behind) > limit && m_missing.nearly_full()) limit = std::min(before, behind);
+      Lack wide = *lack;
+      if (before <= limit) wide.first = all.first;
+      if (behind <= limit) wide.end = all.end;
+      if (wide.end - wide.first > bytes && fits_in_place(wide, uses)) {
+         *lack = wide;
+         return true;
+      }
+      return fits_in_place(*lack, uses);
+   }
    [[gnu::noinline]] bool in_use(const Lack &lack) const {
       if (!lack.gaps) return m_guarded.intersects(lack.first, lack.end) || m_earlier.intersects(lack.first, lack.end);
       bool result = false;
       missing(lack, [&](uint32_t from, uint32_t to) { result |= m_guarded.intersects(from, to) || m_earlier.intersects(from, to); });
+      return result;
+   }
+   [[gnu::noinline]] bool promised(const Lack &lack) const {
+      bool result = false;
+      missing(lack, [&](uint32_t from, uint32_t to) { result |= m_promised.intersects(from, to); });
       return result;
    }
    /* The GPU gets through with one submission after the other. Two parts of

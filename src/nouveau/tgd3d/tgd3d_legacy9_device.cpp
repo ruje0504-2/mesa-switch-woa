@@ -1248,13 +1248,14 @@ static HRESULT do_chore(Surface *buffer)
 {
    auto *dev = buffer->owner;
    auto &upload = buffer->bufferUpload;
-   upload.release(BufferUses{buffer});
+   const BufferUses uses{buffer};
+   upload.release(uses);
    const auto lack = upload.chore_lack();
    if (lack.empty()) {
       upload.settle();
       return dev->error;
    }
-   if (upload.busy(lack)) return dev->error;
+   if (!upload.fits_in_place(lack, uses) || FAILED(dev->error)) return dev->error;
    D3D10DDI_MAPPED_SUBRESOURCE map{};
    dev->graphics.pfnDynamicIABufferMapNoOverwrite(dev->handle(), buffer->resource(), 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &map);
    if (SUCCEEDED(dev->error) && map.pData) {
@@ -1290,11 +1291,14 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       if (FAILED(dev->error)) return dev->error;
       upload.created(buffer->width);
    } else if (auto lack = upload.lacks(first, end); !lack.empty()) {
-      bool busy = upload.busy(lack);
-      if (busy && upload.release(BufferUses{buffer})) busy = upload.busy(lack);
-      if (busy && copyable && upload.prefer_copy(end - first)) {
-         *use = BufferUse::Copy;
-         return S_OK;
+      bool busy = false;
+      if (!upload.unhindered()) {
+         busy = !upload.widen_in_place(&lack, BufferUses{buffer});
+         if (FAILED(dev->error)) return dev->error;
+         if (busy && copyable && upload.prefer_copy(end - first)) {
+            *use = BufferUse::Copy;
+            return S_OK;
+         }
       }
       // Usage flags do not restrict these two inside the driver: one maps the
       // storage as it is, the other replaces storage which is still in use.
