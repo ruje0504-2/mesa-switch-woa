@@ -54,12 +54,13 @@ static HRESULT APIENTRY Present(DXGI_DDI_ARG_PRESENT *args)
       hr = D3DDDIERR_DEVICEREMOVED;
    if (SUCCEEDED(hr)) hr = dev->framePacer.prepare();
    uint64_t pacing_ns = 0;
-   uint64_t qpc[4] = {qpc_now(), 0, 0, 0};
+   const bool timing = trace_timing_enabled();
+   uint64_t qpc[4] = {timing ? qpc_now() : 0, 0, 0, 0};
    bool sampledCompletion = false;
    if (SUCCEEDED(hr)) {
-      hr = flush_present(dev, &qpc[1]);
+      hr = flush_present(dev, timing ? &qpc[1] : nullptr);
       sampledCompletion = SUCCEEDED(hr); // Successful flush retired against the real fence.
-      qpc[2] = qpc_now();
+      if (timing) qpc[2] = qpc_now();
    }
    const uint64_t backpressure = dev->stats.backpressureNs;
    dev->stats.backpressureNs = 0;
@@ -73,21 +74,23 @@ static HRESULT APIENTRY Present(DXGI_DDI_ARG_PRESENT *args)
        * turn IMMEDIATE into ONE. The panel latch and real GPU dependencies
        * remain enforced by the runtime and kernel presentation paths. */
       hr = dev->dxgi->pfnPresentCb(dev->hRTDevice.handle, &present);
-      qpc[3] = qpc_now();
+      if (timing) qpc[3] = qpc_now();
       present_result(dev, hr);
       if (SUCCEEDED(hr)) {
-         const HRESULT paced = dev->framePacer.finish(&pacing_ns);
+         const HRESULT paced = dev->framePacer.finish(timing ? &pacing_ns : nullptr);
          if (FAILED(paced)) hr = paced;
       }
       if (SUCCEEDED(hr) && SUCCEEDED(dev->lost))
          mark_amortized_processing(dev);
    }
    const uint64_t completed = sampledCompletion && SUCCEEDED(dev->lost) ? dev->completedCache : dev->completed();
-   const uint64_t value[6] = {args->Flags.Value, (uint64_t)args->FlipInterval,
-                              dev->submitted - completed, backpressure, dev->framePacer.fps(), pacing_ns};
    if (SUCCEEDED(hr) && FAILED(dev->lost)) hr = dev->lost;
    trace_frame(dev, hr);
-   trace_timing(TGD3D_TIMING_PRESENT, hr, dev->submitted, completed, qpc, value);
+   if (timing) {
+      const uint64_t value[6] = {args->Flags.Value, (uint64_t)args->FlipInterval,
+                                 dev->submitted - completed, backpressure, dev->framePacer.fps(), pacing_ns};
+      trace_timing(TGD3D_TIMING_PRESENT, hr, dev->submitted, completed, qpc, value);
+   }
    return hr;
 }
 

@@ -862,10 +862,28 @@ static HRESULT present_single(HANDLE h, const D3DDDIARG_PRESENT *arg, UINT sourc
    if (SUCCEEDED(hr)) hr = device->framePacer.prepare();
    // Flush orders the callback on hContext behind all preceding NVK writes,
    // including clears still pending for this render target.
-   if (SUCCEEDED(hr)) hr = flush_present(device);
+   const bool timing = trace_timing_enabled();
+   uint64_t stamps[4] = {}, pacingNs = 0;
+   if (SUCCEEDED(hr)) {
+      if (timing) stamps[0] = qpc_now();
+      hr = flush_present(device, timing ? &stamps[1] : nullptr);
+      if (timing) stamps[2] = qpc_now();
+   }
+   // PresentCb may re-enter. Snapshot the submitted frame without another
+   // timeline query and keep the callback result separate from pacing errors.
+   const uint64_t seq = timing ? device->submitted : 0;
+   const uint64_t done = timing ? device->completedCache : 0;
+   const uint64_t pressure = timing ? device->stats.backpressureNs : 0;
+   // Like DXGI, consume this frame's waits before the runtime can re-enter.
+   device->stats.backpressureNs = 0;
+   HRESULT callback = E_PENDING;
    if (SUCCEEDED(hr)) {
       cb.hContext = device->hContext;
       hr = dev->present(device->hRTDevice.handle, &cb);
+      if (timing) {
+         stamps[3] = qpc_now();
+         callback = hr;
+      }
       // PresentCb can re-enter this device's DDIs on the calling thread before
       // it returns. They may destroy the destination, so it is looked up again
       // instead of reached through the pointer resolved above. An accepted
@@ -879,11 +897,16 @@ static HRESULT present_single(HANDLE h, const D3DDDIARG_PRESENT *arg, UINT sourc
       // pacing wait. The callback's own failure is returned unchanged.
       if (SUCCEEDED(hr) && FAILED(device->lost)) hr = device->lost;
       if (SUCCEEDED(hr)) {
-         const HRESULT paced = device->framePacer.finish();
+         const HRESULT paced = device->framePacer.finish(timing ? &pacingNs : nullptr);
          if (FAILED(paced)) hr = paced;
       }
    }
    trace_frame(device, hr);
+   if (timing) {
+      const uint64_t values[6] = {arg->Flags.Value, UINT(arg->FlipInterval), pressure,
+                                  pacingNs, sources != UINT_MAX, uint32_t(callback)};
+      trace_timing(TGD3D_TIMING_LEGACY9_PRESENT, hr, seq, done, stamps, values);
+   }
    if (FAILED(hr)) return reject(hr);
    // Validated success flags leave bit 31 free to distinguish Present1.
    const UINT origin = sources == UINT_MAX ? 0 : 0x80000000u;

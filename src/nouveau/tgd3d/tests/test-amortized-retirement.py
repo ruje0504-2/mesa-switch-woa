@@ -44,6 +44,9 @@ dev_cb_select = slice_between(
 )
 
 cmd_completed = slice_between(cmd_cpp, "Device::Device()", "/* ------------------------------------------------------------------ */\n\nHRESULT sync_create(")
+# Count calls even when a lost device makes completed() return before a fence read.
+cmd_completed = "static unsigned completionCalls;\n" + cmd_completed.replace(
+    "uint64_t Device::completed()\n{", "uint64_t Device::completed()\n{\n   ++completionCalls;", 1)
 cmd_defer_wait = slice_between(cmd_cpp, "static void destroy_deferred(", "bool cleanup_idle(")
 cmd_flush = cmd_cpp[cmd_cpp.index("static HRESULT flush_recorded(Device *dev, bool waitForSpace)\n{"):cmd_cpp.rindex("\n}")]
 cmd_wait_sequence = slice_between(cmd_cpp, "HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason)\n{", "\n}\n", include_end=True)
@@ -601,7 +604,7 @@ struct VkDeviceApi {
 struct PendingClear { View *view; };
 struct FramePacerStub {
    HRESULT prepare() { return S_OK; }
-   HRESULT finish(uint64_t *ns) { *ns = 0; return S_OK; }
+   HRESULT finish(uint64_t *ns) { if (ns) *ns = 0; return S_OK; }
    uint64_t fps() const { return 60; }
 };
 struct ShaderBinding { uint32_t binding; VkDescriptorType type; };
@@ -699,16 +702,20 @@ static inline void trace(int, HRESULT = 0, uint64_t = 0, uint64_t = 0) {}
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
 static bool timingEnabled;
-static unsigned frameEvents;
+static unsigned frameEvents, presentEvents, timingReads;
 static uint64_t frameValues[6];
 static inline void trace_timing(int kind, HRESULT, uint64_t, uint64_t, const uint64_t *, const uint64_t *values) {
+   if (kind == TGD3D_TIMING_PRESENT) {
+      ++presentEvents;
+      CHECK(values[3] == 999);
+   }
    if (kind == TGD3D_TIMING_FRAME) {
       ++frameEvents;
       std::copy_n(values, 6, frameValues);
    }
 }
 static inline bool trace_timing_enabled() { return timingEnabled; }
-static inline uint64_t qpc_now() { return 1; }
+static inline uint64_t qpc_now() { ++timingReads; return 1; }
 static inline uint64_t qpc_nanoseconds(uint64_t dt) { return dt; }
 #define TG_ERROR(dev, hr) ((dev)->setError((hr), __FILE__, __LINE__))
 ''' + h_textures_changed + r'''
@@ -1047,12 +1054,15 @@ int main() {
       RuntimeResource rt{};
       Resource surf{}; surf.dev = &dev; surf.storage.runtime = &rt;
       DXGI_DDI_ARG_PRESENT p{}; p.hDevice = &dev; p.hSurfaceToPresent = (DXGI_DDI_HRESOURCE)&surf; p.Flags.Blt = 1;
+      const auto readsBefore = timingReads;
       CHECK(t.pfnPresent(&p) == S_OK && amortized_calls == 1);
+      CHECK(!presentEvents && timingReads == readsBefore);
 
       amortized_calls = 0;
       DXGI_DDI_ARG_PRESENT1_SURFACE s1{(DXGI_DDI_HRESOURCE)&surf, 0};
       DXGI_DDI_ARG_PRESENT1 p1{}; p1.hDevice = &dev; p1.phSurfacesToPresent = &s1; p1.SurfacesToPresent = 1; p1.Flags.Blt = 1;
       CHECK(t.pfnPresent1(&p1) == S_OK && amortized_calls == 1);
+      CHECK(!presentEvents && timingReads == readsBefore);
 
       /* Failed submit must NOT trigger amortized callback. */
       amortized_calls = 0;
@@ -1108,12 +1118,37 @@ int main() {
       }
    }
    g_completed = 0;
+   // A failed flush still samples completion with tracing disabled. A lost
+   // device may legitimately skip the underlying semaphore query.
+   {
+      Device dev; setup_device(dev, adapter);
+      RuntimeResource rt{}; Resource surf{}; surf.dev = &dev; surf.storage.runtime = &rt;
+      DXGI_DDI_BASE_CALLBACKS cb{[](HANDLE, DXGIDDICB_PRESENT *) -> HRESULT { std::abort(); }};
+      dev.dxgi = &cb; dev.hContext = (HANDLE)1;
+      DXGI_DDI_ARG_PRESENT p{}; p.hDevice = &dev;
+      p.hSurfaceToPresent = (DXGI_DDI_HRESOURCE)&surf; p.Flags.Blt = 1;
+      dev.forceGateFail = true;
+      dev.cmd = 0x11; dev.cmdHasWork = true;
+      const auto before = timingReads;
+      completionCalls = 0;
+      CHECK(!timingEnabled && FAILED(Present(&p)));
+      CHECK(completionCalls == 1 && timingReads == before);
+      retire(&dev, true);
+      dev.submittedCommands.clear();
+   }
    // Exercise both the timing keyword and the actual DXGI submission boundary.
    {
       Device dev; setup_device(dev, adapter);
       RuntimeResource rt;
       Resource surf; surf.dev = &dev; surf.storage.runtime = &rt;
-      DXGI_DDI_BASE_CALLBACKS cb{[](HANDLE, DXGIDDICB_PRESENT *) -> HRESULT { return S_OK; }};
+      dev.hRTDevice.handle = &dev;
+      dev.stats.backpressureNs = 29;
+      DXGI_DDI_BASE_CALLBACKS cb{[](HANDLE h, DXGIDDICB_PRESENT *) -> HRESULT {
+         auto *d = static_cast<Device *>(h);
+         CHECK(!d->stats.backpressureNs);
+         d->stats.backpressureNs += 999; // Model a nested DDI waiting during PresentCb.
+         return S_OK;
+      }};
       dev.dxgi = &cb; dev.hContext = (HANDLE)1;
       DXGI_DDI_ARG_PRESENT present{}; present.hDevice = &dev;
       present.hSurfaceToPresent = (DXGI_DDI_HRESOURCE)&surf; present.Flags.Blt = 1;
@@ -1129,6 +1164,8 @@ int main() {
             if (!i) CHECK(flush(&dev, false) == S_OK);
          }
          CHECK(Present(&present) == S_OK);
+         CHECK(presentEvents == unsigned(enabled));
+         CHECK(dev.stats.backpressureNs == 999);
          CHECK(frameEvents == unsigned(enabled));
          if (enabled) {
             CHECK(frameValues[0] == 2 && frameValues[1] == 4 && frameValues[2] == 6);

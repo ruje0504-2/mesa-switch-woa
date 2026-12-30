@@ -149,6 +149,12 @@ enum tgd3d_timing_kind {
    /* One Present interval. Values: submits, passes, draws, then high/low
     * uint32 pairs: slice allocations/reuses, chunk creates/barriers, VB/IB binds. */
    TGD3D_TIMING_FRAME = 6,
+   /* D3D9 only. Same four QPC boundaries as DXGI. Zero for stages not
+    * reached. Values: D3D9 flags, interval, backpressure ns, pacing ns,
+    * Present1 boolean, runtime callback HRESULT (low 32 bits, E_PENDING
+    * when skipped). Backpressure includes earlier flushes since the last
+    * Present. Use qpc[2] - qpc[1] for this Present alone. */
+   TGD3D_TIMING_LEGACY9_PRESENT = 7,
 };
 
 enum tgd3d_wait_reason {

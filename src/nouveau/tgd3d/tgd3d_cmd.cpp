@@ -1083,8 +1083,9 @@ void trace_frame(Device *dev, HRESULT hr)
       const uint64_t stamps[4] = {qpc_now(), 0, 0, 0};
       trace_timing(TGD3D_TIMING_FRAME, hr, dev->submitted, dev->completedCache, stamps, values);
    }
+   // Both Present paths already consumed backpressure before PresentCb.
+   // Any waits recorded during a reentrant callback belong to the next frame.
    dev->frame = {};
-   dev->stats.backpressureNs = 0;
 }
 
 }

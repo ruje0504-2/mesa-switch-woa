@@ -22,6 +22,7 @@ using HANDLE = void *;
 #define APIENTRY
 #define FAILED(hr) ((hr) < 0)
 #define SUCCEEDED(hr) ((hr) >= 0)
+constexpr HRESULT E_PENDING = int32_t(0x8000000a);
 constexpr HRESULT S_OK = 0, E_INVALIDARG = int32_t(0x80070057), E_OUTOFMEMORY = int32_t(0x8007000e),
                   D3DERR_NOTAVAILABLE = int32_t(0x8876086a), D3DERR_INVALIDCALL = int32_t(0x8876086c),
                   DXGI_ERROR_UNSUPPORTED = int32_t(0x887a0004), DXGI_ERROR_INVALID_CALL = int32_t(0x887a0001),
@@ -67,17 +68,42 @@ static bool runtime_is_displayable(RuntimeResource *r) { return r != nullptr; }
 struct Device {
    HRESULT lost{}; UINT hContext{1};
    uint64_t completed{}; // submissions the GPU is through with
+   uint64_t submitted{}, completedCache{};
+   struct { uint64_t backpressureNs{}; } stats;
    struct { HANDLE handle{}; } hRTDevice;
    struct {
       HRESULT ready{}, paced{}; UINT waits{};
       HRESULT prepare() { return ready; }
-      HRESULT finish() { ++waits; return paced; }
+      HRESULT finish(uint64_t *ns) { if (ns) *ns = 55; ++waits; return paced; }
    } framePacer;
 };
 static bool sequence_done(Device *device, uint64_t sequence) { return sequence <= device->completed; }
 static UINT frameSamples, flushes;
 static HRESULT frameResult, flushResult;
-static HRESULT flush_present(Device *) { ++flushes; return flushResult; }
+static bool timing;
+static UINT expectedStamps = 4;
+static HRESULT expectedCallback, expectedResult;
+static bool expectedPacing = true, expectedPresent1;
+static uint64_t ticks, timingCount, callbackTicks;
+static uint64_t expectedPressure = 29, expectedSeq = 18, expectedDone = 16;
+constexpr int TGD3D_TIMING_LEGACY9_PRESENT = 7;
+static bool trace_timing_enabled() { return timing; }
+static uint64_t qpc_now() { assert(timing); return ++ticks; }
+static HRESULT flush_present(Device *, uint64_t *end) {
+   ++flushes;
+   if (end) *end = qpc_now();
+   return flushResult;
+}
+static void trace_timing(int kind, HRESULT hr, uint64_t seq, uint64_t done,
+                         const uint64_t *stamps, const uint64_t *values) {
+   assert(timing && kind == 7 && hr == expectedResult && seq == expectedSeq && done == expectedDone);
+   for (UINT i = 0; i < 4; ++i)
+      assert(stamps[i] == (i < expectedStamps ? i + 1 + (i == 3 ? callbackTicks : 0) : 0));
+   assert(values[0] == 4 && values[1] == 1 && values[2] == expectedPressure);
+   assert(values[3] == (expectedPacing ? 55u : 0u));
+   assert(values[4] == expectedPresent1 && values[5] == uint32_t(expectedCallback));
+   ++timingCount;
+}
 static void trace_frame(Device *, HRESULT hr) { ++frameSamples; frameResult = hr; }
 struct D3D10_DDI_BOX { LONG left, top, front, right, bottom, back; };
 struct D3D10DDI_MAPPED_SUBRESOURCE { void *pData; UINT RowPitch; };
@@ -185,16 +211,96 @@ static void test_present(LegacyDevice &dev, Surface &src) {
    check(D3DERR_NOTAVAILABLE); // missing callback
    dev.present = [](HANDLE,D3DDDICB_PRESENT *) { return S_OK; };
    check(D3DERR_NOTAVAILABLE); // missing displayable allocation
+   dev.slot.state->stats.backpressureNs = 17;
    RuntimeResource owner{34}; src.storage.runtime = &owner; check(S_OK);
+   assert(dev.slot.state->stats.backpressureNs == 0);
    D3DDDIARG_PRESENT classic{}; classic.hSrcResource=&src; classic.Flags.Flip=1; classic.FlipInterval=7;
    UINT before = event.count;
    assert(present(&dev,&classic) == D3DERR_NOTAVAILABLE && event.count == before+1);
    assert(event.key == ((uint64_t(5)<<32)|4) && event.hr == D3DERR_NOTAVAILABLE && event.data == ((uint64_t(UINT_MAX)<<32)|7));
    classic.FlipInterval=1;
    const UINT priorSamples = frameSamples;
+   assert(!ticks && !timingCount);
+   timing = true;
+   dev.slot.state->submitted = 18;
+   dev.slot.state->completedCache = 16;
+   dev.slot.state->stats.backpressureNs = 29;
    assert(present(&dev,&classic) == S_OK && event.count == before+2 && event.key == ((uint64_t(5)<<32)|4));
-   assert(frameSamples == priorSamples+1);
+   assert(frameSamples == priorSamples+1 && timingCount == 1 && ticks == 4);
+   assert(dev.slot.state->stats.backpressureNs == 0);
+   expectedPressure = 0;
    assert(event.hr == S_OK && event.data == uint64_t(34)<<32);
+
+   // An uncalled runtime, a failed callback and a later pacing failure
+   // must not all be reported as time spent in the callback.
+   expectedPresent1 = true;
+   expectedPacing = false;
+   expectedResult = E_OUTOFMEMORY;
+   expectedCallback = E_PENDING;
+   expectedStamps = 0;
+   ticks = 0;
+   dev.slot.state->framePacer.ready = expectedResult;
+   check(expectedResult);
+   assert(timingCount == 2 && ticks == 0);
+   dev.slot.state->framePacer.ready = S_OK;
+   flushResult = expectedResult;
+   expectedStamps = 3;
+   check(expectedResult);
+   assert(timingCount == 3 && ticks == 3);
+   flushResult = S_OK;
+   dev.present = [](HANDLE,D3DDDICB_PRESENT *) { return E_OUTOFMEMORY; };
+   expectedStamps = 4;
+   expectedCallback = expectedResult;
+   ticks = 0;
+   check(expectedResult);
+   assert(timingCount == 4 && ticks == 4);
+
+   // A nested DDI may lose the device although the callback succeeds.
+   dev.slot.state->hRTDevice.handle = dev.slot.state;
+   dev.present = [](HANDLE h,D3DDDICB_PRESENT *) {
+      static_cast<Device *>(h)->lost = DXGI_ERROR_DEVICE_REMOVED;
+      return S_OK;
+   };
+   expectedResult = DXGI_ERROR_DEVICE_REMOVED;
+   expectedCallback = S_OK;
+   ticks = 0;
+   check(expectedResult);
+   assert(timingCount == 5 && ticks == 4);
+   dev.slot.state->lost = S_OK;
+   expectedResult = E_OUTOFMEMORY;
+
+   // Simulate the next submission during a reentrant PresentCb. Its counters
+   // cannot replace those of the frame just submitted.
+   dev.slot.state->stats.backpressureNs = expectedPressure = 31;
+   callbackTicks = 100; // The last stamp is taken after the callback.
+   dev.present = [](HANDLE h,D3DDDICB_PRESENT *) {
+      auto *d = static_cast<Device *>(h);
+      ticks += callbackTicks;
+      ++d->submitted;
+      ++d->completedCache;
+      assert(d->stats.backpressureNs == 0);
+      d->stats.backpressureNs += 999;
+      return S_OK;
+   };
+   dev.slot.state->framePacer.paced = expectedResult;
+   expectedCallback = S_OK;
+   expectedPacing = true;
+   ticks = 0;
+   check(expectedResult);
+   assert(timingCount == 6 && ticks == 104);
+   dev.slot.state->framePacer.paced = S_OK;
+   dev.slot.state->hRTDevice.handle = nullptr;
+   dev.present = [](HANDLE,D3DDDICB_PRESENT *) { return S_OK; };
+   // The next frame alone consumes the waits from inside the callback.
+   assert(dev.slot.state->stats.backpressureNs == 999);
+   expectedPressure = 999;
+   ++expectedSeq;
+   ++expectedDone;
+   expectedResult = S_OK;
+   callbackTicks = ticks = 0;
+   check(S_OK);
+   assert(timingCount == 7 && ticks == 4 && dev.slot.state->stats.backpressureNs == 0);
+   timing = false;
    src.storage.runtime=nullptr;
 }
 
