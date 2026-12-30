@@ -356,6 +356,7 @@ struct World {
    DeviceDdiMutex lock;
    CONDITION_VARIABLE cv;
    model::Data data;
+   model::atomic<unsigned> turn{0};
    bool busy = false, closed = false;
 
    /* `more`: something comes up inside which has to be done on the way out. */
@@ -423,6 +424,27 @@ static void close_during_callback(Explorer &e, unsigned callerRounds, unsigned c
    });
 }
 
+/* Something else decides who may use the lock, as in legacy9::QueuedDevice.
+ * Whoever has the turn takes the grant along and never needs the section, nor
+ * does it have to interrupt anybody. */
+static void take_turns(Explorer &e, unsigned turns, unsigned before)
+{
+   for (unsigned t = 0; t < 2; t++) thread(e, [=] {
+      for (unsigned i = t; i < turns; i += 2) {
+         while (world->turn.load(std::memory_order_acquire) != i) ddi_lock_poll(0);
+         if (!i) for (unsigned k = 0; k < before; k++) world->round(0);
+         world->lock.grant_to_this_thread();
+         auto *by = world->lock.enter();
+         World::check(by != &world->lock.bySection, "the turn is not enough");
+         World::check(world->lock.held() && world->lock.outermost(by));
+         world->data.change();
+         world->lock.leave(by);
+         world->round(1);
+         world->turn.store(i + 1, std::memory_order_release);
+      }
+   });
+}
+
 struct Scenario { const char *name; unsigned preemptions, stale; void (*setup)(Explorer &); };
 static const Scenario scenarios[] = {
    {"a second thread at any time", 3, 2, [](Explorer &e) {
@@ -446,6 +468,8 @@ static const Scenario scenarios[] = {
    }},
    {"closing while a callback runs", 3, 2, [](Explorer &e) { close_during_callback(e, 3, 0); }},
    {"closing by the thread which has the grant", 3, 1, [](Explorer &e) { close_during_callback(e, 0, 3); }},
+   {"a turn which brings the grant", 3, 2, [](Explorer &e) { take_turns(e, 5, 0); }},
+   {"a turn which brings a grant that somebody has got", 3, 2, [](Explorer &e) { take_turns(e, 5, 3); }},
 };
 
 int main(int argc, char **argv)

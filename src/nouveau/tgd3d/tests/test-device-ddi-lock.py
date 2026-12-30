@@ -65,7 +65,7 @@ variants = {
     "a withdrawn grant is used": (
         "if (__builtin_expect(own->valid.load(std::memory_order_relaxed), true))\n", "if (own->valid.load(std::memory_order_relaxed) || true)\n"),
     "a refused thread leaves its flag up": (
-        "         own->inside.store(OUTSIDE, std::memory_order_relaxed);\n      }\n      return enter_slow();", "      }\n      return enter_slow();"),
+        "         own->inside.store(OUTSIDE, std::memory_order_relaxed);\n      }\n      return nullptr;", "      }\n      return nullptr;"),
     "a nested entry counts as a new one": ("         return &nested;\n", "         return own;\n"),
     "a nested entry waits for itself": (
         "          own->inside.load(std::memory_order_relaxed) != OUTSIDE)\n         return &nested;",
@@ -80,6 +80,9 @@ variants = {
     "grants while closing": ("|| closing)", ")"),
     "closing with a grant of its own thread": (
         "      enter_section();\n      closing = true;\n      return &bySection;", "      Grant *by = enter();\n      closing = true;\n      return by;"),
+    "a turn leaves the grant with the other thread": ("      own->thread.store(NtCurrentTeb(), std::memory_order_relaxed);\n", ""),
+    "a turn brings a grant which is not valid": ("         own->valid.store(true, std::memory_order_relaxed);\n", ""),
+    "a turn brings a grant which nobody looks at": ("         current.store(own, std::memory_order_relaxed);\n", ""),
 }
 # ThreadSanitizer does not know what FlushProcessWriteBuffers() promises. For it
 # the flag hands over the data, as it would have to without the second call.

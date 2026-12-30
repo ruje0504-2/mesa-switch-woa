@@ -30,7 +30,7 @@ CONTRACTS = {
     'host': ['windows', 'absent'],
     'driver': 'runtime runtime_queue dxgi'.split(),
     'tests': """runtime_contracts runtime_queue_contracts resource_contracts program_contracts shader_cache_contracts
-ddi11_contracts overlap_contracts offer_contracts device_contracts legacy9_shader_contracts
+call_queue_contracts ddi11_contracts overlap_contracts offer_contracts device_contracts legacy9_shader_contracts
 legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts""".split(),
 }
 
