@@ -213,7 +213,7 @@ win_alloc_va(struct nvkmd_dev *dev, struct vk_object_base *log,
 static bool
 win_release_allocation(struct nvkmd_dev *dev, struct nvkmd_windows_mem *mem)
 {
-   if (mem->wsi.version) {
+   if (mem->wsi.version || mem->alias.device) {
       struct nvkmd_windows_dev *win = nvkmd_windows_dev(dev);
       LONG status = tg_kmt_close_runtime_alias(&win->kmt, &mem->alias);
       if (status < 0) {
@@ -228,7 +228,8 @@ win_release_allocation(struct nvkmd_dev *dev, struct nvkmd_windows_mem *mem)
          ReleaseSRWLockExclusive(&win->alias_cleanup_lock);
          return false;
       }
-      mem->wsi.release(mem->wsi.context);
+      if (mem->wsi.version)
+         mem->wsi.release(mem->wsi.context);
    } else {
       tg_kmt_free(&nvkmd_windows_dev(dev)->kmt, &mem->allocation);
    }
@@ -458,6 +459,35 @@ win_import_wsi_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
 {
    const struct tg_gpu_adapter_info *adapter = nvkmd_windows_adapter(dev->pdev);
    const uint64_t luid = (uint64_t)(uint32_t)adapter->luid_high << 32 | adapter->luid_low;
+   if (memory && memory->version == WSI_WIN32_MEMORY_SHARED_TEXTURE_VERSION) {
+      struct nvkmd_windows_dev *win = nvkmd_windows_dev(dev);
+      const struct wsi_win32_shared_texture *texture =
+         container_of(memory, struct wsi_win32_shared_texture, base);
+      /* No runtime callbacks or write-primary list here. Map the local
+       * allocation through our paging queue and keep the opened resource
+       * until the image's final reference. */
+      if (win->runtime.version || memory->adapter_luid != luid || !size ||
+          size > memory->size || kind || memory->read_only ||
+          (flags & (NVKMD_MEM_VRAM | NVKMD_MEM_SHARED | NVKMD_MEM_GPU_READ_ONLY)))
+         return vk_error(log, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      struct nvkmd_windows_mem *mem = calloc(1, sizeof(*mem));
+      if (!mem)
+         return vk_error(log, VK_ERROR_OUT_OF_HOST_MEMORY);
+      LONG status = tg_kmt_open_texture(&win->kmt, texture->global_share, texture->dxgi_format,
+                                        texture->width, texture->height, texture->pitch,
+                                        memory->size, &mem->alias);
+      if (status < 0) {
+         if (!mem->alias.device || win_release_allocation(dev, mem))
+            free(mem);
+         return nvkmd_windows_status(log, "open shared texture", status,
+                                     VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      }
+      mem->allocation.handle = mem->alias.allocation;
+      mem->allocation.size = memory->size;
+      mem->allocation.flags = TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE;
+      return win_finish_mem(dev, log, mem, alignment, kind, flags, out);
+   }
+
    struct wsi_win32_memory owner;
    if (!wsi_win32_memory_copy(&owner, memory))
       return vk_error(log, VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -523,7 +553,7 @@ nvkmd_windows_export_memory(struct nvkmd_mem *base, struct vk_object_base *log,
                             const VkExportMemoryWin32HandleInfoKHR *info, HANDLE *handle)
 {
    struct nvkmd_windows_mem *mem = container_of(base, struct nvkmd_windows_mem, base);
-   if (mem->wsi.version)
+   if (mem->wsi.version || mem->alias.device)
       return vk_error(log, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    /* Only handles returned to the application may be inherited. */
    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security)};
@@ -564,7 +594,8 @@ win_destroy_device(struct nvkmd_dev *base)
       struct nvkmd_windows_mem *mem = *link;
       if (tg_kmt_close_runtime_alias(&dev->kmt, &mem->alias) >= 0) {
          *link = mem->next_pending_alias;
-         mem->wsi.release(mem->wsi.context);
+         if (mem->wsi.version)
+            mem->wsi.release(mem->wsi.context);
          free(mem);
       } else {
          link = &mem->next_pending_alias;
@@ -576,7 +607,8 @@ win_destroy_device(struct nvkmd_dev *base)
       while (dev->pending_aliases) {
          struct nvkmd_windows_mem *mem = dev->pending_aliases;
          dev->pending_aliases = mem->next_pending_alias;
-         mem->wsi.release(mem->wsi.context);
+         if (mem->wsi.version)
+            mem->wsi.release(mem->wsi.context);
          free(mem);
       }
    }

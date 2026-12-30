@@ -2,6 +2,7 @@
 /* Windows SDK ABI and ownership checks with controlled KMT substitutes. */
 #include "kmt_native.h"
 #include "allocation_abi.h"
+#include "shared_resource_abi.h"
 #include <d3dkmthk.h>
 #include <winternl.h>
 #include <string.h>
@@ -13,7 +14,7 @@
 static struct {
    UINT device;
    bool alive, shared;
-} allocations[32];
+} allocations[64];
 static UINT next_allocation, opens, destroys, residents;
 static struct tg_gpu_allocation_request shared_request;
 static HANDLE shared_handle;
@@ -315,7 +316,102 @@ check_cached(struct tg_kmt_device *dev)
    expected_flags = TG_GPU_ALLOCATION_CPU_VISIBLE;
 }
 
-int main(void)
+static unsigned texture_error, texture_opens;
+static DXGI_FORMAT texture_format;
+
+NTSTATUS APIENTRY
+D3DKMTQueryResourceInfo(D3DKMT_QUERYRESOURCEINFO *q)
+{
+   CHECK(q->hDevice == 2 && q->hGlobalShare == 0x5432);
+   q->NumAllocations = texture_error == 1 ? 2 : 1;
+   q->TotalPrivateDriverDataSize = sizeof(struct tg_gpu_linear_allocation_request);
+   q->ResourcePrivateDriverDataSize = sizeof(struct tg_gpu_shared_metadata_v1);
+   if (q->pPrivateRuntimeData) {
+      CHECK(q->PrivateRuntimeDataSize == 4);
+      memset(q->pPrivateRuntimeData, 0x57, 4);
+      if (texture_error == 3) q->PrivateRuntimeDataSize++;
+   } else {
+      q->PrivateRuntimeDataSize = texture_error == 2 ? UINT_MAX : texture_error == 4 ? 0 : 4;
+   }
+   return 0;
+}
+
+NTSTATUS APIENTRY
+D3DKMTOpenResource(D3DKMT_OPENRESOURCE *o)
+{
+   CHECK(o->hDevice == 2 && o->hGlobalShare == 0x5432 && o->NumAllocations == 1);
+   CHECK(o->ResourcePrivateDriverDataSize == sizeof(struct tg_gpu_shared_metadata_v1));
+   CHECK(o->TotalPrivateDriverDataBufferSize == sizeof(struct tg_gpu_linear_allocation_request));
+   if (texture_error != 4)
+      CHECK(o->PrivateRuntimeDataSize == 4 && *(UINT *)o->pPrivateRuntimeData == 0x57575757u);
+   else
+      CHECK(!o->PrivateRuntimeDataSize && !o->pPrivateRuntimeData);
+   ++texture_opens;
+   D3DDDI_OPENALLOCATIONINFO2 *a = o->pOpenAllocationInfo2;
+   a->hAllocation = new_allocation(o->hDevice, true);
+   o->hResource = a->hAllocation + 100;
+   a->PrivateDriverDataSize = o->TotalPrivateDriverDataBufferSize;
+   a->pPrivateDriverData = o->pTotalPrivateDriverDataBuffer;
+   struct tg_gpu_shared_metadata_v1 *m = o->pResourcePrivateDriverData;
+   *m = (struct tg_gpu_shared_metadata_v1) {
+      .storage = {TG_GPU_RESOURCE_ABI, 32, 1, 40, 8192, {0, 0}},
+      .magic = 0x52534754u, .version = 1,
+      .description = {33, 29, 256, texture_format, 0x28, 0},
+   };
+   struct tg_gpu_linear_allocation_request *b = o->pTotalPrivateDriverDataBuffer;
+   *b = (struct tg_gpu_linear_allocation_request) {
+      {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE, 8192},
+      texture_format == DXGI_FORMAT_B8G8R8A8_UNORM ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_A8B8G8R8,
+      33, 29, 256,
+   };
+   switch (texture_error) {
+   case 5: return TG_KMT_DEVICE_REMOVED;
+   case 6: m->version = 3; break;
+   case 7: m->description.pitch--; break;
+   case 8: m->description.format = DXGI_FORMAT_UNKNOWN; break;
+   case 9: b->Pitch -= 128; break;
+   case 10: b->Buffer.flags |= TG_GPU_ALLOCATION_DISPLAY_PRIMARY; break;
+   case 11: b->Buffer.bytes -= 4096; break;
+   case 12: a->pPrivateDriverData = NULL; break;
+   case 13: m->storage.reserved[1] = 1; break;
+   case 14: m->magic = 0; break;
+   case 15: a->PrivateDriverDataSize--; break;
+   case 16: m->description.width++; break;
+   }
+   return 0;
+}
+
+static void
+test_texture(struct tg_kmt_device *dev)
+{
+   struct tg_kmt_runtime_alias alias = {0};
+   for (texture_error = 0; texture_error <= 17; texture_error++) {
+      const bool success = !texture_error || texture_error == 4;
+      texture_format = texture_error & 4 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+      resident_status = texture_error == 17 ? TG_KMT_NO_VIDEO_MEMORY : 0;
+      const unsigned before = texture_opens;
+      LONG result = tg_kmt_open_texture(dev, 0x5432, texture_format, 33, 29, 256, 8192, &alias);
+      CHECK((result >= 0) == success);
+      CHECK(texture_opens == before + (texture_error < 1 || texture_error > 3));
+      if (success) {
+         CHECK(alias.device == dev->handle && alias.resource && alias.allocation);
+         CHECK(tg_kmt_close_runtime_alias(dev, &alias) == 0);
+      }
+      CHECK(!alias.device && !alias.resource && !alias.allocation && !dev->allocated);
+   }
+   resident_status = 0;
+   texture_error = 9;
+   destroy_status = TG_KMT_DEVICE_REMOVED;
+   CHECK(tg_kmt_open_texture(dev, 0x5432, texture_format, 33, 29, 256, 8192, &alias) == destroy_status);
+   CHECK(alias.resource && alias.allocation);
+   destroy_status = 0;
+   CHECK(tg_kmt_close_runtime_alias(dev, &alias) == 0);
+   CHECK(tg_kmt_open_texture(dev, 0x5432, texture_format, 33, 29, 128, 8192, &alias) < 0);
+   CHECK(tg_kmt_open_texture(dev, 0x5432, texture_format, 33, 29, 256, 4096, &alias) < 0);
+   CHECK(tg_kmt_open_texture(dev, 0, texture_format, 33, 29, 256, 8192, &alias) < 0);
+}
+
+int main(int argc, char **argv)
 {
    const volatile uint64_t completed = 7;
    struct tg_kmt_device producer = {
@@ -326,6 +422,13 @@ int main(void)
    };
    InitializeSRWLock(&producer.memory_lock);
    InitializeSRWLock(&consumer.memory_lock);
+   /* This subset does not require native PAGE_WRITECOMBINE semantics. */
+   if (argc == 2 && !strcmp(argv[1], "--texture-only")) {
+      test_texture(&consumer);
+      CHECK(destroys == next_allocation);
+      puts("PASS: TGSR texture sharing, metadata, residency and cleanup (KMT mocked)");
+      return 0;
+   }
    struct tg_kmt_allocation original, imported, second;
    HANDLE handle;
    DWORD flags;
@@ -460,10 +563,11 @@ int main(void)
    CHECK(tg_kmt_free(&consumer, &second) == 0 && consumer.allocated == 8192);
    CHECK(GetHandleInformation(handle, &flags) && CloseHandle(handle));
    CHECK(tg_kmt_free(&consumer, &imported) == 0 && !consumer.allocated);
+   test_texture(&consumer);
    CHECK(residents >= 6 && destroys == next_allocation);
    for (UINT i = 1; i <= next_allocation; i++)
       CHECK(!allocations[i].alive);
-   const char pass[] = "PASS: Win32 section errors and budget rollback, cached allocations and their invalidation, SDK shared-resource handles, named objects, security/access/inheritance, repeated imports and failed-residency cleanup (controlled KMT)\r\n";
+   const char pass[] = "PASS: Win32 section errors and budget rollback, cached allocations and their invalidation, SDK linear texture and shared-resource handles, named objects, security/access/inheritance, repeated imports and failed-residency cleanup (controlled KMT)\r\n";
    DWORD written;
    CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), pass, sizeof(pass) - 1, &written, NULL));
    return 0;

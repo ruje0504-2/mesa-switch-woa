@@ -53,6 +53,27 @@ struct wsi_win32_memory {
    void *runtime_device;
 };
 
+/* WSI and the ICD are linked together. This distinct import is a borrowed
+ * DXGI global share, never an owner callback or a resource handle from a
+ * different device. Only its importer reads the texture fields. Keep the
+ * v1-v3 owner sizes and wsi_win32_memory_copy unchanged. */
+#define WSI_WIN32_MEMORY_SHARED_TEXTURE_VERSION 4u
+struct wsi_win32_shared_texture {
+   struct wsi_win32_memory base;
+   uint32_t global_share;
+   uint32_t dxgi_format;
+   uint32_t width;
+   uint32_t height;
+   uint32_t pitch;
+};
+
+static inline bool
+wsi_win32_memory_is_displayable(const struct wsi_win32_memory *src)
+{
+   return src->version == WSI_WIN32_MEMORY_DISPLAYABLE_VERSION ||
+          src->version == WSI_WIN32_MEMORY_RUNTIME_VERSION;
+}
+
 static inline bool
 wsi_win32_memory_copy(struct wsi_win32_memory *dst, const struct wsi_win32_memory *src)
 {

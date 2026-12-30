@@ -52,6 +52,11 @@ struct tg_kmt_runtime_alias {
    uint32_t device, resource, allocation;
 };
 
+/* Open the non-NT value returned by IDXGIResource::GetSharedHandle.
+ * The producer owns that value. Only the resulting local alias is closed. */
+LONG tg_kmt_open_texture(struct tg_kmt_device *dev, uint32_t share,
+                         uint32_t format, uint32_t width, uint32_t height,
+                         uint32_t pitch, uint64_t bytes, struct tg_kmt_runtime_alias *alias);
 LONG tg_kmt_open_runtime_alias(struct tg_kmt_device *dev, uint32_t resource,
                               uint64_t expected_bytes, struct tg_kmt_runtime_alias *alias);
 /* Failed close preserves the handles. Open may also return a live alias when

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include "allocation_abi.h"
+#include "shared_resource_abi.h"
 #include "submit_abi.h"
 #include "native_payload.h"
 #include "../../../../util/u_win32_error.h"
@@ -899,6 +900,105 @@ tg_kmt_close_runtime_alias(const struct tg_kmt_device *dev, struct tg_kmt_runtim
    if (status >= 0)
       *alias = (struct tg_kmt_runtime_alias){0};
    return status;
+}
+
+/* Import only tgd3d's ordinary one-level shared texture. A global share
+ * is neither a kernel resource on this device nor a closeable NT handle.
+ * Do not pass it to a FromNtHandle or ShareObjects entry point. */
+LONG
+tg_kmt_open_texture(struct tg_kmt_device *dev, uint32_t share,
+                    uint32_t format, uint32_t width, uint32_t height,
+                    uint32_t pitch, uint64_t bytes, struct tg_kmt_runtime_alias *alias)
+{
+   if (!dev || !dev->handle || !share || !alias || alias->device ||
+       alias->resource || alias->allocation || !width || !height ||
+       width > 16384 || height > 16384 ||
+       pitch != ((width * 4u + 127u) & ~127u) ||
+       bytes != (((uint64_t)pitch * ((height + 3u) & ~3u) + 4095u) & ~UINT64_C(4095)) ||
+       (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM))
+      return TG_KMT_INVALID_PARAMETER;
+
+   D3DKMT_QUERYRESOURCEINFO query = {
+      .hDevice = dev->handle, .hGlobalShare = share,
+   };
+   LONG status = D3DKMTQueryResourceInfo(&query);
+   if (status < 0)
+      return status;
+   struct tg_gpu_shared_metadata_v1 metadata = {0};
+   struct tg_gpu_linear_allocation_request actual = {0};
+   if (query.NumAllocations != 1 || query.PrivateRuntimeDataSize > 1024 * 1024 ||
+       query.ResourcePrivateDriverDataSize != sizeof(metadata) ||
+       query.TotalPrivateDriverDataSize != sizeof(actual))
+      return TG_KMT_INVALID_PARAMETER;
+
+   /* Preserve opaque runtime data without interpreting it. */
+   const UINT runtime_bytes = query.PrivateRuntimeDataSize;
+   void *runtime = NULL;
+   if (runtime_bytes) {
+      runtime = calloc(1, runtime_bytes);
+      if (!runtime)
+         return TG_KMT_NO_MEMORY;
+      query.pPrivateRuntimeData = runtime;
+      status = D3DKMTQueryResourceInfo(&query);
+      if (status < 0 || query.NumAllocations != 1 ||
+          query.PrivateRuntimeDataSize != runtime_bytes ||
+          query.ResourcePrivateDriverDataSize != sizeof(metadata) ||
+          query.TotalPrivateDriverDataSize != sizeof(actual)) {
+         free(runtime);
+         return status < 0 ? status : TG_KMT_INVALID_PARAMETER;
+      }
+   }
+   D3DDDI_OPENALLOCATIONINFO2 info = {0};
+   D3DKMT_OPENRESOURCE open = {
+      .hDevice = dev->handle, .hGlobalShare = share,
+      .NumAllocations = 1, .pOpenAllocationInfo2 = &info,
+      .PrivateRuntimeDataSize = runtime_bytes, .pPrivateRuntimeData = runtime,
+      .ResourcePrivateDriverDataSize = sizeof(metadata), .pResourcePrivateDriverData = &metadata,
+      .TotalPrivateDriverDataBufferSize = sizeof(actual), .pTotalPrivateDriverDataBuffer = &actual,
+   };
+   status = D3DKMTOpenResource(&open);
+   free(runtime);
+   *alias = (struct tg_kmt_runtime_alias){dev->handle, open.hResource, info.hAllocation};
+   if (status < 0)
+      goto fail;
+
+   /* Match the entire TGSR v1 description, including its storage envelope,
+    * and the miniport's independent linear allocation. Never import a
+    * primary, displayable, tiled or legacy opaque-buffer allocation. */
+   const struct tg_gpu_shared_metadata_v1 expected = {
+      .storage = {TG_GPU_RESOURCE_ABI, sizeof(metadata.storage), 1,
+                  sizeof(metadata) - sizeof(metadata.storage), bytes, {0, 0}},
+      .magic = 0x52534754u, .version = 1,
+      /* D3D10_DDI_BIND_SHADER_RESOURCE | RENDER_TARGET, USAGE_DEFAULT */
+      .description = {width, height, pitch, (DXGI_FORMAT)format, 0x28u, 0},
+   };
+   const struct tg_gpu_linear_allocation_request linear = {
+      {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_LINEAR_SURFACE,
+       bytes},
+      format == DXGI_FORMAT_B8G8R8A8_UNORM ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_A8B8G8R8,
+      width, height, pitch,
+   };
+   status = TG_KMT_INVALID_PARAMETER;
+   if (!alias->resource || !alias->allocation || open.NumAllocations != 1 ||
+       open.PrivateRuntimeDataSize != runtime_bytes ||
+       open.ResourcePrivateDriverDataSize != sizeof(metadata) ||
+       open.TotalPrivateDriverDataBufferSize != sizeof(actual) ||
+       info.PrivateDriverDataSize != sizeof(actual) || info.pPrivateDriverData != &actual ||
+       memcmp(&metadata, &expected, sizeof(metadata)) || memcmp(&actual, &linear, sizeof(actual)))
+      goto fail;
+
+   D3DDDI_MAKERESIDENT resident = {
+      .hPagingQueue = dev->paging_queue, .NumAllocations = 1,
+      .AllocationList = &alias->allocation,
+   };
+   status = D3DKMTMakeResident(&resident);
+   if (status >= 0)
+      status = wait_paging(dev, resident.PagingFenceValue);
+   if (status >= 0)
+      return status;
+fail:;
+   LONG cleanup = tg_kmt_close_runtime_alias(dev, alias);
+   return cleanup < 0 ? cleanup : status;
 }
 
 LONG

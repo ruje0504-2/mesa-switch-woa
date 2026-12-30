@@ -33,6 +33,14 @@ LONG tg_kmt_open_runtime_alias(struct tg_kmt_device *dev, uint32_t resource,
    *alias = (struct tg_kmt_runtime_alias){2, 101, 201}; ++seen.aliases;
    return seen.failure == 1 ? TG_KMT_DEVICE_REMOVED : 0;
 }
+static bool texture_mode;
+LONG tg_kmt_open_texture(struct tg_kmt_device *dev, uint32_t share, uint32_t format,
+                         uint32_t width, uint32_t height, uint32_t pitch, uint64_t bytes,
+                         struct tg_kmt_runtime_alias *alias)
+{
+   CHECK(texture_mode && share == 11 && format == 87 && width == 33 && height == 29 && pitch == 256);
+   return tg_kmt_open_runtime_alias(dev, 90, bytes, alias);
+}
 LONG tg_kmt_close_runtime_alias(const struct tg_kmt_device *dev, struct tg_kmt_runtime_alias *alias)
 {
    if (!alias->resource && !alias->allocation) return 0;
@@ -50,7 +58,9 @@ LONG tg_kmt_reserve(const struct tg_kmt_device *dev, uint64_t size, uint64_t ali
 }
 LONG tg_kmt_free_va(const struct tg_kmt_device *dev, struct tg_kmt_va *va)
 {
-   (void)dev; (void)va; CHECK(false); return TG_KMT_INVALID_PARAMETER;
+   CHECK(texture_mode && dev->handle == 2 && va->address == 0x100000 && seen.aliases);
+   ++seen.frees;
+   return 0;
 }
 #define UNEXPECTED() do { CHECK(false); return TG_KMT_INVALID_PARAMETER; } while (0)
 LONG tg_kmt_free(struct tg_kmt_device *d, struct tg_kmt_allocation *a) { UNEXPECTED(); }
@@ -72,7 +82,13 @@ LONG tg_kmt_export_memory(const struct tg_kmt_allocation *a, HANDLE *h) { UNEXPE
 LONG tg_kmt_export_memory_win32(const struct tg_kmt_allocation *a, const SECURITY_ATTRIBUTES *s,
                                DWORD access, LPCWSTR name, HANDLE *h) { UNEXPECTED(); }
 LONG tg_kmt_map(const struct tg_kmt_device *d, const struct tg_kmt_va *v, uint64_t vo,
-                const struct tg_kmt_allocation *a, uint64_t o, uint64_t s, uint8_t k, bool r) { UNEXPECTED(); }
+                const struct tg_kmt_allocation *a, uint64_t o, uint64_t s, uint8_t k, bool r)
+{
+   CHECK(texture_mode && d->handle == 2 && v->address == 0x100000 && !vo &&
+         a->handle == 201 && !o && s == sizeof(backing) && !k && !r);
+   ++seen.maps;
+   return seen.failure == 3 ? TG_KMT_NO_MEMORY : 0;
+}
 LONG tg_kmt_query_video_memory(const struct tg_gpu_adapter_info *adapter,
                                struct tg_kmt_video_memory groups[TG_KMT_MEMORY_GROUPS])
 { UNEXPECTED(); }
@@ -155,6 +171,41 @@ int main(void)
       win_destroy_device(base);
       CHECK(!seen.refs && !seen.aliases);
    }
+   texture_mode = true;
+   for (unsigned mode = 0; mode < 9; ++mode) {
+      memset(&seen, 0, sizeof(seen));
+      struct nvkmd_dev *base = NULL;
+      CHECK(win_create_device(&pdev.base, NULL, &base) == VK_SUCCESS);
+      struct nvkmd_windows_dev *dev = nvkmd_windows_dev(base);
+      struct wsi_win32_shared_texture texture = {
+         .base = {.version = WSI_WIN32_MEMORY_SHARED_TEXTURE_VERSION,
+                  .adapter_luid = 0x55, .size = sizeof(backing)},
+         .global_share = 11, .dxgi_format = 87, .width = 33, .height = 29, .pitch = 256,
+      };
+      seen.failure = mode;
+      if (mode == 4) texture.base.adapter_luid++;
+      if (mode == 5) texture.base.size--;
+      if (mode == 6) dev->runtime.version = WSI_WIN32_RUNTIME_VERSION;
+      struct nvkmd_mem *memory = NULL;
+      VkResult result = nvkmd_dev_import_wsi_win32_memory(base, NULL, &texture.base,
+         sizeof(backing), 4096, mode == 7 ? 0xfe : 0, NVKMD_MEM_CAN_MAP, &memory);
+      if (mode == 0 || mode == 8) {
+         CHECK(result == VK_SUCCESS && memory && seen.maps == 1 && seen.aliases == 1);
+         seen.fail_close = mode == 8;
+         nvkmd_mem_unref(memory);
+         CHECK(seen.frees == 1 && !!dev->pending_aliases == seen.fail_close);
+         seen.fail_close = false;
+      } else {
+         CHECK(result != VK_SUCCESS && !memory && !seen.aliases);
+         CHECK(seen.opens == (mode < 4));
+         CHECK(seen.frees == (mode == 3));
+      }
+      dev->runtime.version = 0;
+      win_destroy_device(base);
+      CHECK(!seen.refs && !seen.aliases);
+   }
+   texture_mode = false;
+   puts("PASS: shared D3D11 texture uses the local KMT alias, VA and deferred close");
    /* Runtime-owned submission must use the original allocation, without
     * calling ShareObjects or reopening an NT resource on the allocator. */
    for (unsigned mode = 0; mode < 4; ++mode) {

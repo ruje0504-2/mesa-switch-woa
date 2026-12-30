@@ -1315,6 +1315,16 @@ tg_kmt_open_memory_name(LPCWSTR name, HANDLE *handle)
 }
 
 LONG
+tg_kmt_open_texture(struct tg_kmt_device *dev, uint32_t share, uint32_t format,
+                    uint32_t width, uint32_t height, uint32_t pitch,
+                    uint64_t bytes, struct tg_kmt_runtime_alias *alias)
+{
+   (void)dev, (void)share, (void)format, (void)width, (void)height;
+   (void)pitch, (void)bytes, (void)alias;
+   return NOT_SUPPORTED;
+}
+
+LONG
 tg_kmt_import_memory(struct tg_kmt_device *dev, HANDLE handle, struct tg_kmt_allocation *allocation)
 {
    (void)dev, (void)handle, (void)allocation;
