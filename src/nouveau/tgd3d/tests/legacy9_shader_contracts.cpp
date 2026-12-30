@@ -870,8 +870,72 @@ void byte_ranges() {
    require(full > 1000, "full lists are covered");
 }
 
+// Many meshes in one buffer, drawn in an order of their own in every frame.
+void index_windows() {
+   uint32_t state = 5;
+   const auto random = [&](uint32_t limit) {
+      state = state * 1664525u + 1013904223u;
+      return uint32_t(uint64_t(state) * limit >> 32);
+   };
+   for (uint32_t bytes : {2u, 4u})
+      for (uint32_t meshes : {2u, 5u, 40u, 192u, 1000u, 3000u})
+         for (uint32_t longest : {4u, 400u}) {
+            IndexBoundsCache cache;
+            std::vector<IndexBoundsCache::Window> windows(meshes);
+            uint32_t indices = 0;
+            for (auto &window : windows) {
+               window = {0, indices * bytes, 3 * (1 + random(longest))};
+               indices += window.count;
+            }
+            uint32_t entries = 4; // As many as the table may have at last.
+            while (entries < 4096 && indices >= entries * 32) entries *= 2;
+            for (uint64_t version = 0; version < 4; ++version)
+               for (uint32_t frame = 0; frame < 3; ++frame) {
+                  uint32_t scans = 0;
+                  for (uint32_t i = 0; i < meshes; ++i) {
+                     auto window = windows[i * 1009 % meshes];
+                     window.version = version;
+                     const IndexBounds bounds{window.start + uint32_t(version), window.start + window.count};
+                     const auto *known = cache.find(window);
+                     if (!known) known = cache.find_displaced(window);
+                     if (known) {
+                        require(known->low == bounds.low && known->high == bounds.high, "bounds of this window and these contents");
+                        continue;
+                     }
+                     ++scans;
+                     cache.store(window, bounds, indices);
+                     known = cache.find(window);
+                     if (!known) known = cache.find_displaced(window);
+                     require(known && known->low == bounds.low && known->high == bounds.high, "the bounds found last are kept");
+                  }
+                  require(frame || scans == meshes, "a write invalidates what was known");
+                  if (frame > 1 && meshes * 3 <= entries)
+                     require(scans <= meshes / 20, "windows which come back are not scanned again");
+                  require(!frame || scans + entries >= meshes, "a table does not grow beyond the size of its buffer");
+               }
+         }
+   // Windows which all want the same place, however large the table.
+   IndexBoundsCache cache;
+   std::vector<uint32_t> starts;
+   for (uint32_t start = 0; starts.size() < 12; ++start)
+      if (((start ^ 3 << 7) * 0x9e3779b1u) >> 19 == 77) starts.push_back(start);
+   const auto known = [&](uint32_t start) {
+      const auto *bounds = cache.find({1, start, 3});
+      if (!bounds) bounds = cache.find_displaced({1, start, 3});
+      require(!bounds || (bounds->low == start && bounds->high == start), "bounds of this window");
+      return bounds != nullptr;
+   };
+   for (uint32_t i = 0; i < 40; ++i) {
+      const uint32_t start = starts[i % starts.size()];
+      if (!known(start)) cache.store({1, start, 3}, {start, start}, UINT32_MAX);
+      require(known(start), "the bounds found last are kept");
+      require(std::count_if(starts.begin(), starts.end(), known) == std::min<int>(i + 1, 4), "as many as there are places");
+   }
+}
+
 void buffer_controls() {
    byte_ranges();
+   index_windows();
    const auto lacks = [](const BufferUploadState &state, uint32_t size) {
       std::vector<std::pair<uint32_t, uint32_t>> result;
       state.missing(state.lacks(0, size), [&](uint32_t first, uint32_t end) { result.emplace_back(first, end); });

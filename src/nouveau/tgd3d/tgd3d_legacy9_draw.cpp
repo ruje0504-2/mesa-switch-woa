@@ -1329,7 +1329,12 @@ struct IndexSpan {
 static IndexBounds scan_index_bounds(Surface *buffer, UINT start, UINT count)
 {
    const IndexBoundsCache::Window key{buffer->bufferUpload.contentVersion, start, count};
-   const auto *known = buffer->indexBounds.find(key);
+   const auto *known = buffer->indexBounds.find_displaced(key);
+#ifndef TGD3D_VERIFY_INDEX_CACHE
+   if (known) return *known;
+#else
+   if (!known) known = buffer->indexBounds.find(key);
+#endif
    const auto bounds = index_bounds(buffer->bufferData() + start, count, buffer->indexSize);
    if (!known) buffer->indexBounds.store(key, bounds, buffer->width / buffer->indexSize);
    else if (known->low != bounds.low || known->high != bounds.high) std::abort();
