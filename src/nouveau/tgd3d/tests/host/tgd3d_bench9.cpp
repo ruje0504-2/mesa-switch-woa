@@ -113,15 +113,38 @@ struct Scene : Device9 {
       if (i % QUERIES == QUERIES - 1) { flush(); frame++; }
    }
 
+   /* Lock(), or what the runtime does for an application which has the whole
+    * screen. That calls only LockAsync() and UnlockAsync() at once, and all
+    * else from a thread of its own, which is not here. */
+   void write(HANDLE buffer, UINT offset, UINT bytes, Lock kind, bool async)
+   {
+      if (!async) {
+         memcpy(lock(buffer, offset, bytes, kind), batch.data(), bytes);
+         unlock(buffer);
+         return;
+      }
+      D3DDDIARG_LOCKASYNC d = {};
+      d.hResource = buffer;
+      d.Range = {offset, bytes};
+      d.Flags.RangeValid = 1;
+      d.Flags.NoOverwrite = kind == NoOverwrite;
+      d.Flags.Discard = kind == Discard;
+      check(ddi.pfnLockAsync(handle, &d), "LockAsync");
+      memcpy(d.pSurfData, batch.data(), bytes);
+      const D3DDDIARG_UNLOCKASYNC u = {buffer};
+      check(ddi.pfnUnlockAsync(handle, &u), "UnlockAsync");
+      if (!d.hCookie) return;
+      const D3DDDIARG_RENAME r = {buffer, 0, d.hCookie};
+      check(ddi.pfnRename(handle, &r), "Rename");
+   }
+
    /* Streamed geometry: append without overwriting, start over when full. */
-   unsigned append_vertices()
+   unsigned append_vertices(bool async = false)
    {
       const bool wrap = ring_at + BATCH > RING_VERTICES;
       if (wrap) ring_at = 0;
       const unsigned first = ring_at;
-      memcpy(lock(ring, first * sizeof(Vertex9), BATCH * sizeof(Vertex9), wrap ? Discard : NoOverwrite), batch.data(),
-             BATCH * sizeof(Vertex9));
-      unlock(ring);
+      write(ring, first * sizeof(Vertex9), BATCH * sizeof(Vertex9), wrap ? Discard : NoOverwrite, async);
       ring_at += BATCH;
       return first;
    }
@@ -156,10 +179,11 @@ struct Scene : Device9 {
       draw_mesh();
    }
    void end() { flush(); }
-   void prepare(const char *name)
+   bool prepare(const char *name)
    {
       if (!strcmp(name, "9_new_texture_2000") && level.empty())
          for (unsigned i = 0; i < 2000; i++) level.push_back(texture(4, 4, 1, D3DDDIFMT_A8R8G8B8, image.data()));
+      return strncmp(name, "9_async_", 8) || ddi.pfnLockAsync;
    }
 };
 
@@ -211,6 +235,16 @@ const BenchCase<Scene> cases[] = {
        memcpy(s.lock(s.small, 0, 0, Device9::Discard), s.batch.data(), BATCH * sizeof(Vertex9));
        s.unlock(s.small);
        s.stream(0, s.small, 0, sizeof(Vertex9)); s.draw(0, BATCH / 3); }, 1000, "discard a 4 KB dynamic buffer"},
+   {"9_async_append", [](Scene &s, unsigned) {
+       const unsigned first = s.append_vertices(true);
+       s.stream(0, s.ring, 0, sizeof(Vertex9)); s.draw(first, BATCH / 3); }, 1000,
+    "9_append with LockAsync(), the work of both threads"},
+   {"9_async_discard", [](Scene &s, unsigned) {
+       s.write(s.small, 0, BATCH * sizeof(Vertex9), Device9::Discard, true);
+       s.stream(0, s.small, 0, sizeof(Vertex9)); s.draw(0, BATCH / 3); }, 1000, "9_discard with LockAsync() and Rename()"},
+   {"9_async_locks", [](Scene &s, unsigned i) {
+       s.write(s.ring, i % 1024 * 576, 576, Device9::NoOverwrite, true); }, 1000,
+    "no draw, only what 9_async_append does in the thread of the application"},
    {"9_rewrite", [](Scene &s, unsigned i) {
        const UINT offset = i % 1024 * 768;
        memcpy(s.lock(s.big_vertices, offset, 576, Device9::Plain), s.batch.data(), 576);

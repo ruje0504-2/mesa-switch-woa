@@ -89,7 +89,8 @@ template<typename Scene> struct BenchCase {
 };
 
 /* The scene has begin(), which sets the state every pass starts from, end(),
- * which submits, and prepare(), which gets the name of the next case. */
+ * which submits, and prepare(), which gets the name of the next case and
+ * tells whether the driver has what it needs. */
 template<typename Scene, size_t count>
 void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const BenchOptions &options)
 {
@@ -98,7 +99,7 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
    for (const auto &c : cases) exact |= options.filter && !strcmp(c.name, options.filter);
    for (const auto &c : cases) {
       if (options.filter && (exact ? strcmp(c.name, options.filter) != 0 : !strstr(c.name, options.filter))) continue;
-      scene.prepare(c.name);
+      if (!scene.prepare(c.name)) continue;
       uint64_t best_ns = UINT64_MAX, best_cycles = UINT64_MAX, best = UINT64_MAX;
       for (unsigned pass = 0; pass < options.passes + 3; pass++) {
          scene.begin();
