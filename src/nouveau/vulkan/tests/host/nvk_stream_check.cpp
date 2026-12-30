@@ -420,6 +420,7 @@ private:
    const RenderPass *pass_ = nullptr;
    uint32_t samples_ = 1; /* what the render pass needs */
    unsigned resolves_ = 0;           /* asked for by the command buffer */
+   uint64_t resolve_draws_ = 0;       /* observed on the GPU side */
 };
 
 /* The driver has to know all reads of the root table, or it would not keep
@@ -796,6 +797,11 @@ Check::internal_draw_seen(const StreamDraw &d)
        pipeline ? pipeline->name.c_str() : "unknown shaders");
    log_state(nullptr, &d);
    internal_draws++;
+   /* Only the resolve fragment shader from vk_meta_blit_resolve.c
+    * satisfies a resolve. A copy or blit draws rectangles too.
+    */
+   if (pipeline && pipeline->name.find("vk-meta-resolve ") != std::string::npos)
+      resolve_draws_++;
    if (!pipeline) {
       error("a draw with shaders nobody has bound");
       return;
@@ -2066,7 +2072,6 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
       views_seen_ = 0;
       resolves_ = 0;
       needs_ = seen_ = {};
-      uint64_t internal = internal_draws;
       memset(bound_, 0, sizeof(bound_));
       many_set_bound_ = false;
       change_sets();
@@ -2092,23 +2097,29 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
             work();
          NVK_HOST_VK(vk_.EndCommandBuffer(cmd_));
       }
-      submit(primaries, count);
-      if (twice && !failed() && next_expected_ == expected_.size() && next_dispatch_ == expected_dispatches_.size()) {
-         log("again\n");
-         internal = internal_draws;
-         next_expected_ = next_dispatch_ = 0;
+      /* Check each execution before resetting the cursors for a replay. */
+      for (unsigned pass = 0; pass < (twice ? 2u : 1u) && !failed(); pass++) {
+         if (pass) {
+            log("again\n");
+            next_expected_ = next_dispatch_ = 0;
+         }
+         const uint64_t internal = internal_draws;
+         const uint64_t before = resolve_draws_;
          submit(primaries, count);
+         if (!failed() && next_expected_ != expected_.size())
+            error("%zu of %zu draws reached the hardware", next_expected_, expected_.size());
+         if (!failed() && next_dispatch_ != expected_dispatches_.size())
+            error("%zu of %zu dispatches reached the hardware", next_dispatch_, expected_dispatches_.size());
+         const uint64_t observed = resolve_draws_ - before;
+         const unsigned required = resolves_ + transfers_->resolves;
+         if (!failed() && (observed < required || (!required && observed)))
+            error("submission %u: %" PRIu64 " resolve draws for %u resolves", pass + 1, observed, required);
+         if (!failed() && !transfers_->draws && !required && internal_draws != internal)
+            error("submission %u: unexpected internal draws", pass + 1);
       }
       if (!secondaries_.empty())
          vk_.FreeCommandBuffers(vk_.device, s_.commands, secondaries_.size(), secondaries_.data());
       secondaries_.clear();
-      if (!failed() && next_expected_ != expected_.size())
-         error("%zu of %zu draws reached the hardware", next_expected_, expected_.size());
-      if (!failed() && next_dispatch_ != expected_dispatches_.size())
-         error("%zu of %zu dispatches reached the hardware", next_dispatch_, expected_dispatches_.size());
-      const uint64_t resolves = internal_draws - internal;
-      if (!failed() && (resolves < resolves_ || (!resolves_ && resolves && !transfers_->draws)))
-         error("%" PRIu64 " internal draws for %u resolves", resolves, resolves_);
    }
    vk_.FreeCommandBuffers(vk_.device, s_.commands, std::size(primaries), primaries);
 }

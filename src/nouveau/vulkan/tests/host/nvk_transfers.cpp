@@ -135,6 +135,7 @@ Transfers::restart()
 {
    effects_.clear();
    draws = false;
+   resolves = 0;
    for (unsigned b = 0; b < BUFFERS + 1; b++) {
       for (uint32_t i = 0; i < contents_[b].size(); i += 4) {
          const uint32_t word = (b + 1) << 28 | i / 4;
@@ -397,7 +398,7 @@ Transfers::resolve_image()
    r.extent = {1 + pick(std::min(src.width, level_size(dst.width, level))),
                1 + pick(std::min(src.height, level_size(dst.height, level))), 1};
    vk_.CmdResolveImage(cmd_, src.handle, VK_IMAGE_LAYOUT_GENERAL, dst.handle, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-   draws = true;
+   resolves++;
    return "resolve " + src.name + " to " + dst.name + text(", level %u layers %u and %u, %u of them, %ux%u", level,
           r.srcSubresource.baseArrayLayer, r.dstSubresource.baseArrayLayer, r.srcSubresource.layerCount, r.extent.width,
           r.extent.height);

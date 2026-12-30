@@ -34,6 +34,7 @@ public:
    VkQueryPool queries() const { return queries_; }
    /* Graphics pipelines of the driver may have run. */
    bool draws = false;
+   unsigned resolves = 0;
    uint64_t recorded = 0;
 
 private:
