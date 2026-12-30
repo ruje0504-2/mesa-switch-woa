@@ -950,9 +950,75 @@ static void legacy9_initialization_contract()
    std::puts("PASS: D3D9 WDDM2 device table, fixed-function initialization and teardown (CPU substitutes)");
 }
 
+// The runtime calls the driver from a thread of its own if there are LockAsync,
+// UnlockAsync and Rename.
+static void legacy9_runtime_worker_contract()
+{
+   using namespace legacy9;
+   for (const bool worker : {false, true}) {
+      Adapter adapter{};
+      D3DDDI_DEVICECALLBACKS callbacks{};
+      D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS unusedCore{};
+      s = {};
+      init(&adapter, &callbacks, &unusedCore);
+      CHECK(!adapter.vk.runtimeWorker); // open() turns it on.
+      adapter.vk.runtimeWorker = worker;
+      D3DDDI_DEVICEFUNCS table{};
+      D3DDDIARG_CREATEDEVICE create{};
+      create.hDevice = H<HANDLE>(0x500);
+      create.Interface = D3D9_RUNTIME_INTERFACE;
+      create.Version = 0x10000;
+      create.pDeviceFuncs = &table;
+      create.pCallbacks = &callbacks;
+      CHECK(legacy9_create_device(&adapter, &create) == S_OK);
+      CHECK(!table.pfnLockAsync == !worker && !table.pfnUnlockAsync == !worker && !table.pfnRename == !worker);
+      const HANDLE device = create.hDevice;
+      if (worker) {
+         const AsyncLocks &locks = static_cast<LegacyDevice *>(device)->async;
+         D3DDDI_SURFACEINFO info{};
+         info.Width = 256;
+         info.Height = info.Depth = 1;
+         D3DDDIARG_CREATERESOURCE2 buffer{};
+         buffer.Format = D3DDDIFMT_VERTEXDATA;
+         buffer.Pool = D3DDDIPOOL_VIDEOMEMORY;
+         buffer.pSurfList = &info;
+         buffer.SurfCount = buffer.MipLevels = 1;
+         buffer.Flags.VertexBuffer = buffer.Flags.Dynamic = 1;
+         CHECK(table.pfnCreateResource2(device, &buffer) == S_OK);
+         D3DDDIARG_LOCKASYNC lock{};
+         lock.hResource = buffer.hResource;
+         lock.Flags.Discard = 1;
+         D3DDDIARG_UNLOCKASYNC unlock{};
+         unlock.hResource = buffer.hResource;
+         D3DDDIARG_RENAME rename{};
+         rename.hResource = buffer.hResource;
+         for (UINT i = 0; i < 2; ++i) {
+            CHECK(table.pfnLockAsync(device, &lock) == S_OK && lock.pSurfData && lock.hCookie && locks.waiting == 256);
+            CHECK(lock.Pitch == 256 && lock.SlicePitch == 256 && table.pfnUnlockAsync(device, &unlock) == S_OK);
+            rename.hCookie = lock.hCookie;
+            CHECK(table.pfnRename(device, &rename) == S_OK && !locks.waiting && locks.spare == 256);
+            // What is kept for the next one is memory which the system can have back.
+            CHECK(table.pfnFlush1(device, 0) == S_OK && locks.spare == 256);
+            if (i) CHECK(table.pfnFlush1(device, D3DDDI_TRIM_MEMORY) == S_OK && !locks.spare);
+         }
+         CHECK(locks.granted == 2 && locks.renamed == 2 && !locks.refused);
+         // The device goes with stores of every kind and a lock.
+         CHECK(table.pfnLockAsync(device, &lock) == S_OK && (rename.hCookie = lock.hCookie) != nullptr && table.pfnUnlockAsync(device, &unlock) == S_OK);
+         CHECK(table.pfnRename(device, &rename) == S_OK && table.pfnLockAsync(device, &lock) == S_OK && lock.hCookie == rename.hCookie);
+         CHECK(table.pfnUnlockAsync(device, &unlock) == S_OK && table.pfnLockAsync(device, &lock) == S_OK && lock.hCookie != rename.hCookie);
+         CHECK(locks.waiting == 512);
+      }
+      CHECK(table.pfnDestroyDevice(device) == S_OK);
+      CHECK(s.ktCreates == 1 && s.contexts == s.deadContexts && s.devices == s.deadDevices &&
+            s.queues == s.deadQueues && s.objects == s.deadObjects && !s.errors);
+   }
+   std::puts("PASS: D3D9 device with and without the functions for the runtime's own thread (CPU substitutes)");
+}
+
 void device_contracts()
 {
    legacy9_initialization_contract();
+   legacy9_runtime_worker_contract();
    for (bool withVideo : {false, true}) {
       Adapter adapter; D3DDDI_DEVICECALLBACKS kt = {};
       D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS oldCore = {};

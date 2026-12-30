@@ -174,6 +174,9 @@ HOST_FLAGS(D3DDDI_RESOURCEFLAGS2, VideoEncoder : 1, UserMemory : 1, CrossAdapter
 HOST_FLAGS(D3DDDI_LOCKFLAGS, ReadOnly : 1, WriteOnly : 1, NoOverwrite : 1, Discard : 1, RangeValid : 1, AreaValid : 1, BoxValid : 1,
    NotifyOnly : 1, MightDrawFromLocked : 1, DoNotWait : 1, Reserved : 22);
 HOST_FLAGS(D3DDDI_UNLOCKFLAGS, NotifyOnly : 1, Reserved : 31);
+HOST_FLAGS(D3DDDI_LOCKASYNCFLAGS, NoOverwrite : 1, Discard : 1, RangeValid : 1, AreaValid : 1, BoxValid : 1, NoExistingReferences : 1,
+   NotifyOnly : 1, Reserved : 25);
+HOST_FLAGS(D3DDDI_UNLOCKASYNCFLAGS, NotifyOnly : 1, Reserved : 31);
 HOST_FLAGS(D3DDDIARG_COPYFLAGS, BoxValid : 1, Discard : 1, NoOverwrite : 1, Reserved : 29);
 HOST_FLAGS(D3DDDI_PRESENTFLAGS, Blt : 1, ColorFill : 1, Flip : 1, Reserved : 29);
 HOST_FLAGS(D3DDDI_BLTFLAGS, Point : 1, Linear : 1, SrcColorKey : 1, DstColorKey : 1, MirrorLeftRight : 1, MirrorUpDown : 1,
@@ -200,6 +203,12 @@ struct D3DDDIARG_LOCK {
    void *pSurfData; UINT Pitch, SlicePitch; D3DDDI_LOCKFLAGS Flags;
 };
 struct D3DDDIARG_UNLOCK { HANDLE hResource; UINT SubResourceIndex; D3DDDI_UNLOCKFLAGS Flags; };
+struct D3DDDIARG_LOCKASYNC {
+   HANDLE hResource; UINT SubResourceIndex; D3DDDI_LOCKASYNCFLAGS Flags; union { D3DDDIRANGE Range; RECT Area; D3DDDIBOX Box; };
+   HANDLE hCookie; void *pSurfData; UINT Pitch, SlicePitch; UINT64 GpuVirtualAddress;
+};
+struct D3DDDIARG_UNLOCKASYNC { HANDLE hResource; UINT SubResourceIndex; D3DDDI_UNLOCKASYNCFLAGS Flags; };
+struct D3DDDIARG_RENAME { HANDLE hResource; UINT SubResourceIndex; HANDLE hCookie; UINT64 GpuVirtualAddress; };
 enum D3DDDI_COPY_FLAGS : UINT { D3DDDI_COPY_NO_OVERWRITE = 1, D3DDDI_COPY_DISCARD = 2 };
 struct D3DDDIARG_BUFFERBLT1 { HANDLE hDstResource, hSrcResource; UINT Offset; D3DDDIRANGE SrcRange; UINT CopyFlags; };
 struct D3DDDIARG_TEXBLT1 { HANDLE hDstResource, hSrcResource; UINT CubeMapFace; POINT DstPoint; RECT SrcRect; UINT CopyFlags; };
@@ -325,6 +334,9 @@ struct D3DDDI_DEVICEFUNCS {
    HRESULT (APIENTRY *pfnSetMarkerMode)(HANDLE, D3DDDI_MARKERTYPE, UINT);
    HRESULT (APIENTRY *pfnSetMarker)(HANDLE);
    HRESULT (APIENTRY *pfnDestroyDevice)(HANDLE);
+   HRESULT (APIENTRY *pfnLockAsync)(HANDLE, D3DDDIARG_LOCKASYNC *);
+   HostSet<D3DDDIARG_UNLOCKASYNC> pfnUnlockAsync;
+   HostSet<D3DDDIARG_RENAME> pfnRename;
    HRESULT (APIENTRY *pfnTrimResidencySet)(HANDLE, void *); /* The last member: the driver clears the table up to here. */
 };
 

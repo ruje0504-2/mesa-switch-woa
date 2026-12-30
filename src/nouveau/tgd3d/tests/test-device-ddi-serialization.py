@@ -19,9 +19,16 @@ amortized = device_cpp[
 
 # A new runtime entry must pass the same boundary as a draw, including optional
 # callbacks such as Flush1(Trim). Destruction takes that lock in release_device.
+# LockAsync and UnlockAsync exist to be called while another thread is in one of
+# the others. They must not wait for it, so they may not need that lock either:
+# all they share with it has a lock of its own (tgd3d_legacy9_async.h).
 import re
 legacy_sources = "\n".join(p.read_text() for p in root.glob("tgd3d_legacy9*.cpp"))
-assert re.findall(r"table->(pfn\w+)\s*=", legacy_sources) == ["pfnDestroyDevice"]
+assert re.findall(r"table->(pfn\w+)\s*=", legacy_sources) == ["pfnLockAsync", "pfnUnlockAsync", "pfnDestroyDevice"]
+at_once = legacy_sources[legacy_sources.index("bool runtime_memory("):legacy_sources.index("HRESULT APIENTRY rename_buffer(")]
+at_once = re.sub(r"//.*", "", at_once)
+assert at_once.count("AsyncScope between(") == 2 and "APIENTRY lock_async(" in at_once and "APIENTRY unlock_async(" in at_once
+assert not re.search(r"\b(slot|error|stale|graphics|bufferUpload|begin)\b", at_once)
 assert "TGD3D_DEVICE_ENTRY(" not in legacy_sources
 assert "DeviceDdiScope scope(" not in legacy_sources
 for group in ("resource", "state", "draw", "shader", "query"):

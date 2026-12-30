@@ -460,6 +460,7 @@ HRESULT VulkanAdapter::open(uint64_t luid)
    if (GetEnvironmentVariableW(L"TGD3D_SHADER_THREADS", setting, 2) == 1)
       shaderThreads = setting[0] == L'0' ? ShaderThreads::Never :
                       setting[0] == L'1' ? ShaderThreads::Always : ShaderThreads::Allowed;
+   runtimeWorker = !(GetEnvironmentVariableW(L"TGD3D_RUNTIME_WORKER", setting, 2) == 1 && setting[0] == L'0');
    return S_OK;
 }
 

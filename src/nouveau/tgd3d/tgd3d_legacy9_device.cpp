@@ -622,6 +622,24 @@ uint32_t lock_changes(const LegacyDevice *dev, const Surface *res)
    return stale;
 }
 
+// The range which a lock of a buffer names, if it names one.
+template<typename Args>
+bool range_exists(const Surface *res, const Args &args)
+{
+   return !args.Flags.RangeValid || (args.Range.Offset < res->width && args.Range.Size <= res->width - args.Range.Offset);
+}
+
+struct LockedRange { UINT first, end; };
+
+// What it covers as far as the buffer goes. A size of zero stands for the rest.
+template<typename Args>
+LockedRange locked_range(const Surface *res, const Args &args)
+{
+   if (!args.Flags.RangeValid) return {0, res->width};
+   const UINT first = std::min(args.Range.Offset, res->width), rest = res->width - first;
+   return {first, first + (args.Range.Size ? std::min(args.Range.Size, rest) : rest)};
+}
+
 // The application gets our store, never memory which the GPU reads. It may lock
 // a buffer again before it unlocks it: once the first lock has succeeded none
 // of the others may fail, whatever it asks for. They count as one until the
@@ -630,7 +648,6 @@ HRESULT lock_buffer(Surface *res, D3DDDIARG_LOCK *args)
 {
    auto *dev = res->owner;
    const D3DDDI_LOCKFLAGS flags = args->Flags;
-   UINT start = flags.RangeValid ? args->Range.Offset : 0, bytes = flags.RangeValid ? args->Range.Size : 0;
    if (!res->locked) {
       D3DDDI_LOCKFLAGS allowed{};
       allowed.RangeValid = allowed.ReadOnly = allowed.WriteOnly = allowed.Discard = allowed.NoOverwrite = 1;
@@ -639,24 +656,23 @@ HRESULT lock_buffer(Surface *res, D3DDDIARG_LOCK *args)
           (flags.MightDrawFromLocked && !res->mightDrawLocked) ||
           (flags.ReadOnly && (flags.WriteOnly || flags.Discard || flags.NoOverwrite)) ||
           (flags.Discard && flags.NoOverwrite)) return E_INVALIDARG;
-      if (start >= res->width || bytes > res->width - start) return E_INVALIDARG;
+      if (!range_exists(res, *args)) return E_INVALIDARG;
       dev->begin();
       if (FAILED(dev->error)) return dev->error;
    }
-   start = std::min(start, res->width);
-   const UINT rest = res->width - start, end = start + (bytes ? std::min(bytes, rest) : rest);
-   args->pSurfData = res->bufferData() + start;
+   const LockedRange range = locked_range(res, *args);
+   args->pSurfData = res->bufferData() + range.first;
    args->Pitch = args->SlicePitch = res->width;
    if (res->locked) {
       ++res->furtherLocks;
-      const UINT last = std::max(end, res->lockedOffset + res->lockedBytes);
-      res->lockedOffset = std::min(start, res->lockedOffset);
+      const UINT last = std::max(range.end, res->lockedOffset + res->lockedBytes);
+      res->lockedOffset = std::min(range.first, res->lockedOffset);
       res->lockedBytes = last - res->lockedOffset;
       res->write |= !flags.ReadOnly;
    } else {
-      res->locked = true;
-      res->lockedOffset = start;
-      res->lockedBytes = end - start;
+      __atomic_store_n(&res->locked, true, __ATOMIC_RELAXED); // LockAsync() may look at it meanwhile.
+      res->lockedOffset = range.first;
+      res->lockedBytes = range.end - range.first;
       res->write = !flags.ReadOnly;
    }
    res->allowLockedDraw |= flags.MightDrawFromLocked && res->mightDrawLocked;
@@ -674,8 +690,181 @@ HRESULT unlock_buffer(Surface *res, const D3DDDIARG_UNLOCK *args)
       return S_OK;
    }
    if (res->write) res->bufferUpload.unlocked(res->lockedOffset, res->lockedBytes);
-   res->locked = res->allowLockedDraw = false;
+   __atomic_store_n(&res->locked, false, __ATOMIC_RELAXED);
+   res->allowLockedDraw = false;
    return res->owner->slot.state->lost;
+}
+
+// Asynchronous locks, see tgd3d_legacy9_async.h. LockAsync() and UnlockAsync()
+// may run while another thread is in any other function for the same device.
+// They neither take the lock of the device nor touch what that guards.
+
+// The runtime also tells of locks of its own memory.
+bool runtime_memory(const Surface *res, UINT sub)
+{
+   return res->system && sub < res->subresources() && (res->texture ? !res->texture[sub].owned : res->external != nullptr);
+}
+
+// From now on the application may write there into the store which draws use.
+void note_writes(AsyncLocks &locks, Surface *res, UINT first, UINT end)
+{
+   AsyncBuffer &buffer = res->async;
+   buffer.written.add(first, end);
+   if (std::exchange(buffer.noted, true)) return;
+   buffer.nextNoted = locks.noted.load(std::memory_order_relaxed);
+   locks.noted.store(res, std::memory_order_relaxed);
+}
+
+// Called with the mutex. If there is no store for D3DLOCK_DISCARD it tells the
+// size of the one it needs and wants to be called again with that.
+HRESULT lock_with_mutex(LegacyDevice *dev, D3DDDIARG_LOCKASYNC *args, std::unique_ptr<BufferStore> &fresh, UINT *wanted)
+{
+   AsyncLocks &locks = dev->async;
+   Surface *res = find_surface(dev, args->hResource);
+   if (!res) return E_NOTIMPL;
+   const D3DDDI_LOCKASYNCFLAGS flags = args->Flags;
+   // Whether a copy in the queue has yet to read the runtime's own memory is
+   // something that only the runtime knows.
+   const bool notice = flags.NotifyOnly && flags.NoExistingReferences && runtime_memory(res, args->SubResourceIndex);
+   if (!res->isBuffer()) return notice ? S_OK : E_NOTIMPL;
+   if (args->SubResourceIndex) return E_NOTIMPL;
+   AsyncBuffer &buffer = res->async;
+   const LockedRange range = locked_range(res, *args);
+   if (buffer.locks) {
+      // After the first one none may fail, and all of them get the same store.
+      buffer.first = std::min(buffer.first, range.first);
+      buffer.end = std::max(buffer.end, range.end);
+      buffer.overwrites |= !flags.NoOverwrite || flags.Discard;
+   } else {
+      D3DDDI_LOCKASYNCFLAGS known{};
+      known.NoOverwrite = known.Discard = known.RangeValid = known.NoExistingReferences = 1;
+      if (!notice && ((flags.Value & ~known.Value) || flags.NoOverwrite == flags.Discard || !range_exists(res, *args) ||
+          res->external || !res->lockable || __atomic_load_n(&res->locked, __ATOMIC_RELAXED))) return E_NOTIMPL;
+      if (!notice && flags.Discard) {
+         if (res->width > AsyncLocks::most_waiting - locks.waiting) return D3DDDIERR_WASSTILLDRAWING;
+         BufferStore *store = buffer.spare;
+         if (store) {
+            buffer.spare = store->next;
+            locks.spare -= res->width;
+         } else if (!(store = fresh.release())) {
+            *wanted = res->width;
+            return D3DDDIERR_WASSTILLDRAWING;
+         }
+         store->next = nullptr;
+         (buffer.newest ? buffer.newest->next : buffer.waiting) = store;
+         buffer.newest = store;
+         locks.waiting += res->width;
+         args->hCookie = store;
+      }
+      buffer.first = range.first;
+      buffer.end = range.end;
+   }
+   ++buffer.locks;
+   if (!buffer.waiting && !res->external) note_writes(locks, res, range.first, range.end);
+   args->pSurfData = (buffer.waiting ? buffer.newest->bytes.get() : res->bufferData()) + range.first;
+   args->Pitch = args->SlicePitch = res->width;
+   return S_OK;
+}
+
+HRESULT APIENTRY lock_async(HANDLE h, D3DDDIARG_LOCKASYNC *args)
+{
+   if (!h || !args || !args->hResource) return E_INVALIDARG;
+   AsyncLocks &locks = static_cast<LegacyDevice *>(h)->async;
+   args->hCookie = nullptr;
+   args->pSurfData = nullptr;
+   std::unique_ptr<BufferStore> fresh; // Allocated and, if a spare one has turned up, freed without the mutex.
+   HRESULT hr;
+   bool first;
+   for (;;) {
+      UINT wanted = 0;
+      {
+         AsyncScope between(locks.mutex);
+         first = !(locks.granted | locks.refused);
+         hr = lock_with_mutex(static_cast<LegacyDevice *>(h), args, fresh, &wanted);
+         if (!wanted) ++(SUCCEEDED(hr) ? locks.granted : locks.refused);
+      }
+      if (!wanted) break;
+      fresh.reset(new (std::nothrow) BufferStore{});
+      if (fresh) fresh->bytes.reset(new (std::nothrow) BYTE[wanted]());
+      if (!fresh || !fresh->bytes) break; // Lock() gets by without.
+   }
+   if (first || FAILED(hr)) trace(TGD3D_TRACE_LEGACY9, hr, (UINT64_C(12) << 32) | args->Flags.Value, args->SubResourceIndex);
+   return hr;
+}
+
+HRESULT APIENTRY unlock_async(HANDLE h, const D3DDDIARG_UNLOCKASYNC *args)
+{
+   if (!h || !args || !args->hResource) return E_INVALIDARG;
+   auto *dev = static_cast<LegacyDevice *>(h);
+   AsyncScope between(dev->async.mutex);
+   Surface *res = find_surface(dev, args->hResource);
+   if (!res) return E_INVALIDARG;
+   if (!res->isBuffer()) return args->Flags.NotifyOnly && runtime_memory(res, args->SubResourceIndex) ? S_OK : E_INVALIDARG;
+   if (args->SubResourceIndex || !res->async.locks) return E_INVALIDARG;
+   --res->async.locks;
+   return S_OK;
+}
+
+// The runtime calls this between the draws which want the store before and
+// those which want the one that LockAsync() has given out with this cookie.
+HRESULT APIENTRY rename_buffer(HANDLE h, const D3DDDIARG_RENAME *args)
+{
+   if (!h || !args || !args->hResource) return E_INVALIDARG;
+   auto *dev = static_cast<LegacyDevice *>(h);
+   Surface *res = find_surface(dev, args->hResource);
+   if (!res || !res->isBuffer() || args->SubResourceIndex) return E_INVALIDARG;
+   if (!args->hCookie) return S_OK; // Of a lock inside another one.
+   AsyncLocks &locks = dev->async;
+   AsyncBuffer &buffer = res->async;
+   BufferStore *unused = nullptr;
+   {
+      AsyncScope between(locks.mutex);
+      BufferStore *store = buffer.waiting;
+      while (store && store != args->hCookie) store = store->next;
+      if (!store) return E_INVALIDARG;
+      ++locks.renamed;
+      std::swap(store->bytes, res->ownedBytes);
+      // Those given out before this one are not going to be used any more either.
+      for (bool more = true; more;) {
+         BufferStore *old = buffer.waiting;
+         more = old != store;
+         buffer.waiting = old->next;
+         locks.waiting -= res->width;
+         const bool keep = res->width <= AsyncLocks::most_spare - locks.spare;
+         if (keep) locks.spare += res->width;
+         BufferStore *&list = keep ? buffer.spare : unused;
+         old->next = list;
+         list = old;
+      }
+      // The notes tell of the store before.
+      buffer.written.clear();
+      buffer.overwrites = buffer.overwrites && buffer.locks;
+      if (!buffer.waiting) {
+         buffer.newest = nullptr;
+         if (buffer.locks) note_writes(locks, res, buffer.first, buffer.end);
+      }
+   }
+   BufferStore::discard(unused);
+   res->bufferUpload.locked(false, true);
+   res->bufferUpload.unlocked(0, res->width);
+   dev->stale |= lock_changes(dev, res);
+   return S_OK;
+}
+
+void drop_spare_stores(LegacyDevice *dev)
+{
+   BufferStore *unused = nullptr;
+   {
+      AsyncScope between(dev->async.mutex);
+      for (Surface *res = dev->surfaces; res; res = res->next)
+         while (BufferStore *store = res->async.spare) {
+            res->async.spare = store->next;
+            store->next = unused;
+            unused = store;
+         }
+      dev->async.spare = 0;
+   }
+   BufferStore::discard(unused);
 }
 
 HRESULT APIENTRY lock_surface(HANDLE h, D3DDDIARG_LOCK *args)
@@ -784,6 +973,7 @@ HRESULT APIENTRY flush1(HANDLE h, UINT flags)
    if (!h || (flags & ~UINT(D3DDDI_TRIM_MEMORY))) return E_INVALIDARG;
    HRESULT hr = flush_device(h);
    if (FAILED(hr) || !(flags & D3DDDI_TRIM_MEMORY)) return hr;
+   drop_spare_stores(static_cast<LegacyDevice *>(h));
    return trim_memory(static_cast<LegacyDevice *>(h)->slot.state);
 }
 
@@ -1075,6 +1265,8 @@ HRESULT APIENTRY destroy_device(HANDLE h)
       dev->surfaceIndex.clear();
       while (dev->surfaces) destroy_resource(dev, dev->surfaces);
    }, dev);
+   if (const AsyncLocks &locks = dev->async; locks.granted | locks.refused)
+      trace(TGD3D_TRACE_LEGACY9, S_OK, (UINT64_C(13) << 32) | locks.refused, uint64_t(locks.granted) << 32 | locks.renamed);
    delete dev;
    return S_OK;
 }
@@ -1292,6 +1484,53 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
    return S_OK;
 }
 
+void tgd3d::legacy9::take_async_writes(LegacyDevice *dev)
+{
+   AsyncLocks &locks = dev->async;
+   AsyncScope between(locks.mutex);
+   Surface *res = locks.noted.load(std::memory_order_relaxed), *still = nullptr;
+   while (res) {
+      AsyncBuffer &buffer = res->async;
+      Surface *const next = buffer.nextNoted;
+      res->bufferUpload.locked(!buffer.overwrites, false);
+      buffer.overwrites = buffer.overwrites && buffer.locks; // It can go on with that.
+      buffer.written.parts(buffer.written.cover(0, res->width),
+                           [&](UINT first, UINT end) { res->bufferUpload.unlocked(first, end - first); });
+      buffer.written.clear();
+      dev->stale |= lock_changes(dev, res);
+      buffer.noted = buffer.locks && !buffer.waiting;
+      if (buffer.noted) {
+         // It may be writing right now. The next draw has to look again.
+         buffer.written.assign(buffer.first, buffer.end);
+         buffer.nextNoted = still;
+         still = res;
+      }
+      res = next;
+   }
+   locks.noted.store(still, std::memory_order_relaxed);
+}
+
+// Called with the mutex.
+void tgd3d::legacy9::forget_async(LegacyDevice *dev, Surface *res)
+{
+   AsyncLocks &locks = dev->async;
+   AsyncBuffer &buffer = res->async;
+   for (const BufferStore *store = buffer.waiting; store; store = store->next) locks.waiting -= res->width;
+   for (const BufferStore *store = buffer.spare; store; store = store->next) locks.spare -= res->width;
+   if (!std::exchange(buffer.noted, false)) return;
+   Surface *before = nullptr;
+   for (Surface *at = locks.noted.load(std::memory_order_relaxed); at != res; at = at->async.nextNoted) before = at;
+   if (before) before->async.nextNoted = buffer.nextNoted;
+   else locks.noted.store(buffer.nextNoted, std::memory_order_relaxed);
+}
+
+void tgd3d::legacy9::install_async_functions(D3DDDI_DEVICEFUNCS *table)
+{
+   table->pfnLockAsync = lock_async;
+   table->pfnUnlockAsync = unlock_async;
+   TGD3D_LEGACY9_ENTRY(table, pfnRename, rename_buffer);
+}
+
 void tgd3d::legacy9::install_resource_functions(D3DDDI_DEVICEFUNCS *table)
 {
    TGD3D_LEGACY9_ENTRY(table, pfnSetDisplayMode, set_display_mode);
@@ -1360,6 +1599,7 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    TGD3D_LEGACY9_ENTRY(table, pfnSetMarker, set_marker);
    table->pfnDestroyDevice=destroy_device;
    install_draw_functions(table);
+   if (adapter->vk.runtimeWorker) install_async_functions(table);
    args->hDevice=legacy.release();
    return S_OK;
 }

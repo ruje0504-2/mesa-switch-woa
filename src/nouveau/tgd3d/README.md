@@ -196,6 +196,38 @@ Offer后内容保留但禁止使用，Reclaim报告未丢弃；Trim不涉及它�
 每个解码器保留一块与内核驱动交换帧的内存（`decode_packet()`）：码流直接在其中拼接，图像在同一处返回，再写入
 纹理。首帧之后不再为解码分配或清零内存；没有送达的请求不会被当作结果读取。
 
+### D3D9 runtime 的工作线程
+
+驱动同时提供`LockAsync`、`UnlockAsync`和`Rename`时，微软的D3D9 runtime启用自己的多处理器优化：应用线程把
+DDI调用放入队列，由runtime的一个线程按顺序调用驱动，设置状态和绘制的驱动开销随之离开应用线程
+（[Supporting Multiple Processors](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/supporting-multiple-processors)）。
+该文档列出的例外是窗口模式、单处理器、应用要求不启用或使用软件顶点处理，因此可能受益的是全屏D3D9程序，
+桌面和窗口程序不变。普通`Lock`、创建资源等有返回内容的调用仍由runtime先等队列执行完。
+
+应用线程直接调用`LockAsync`和`UnlockAsync`，此时runtime的线程可能正在其他任何入口中处理很早以前的调用。
+规则写在`tgd3d_legacy9_async.h`：
+
+- 两者不取设备锁，也不接触设备锁保护的内容，只取`AsyncLocks::mutex`。可以在持有设备锁时取它，持有它时不再取
+  驱动的其他锁。存储在它之外分配和释放。
+- `DISCARD`得到另一份存储。队列中较早的绘制仍读原来的存储；runtime把`Rename`排在它们之后，执行到那里才由新
+  存储接替，GPU端的缓冲此时按普通`DISCARD`处理。换下的存储留给下一次`DISCARD`。
+- `NO_OVERWRITE`得到此刻排入队列的绘制将会读取的那一份。写入的范围记在缓冲上，下一次绘制先由
+  `take_async_writes()`转告`BufferUploadState`。锁仍被持有时每次绘制都重新上传它的范围，应用可以边写边画。
+- 其他锁（包括纹理的锁）返回`E_NOTIMPL`，由`Lock`处理。等待`Rename`的存储合计超过32 MiB或内存不足时返回
+  `D3DDDIERR_WASSTILLDRAWING`，runtime同样改用`Lock`。保留备用的存储也以32 MiB为限，系统要求裁减内存时释放。
+- 缓冲已经锁定时，后续的锁不会失败，并得到同一份存储。其中没有承诺`NO_OVERWRITE`的，在全部解锁之前都视为可能
+  改写GPU正在读取的顶点。
+- 绘制不因这样的锁被拒绝：它可能在锁定之前就已排入队列，驱动无从分辨。
+
+该文档还要求自行处理多处理器优化的驱动不提供这三个函数。前述编译着色器的线程既不处理DDI调用，也不调用runtime
+回调，不属于这种情况，两者并存。runtime启用自己的线程时是否仍置位`AllowMultithreading`，公开文档没有说明；若不
+置位，着色器照旧在创建调用中编译，可用`TGD3D_SHADER_THREADS=1`对照。
+
+`TGD3D_RUNTIME_WORKER=0`不提供这三个函数，恢复原来的调用方式，供对照。ETW事件`LEGACY9`的操作12记录设备的第一次
+和所有被拒绝的`LockAsync`，操作13在设备销毁时记录拒绝、成功和`Rename`的次数；没有操作13说明runtime没有使用
+它们。契约测试见`tests/legacy9_async_locks.inc`，其中的队列`tests/call_queue.h`按微软文档编写，也以真实线程运行；
+真正的runtime和实机尚未验证。
+
 ## 与配套 NVK 的直接绑定
 
 `createDevice`向同一版本的NVK查询私有绑定接口（`nvk_tgd3d_binding_query`）。NVK核对版本和结构
