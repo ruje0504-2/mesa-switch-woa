@@ -191,7 +191,11 @@ private:
    void check_stage(const ExpectStage &e, unsigned stage);
 
    /* Objects */
-   uint32_t word() { return ++serial_ << 12 | (serial_ & 0xfff); }
+   uint32_t word()
+   {
+      const uint32_t n = ++serial_;
+      return (n << 12) | (n & 0xfff);
+   }
    void fill(Store &data, UINT first, UINT bytes, UINT index_size);
    std::unique_ptr<BufferRef> new_buffer(UINT index_size);
    std::unique_ptr<TextureRef> new_texture(bool target);

@@ -9,6 +9,7 @@
  * number to compare, but they hide what a single instruction can do, like
  * clearing an array. The cycles show that; they are the best of several passes
  * and vary by some percent. The time is only indicative.
+ * Unavailable hardware counters are reported as n/a.
  * Nothing is executed by a GPU, so this says nothing about frame rate.
  *
  * With libnvk_stream_shim.so preloaded instead of the usual shim, each line
@@ -21,6 +22,7 @@
 
 #include <dlfcn.h>
 #include <linux/perf_event.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -45,10 +47,8 @@ counter_open(uint64_t event)
 static uint64_t
 counter_read(int fd)
 {
-   uint64_t value = 0;
-   if (fd >= 0 && read(fd, &value, sizeof(value)) != sizeof(value))
-      value = 0;
-   return value;
+   uint64_t value;
+   return fd >= 0 && read(fd, &value, sizeof(value)) == sizeof(value) ? value : UINT64_MAX;
 }
 
 static uint64_t
@@ -784,13 +784,18 @@ main(int argc, char **argv)
             continue; /* first pass warms allocations */
          if (t1 - t0 < best_ns)
             best_ns = t1 - t0;
-         if (c1 - c0 < best_cycles)
+         if (c1 != UINT64_MAX && c1 > c0 && c1 - c0 < best_cycles)
             best_cycles = c1 - c0;
-         if (i1 - i0 < best_instructions)
+         if (i1 != UINT64_MAX && i1 > i0 && i1 - i0 < best_instructions)
             best_instructions = i1 - i0;
       }
-      printf("%-22s instructions/op %9.1f   cycles/op %9.1f   ns/op %8.1f\n", c->name,
-             (double)best_instructions / ops, (double)best_cycles / ops, (double)best_ns / ops);
+      char inst[32] = "n/a", cyc[32] = "n/a";
+      if (best_instructions != UINT64_MAX)
+         snprintf(inst, sizeof(inst), "%.1f", (double)best_instructions / ops);
+      if (best_cycles != UINT64_MAX)
+         snprintf(cyc, sizeof(cyc), "%.1f", (double)best_cycles / ops);
+      printf("%-22s instructions/op %9s   cycles/op %9s   ns/op %8.1f\n", c->name,
+             inst, cyc, (double)best_ns / ops);
       fflush(stdout);
    }
 

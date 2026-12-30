@@ -7,6 +7,7 @@
  * on a busy machine and are the first number to compare, but they hide what a
  * single instruction can do, like clearing an array. The cycles show that; they
  * are the best pass and vary by some percent. The time is only indicative.
+ * Unavailable hardware counters are reported as n/a.
  * --calls lists the Vulkan calls per operation instead, how many
  * bytes went into mapped GPU memory and how many were read back from it: that
  * memory is write-combined on Windows, where reading it is very slow, but
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cstdio>
 #include <linux/perf_event.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -43,9 +45,8 @@ public:
    ~Counter() { if (fd >= 0) close(fd); }
    uint64_t value() const
    {
-      uint64_t value = 0;
-      if (fd >= 0 && read(fd, &value, sizeof(value)) != sizeof(value)) value = 0;
-      return value;
+      uint64_t value;
+      return fd >= 0 && read(fd, &value, sizeof(value)) == sizeof(value) ? value : UINT64_MAX;
    }
    static uint64_t nanoseconds()
    {
@@ -123,8 +124,8 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
          if (pass == 2 && options.config.count) break;
          if (pass < 3) continue; /* the first passes fill caches and pools */
          best_ns = std::min(best_ns, t1 - t0);
-         best_cycles = std::min(best_cycles, c1 - c0);
-         best = std::min(best, i1 - i0);
+         if (c1 != UINT64_MAX && c1 > c0) best_cycles = std::min(best_cycles, c1 - c0);
+         if (i1 != UINT64_MAX && i1 > i0) best = std::min(best, i1 - i0);
       }
       if (options.config.count) {
          printf("%-16s", c.name);
@@ -136,8 +137,11 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
             if (calls[n].calls * 20 >= c.ops) printf(" %s %.2f", calls[n].name, double(calls[n].calls) / c.ops);
          printf("\n");
       } else {
-         printf("%-17s instructions/op %9.1f   cycles/op %9.1f   ns/op %8.1f   %s\n", c.name, double(best) / c.ops,
-                double(best_cycles) / c.ops, double(best_ns) / c.ops, c.what);
+         char inst[32] = "n/a", cyc[32] = "n/a";
+         if (best != UINT64_MAX) snprintf(inst, sizeof(inst), "%.1f", double(best) / c.ops);
+         if (best_cycles != UINT64_MAX) snprintf(cyc, sizeof(cyc), "%.1f", double(best_cycles) / c.ops);
+         printf("%-17s instructions/op %9s   cycles/op %9s   ns/op %8.1f   %s\n", c.name, inst, cyc,
+                double(best_ns) / c.ops, c.what);
       }
       fflush(stdout);
    }
