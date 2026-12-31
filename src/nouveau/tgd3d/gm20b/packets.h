@@ -41,6 +41,10 @@ static inline uint32_t *set(uint32_t *p, uint32_t method, uint32_t value)
    return p + (small ? 1 : 2);
 }
 
+/* The most words of that, and those of a packet with so many values. */
+constexpr uint32_t SET_WORDS = 2;
+constexpr uint32_t packet_words(uint32_t values) { return 1 + values; }
+
 /* Bits which a macro is to replace in a scratch register, and their values. */
 constexpr uint32_t masked(uint32_t value, uint32_t mask) { return value | mask << 16; }
 

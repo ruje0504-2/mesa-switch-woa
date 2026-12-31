@@ -30,6 +30,7 @@ static uint32_t *take_cursor(Device *dev, uint32_t words)
     * command buffer. Nobody may write behind it. */
    if (n.end - n.next < ptrdiff_t(words))
       __builtin_trap();
+   native_asks(n, words);
    return n.next;
 }
 
@@ -38,8 +39,10 @@ static void return_cursor(Device *dev)
 {
    NativeState &n = dev->native;
    const auto &w = dev->gmWriter;
-   /* Somebody else has written in the same place. This must not be executed. */
-   if (__builtin_expect(*w.cursor != n.base, false))
+   native_kept(n);
+   /* Somebody else has written in the same place, or somebody here behind the
+    * end. This must not be executed. */
+   if (__builtin_expect(*w.cursor != n.base || n.next > n.end, false))
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
    /* As in nvk_cmd_buffer_push_commit(), nobody may add to the last packet. */
    *w.limit = *w.cursor = n.next;
@@ -490,7 +493,8 @@ void native_blend(Device *dev, const NativeBlend &state)
 
 void native_viewports(Device *dev, uint32_t count, const VkViewport *viewports)
 {
-   constexpr uint32_t words = 15;
+   /* Scale and offset, rectangle, range of depth, swizzle */
+   constexpr uint32_t words = packet_words(6) + packet_words(2) + packet_words(3) + SET_WORDS;
    static_assert(words * NativeHardware::VIEWPORTS <= NATIVE_ROOM);
    NativeHardware &hw = dev->hardware;
    /* Not a number is zero as well. */
@@ -529,7 +533,7 @@ void native_viewports(Device *dev, uint32_t count, const VkViewport *viewports)
 
 void native_scissors(Device *dev, uint32_t count, const VkRect2D *rects)
 {
-   constexpr uint32_t words = 4;
+   constexpr uint32_t words = packet_words(3);
    static_assert(words * NativeHardware::VIEWPORTS <= NATIVE_ROOM);
    NativeHardware &hw = dev->hardware;
    uint32_t *p = native_room(dev, words * NativeHardware::VIEWPORTS);

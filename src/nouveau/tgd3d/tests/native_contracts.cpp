@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -1398,6 +1399,149 @@ void last_words()
    }
 }
 
+/* Every function asks for as many words as it can take when nothing is known
+ * about the hardware. If there is one less, all of them go into the next piece
+ * of the memory. */
+void reservations()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   Device &dev = f.dev;
+   CHECK(begins(f.draws(), draw(3)));
+   nvk.room = 1; /* The next piece has what is asked for, and not a word more. */
+   struct Result { uint32_t asked, written; size_t pieces; Steps steps; };
+   auto record = [&](uint32_t left, auto &&function) {
+      {
+         NativeGap gap(&dev);
+         nvk.more(left);
+      }
+      nvk.run();
+      std::memset(&dev.hardware, 0xff, offsetof(NativeHardware, shaders));
+      std::memset(dev.hardware.shaders, 0, sizeof(dev.hardware.shaders));
+      nvk.most = 0;
+      const size_t pieces = nvk.pieces.size();
+      const uint32_t *const start = dev.native.next;
+      function();
+      nvk.check_end();
+      const bool same_piece = nvk.pieces.size() == pieces;
+      return Result{nvk.most, uint32_t(dev.native.next - (same_piece ? start : dev.native.base)), nvk.pieces.size() - pieces, nvk.run()};
+   };
+
+   VkViewport viewports[16];
+   for (uint32_t i = 0; i < 16; ++i) viewports[i] = {float(i), 1, 8, 4, 0.25f, 0.75f};
+   for (const uint32_t count : {1, 2, 16}) {
+      Steps want;
+      for (uint32_t i = 0; i < count; ++i) {
+         const float scale_and_offset[6] = {4, 2, 0.5f, i + 4.0f, 3, 0.25f};
+         for (uint32_t k = 0; k < 6; ++k) want.push_back(write(NVB197_SET_VIEWPORT_SCALE_X(i) + 4 * k, float_bits(scale_and_offset[k])));
+         want.push_back(write(NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(i), i | 8 << 16));
+         want.push_back(write(NVB197_SET_VIEWPORT_CLIP_VERTICAL(i), 1 | 4 << 16));
+         want.push_back(call(NVK_MME_SET_VIEWPORT_MIN_MAX_Z, {i, float_bits(0.25f), float_bits(0.75f)}));
+         want.push_back(write(NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE(i), viewport_swizzle));
+      }
+      const uint32_t words = 16 * count;
+      for (uint32_t left = 1; left < words + 2; ++left) {
+         const Result r = record(left, [&] { native_viewports(&dev, count, viewports); });
+         CHECK(same(r.steps, want) && r.written == words);
+         CHECK(left < words ? r.pieces == 1 && r.asked == words : !r.pieces && !r.asked);
+      }
+      native_viewports(&dev, count, viewports);
+      CHECK(nvk.run().empty());
+   }
+
+   /* The others, each with what makes the most words. */
+   const FLOAT constants[4] = {1, 2, 3, 4};
+   VkBool32 enables[8];
+   VkColorComponentFlags masks[8];
+   VkColorBlendEquationEXT equations[8];
+   VkRect2D rects[16];
+   VkVertexInputBindingDescription2EXT bindings[16];
+   VkVertexInputAttributeDescription2EXT attributes[32];
+   std::fill_n(enables, 8, VK_TRUE);
+   std::fill_n(masks, 8, 0xf);
+   std::fill_n(equations, 8, VkColorBlendEquationEXT{VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX,
+                                                     VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_OP_MIN});
+   for (uint32_t i = 0; i < 16; ++i) {
+      rects[i] = {{int32_t(i), 1}, {0x4000, 0x4000}};
+      bindings[i] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, i, 0, VK_VERTEX_INPUT_RATE_INSTANCE, 0x10000 + i};
+   }
+   for (uint32_t i = 0; i < 32; ++i)
+      attributes[i] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, i, i / 2, VK_FORMAT_R32G32B32_SFLOAT, 4 * i};
+   nvk_tgd3d_raster_state raster{};
+   raster.depth_bias = 1.5f;
+   raster.slope_bias = 2.5f;
+   raster.depth_bias_clamp = 3.5f;
+   raster.cull_mode = VK_CULL_MODE_BACK_BIT;
+   NativeClear clear;
+   clear.colors = 0xff;
+   VkClearColorValue color{{1, 2, 3, 4}};
+   std::fill_n(clear.color, 8, &color);
+   clear.depth = clear.stencil = true;
+   clear.value = {0.5f, 0xff};
+   clear.area = {0x4000, 0x4000};
+   uint32_t handles[NVK_TGD3D_MAX_HANDLES] = {};
+   const std::vector<std::pair<const char *, std::function<void()>>> functions{
+      {"static", [&] { native_static(&dev); }},
+      {"sample mask", [&] { native_sample_mask(&dev, 0xffff); }},
+      {"topology", [&] { native_topology(&dev, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, true, 32); }},
+      {"lines", [&] { native_lines(&dev, VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT); }},
+      {"rasterizer", [&] { native_raster(&dev, raster, true); }},
+      {"depth and stencil", [&] { native_depth_stencil(&dev, {}); }},
+      {"blending", [&] { native_blend(&dev, {true, true, VK_LOGIC_OP_COPY, 8, enables, equations, masks, constants}); }},
+      {"scissors", [&] { native_scissors(&dev, 16, rects); }},
+      {"no scissors", [&] { native_scissors(&dev, 0, rects); }},
+      {"vertex input", [&] { native_vertex_input(&dev, 16, bindings, 32, attributes); }},
+      {"no streams", [&] { dev.vertexSlots = 0xffff; native_vertex_buffers(&dev); }},
+      {"no indices", [&] { dev.indexBuffer = &f.buffers[0]; dev.indexOffset = 1 << 20; native_index_buffer(&dev); }},
+      {"shaders", [&] { CHECK(native_shaders(&dev, ~0u)); }},
+      {"constant buffers", [&] {
+         f.vs.cbMask = (1 << D3D_CB_SLOTS) - 1;
+         dev.stage[STAGE_VS].cbDirty = f.vs.cbMask;
+         for (uint32_t slot = 0; slot < D3D_CB_SLOTS; ++slot) {
+            dev.stage[STAGE_VS].cb[slot] = &f.buffers[slot % 3];
+            dev.stage[STAGE_VS].cbOffset[slot] = 256 * slot;
+            dev.stage[STAGE_VS].cbBytes[slot] = 256;
+         }
+         dev.dirty = 1u << (DIRTY_CONSTANTS_SHIFT + STAGE_VS);
+         native_constant_buffers(&dev);
+      }},
+      {"clear", [&] { native_clear(&dev, clear); }},
+      {"handles", [&] { native_handles(&dev, 0, NVK_TGD3D_MAX_HANDLES, handles); }},
+   };
+   f.programs[0].native.data_size = f.programs[1].native.data_size = 256;
+   for (const auto &function : functions) {
+      const Result r = record(1, function.second);
+      if (r.pieces && r.written && r.written <= r.asked && r.asked <= NATIVE_ROOM)
+         continue;
+      std::fprintf(stderr, "%s: %u words asked for, %u written, %zu pieces\n", function.first, r.asked, r.written, r.pieces);
+      std::exit(1);
+   }
+
+   /* A pass with every target there can be, and whatever else it begins with. */
+   for (Target &t : f.targets) t.words[COLOR_COMPRESSION] = t.words[DEPTH_LAYER] = IMMEDIATE_END;
+   VkRenderingAttachmentInfo colors[8] = {}, depth = {};
+   for (VkRenderingAttachmentInfo *a : {colors, colors + 1, colors + 2, colors + 3, colors + 4, colors + 5, colors + 6, colors + 7, &depth}) {
+      a->imageView = handle<VkImageView>(&f.targets[a == &depth ? 2 : (a - colors) & 1]);
+      a->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   }
+   VkRenderingInfo info = {};
+   info.renderArea.extent = {0x4000, 0x4000};
+   info.layerCount = 1;
+   info.colorAttachmentCount = 8;
+   info.pColorAttachments = colors;
+   info.pDepthAttachment = info.pStencilAttachment = &depth;
+   native_end(&dev);
+   nvk.taken = false;
+   nvk.more(1);
+   CHECK(native_begin(&dev, info, VK_FORMAT_D24_UNORM_S8_UINT));
+   const Steps begin = nvk.run();
+   CHECK(contains(begin, write(NVB197_SET_COLOR_COMPRESSION(7), IMMEDIATE_END)) && contains(begin, write(NVB197_SET_ZT_LAYER, IMMEDIATE_END)));
+   CHECK(contains(begin, call(NVK_MME_CLEAR, {clear_color(7), 1})) && contains(begin, call(NVK_MME_CLEAR, {clear_color(0) | clear_depth | clear_stencil, 1})));
+   nvk.check_end();
+   dev.rendering = true;
+   CHECK(f.ends().empty());
+}
+
 /* What goes wrong elsewhere stays an error, and does no harm here. */
 void failures()
 {
@@ -1444,6 +1588,7 @@ void native_contracts()
    queries();
    room();
    last_words();
+   reservations();
    failures();
    std::puts("PASS: passes recorded without NVK: when, what is left out, who has the 3D engine and the memory, refused draws, shaders found "
              "unfit late, constants, handles, vertices, clears, queries and errors (CPU control)");

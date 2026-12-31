@@ -17,6 +17,9 @@ struct NativeState {
     * cursor stays at `base` until it is to write something, see NativeGap. */
    uint32_t *next = nullptr, *end = nullptr;
    const uint32_t *base = nullptr;
+#ifdef TGD3D_NATIVE_CHECKS
+   const uint32_t *asked = nullptr; /* where the room ends which somebody has asked for */
+#endif
    bool enabled = false;       /* the device has everything this takes */
    bool touched = false;       /* what is bound is not bound for NVK's draws, see native_leave() */
    bool refused = false;       /* the next draw is one which only NVK records */
