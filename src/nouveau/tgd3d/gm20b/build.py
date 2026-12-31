@@ -197,7 +197,7 @@ def build(a, tmp):
     subprocess.run([ar, "rcs", archive, *objs[:-1]], check=True)
     objs = [objs[-1], archive]
     if a.host_tests:
-        for test, files in (("test_cache", []), ("test_compiler", objs)):
+        for test, files in (("test_cache", []), ("test_compiler", objs), ("test_semantics", objs)):
             # Tests use asserts. Build them separately without -DNDEBUG.
             prog = tmp / test
             subprocess.run([cxx, "-std=c++17", *extra, HERE / (test + ".cpp"), *files, "-o", prog],

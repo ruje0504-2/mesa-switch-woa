@@ -129,6 +129,17 @@ python3 build.py --archive "$UAM_ARCHIVE" --host-tests --sanitize
 python3 build.py --archive "$UAM_ARCHIVE" --host-tests --out "$OUT"
 ```
 
+Both also run `test_semantics`. Ten cases with known outputs cover strict
+division, shifts, saturation after integer operations and multiplication
+with scaled or modified operands. The test also compiles programs of the accepted
+subset without texture samples, evaluates the resulting Maxwell instructions
+and the tokens for the same inputs, and compares the outputs. A failing
+program is reduced and shown with its seed. `test_semantics <programs>
+<seed>` runs other random programs. The summary reports the number within
+the compiler limits. The comparison allows rounding uncertainty, either
+zero sign and different NaN payloads. It skips special or extreme results
+when the shader permits refactoring. Hardware still needs a separate test.
+
 The latter also writes `libgm20b_test.a`. Add
 `--gm20b-test-lib "$OUT/libgm20b_test.a"` to the usual host benchmark
 build in `../tests/host`. With a matched model ICD and GM20B configuration,
