@@ -177,11 +177,13 @@ struct D3DDDI_DEVICECALLBACKS {
    HOST_CALLBACK(pfnUnlock2Cb, const D3DDDICB_UNLOCK2)
    HOST_CALLBACK(pfnOfferAllocationsCb, const D3DDDICB_OFFERALLOCATIONS)
    HOST_CALLBACK(pfnReclaimAllocations2Cb, D3DDDICB_RECLAIMALLOCATIONS2)
+   HRESULT (APIENTRY CALLBACK *pfnSetAsyncCallbacksCb)(HANDLE, BOOL);
    HOST_CALLBACK(pfnGetResourcePresentPrivateDriverDataCb, void) /* A newer runtime's tail, which the driver must not read. */
 #undef HOST_CALLBACK
 };
 using PFND3DDDI_ALLOCATECB = decltype(D3DDDI_DEVICECALLBACKS::pfnAllocateCb);
 using PFND3DDDI_RECLAIMALLOCATIONS2CB = decltype(D3DDDI_DEVICECALLBACKS::pfnReclaimAllocations2Cb);
+using PFND3DDDI_SETASYNCCALLBACKSCB = decltype(D3DDDI_DEVICECALLBACKS::pfnSetAsyncCallbacksCb);
 struct D3DDDI_ADAPTERCALLBACKS { HRESULT (APIENTRY *pfnQueryAdapterInfoCb)(HANDLE, const D3DDDICB_QUERYADAPTERINFO *); };
 struct D3DDDIARG_CREATEDEVICE;
 

@@ -16,6 +16,7 @@
 #include "nouveau/vulkan/tests/host/stream_bindings.h"
 
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstdio>
@@ -65,10 +66,11 @@ public:
    virtual void run(Adapter &adapter, unsigned seed, unsigned operations) = 0;
    /* Prints what has been checked. */
    virtual void report() const = 0;
-   bool failed() const { return !error_.empty(); }
+   bool failed() const { return failed_; }
 
    /* The program around it. Usage:
-    * <program> <driver> <log> [seeds] [operations] [without-queries] [with-threads] [bind:N|constant:N|state:N]
+    * <program> <driver> <log> [seeds] [operations] [without-queries] [with-threads] [with-worker]
+    *           [bind:N|constant:N|state:N]
     * A driver may end a render pass for a query, or only for some. Drivers
     * whose logs shall be compared have to run without queries. */
    using Create = std::function<std::unique_ptr<StreamCheck>(const char *log, StreamFault fault)>;
@@ -130,6 +132,7 @@ protected:
    std::unique_ptr<StreamBindings> bindings_;
    bool with_queries_ = true;
    bool threads_allowed_ = true;     /* to the driver, for this device */
+   static inline bool with_worker_ = false; /* a thread which draws may also compile */
    int references_ = 0;              /* to the module before there is the device */
    uint64_t by_threads_ = 0;         /* shaders compiled by then */
    bool late_ = false;               /* run submissions as late as possible */
@@ -140,8 +143,8 @@ protected:
    std::vector<uint64_t> sampled_;   /* by the draw being looked at */
    std::map<uint64_t, std::pair<uint64_t, uint32_t>> cached_constants_; /* address -> clock, first word */
    std::mt19937 rng_;
-   uint64_t executed_ = 0;           /* draws the GPU has run */
-   unsigned draws_ = 0;              /* draws the application has issued */
+   std::atomic<uint64_t> executed_{0}; /* draws the GPU has run */
+   std::atomic<unsigned> draws_{0};  /* draws the application has issued */
    struct { uint64_t late, transfers, uploads, handles, descriptors, waits; } gpu_ = {};
 
 private:
@@ -176,7 +179,8 @@ private:
    static bool overlap(const Box &a, const Box &b);
 
    FILE *log_[2];
-   std::string error_, lost_;
+   std::atomic<bool> failed_{false};
+   std::string error_, lost_;                    /* the first error, which any thread may have found */
    std::vector<uint32_t> handles_;               /* offsets in the root table, since slots_done() */
    StreamFault fault_;
    uint64_t fault_points_[StreamFault::KINDS] = {};
@@ -194,7 +198,7 @@ private:
    std::vector<Box> box_writes_, box_reads_;     /* of images, by copies; writes stay until texels are read anew */
    enum : uint32_t { ROW = 256 };
    std::map<std::array<uint64_t, 3>, std::vector<uint32_t>> texels_; /* image, level, layer -> rows of ROW */
-   struct Shown { uint32_t logged = 0, drawn = 0; };
+   struct Shown { uint32_t logged = 0, drawn = 0; bool unused = false; };
    uint64_t begun_ = 0;                          /* command buffers when the log was last written */
    std::vector<Shown> shown_;                    /* by method: last logged, at the last draw */
    std::vector<std::vector<Change>> changes_[2]; /* between draws, without and with flushes */

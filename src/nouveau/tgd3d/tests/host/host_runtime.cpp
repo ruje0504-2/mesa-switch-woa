@@ -9,6 +9,7 @@
  */
 #include "host_support.h"
 
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -195,29 +196,82 @@ Backing runtime_backing(const tgd3d::RuntimeResource *p)
    return p->offered ? Backing::Offered : p->resident ? Backing::Usable : Backing::Evicted;
 }
 
-static HRESULT APIENTRY create_fence(HANDLE, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *args)
+static SRWLOCK async_lock = SRWLOCK_INIT;
+static std::unordered_map<HANDLE, AsyncCallbacks *> async_devices;
+
+AsyncCallbacks::AsyncCallbacks(HANDLE device) : m_device(device)
 {
+   AcquireSRWLockExclusive(&async_lock);
+   HOST_CHECK(async_devices.emplace(device, this).second);
+   ReleaseSRWLockExclusive(&async_lock);
+}
+AsyncCallbacks::~AsyncCallbacks()
+{
+   HOST_CHECK(!m_allowed && !m_inside && allowed == ended);
+   AcquireSRWLockExclusive(&async_lock);
+   HOST_CHECK(async_devices.erase(m_device) == 1);
+   ReleaseSRWLockExclusive(&async_lock);
+}
+HRESULT AsyncCallbacks::set(BOOL allow)
+{
+   HOST_CHECK(NtCurrentTeb() == m_owner && !m_inside && m_allowed != bool(allow));
+   if (allow && FAILED(refusal)) return refusal;
+   ++(allow ? allowed : ended);
+   m_allowed = allow;
+   if (changed) changed(allow);
+   return S_OK;
+}
+void AsyncCallbacks::enter()
+{
+   const bool other = NtCurrentTeb() != m_owner;
+   HOST_CHECK(m_allowed == other && !m_inside++);
+   foreign += other;
+}
+void AsyncCallbacks::leave() { HOST_CHECK(!--m_inside); }
+
+/* A call back into the runtime. */
+class FromDriver {
+public:
+   explicit FromDriver(HANDLE device)
+   {
+      AcquireSRWLockExclusive(&async_lock);
+      if (const auto known = async_devices.find(device); known != async_devices.end()) m_rules = known->second;
+      ReleaseSRWLockExclusive(&async_lock);
+      if (m_rules) m_rules->enter();
+   }
+   ~FromDriver() { if (m_rules) m_rules->leave(); }
+
+private:
+   AsyncCallbacks *m_rules = nullptr;
+};
+
+static HRESULT APIENTRY create_fence(HANDLE h, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *args)
+{
+   const FromDriver call(h);
    HOST_CHECK(args->Info.Type == D3DDDI_MONITORED_FENCE);
    Fence *f = fence_create();
    args->hSyncObject = f->handle;
    args->Info.MonitoredFence.FenceValueCPUVirtualAddress = const_cast<uint64_t *>(&f->value);
    return S_OK;
 }
-static HRESULT APIENTRY destroy_fence(HANDLE, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *args)
+static HRESULT APIENTRY destroy_fence(HANDLE h, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *args)
 {
+   const FromDriver call(h);
    complete_submissions(0);
    fence_destroy(args->hSyncObject);
    return S_OK;
 }
-static HRESULT APIENTRY wait_fence(HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *args)
+static HRESULT APIENTRY wait_fence(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *args)
 {
+   const FromDriver call(h);
    ++runtime_counters.gates;
    for (UINT i = 0; i < args->ObjectCount; i++)
       runtime_wait(args->ObjectHandleArray[i], args->MonitoredFenceValueArray[i]);
    return S_OK;
 }
-static HRESULT APIENTRY signal_fence(HANDLE, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *args)
+static HRESULT APIENTRY signal_fence(HANDLE h, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *args)
 {
+   const FromDriver call(h);
    ++runtime_counters.signals;
    for (UINT i = 0; i < args->ObjectCount; i++)
       runtime_signal(args->ObjectHandleArray[i], args->MonitoredFenceValueArray[i]);

@@ -3,7 +3,7 @@
  * Does the GPU see what Direct3D 9 asked for?
  *
  * Usage: tgd3d-stream-check9 <libvulkan_nouveau.so> <log> [seeds] [operations]
- *                            [bind:N|constant:N|state:N]
+ *                            [with-worker] [bind:N|constant:N|state:N]
  *
  * Runs randomized but reproducible Direct3D 9 workloads through the device
  * function table of the shipped tgd3d sources and the NVK build of the same
@@ -20,7 +20,15 @@
  * Vertex and index buffers are written with every kind of lock while the GPU
  * still works. The program keeps the promise of D3DLOCK_NOOVERWRITE and not
  * more: only what draws really referred to since the last lock without it
- * stays as it is.
+ * stays as it is. After D3DLOCK_DISCARD it counts on nothing but what it has
+ * written since. Buffers which were made for that may stay locked while the
+ * program draws from them and writes more.
+ *
+ * The driver can let calls wait in a queue, for a thread of its own. That is
+ * so `with-worker`. What a draw should find is always written down when the
+ * application makes it, and compared with the state of the driver when that
+ * gets to it. The log has to be the same as without. In some phases the
+ * program does only what a queue has not to be emptied for.
  *
  * A pixel shader may follow its vertex shader as it was created or as a version
  * for that vertex shader. The check finds out whether the first is allowed and
@@ -37,6 +45,7 @@
 #include "host_stream.h"
 
 #include "tgd3d_legacy9.h"
+#include "tgd3d_trace.h"
 
 #include "ir/passes/ir_pass_lower_io.h"
 
@@ -58,6 +67,9 @@ struct BufferRef {
    HANDLE handle = nullptr;
    Store data;
    UINT index_size = 0;
+   UINT valid = 0;            /* bytes from the beginning which the application knows */
+   bool dynamic = false;
+   bool drawn_locked = false; /* made for draws while it is locked */
    /* What draws have referred to since the last lock without a promise. */
    std::vector<std::pair<UINT, UINT>> referred;
    bool refers(UINT first, UINT end) const
@@ -67,12 +79,13 @@ struct BufferRef {
       return false;
    }
 };
+using Levels = std::vector<std::shared_ptr<const Level>>;
 struct TextureRef {
    HANDLE handle = nullptr;
    bool target = false;
-   std::vector<Level> levels;
+   Levels levels;
 };
-struct ShaderRef { HANDLE handle = nullptr; Shader9Desc desc; std::vector<UINT> code; };
+struct ShaderRef { HANDLE handle = nullptr; Shader9Desc desc; std::shared_ptr<const std::vector<UINT>> code; };
 struct DeclarationRef {
    std::vector<D3DDDIVERTEXELEMENT> elements;
    HANDLE handle = nullptr;
@@ -82,7 +95,14 @@ struct DeclarationRef {
 };
 struct TargetRef { HANDLE handle = nullptr; TextureRef *texture = nullptr; UINT width = 0, height = 0; };
 
-struct State {
+/* The first of each two are those of the vertex shader. */
+struct Registers {
+   std::array<std::array<uint32_t, 4>, 256> floats[2] = {};
+   std::array<uint32_t, 4> integer = {};
+   uint32_t boolean = 0;
+};
+
+struct State : Registers {
    struct { BufferRef *buffer = nullptr; UINT offset = 0, stride = 0; } stream[3];
    BufferRef *indices = nullptr;
    DeclarationRef *declaration = nullptr;
@@ -91,10 +111,23 @@ struct State {
    TargetRef *target = nullptr;
    UINT instances = 1, divisor = 0;
    UINT rates[2] = {1, 1}; /* as last given to SetStreamSourceFreq */
-   /* Vertex, then pixel shader registers */
-   std::array<std::array<uint32_t, 4>, 256> floats[2] = {};
-   std::array<uint32_t, 4> integer = {};
-   uint32_t boolean = 0;
+};
+
+/* What Direct3D has when the application draws. By the time the driver gets
+ * to the call much of that may have changed. */
+struct Drawn {
+   struct Element : D3DDDIVERTEXELEMENT {
+      Store data;             /* of every vertex as drawn, or of every instance */
+   };
+   unsigned number = 0, count = 0, instances = 1;
+   int instanced = -1;        /* the stream which goes on once for some instances */
+   UINT strides[3] = {};
+   std::vector<Element> elements;
+   ShaderRef shader[2];       /* without a handle: the driver makes one */
+   Registers registers;
+   struct { HANDLE handle = nullptr; Levels levels; } texture[16];
+   HANDLE target = nullptr;
+   UINT width = 0, height = 0;
 };
 
 /* ------------------------------------------------------------------ */
@@ -111,7 +144,7 @@ struct ExpectConstants {
    std::vector<uint32_t> values;    /* empty: write down what is there */
    unsigned bytes = 0;
 };
-struct ExpectTexture { unsigned sampler; const TextureRef *texture; uint64_t address; std::vector<std::shared_ptr<const Level>> levels; };
+struct ExpectTexture { unsigned sampler; uint64_t address; Levels levels; };
 struct ExpectStage {
    bool present = false;
    nvk_probe_shader shader = {};
@@ -164,7 +197,11 @@ const char *const stage_name[] = {"vs", "gs", "ps"};
 
 class Check9 : public StreamCheck {
 public:
-   Check9(const char *log_path, StreamFault fault) : StreamCheck(log_path, fault) {}
+   Check9(const char *log_path, StreamFault fault) : StreamCheck(log_path, fault)
+   {
+      trace_seen = [this](unsigned number, const void *data, size_t bytes) { traced(number, data, bytes); };
+   }
+   ~Check9() override { trace_seen = nullptr; }
    void run(host::Adapter &adapter, unsigned seed, unsigned operations) override;
    void report() const override;
 
@@ -196,6 +233,7 @@ private:
    /* Workload */
    void step();
    void write(BufferRef &b);
+   void release();
    void write_texture(TextureRef &t);
    void bind_stream(unsigned slot);
    void bind_declaration();
@@ -206,20 +244,28 @@ private:
    void set_state();
    void set_stage();
    void query();
+   void present();
+   void traced(unsigned number, const void *data, size_t bytes);
    void draw();
    void series();
    void draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count);
-   void refused(const D3DDDIARG_DRAWINDEXEDPRIMITIVE &good, uint32_t low, uint32_t high, UINT count, UINT limit);
-   void refused(const D3DDDIARG_DRAWPRIMITIVE &good, UINT limit);
-   UINT beyond() const;
-   UINT readable() const;
+   /* One which nothing allows to read: behind the buffer, or behind what the
+    * vertex shader of the last draw reads of it. */
+   enum Reach { Beyond, Readable };
+   void refused(const D3DDDIARG_DRAWINDEXEDPRIMITIVE &good, uint32_t low, uint32_t high, UINT count, Reach reach);
+   void refused(const D3DDDIARG_DRAWPRIMITIVE &good, Reach reach);
+   UINT limit(Reach reach);
    void draw_user(D3DPRIMITIVETYPE type, UINT primitives, UINT count);
    using Source = std::array<const uint8_t *, 3>;
-   void expect(UINT count, const std::vector<uint32_t> &vertices, const Source &streams, const UINT (&strides)[3]);
+   std::shared_ptr<const Drawn> drawn(UINT count, const std::vector<uint32_t> &vertices, const Source &streams,
+                                      const UINT (&strides)[3]);
+   void expect(const Drawn &d);
+   /* The driver was asked for a draw, and has or will have an answer to that. */
+   void answered(HRESULT hr, HRESULT expected, const char *what, unsigned kind = 0);
    uint32_t pixel_identity(const Shader &pixel, const Shader &vertex);
    std::vector<uint8_t> machine_code(const Shader &shader);
    UINT available() const;
-   Device *state() const { return static_cast<legacy9::LegacyDevice *>(d3d_->handle)->slot.state; }
+   Device *state() const { return d3d_->driver()->slot.state; }
    static uint64_t address(HANDLE surface)
    {
       return nvk_probe_image_address(R(static_cast<legacy9::Surface *>(surface)->resource())->storage.image);
@@ -227,12 +273,15 @@ private:
 
    struct {
       uint64_t draws, vertices, attributes, constants, promoted, unread, textures, samplers, indexed, user, moved, promises,
-         discards, instanced, fixed, refused, queries, created, linked, compared;
+         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later;
    } seen = {};
 
    Device9 *d3d_ = nullptr;
    State now_;
    uint32_t serial_ = 0, extents_ = 0;
+   unsigned calm_ = 0;       /* so many draws still to come of such a phase */
+   bool traces_ = false;     /* somebody listens to the events of the driver */
+   unsigned emptied_ = 0;    /* times that one has told what a Present had to do before */
    uint64_t draws_expected_ = 0;
    std::deque<ExpectDraw> expected_;
    std::vector<std::unique_ptr<BufferRef>> vertices_, indices_;
@@ -250,6 +299,8 @@ private:
    };
    bool look_at(const QueryRef &q);
    std::vector<QueryRef> queries_;
+   /* A lock which the application keeps for some time. */
+   struct { BufferRef *buffer; uint8_t *mapped; UINT first, bytes; bool writes; } held_ = {};
 };
 
 enum : UINT { DEPTH_WIDTH = 200, DEPTH_HEIGHT = 200 };
@@ -506,12 +557,14 @@ Check9::new_buffer(UINT index_size)
    auto b = std::make_unique<BufferRef>();
    b->index_size = index_size;
    b->data.resize(sizes[pick(index_size ? 4 : 5)] & ~3u);
-   const bool dynamic = chance(60);
+   const bool dynamic = b->dynamic = chance(60);
    if (!dynamic || chance(30)) fill(b->data, 0, b->data.size(), index_size);
    const void *initial = chance(80) ? b->data.data() : nullptr;
    if (!initial) std::fill(b->data.begin(), b->data.end(), 0);
-   b->handle = index_size ? d3d_->index_buffer(b->data.size(), dynamic, initial, index_size) :
-                            d3d_->vertex_buffer(b->data.size(), dynamic, initial);
+   b->valid = b->data.size();
+   b->drawn_locked = chance(50);
+   b->handle = index_size ? d3d_->index_buffer(b->data.size(), dynamic, initial, index_size, b->drawn_locked) :
+                            d3d_->vertex_buffer(b->data.size(), dynamic, initial, b->drawn_locked);
    return b;
 }
 
@@ -532,18 +585,18 @@ Check9::new_texture(bool target)
       d.Flags.Texture = d.Flags.RenderTarget = 1;
       d3d_->check(d3d_->ddi.pfnCreateResource2(d3d_->handle, &d), "CreateResource(texture target)");
       t->handle = d.hResource;
-      t->levels.push_back({width, height, {}});
+      t->levels.push_back(std::make_shared<Level>(Level{width, height, {}}));
       return t;
    }
    const UINT levels = 1 + pick(4);
    std::vector<D3DDDI_SURFACEINFO> info;
    for (UINT l = 0; l < levels; l++) {
-      Level level = {std::max(1u, width >> l), std::max(1u, height >> l), {}};
-      level.texels.resize(level.width * level.height);
-      for (auto &w : level.texels) w = word();
-      t->levels.push_back(std::move(level));
+      const auto level = std::make_shared<Level>(Level{std::max(1u, width >> l), std::max(1u, height >> l), {}});
+      level->texels.resize(level->width * level->height);
+      for (auto &w : level->texels) w = word();
+      t->levels.push_back(level);
    }
-   for (const Level &l : t->levels) info.push_back({l.width, l.height, 1, l.texels.data(), l.width * 4, 0});
+   for (const auto &l : t->levels) info.push_back({l->width, l->height, 1, l->texels.data(), l->width * 4, 0});
    D3DDDIARG_CREATERESOURCE2 d = {};
    d.Format = chance(70) ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_X8R8G8B8;
    d.Pool = D3DDDIPOOL_VIDEOMEMORY;
@@ -564,8 +617,8 @@ Check9::new_shader(bool pixel)
    if (pixel) {
       s->desc.constants = pick(24);
       s->desc.textures = pick(5);
-      s->code = assemble9_pixel(s->desc);
-      s->handle = d3d_->pixel_shader(s->code);
+      s->code = std::make_shared<std::vector<UINT>>(assemble9_pixel(s->desc));
+      s->handle = d3d_->pixel_shader(*s->code);
    } else {
       static const UINT constants[] = {4, 5, 12, 40, 200};
       s->desc.constants = constants[pick(5)];
@@ -573,8 +626,8 @@ Check9::new_shader(bool pixel)
       s->desc.coordinates = chance(80);
       s->desc.relative = chance(20);
       s->desc.loop = chance(30);
-      s->code = assemble9_vertex(s->desc);
-      s->handle = d3d_->vertex_shader(s->code);
+      s->code = std::make_shared<std::vector<UINT>>(assemble9_vertex(s->desc));
+      s->handle = d3d_->vertex_shader(*s->code);
    }
    return s;
 }
@@ -642,8 +695,8 @@ Check9::create()
    for (const auto &texture : textures_) {
       if (!texture->target) continue;
       auto t = std::make_unique<TargetRef>();
-      t->width = texture->levels[0].width;
-      t->height = texture->levels[0].height;
+      t->width = texture->levels[0]->width;
+      t->height = texture->levels[0]->height;
       t->handle = texture->handle;
       t->texture = texture.get();
       targets_.push_back(std::move(t));
@@ -660,6 +713,7 @@ Check9::replace()
    switch (pick(6)) {
    case 0: case 1: {
       auto &b = vertices_[pick(vertices_.size())];
+      if (held_.buffer == b.get()) release();
       for (auto &s : now_.stream) if (s.buffer == b.get()) s.buffer = nullptr;
       destroy(b->handle);
       b = new_buffer(0);
@@ -667,6 +721,7 @@ Check9::replace()
    }
    case 2: {
       auto &b = indices_[pick(indices_.size())];
+      if (held_.buffer == b.get()) release();
       if (now_.indices == b.get()) now_.indices = nullptr;
       destroy(b->handle);
       b = new_buffer(b->index_size);
@@ -711,74 +766,115 @@ Check9::forget()
    targets_.clear();
    queries_.clear();
    expected_.clear();
+   held_ = {};
 }
 
 /* ------------------------------------------------------------------ */
 /* Workload                                                             */
 
 void
+Check9::release()
+{
+   if (held_.buffer) d3d_->unlock(held_.buffer->handle);
+   held_ = {};
+}
+
+void
 Check9::write(BufferRef &b)
 {
    auto &ddi = d3d_->ddi;
    const UINT size = b.data.size(), unit = b.index_size ? b.index_size : 4;
+   /* Leaves no hole in what the application knows of the buffer. */
    const auto range = [&](UINT limit) {
       const UINT bytes = std::min(size, unit * (1 + pick(std::min(limit, size) / unit)));
-      return std::make_pair(pick((size - bytes) / unit + 1) * unit, bytes);
+      return std::make_pair(std::min(b.valid, pick((size - bytes) / unit + 1) * unit), bytes);
    };
+   const auto known = [&](UINT end) { b.valid = std::max(b.valid, end); };
    const auto put = [&](uint8_t *mapped, UINT base, UINT first, UINT bytes) {
       fill(b.data, first, bytes, b.index_size);
       memcpy(mapped + (first - base), &b.data[first], bytes);
+      known(first + bytes);
    };
    const auto locked = [&](UINT first, UINT bytes, Device9::Lock kind) {
-      auto *mapped = static_cast<uint8_t *>(d3d_->lock(b.handle, first, bytes, kind));
-      if (memcmp(mapped, &b.data[first], bytes))
+      auto *mapped = static_cast<uint8_t *>(d3d_->lock(b.handle, first, bytes, kind, b.drawn_locked));
+      if (kind != Device9::Discard && memcmp(mapped, &b.data[first], std::min(bytes, b.valid - std::min(b.valid, first))))
          error("a lock of a buffer does not return its contents");
       return mapped;
    };
+   /* Most locks end at once. */
+   const auto done = [&](const std::pair<UINT, UINT> &lock, uint8_t *mapped, bool writes) {
+      if (!held_.buffer && b.drawn_locked && !calm_ && chance(30)) held_ = {&b, mapped, lock.first, lock.second, writes};
+      else d3d_->unlock(b.handle);
+   };
+   if (calm_ && !b.dynamic) return;
    seen.moved++;
-   switch (pick(10)) {
+   if (held_.buffer == &b) {
+      /* Draws may go on reading what they were given. */
+      const UINT bytes = unit * (1 + pick(held_.bytes / unit));
+      const UINT first = std::min(b.valid, held_.first + pick((held_.bytes - bytes) / unit + 1) * unit);
+      if (held_.writes && !b.refers(first, first + bytes)) put(held_.mapped, held_.first, first, bytes);
+      if (chance(40)) release();
+      return;
+   }
+   switch (pick(calm_ ? 6 : 10)) {
    case 0: case 1: case 2: case 3: {
       /* Append: keep what draws may still read, whatever the lock covers. */
-      const auto lock = range(chance(80) ? 4000 : size);
+      auto lock = range(chance(80) ? 4000 : size);
+      if (b.valid < size && chance(70)) lock = {b.valid, std::min(lock.second, size - b.valid)};
       auto *mapped = locked(lock.first, lock.second, Device9::NoOverwrite);
       for (unsigned i = 0; i < 4; i++) {
          const UINT bytes = unit * (1 + pick(lock.second / unit));
-         const UINT first = lock.first + pick((lock.second - bytes) / unit + 1) * unit;
+         const UINT first = std::min(b.valid, lock.first + pick((lock.second - bytes) / unit + 1) * unit);
          if (!b.refers(first, first + bytes)) {
             put(mapped, lock.first, first, bytes);
             seen.promises++;
          }
       }
-      d3d_->unlock(b.handle);
+      done(lock, mapped, true);
       return;
    }
    case 4: case 5: {
-      /* Contents become undefined; this driver keeps them. */
-      const auto lock = chance(50) ? std::make_pair(0u, size) : range(size);
-      auto *mapped = locked(lock.first, lock.second, Device9::Discard);
-      const UINT bytes = unit * (1 + pick(lock.second / unit));
-      put(mapped, lock.first, lock.first, bytes);
-      d3d_->unlock(b.handle);
+      /* The contents are undefined now, everywhere in the buffer. The
+       * application begins anew, as most do, or writes all of it again. */
       seen.discards++;
+      if (chance(50)) {
+         const auto lock = std::make_pair(0u, unit * (1 + pick(size / unit)));
+         auto *mapped = locked(lock.first, lock.second, Device9::Discard);
+         b.valid = 0;
+         put(mapped, 0, 0, unit * (1 + pick(lock.second / unit)));
+         done(lock, mapped, true);
+         break;
+      }
+      const auto lock = chance(50) ? std::make_pair(0u, size) : range(size);
+      const UINT end = lock.first + lock.second;
+      put(locked(lock.first, lock.second, Device9::Discard), lock.first, lock.first, lock.second);
+      d3d_->unlock(b.handle);
+      for (const auto &[from, to] : {std::make_pair(0u, lock.first), std::make_pair(end, size)}) {
+         if (from == to) continue;
+         if (to > b.valid) fill(b.data, from, to - from, b.index_size);
+         memcpy(d3d_->lock(b.handle, from, to - from, Device9::NoOverwrite), &b.data[from], to - from);
+         d3d_->unlock(b.handle);
+      }
+      known(size);
       break;
    }
    case 6: case 7: {
       const auto lock = range(chance(70) ? 2000 : size);
       auto *mapped = locked(lock.first, lock.second, Device9::Plain);
       if (chance(90)) put(mapped, lock.first, lock.first, lock.second);
-      d3d_->unlock(b.handle);
+      done(lock, mapped, true);
       break;
    }
    case 8:
       if (chance(50)) {
          const auto lock = range(size);
-         locked(lock.first, lock.second, Device9::ReadOnly);
-         d3d_->unlock(b.handle);
+         done(lock, locked(lock.first, lock.second, Device9::ReadOnly), false);
          break;
       } else {
          D3DDDIARG_UPDATESUBRESOURCEUP u = {};
          const auto lock = range(3000);
          fill(b.data, lock.first, lock.second, b.index_size);
+         known(lock.first + lock.second);
          const Store source(&b.data[lock.first], &b.data[lock.first] + lock.second);
          u.hResource = b.handle;
          u.DstBox = {lock.first, 0, lock.first + lock.second, 1, 0, 1};
@@ -789,12 +885,14 @@ Check9::write(BufferRef &b)
       }
    default: {
       BufferRef &from = b.index_size ? *any(indices_) : *any(vertices_);
-      if (from.index_size != b.index_size) return;
-      const UINT bytes = unit * (1 + pick(std::min<UINT>(4000, std::min(size, UINT(from.data.size()))) / unit));
-      const UINT src = pick((from.data.size() - bytes) / unit + 1) * unit, dst = pick((size - bytes) / unit + 1) * unit;
+      if (from.index_size != b.index_size || &from == held_.buffer) return;
+      const UINT bytes = unit * (1 + pick(std::min(4000u, std::min(size, from.valid)) / unit));
+      const UINT src = pick((from.valid - bytes) / unit + 1) * unit;
+      const UINT dst = std::min(b.valid, pick((size - bytes) / unit + 1) * unit);
       const D3DDDIARG_BUFFERBLT1 c = {b.handle, from.handle, dst, {src, bytes}, 0};
       d3d_->check(ddi.pfnBufBlt1(d3d_->handle, &c), "BufBlt1");
       memmove(&b.data[dst], &from.data[src], bytes);
+      known(dst + bytes);
       return;
    }
    }
@@ -805,7 +903,8 @@ void
 Check9::write_texture(TextureRef &t)
 {
    const unsigned l = pick(t.levels.size());
-   Level &level = t.levels[l];
+   const auto changed = std::make_shared<Level>(*t.levels[l]);
+   Level &level = *changed;
    RECT r = {0, 0, LONG(level.width), LONG(level.height)};
    if (chance(50)) {
       r.left = pick(level.width);
@@ -829,6 +928,7 @@ Check9::write_texture(TextureRef &t)
    u.hResource = t.handle;
    u.SubResourceIndex = l;
    d3d_->check(d3d_->ddi.pfnUnlock(d3d_->handle, &u), "Unlock(texture)");
+   t.levels[l] = changed;
 }
 
 void
@@ -987,7 +1087,7 @@ Check9::look_at(const QueryRef &q)
       error("a query which %s reported 0x%08x", q.active ? "is active" : "has ended", unsigned(hr));
    if (hr != S_OK) return false;
    if (executed_ < q.draws)
-      error("a query was ready after %" PRIu64 " of %" PRIu64 " draws", executed_, q.draws);
+      error("a query was ready after %" PRIu64 " of %" PRIu64 " draws", executed_.load(), q.draws);
    if (samples != DWORD(q.vertices))
       error("a query counted %u of %" PRIu64 " samples", unsigned(samples), q.vertices);
    seen.queries++;
@@ -1019,11 +1119,54 @@ Check9::query()
    }
 }
 
+/* The end of a frame. The runtime may come back before it is through, even
+ * with the next one. */
+void
+Check9::present()
+{
+   const bool nested = chance(30);
+   unsigned inside = 0;
+   d3d_->showing = [&] {
+      if (inside++ || !nested) return;
+      d3d_->state(D3DRS_LASTPIXEL, TRUE); /* as it is */
+      d3d_->flush();
+      d3d_->present();
+   };
+   emptied_ = 0;
+   const uint64_t uploads = d3d_->later();
+   d3d_->present();
+   d3d_->showing = nullptr;
+   if (inside != 1u + nested) error("Present called the runtime %u times", inside);
+   if (emptied_ != (traces_ && d3d_->queued())) error("%u events about the calls before a Present", emptied_);
+   seen.later += d3d_->later() - uploads;
+   seen.presents++;
+}
+
+/* Of the events of the driver only the one which belongs to its queue. */
+void
+Check9::traced(unsigned number, const void *data, size_t bytes)
+{
+   constexpr uint32_t LEGACY9_QUEUE = 8; /* TGD3D_TIMING_LEGACY9_QUEUE, which not every tree has */
+   tgd3d_trace_timing t = {};
+   if (number != TGD3D_TRACE_TIMING || bytes != sizeof(t)) return;
+   memcpy(&t, data, sizeof(t));
+   if (t.kind != LEGACY9_QUEUE) return;
+   HOST_CHECK(!driver_thread && t.result == S_OK && t.completed <= t.sequence);
+   emptied_++;
+   const bool told = t.qpc[1];
+   const uint64_t stopped = told ? t.qpc[1] : t.qpc[0], knows = told ? t.qpc[2] : t.qpc[0];
+   HOST_CHECK(t.qpc[0] && t.qpc[0] <= stopped && stopped <= knows && knows <= t.qpc[3] && told == bool(t.qpc[2]));
+   HOST_CHECK(t.value[0] <= t.value[2] && t.value[2] <= t.value[1]);
+   const uint32_t offers = t.value[3] >> 32, waits = t.value[4] >> 32, sleeps = uint32_t(t.value[4]);
+   HOST_CHECK(t.value[5] <= 3 && t.value[5] != 2 && offers >= unsigned(told) && offers >= waits && waits >= sleeps);
+   HOST_CHECK(waits >= (t.value[5] & 1) && sleeps >= t.value[5] >> 1 && (told || !t.value[5]));
+}
+
 /* One change to what the next draw should see. */
 void
 Check9::step()
 {
-   switch (pick(24)) {
+   switch (pick(calm_ ? 19 : 24)) {
    case 0: case 1: case 2: case 3: set_constants(); break;
    case 4: case 5: bind_texture(); break;
    case 6: case 7: bind_stream(pick(3)); break;
@@ -1045,17 +1188,22 @@ Check9::step()
    case 19: write_texture(*textures_[pick(6)]); break;
    case 20: if (chance(40)) d3d_->clear(++serial_, false); break;
    case 21: if (chance(30)) replace(); break;
-   case 22: if (chance(30)) d3d_->flush(); break;
+   case 22: if (chance(60)) chance(50) ? d3d_->flush() : present(); break;
    default:
       if (chance(25)) {
-         set_latency(pick(4));
-         late_ = chance(80);
+         const unsigned submissions = pick(4);
+         const bool late = chance(80);
+         d3d_->then([this, submissions, late] {
+            set_latency(submissions);
+            late_ = late;
+         });
       }
       break;
    }
 }
 
-/* Vertices from the start of the bound streams which all of them have. */
+/* Vertices from the start of the bound streams which all of them have, as far
+ * as the application knows what is there. */
 UINT
 Check9::available() const
 {
@@ -1064,8 +1212,8 @@ Check9::available() const
       const UINT extent = now_.declaration->extent[i];
       const auto &s = now_.stream[i];
       if (!extent) continue;
-      if (!s.buffer || s.offset + extent > s.buffer->data.size()) return 0;
-      const UINT64 have = (s.buffer->data.size() - s.offset - extent) / s.stride + 1;
+      if (!s.buffer || s.offset + extent > s.buffer->valid) return 0;
+      const UINT64 have = (s.buffer->valid - s.offset - extent) / s.stride + 1;
       if (now_.declaration->instanced == int(i)) {
          if (have < 16) return 0;
       } else count = std::min(count, have);
@@ -1115,7 +1263,7 @@ Check9::pixel_identity(const Shader &pixel, const Shader &vertex)
       if (!IoMap::checkCompatibility(ShaderStage::eVertex, *producer->outputs, ShaderStage::ePixel,
                                      *pixel.legacy->reflection()->inputs, true))
          error("the pixel shader reads something else than the vertex shader writes");
-      auto *dev = static_cast<legacy9::LegacyDevice *>(d3d_->handle);
+      auto *dev = d3d_->driver();
       alignas(Shader) char storage[sizeof(Shader)];
       d3d_->check(create_legacy9_shader(state(), version, reinterpret_cast<Shader *>(storage)), "a linked pixel shader");
       if (machine_code(pixel) != machine_code(*reinterpret_cast<Shader *>(storage)))
@@ -1126,24 +1274,64 @@ Check9::pixel_identity(const Shader &pixel, const Shader &vertex)
    return known.first->second;
 }
 
-/* Keeps what the draw just made should find. `vertices` has the number of
+/* For a draw which the application makes now. `vertices` has the number of
  * every vertex in the order they are drawn. */
+std::shared_ptr<const Drawn>
+Check9::drawn(UINT count, const std::vector<uint32_t> &vertices, const Source &streams, const UINT (&strides)[3])
+{
+   const auto d = std::make_shared<Drawn>();
+   d->number = draws_++;
+   d->count = count;
+   d->instances = now_.instances;
+   std::copy(std::begin(strides), std::end(strides), d->strides);
+   const DeclarationRef &declaration = *now_.declaration;
+   d->instanced = declaration.instanced;
+   for (const auto &c : declaration.elements) {
+      Drawn::Element e = {c, {}};
+      const unsigned bytes = bytes_of(c.Type);
+      const bool instance = declaration.instanced == int(c.Stream);
+      const unsigned records = instance ? now_.instances : count;
+      e.data.resize(size_t(bytes) * records);
+      for (unsigned k = 0; k < records; k++) {
+         const uint64_t vertex = instance ? k / now_.divisor : vertices[k];
+         memcpy(&e.data[k * bytes], streams[c.Stream] + vertex * strides[c.Stream] + c.Offset, bytes);
+      }
+      d->elements.push_back(std::move(e));
+   }
+   if (now_.vertex && !declaration.transformed) d->shader[0] = *now_.vertex;
+   if (now_.pixel) d->shader[1] = *now_.pixel;
+   d->registers = now_;
+   for (unsigned i = 0; i < 16; i++)
+      if (const TextureRef *t = now_.texture[i]) d->texture[i] = {t->handle, t->levels};
+   d->target = now_.target->handle;
+   d->width = now_.target->width;
+   d->height = now_.target->height;
+   for (QueryRef &q : queries_)
+      if (q.active) q.vertices += uint64_t(count) * now_.instances;
+   seen.fixed += !d->shader[0].handle || !d->shader[1].handle;
+   seen.instanced += now_.instances > 1;
+   draws_expected_++;
+   return d;
+}
+
+/* Keeps what the GPU should find of the draw which the driver has just made. */
 void
-Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &streams, const UINT (&strides)[3])
+Check9::expect(const Drawn &d)
 {
    Device *dev = state();
    ExpectDraw e;
-   e.number = draws_++;
+   const UINT count = d.count;
+   [[maybe_unused]] const UINT (&strides)[3] = d.strides;
+   e.number = d.number;
    e.count = count;
-   e.instances = now_.instances;
-   const DeclarationRef &d = *now_.declaration;
+   e.instances = d.instances;
    const auto &signature = *dev->stage[STAGE_VS].shader->legacy->reflection();
    for (uint32_t i = 0; i < signature.attributeCount; i++) {
       const auto &input = signature.attributes[i];
       if (!(dev->stage[STAGE_VS].shader->inputRegisters & 1u << input.location)) continue;
       ExpectAttribute a;
       a.location = input.location;
-      const D3DDDIVERTEXELEMENT *element = nullptr;
+      const Drawn::Element *element = nullptr;
       for (const auto &c : d.elements)
          if (UINT(c.Usage) == input.usage && c.UsageIndex == input.index) element = &c;
       if (!element) {
@@ -1156,20 +1344,13 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
       }
       a.bytes = bytes_of(element->Type);
       a.instance = d.instanced == int(element->Stream);
-      const unsigned records = a.instance ? now_.instances : count;
-      a.data.resize(size_t(a.bytes) * records);
-      for (unsigned k = 0; k < records; k++) {
-         const uint64_t vertex = a.instance ? k / now_.divisor : vertices[k];
-         memcpy(&a.data[k * a.bytes], streams[element->Stream] + vertex * strides[element->Stream] + element->Offset, a.bytes);
-      }
+      a.data = element->data;
       e.attributes.push_back(std::move(a));
    }
 
    const ShaderRef *application[STAGE_PS + 1] = {};
-   application[STAGE_VS] = d.transformed ? nullptr : now_.vertex;
-   application[STAGE_PS] = now_.pixel;
-   seen.fixed += !application[STAGE_VS] || !application[STAGE_PS];
-   seen.instanced += now_.instances > 1;
+   if (d.shader[0].handle) application[STAGE_VS] = &d.shader[0];
+   if (d.shader[1].handle) application[STAGE_PS] = &d.shader[1];
    for (const Stage s : {STAGE_VS, STAGE_GS, STAGE_PS}) {
       const Shader *shader = dev->stage[s].shader;
       ExpectStage &out = e.stage[s];
@@ -1183,7 +1364,7 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
          const auto identity = shader->legacy->identity();
          out.identity = s == STAGE_PS ? pixel_identity(*shader, *dev->stage[STAGE_VS].shader) :
                                         hash(identity.data(), identity.size());
-         if (a && shader->legacy->code() != a->code)
+         if (a && shader->legacy->code() != *a->code)
             error("%s is not the application's shader", stage_name[s]);
       }
       const auto reflection = s == STAGE_GS ? nullptr : shader->legacy->reflection();
@@ -1196,14 +1377,14 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
          } else if (slot == unsigned(legacy9::ShaderBuffer::Float) && a) {
             const unsigned side = s == STAGE_PS;
             const unsigned end = a->desc.relative ? 256 : a->desc.constants;
-            const auto *values = now_.floats[side][0].data();
+            const auto *values = d.registers.floats[side][0].data();
             c.values.assign(values, values + end * 4);
          } else if (slot == unsigned(legacy9::ShaderBuffer::Float)) {
             c.bytes = 16 * registers_read(shader->legacy->code(), 256);
          } else if (slot == unsigned(legacy9::ShaderBuffer::Int) && a) {
-            c.values.assign(now_.integer.begin(), now_.integer.end());
+            c.values.assign(d.registers.integer.begin(), d.registers.integer.end());
          } else if (slot == unsigned(legacy9::ShaderBuffer::Bool) && a) {
-            c.values.assign(1, now_.boolean);
+            c.values.assign(1, d.registers.boolean);
          } else {
             c.bytes = reflection->bufferBytes[slot];
          }
@@ -1215,36 +1396,43 @@ Check9::expect(UINT count, const std::vector<uint32_t> &vertices, const Source &
          t.sampler = __builtin_ctz(mask);
          if (!(shader->srvMask[legacy9::shader_texture_slot(t.sampler, 0) / 32] >> legacy9::shader_texture_slot(t.sampler, 0) % 32 & 1))
             continue;
-         if (const TextureRef *texture = now_.texture[t.sampler]) {
-            t.address = address(texture->handle);
-            for (const Level &l : texture->levels) t.levels.push_back(std::make_shared<Level>(l));
+         if (const auto &texture = d.texture[t.sampler]; texture.handle) {
+            t.address = address(texture.handle);
+            t.levels = texture.levels;
          }
          out.textures.push_back(std::move(t));
       }
    }
-   e.target = address(now_.target->handle);
-   e.width = now_.target->width;
-   e.height = now_.target->height;
-   for (QueryRef &q : queries_)
-      if (q.active) q.vertices += uint64_t(e.count) * e.instances;
+   e.target = address(d.target);
+   e.width = d.width;
+   e.height = d.height;
    expected_.push_back(std::move(e));
-   draws_expected_++;
 }
 
-/* The first vertex which begins behind the end of stream 0. All declarations
- * have the position there, so no draw can use it. */
-UINT
-Check9::beyond() const
+void
+Check9::answered(HRESULT hr, HRESULT expected, const char *what, unsigned kind)
 {
-   const auto &s = now_.stream[0];
-   return (UINT(s.buffer->data.size()) - s.offset + s.stride - 1) / s.stride;
+   const bool waits = d3d_->queued();
+   if (waits && FAILED(d3d_->without_late(hr)))
+      error("%s (%u) returned %08x, which is no answer to any draw", what, kind, unsigned(hr));
+   d3d_->then([=] {
+      const HRESULT answer = waits ? d3d_->drawn() : hr;
+      if (answer != expected) error("%s (%u) returned %08x instead of %08x", what, kind, unsigned(answer), unsigned(expected));
+   });
 }
 
-/* The number of vertices of which the streams hold everything that the vertex
- * shader of the draw just made reads. */
+/* The first vertex which begins behind the end of stream 0: all declarations
+ * have the position there, so no draw can use it. Or the first one of which
+ * the streams do not hold everything that the vertex shader of the last draw
+ * reads, for which the driver has to get to that. */
 UINT
-Check9::readable() const
+Check9::limit(Reach reach)
 {
+   if (reach == Beyond) {
+      const auto &s = now_.stream[0];
+      return (UINT(s.buffer->data.size()) - s.offset + s.stride - 1) / s.stride;
+   }
+   d3d_->finish();
    const DeclarationRef &d = *now_.declaration;
    const Shader &shader = *state()->stage[STAGE_VS].shader;
    const auto &signature = *shader.legacy->reflection();
@@ -1263,17 +1451,17 @@ Check9::readable() const
 
 /* Draws like one which is allowed but for one thing. Each of them has to be
  * refused for the right reason or to do nothing; the draws which follow show
- * whether one left something behind. The vertex number `limit` and those
- * above it are out of bounds. */
+ * whether one left something behind. */
 void
-Check9::refused(const D3DDDIARG_DRAWINDEXEDPRIMITIVE &good, uint32_t low, uint32_t high, UINT count, UINT limit)
+Check9::refused(const D3DDDIARG_DRAWINDEXEDPRIMITIVE &good, uint32_t low, uint32_t high, UINT count, Reach reach)
 {
    constexpr UINT most = 0xfffff; /* vertices and primitives, as the caps say */
    const BufferRef &b = *now_.indices;
    auto d = good;
    HRESULT expected = E_INVALIDARG;
-   HANDLE locked = nullptr;
+   const BufferRef *locked = nullptr;
    const unsigned kind = pick(14);
+   if (calm_ && (kind == 7 || kind == 11 || kind == 12)) return;
    switch (kind) {
    case 0: d.PrimitiveCount = 0; expected = S_OK; break;
    case 1: d.PrimitiveCount = most + 1 + pick(1000); expected = D3DERR_INVALIDCALL; break;
@@ -1282,7 +1470,7 @@ Check9::refused(const D3DDDIARG_DRAWINDEXEDPRIMITIVE &good, uint32_t low, uint32
    case 4: d.NumVertices = most + 2 - d.MinIndex; break;
    case 5: d.StartIndex = UINT(b.data.size()) / b.index_size - count + 1 + pick(3); break;
    case 6: d.StartIndex = UINT32_MAX - pick(200); break;
-   case 7: d.BaseVertexIndex = INT(limit - d.NumVertices + 1) - INT(d.MinIndex); break;
+   case 7: d.BaseVertexIndex = INT(limit(reach) - d.NumVertices + 1) - INT(d.MinIndex); break;
    case 8: d.BaseVertexIndex = -INT(d.MinIndex) - 1 - INT(pick(3)); break;
    case 9: /* The range misses the lowest of the indices, or the highest one. */
       if (high == low) return;
@@ -1290,24 +1478,28 @@ Check9::refused(const D3DDDIARG_DRAWINDEXEDPRIMITIVE &good, uint32_t low, uint32
       d.NumVertices = high - low;
       break;
    case 10: d.MinIndex = most + 1 + pick(10); d.NumVertices = 1; break;
-   case 11: case 12: locked = kind == 11 ? now_.stream[0].buffer->handle : b.handle; expected = D3DERR_INVALIDCALL; break;
+   case 11: case 12:
+      locked = kind == 11 ? now_.stream[0].buffer : &b;
+      if (locked == held_.buffer) return;
+      expected = D3DERR_INVALIDCALL;
+      break;
    case 13: d3d_->indices(nullptr, 0); expected = D3DERR_INVALIDCALL; break;
    }
-   if (locked) d3d_->lock(locked, 0, 4, Device9::ReadOnly);
-   const HRESULT hr = d3d_->ddi.pfnDrawIndexedPrimitive(d3d_->handle, &d);
-   if (locked) d3d_->unlock(locked);
+   if (locked) d3d_->lock(locked->handle, 0, 4, Device9::ReadOnly);
+   answered(d3d_->ddi.pfnDrawIndexedPrimitive(d3d_->handle, &d), expected, "a wrong indexed draw", kind);
+   if (locked) d3d_->unlock(locked->handle);
    if (kind == 13) d3d_->indices(b.handle, b.index_size);
-   if (hr != expected) error("a wrong indexed draw (%u) returned %08x instead of %08x", kind, unsigned(hr), unsigned(expected));
    seen.refused++;
 }
 
 void
-Check9::refused(const D3DDDIARG_DRAWPRIMITIVE &good, UINT limit)
+Check9::refused(const D3DDDIARG_DRAWPRIMITIVE &good, Reach reach)
 {
    constexpr UINT most = 0xfffff;
    auto d = good;
    HRESULT expected = E_INVALIDARG;
    const unsigned kind = pick(6);
+   if (calm_ && (kind == 3 || kind == 5)) return;
    switch (kind) {
    case 0: d.PrimitiveCount = 0; expected = S_OK; break;
    case 1: d.PrimitiveCount = most + 1 + pick(1000); expected = D3DERR_INVALIDCALL; break;
@@ -1315,22 +1507,24 @@ Check9::refused(const D3DDDIARG_DRAWPRIMITIVE &good, UINT limit)
    case 3: {
       const UINT count = d.PrimitiveType == D3DPT_POINTLIST ? 1 : d.PrimitiveType == D3DPT_LINELIST || d.PrimitiveType == D3DPT_LINESTRIP ? 2 : 3;
       d.PrimitiveCount = 1;
-      d.VStart = limit - count + 1;
+      d.VStart = limit(reach) - count + 1;
       break;
    }
    case 4: d.VStart = UINT32_MAX - pick(200); break;
-   case 5: d3d_->lock(now_.stream[0].buffer->handle, 0, 4, Device9::ReadOnly); expected = D3DERR_INVALIDCALL; break;
+   case 5:
+      if (now_.stream[0].buffer == held_.buffer) return;
+      expected = D3DERR_INVALIDCALL;
+      break;
    }
-   const HRESULT hr = d3d_->ddi.pfnDrawPrimitive(d3d_->handle, &d, nullptr);
+   if (kind == 5) d3d_->lock(now_.stream[0].buffer->handle, 0, 4, Device9::ReadOnly);
+   answered(d3d_->ddi.pfnDrawPrimitive(d3d_->handle, &d, nullptr), expected, "a wrong draw", kind);
    if (kind == 5) d3d_->unlock(now_.stream[0].buffer->handle);
-   if (hr != expected) error("a wrong draw (%u) returned %08x instead of %08x", kind, unsigned(hr), unsigned(expected));
    seen.refused++;
 }
 
 void
 Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
 {
-   auto &ddi = d3d_->ddi;
    const bool indexed = now_.indices && type != D3DPT_POINTLIST && (chance(60) || now_.declaration->instanced >= 0);
    if (now_.declaration->instanced >= 0 && !indexed) return;
    const UINT have = available();
@@ -1342,8 +1536,8 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
    if (indexed) {
       const BufferRef &b = *now_.indices;
       const UINT size = b.index_size;
-      if (uint64_t(count) * size > b.data.size()) return;
-      const UINT start = pick(b.data.size() / size - count + 1);
+      if (uint64_t(count) * size > b.valid) return;
+      const UINT start = pick(b.valid / size - count + 1);
       low = UINT32_MAX;
       high = 0;
       for (UINT k = 0; k < count; k++) {
@@ -1358,39 +1552,43 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
       const UINT more = pick(have - (high - low)), below = std::min(low, pick(more + 1));
       const UINT minimum = low - below, range = high - minimum + 1 + (more - below);
       base = int64_t(pick(have - range + 1)) - minimum;
-      const D3DDDIARG_DRAWINDEXEDPRIMITIVE d = {type, INT(base), minimum, range, start, primitives};
-      if (chance(10)) refused(d, low, high, count, beyond());
-      d3d_->check(ddi.pfnDrawIndexedPrimitive(d3d_->handle, &d), "DrawIndexedPrimitive");
+      indexed_draw = {type, INT(base), minimum, range, start, primitives};
+      if (chance(10)) refused(indexed_draw, low, high, count, Beyond);
       now_.indices->referred.push_back({start * size, (start + count) * size});
-      indexed_draw = d;
    } else {
       if (count > have) return;
       base = pick(have - count + 1);
-      const D3DDDIARG_DRAWPRIMITIVE d = {type, UINT(base), primitives};
-      if (chance(10)) refused(d, beyond());
-      d3d_->check(ddi.pfnDrawPrimitive(d3d_->handle, &d, nullptr), "DrawPrimitive");
+      plain_draw = {type, UINT(base), primitives};
+      if (chance(10)) refused(plain_draw, Beyond);
       for (UINT k = 0; k < count; k++) vertices[k] = k;
-      plain_draw = d;
    }
    for (auto &v : vertices) v = uint32_t(v + base);
    Source streams = {};
    UINT strides[3] = {};
+   bool locked = held_.buffer && indexed && held_.buffer == now_.indices;
    for (unsigned i = 0; i < 3; i++) {
       const auto &s = now_.stream[i];
       const UINT extent = now_.declaration->extent[i];
       if (!extent) continue;
+      locked |= s.buffer == held_.buffer;
       streams[i] = s.buffer->data.data() + s.offset;
       strides[i] = s.stride;
       const bool instance = now_.declaration->instanced == int(i);
       const UINT from = instance ? 0 : UINT(low + base), to = instance ? (now_.instances - 1) / now_.divisor : UINT(high + base);
       s.buffer->referred.push_back({s.offset + from * s.stride, s.offset + to * s.stride + extent});
    }
-   expect(count, vertices, streams, strides);
+   seen.locked += locked;
+   const auto expected = drawn(count, vertices, streams, strides);
+   if (indexed)
+      answered(d3d_->ddi.pfnDrawIndexedPrimitive(d3d_->handle, &indexed_draw), S_OK, "DrawIndexedPrimitive");
+   else
+      answered(d3d_->ddi.pfnDrawPrimitive(d3d_->handle, &plain_draw, nullptr), S_OK, "DrawPrimitive");
+   d3d_->then([this, expected] { expect(*expected); });
    if (chance(10)) {
       if (indexed)
-         refused(indexed_draw, low, high, count, readable());
+         refused(indexed_draw, low, high, count, Readable);
       else
-         refused(plain_draw, readable());
+         refused(plain_draw, Readable);
    }
 }
 
@@ -1399,7 +1597,6 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
 void
 Check9::draw_user(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
 {
-   auto &ddi = d3d_->ddi;
    const DeclarationRef &d = *now_.declaration;
    if (d.extent[1] || d.extent[2]) return;
    const UINT stride = (d.extent[0] + 3 + 4 * pick(3)) & ~3u;
@@ -1408,22 +1605,22 @@ Check9::draw_user(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
    std::vector<uint32_t> vertices(count);
    std::vector<uint16_t> indices(count);
    const bool indexed = type != D3DPT_POINTLIST && chance(50);
+   uint32_t low = 80, high = 0;
+   for (UINT k = 0; k < count; k++) {
+      vertices[k] = indices[k] = indexed ? pick(80) : k;
+      low = std::min(low, vertices[k]);
+      high = std::max(high, vertices[k]);
+   }
+   const auto expected = drawn(count, vertices, {data.data(), nullptr, nullptr}, {stride, 0, 0});
    d3d_->user_stream(0, data.data(), stride);
    if (indexed) {
-      uint32_t low = 80, high = 0;
-      for (UINT k = 0; k < count; k++) {
-         vertices[k] = indices[k] = pick(80);
-         low = std::min(low, vertices[k]);
-         high = std::max(high, vertices[k]);
-      }
       const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 a = {type, 0, low, high - low + 1, 0, primitives};
-      d3d_->check(ddi.pfnDrawIndexedPrimitive2(d3d_->handle, &a, 2, indices.data(), nullptr), "DrawIndexedPrimitive2");
+      answered(d3d_->ddi.pfnDrawIndexedPrimitive2(d3d_->handle, &a, 2, indices.data(), nullptr), S_OK, "DrawIndexedPrimitive2");
    } else {
-      for (UINT k = 0; k < count; k++) vertices[k] = k;
       const D3DDDIARG_DRAWPRIMITIVE2 a = {type, 0, primitives};
-      d3d_->check(ddi.pfnDrawPrimitive2(d3d_->handle, &a), "DrawPrimitive2");
+      answered(d3d_->ddi.pfnDrawPrimitive2(d3d_->handle, &a), S_OK, "DrawPrimitive2");
    }
-   expect(count, vertices, {data.data(), nullptr, nullptr}, {stride, 0, 0});
+   d3d_->then([this, expected] { expect(*expected); });
    seen.user++;
    std::fill(data.begin(), data.end(), 0xee);
    std::fill(indices.begin(), indices.end(), 0xeeee);
@@ -1477,6 +1674,14 @@ void
 Check9::series()
 {
    BufferRef &b = *any(vertices_);
+   if (held_.buffer == &b) release();
+   if (const UINT first = b.valid, rest = b.data.size() - first; rest) {
+      fill(b.data, first, rest, 0);
+      memcpy(d3d_->lock(b.handle, first, rest, Device9::Plain), &b.data[first], rest);
+      d3d_->unlock(b.handle);
+      b.valid = b.data.size();
+      b.referred.clear();
+   }
    now_.declaration = declarations_[chance(50) ? 1 : 3].get();
    d3d_->check(d3d_->ddi.pfnSetVertexShaderDecl(d3d_->handle, now_.declaration->handle), "SetVertexShaderDecl");
    const UINT half = UINT(b.data.size() / 2) & ~3u;
@@ -1506,18 +1711,31 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
       serial_ = extents_ = 0;
       draws_expected_ = 0;
       {
-         Device9 device(adapter, threads_allowed_);
+         static const Device9::Watch paces[] = {{512, 4096, 30, 0}, {1, 1, 30, 0}, {64, 256, 0, 8}, {1, 64, 200, 40}};
+         traces_ = seed % 3 == 1;
+         trace_control(traces_ ? 4 : 0, 1);
+         Device9 device(adapter, threads_allowed_, &paces[seed / 2 % 4]);
          d3d_ = &device;
          now_ = {};
          create();
          bind_target();
          for (unsigned i = 0; i < 3; i++) bind_stream(i);
+         calm_ = 0;
          for (unsigned i = 0; i < operations && !failed(); i++) {
+            if (calm_) {
+               calm_--;
+            } else if (chance(2)) {
+               release();
+               calm_ = 10 + pick(150);
+            }
             for (unsigned n = pick(4); n; n--) step();
-            if (chance(20)) query();
+            if (chance(calm_ ? 4 : 20)) query();
             draw();
-            if (chance(1)) series();
+            if (!calm_ && chance(1)) series();
          }
+         release();
+         device.finish();
+         seen.by_others += device.drawn_by_others();
          /* Every other run destroys the device while the last commands are not
           * even submitted. */
          if (!failed() && seed % 2) {
@@ -1548,9 +1766,13 @@ Check9::report() const
           gpu_.handles, gpu_.descriptors);
    printf("pixel shaders drawn as created %" PRIu64 ", linked to the vertex shader %" PRIu64 "; %" PRIu64
           " pairs have the same machine code either way\n", s.created, s.linked, s.compared);
-   printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), late submissions %" PRIu64
-          ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises, s.discards, gpu_.late, s.refused,
-          s.queries);
+   printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), draws from locked buffers %" PRIu64
+          ", late submissions %" PRIu64 ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises,
+          s.discards, s.locked, gpu_.late, s.refused, s.queries);
+   printf("frames ended %" PRIu64 "\n", s.presents);
+   if (s.by_others)
+      printf("draws which a thread of the driver has made %" PRIu64 ", buffers completed between frames %" PRIu64 "\n",
+             s.by_others, s.later);
 }
 
 }

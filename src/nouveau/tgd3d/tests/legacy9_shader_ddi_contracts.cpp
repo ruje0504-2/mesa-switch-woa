@@ -10,12 +10,18 @@
 #include "tgd3d_legacy9_blend.h"
 #include "tgd3d_legacy9_depth.h"
 #include "tgd3d_legacy9_fixed.h"
+#include "tgd3d_legacy9_queue.h"
+#include "call_queue_test.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <random>
+#include <thread>
 
 void shader_cache_fail_next_new();
 int program_fail_new_after(int count);
@@ -23,10 +29,11 @@ int program_fail_new_after(int count);
 namespace {
 using namespace tgd3d;
 using namespace tgd3d::legacy9;
-unsigned checks, creates, destroys, attempts;
+std::atomic<unsigned> checks;
+unsigned creates, destroys, attempts;
 uint64_t completed;
 VkResult backendResult;
-#define CHECK(x) do { ++checks; if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::abort(); } } while (0)
+#define CHECK(x) do { checks.fetch_add(1, std::memory_order_relaxed); if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::abort(); } } while (0)
 
 struct Fixture {
    Adapter adapter;
@@ -417,7 +424,7 @@ struct NativeFixture : Fixture {
                   desc->pMipInfoList[0].TexelWidth == sizeof(uint32_t));
             }
             CHECK((desc->BindFlags == D3D10_DDI_BIND_VERTEX_BUFFER || desc->BindFlags == D3D10_DDI_BIND_INDEX_BUFFER) &&
-               !desc->MapFlags && desc->pInitialDataUP);
+               !desc->MapFlags && (desc->pInitialDataUP || nativeIo->owner->queued));
             if (nativeIo->failBufferCreate || (desc->BindFlags == D3D10_DDI_BIND_INDEX_BUFFER && nativeIo->failIndexCreate)) {
                nativeIo->failBufferCreate = nativeIo->failIndexCreate = false;
                nativeIo->owner->error = E_OUTOFMEMORY;
@@ -432,10 +439,12 @@ struct NativeFixture : Fixture {
          r->kind = ResKind::Buffer;
          r->size = r->width = desc->pMipInfoList[0].TexelWidth;
          CHECK(r->bind == D3D10_DDI_BIND_CONSTANT_BUFFER || r->bind == D3D10_DDI_BIND_VERTEX_BUFFER || r->bind == D3D10_DDI_BIND_INDEX_BUFFER);
-         CHECK(nativeIo->memory.emplace(r, std::vector<BYTE>(r->width)).second);
+         CHECK(nativeIo->memory.emplace(r, std::vector<BYTE>(r->width, BYTE(desc->pInitialDataUP || r->usage == D3D10_DDI_USAGE_DYNAMIC ? 0 : 0xcd))).second);
          if (desc->pInitialDataUP) {
             std::memcpy(nativeIo->memory.at(r).data(), desc->pInitialDataUP->pSysMem, r->width);
             nativeIo->bufferUploadBytes += r->width;
+         }
+         if (r->usage != D3D10_DDI_USAGE_DYNAMIC) {
             ++nativeIo->residentCreates;
             if (r->bind == D3D10_DDI_BIND_INDEX_BUFFER) ++nativeIo->indexCreates;
          }
@@ -7766,6 +7775,7 @@ void native_sampler_slots()
    CHECK(t.pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
 }
 #include "legacy9_index_window.inc"
+#include "legacy9_call_queue.inc"
 }
 
 void legacy9_shader_ddi_contracts()
@@ -7854,6 +7864,7 @@ void legacy9_shader_ddi_contracts()
    native_buffer_reuse();
    native_locked_draws();
    native_nested_locks();
+   queued_device_contracts();
    for (uint32_t seed = 1; seed <= 4; ++seed) native_buffer_streams(seed);
    shader_storage_rebind();
    native_index_windows(true);
@@ -7896,5 +7907,5 @@ void legacy9_shader_ddi_contracts()
    native_system_surface_notifications();
    native_compressed_updates();
    CHECK(destroys == creates);
-   std::printf("legacy9 shader DDI: %u CPU checks passed (counting backend, no pixels)\n", checks);
+   std::printf("legacy9 shader DDI: %u CPU checks passed (counting backend, no pixels)\n", checks.load());
 }

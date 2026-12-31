@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "tgd3d_legacy9.h"
+#include "tgd3d_legacy9_queue.h"
+#include <algorithm>
 #include <cstddef>
 #include <cmath>
 #include <cstring>
@@ -7,6 +9,8 @@
 
 using namespace tgd3d;
 using namespace tgd3d::legacy9;
+
+static void do_late_chores(LegacyDevice *dev);
 
 namespace {
 
@@ -129,9 +133,14 @@ HRESULT create_buffer(LegacyDevice *dev, D3DDDIARG_CREATERESOURCE *args, bool di
    if (args->Pool == D3DDDIPOOL_SYSTEMMEM && desc.pSysMem) {
       res->external = static_cast<BYTE *>(const_cast<void *>(desc.pSysMem));
    } else {
-      res->ownedBytes.reset(new (std::nothrow) BYTE[desc.Width]());
+      res->ownedBytes.reset(new (std::nothrow) BYTE[QueuedSurface::bytes(desc.Width)]());
       if (!res->ownedBytes) return E_OUTOFMEMORY;
       if (desc.pSysMem) std::memcpy(res->ownedBytes.get(), desc.pSysMem, desc.Width);
+      if (dev->queued && args->Flags.Dynamic && res->lockable) {
+         res->concurrent = true;
+         res->queued.width = desc.Width;
+         res->queued.newest = res->ownedBytes.get();
+      }
    }
    return finish_surface(res, args->hResource);
 }
@@ -524,11 +533,10 @@ HRESULT APIENTRY clear(HANDLE h, const D3DDDIARG_CLEAR *args, UINT count, const 
 HRESULT APIENTRY color_fill(HANDLE h, const D3DDDIARG_COLORFILL *args)
 {
    if (!h || !args || !args->hResource) return E_INVALIDARG;
-   if (args->Flags.Value) return D3DERR_NOTAVAILABLE;
    auto *dev = static_cast<LegacyDevice *>(h);
    auto *res = find_surface(dev, args->hResource);
-   if (!res || args->SubResourceIndex >= res->subresources() ||
-       !valid_rect(res, args->DstRect, args->SubResourceIndex)) return E_INVALIDARG;
+   const HRESULT hr = check_fill(res, args);
+   if (FAILED(hr)) return hr;
    return color_clear(res, args->SubResourceIndex, args->Color, 1, &args->DstRect);
 }
 
@@ -602,12 +610,8 @@ HRESULT APIENTRY blt(HANDLE h, const D3DDDIARG_BLT *args)
    auto *dev = static_cast<LegacyDevice *>(h);
    src = find_surface(dev, args->hSrcResource);
    dst = find_surface(dev, args->hDstResource);
-   if (!src || !dst) return traced(E_INVALIDARG);
-   D3DDDI_BLTFLAGS allowed{}; allowed.Point = 1;
-   if (src->samples > 1 && dst->samples == 1) allowed.Linear = 1;
-   if (args->Flags.Value & ~allowed.Value) return traced(D3DERR_NOTAVAILABLE);
-   const HRESULT hr = copy_color(dst, args->DstSubResourceIndex, args->DstRect,
-                                 src, args->SrcSubResourceIndex, args->SrcRect);
+   HRESULT hr = check_blt(dst, src, args);
+   if (SUCCEEDED(hr)) hr = copy_color(dst, args->DstSubResourceIndex, args->DstRect, src, args->SrcSubResourceIndex, args->SrcRect);
    return FAILED(hr) || src->format != dst->format ? traced(hr) : hr;
 }
 
@@ -921,6 +925,7 @@ HRESULT APIENTRY present1(HANDLE h, D3DDDIARG_PRESENT1 *arg)
    one.DstSubResourceIndex = arg->DstSubResourceIndex;
    one.Flags = arg->Flags;
    one.FlipInterval = arg->FlipInterval;
+   do_late_chores(static_cast<LegacyDevice *>(h));
    // The D3D9 runtime retains its dirty rectangles and flip interval. Its
    // WDDM 2.0 present callback takes the resolved allocation handles.
    return present_single(h, &one, arg->SrcResources);
@@ -953,12 +958,6 @@ HRESULT APIENTRY set_display_mode(HANDLE h, const D3DDDIARG_SETDISPLAYMODE *args
    if (SUCCEEDED(hr)) hr = runtime_set_display_mode(owner, device, 0);
    trace(TGD3D_TRACE_SET_DISPLAY_MODE, hr, runtime_allocation(owner), 0);
    return done(hr);
-}
-
-LegacyQuery *find_query(LegacyDevice *dev, HANDLE handle)
-{
-   const auto found = dev->queries.find(static_cast<LegacyQuery *>(handle));
-   return found != dev->queries.end() ? *found : nullptr;
 }
 
 HRESULT APIENTRY create_query(HANDLE h, D3DDDIARG_CREATEQUERY *args)
@@ -1096,19 +1095,34 @@ HRESULT tgd3d::legacy9::sync_texture_level(Surface *surface, UINT sub, UINT mapF
    return dev->error;
 }
 
-HRESULT tgd3d::legacy9::copy_color(Surface *dst, UINT dstSub, const RECT &b,
-                                  Surface *src, UINT srcSub, const RECT &a)
+HRESULT tgd3d::legacy9::check_fill(const Surface *res, const D3DDDIARG_COLORFILL *args)
 {
-   auto *dev = dst->owner;
-   if (src->owner != dev || srcSub >= src->subresources() || dstSub >= dst->subresources() ||
+   if (args->Flags.Value) return D3DERR_NOTAVAILABLE;
+   if (!res || args->SubResourceIndex >= res->subresources() ||
+       !valid_rect(res, args->DstRect, args->SubResourceIndex)) return E_INVALIDARG;
+   return res->target && !res->subLocked(args->SubResourceIndex) ? S_OK : E_INVALIDARG;
+}
+
+HRESULT tgd3d::legacy9::check_blt(const Surface *dst, const Surface *src, const D3DDDIARG_BLT *args)
+{
+   if (!src || !dst) return E_INVALIDARG;
+   D3DDDI_BLTFLAGS allowed{}; allowed.Point = 1;
+   if (src->samples > 1 && dst->samples == 1) allowed.Linear = 1;
+   if (args->Flags.Value & ~allowed.Value) return D3DERR_NOTAVAILABLE;
+   return check_copy(dst, args->DstSubResourceIndex, args->DstRect, src, args->SrcSubResourceIndex, args->SrcRect);
+}
+
+HRESULT tgd3d::legacy9::check_copy(const Surface *dst, UINT dstSub, const RECT &b,
+                                  const Surface *src, UINT srcSub, const RECT &a)
+{
+   if (src->owner != dst->owner || srcSub >= src->subresources() || dstSub >= dst->subresources() ||
        src->subLocked(srcSub) || dst->subLocked(dstSub) ||
        !valid_rect(src, a, srcSub) || !valid_rect(dst, b, dstSub)) return E_INVALIDARG;
    if (src->isBuffer() || dst->isBuffer() || src->depthTarget || dst->depthTarget ||
        src->volume || dst->volume ||
        a.right - a.left != b.right - b.left || a.bottom - a.top != b.bottom - b.top)
       return D3DERR_NOTAVAILABLE;
-   const bool convert = !src->sameFormat(*dst);
-   if (convert) {
+   if (!src->sameFormat(*dst)) {
       const bool bgraPair =
          (src->format == DXGI_FORMAT_B8G8R8X8_UNORM && dst->format == DXGI_FORMAT_B8G8R8A8_UNORM) ||
          (src->format == DXGI_FORMAT_B8G8R8A8_UNORM && dst->format == DXGI_FORMAT_B8G8R8X8_UNORM);
@@ -1119,20 +1133,29 @@ HRESULT tgd3d::legacy9::copy_color(Surface *dst, UINT dstSub, const RECT &b,
    if (!texture_region_valid(a.left, a.top, a.right, a.bottom, src->subWidth(srcSub), src->subHeight(srcSub), src->blockSize()) ||
        !texture_region_valid(b.left, b.top, b.right, b.bottom, dst->subWidth(dstSub), dst->subHeight(dstSub), dst->blockSize()))
       return E_INVALIDARG;
-   dev->begin();
-   if (FAILED(dev->error)) return dev->error;
    if (src->samples > 1 || dst->samples > 1) {
       const RECT sourceBounds = src->bounds(srcSub), destBounds = dst->bounds(dstSub);
       if (src->system || dst->system || !src->target || !dst->target ||
-          !EqualRect(&a, &sourceBounds) || !EqualRect(&b, &destBounds)) return D3DERR_NOTAVAILABLE;
-      if (src->samples == dst->samples) {
-         // The common multisample copy contract accepts whole subresources.
+          !EqualRect(&a, &sourceBounds) || !EqualRect(&b, &destBounds) ||
+          (src->samples != dst->samples && dst->samples != 1)) return D3DERR_NOTAVAILABLE;
+   }
+   return S_OK;
+}
+
+HRESULT tgd3d::legacy9::copy_color(Surface *dst, UINT dstSub, const RECT &b,
+                                  Surface *src, UINT srcSub, const RECT &a)
+{
+   auto *dev = dst->owner;
+   dev->begin();
+   if (FAILED(dev->error)) return dev->error;
+   if (src->samples > 1 || dst->samples > 1) {
+      // The common multisample copy contract accepts whole subresources.
+      if (src->samples == dst->samples)
          dev->graphics.pfnResourceCopyRegion(dev->handle(), dst->resource(), dstSub, 0, 0, 0,
                                              src->resource(), srcSub, nullptr);
-      } else if (src->samples > 1 && dst->samples == 1) {
+      else
          dev->graphics.pfnResourceResolveSubresource(dev->handle(), dst->resource(), dstSub,
                                                      src->resource(), srcSub, src->format);
-      } else return D3DERR_NOTAVAILABLE;
       if (SUCCEEDED(dev->error)) dst->shadowCurrent = false;
       return dev->error;
    }
@@ -1172,7 +1195,7 @@ HRESULT tgd3d::legacy9::copy_color(Surface *dst, UINT dstSub, const RECT &b,
       dev->graphics.pfnResourceUnmap(dev->handle(), src->staging(), srcSub);
       return dev->error;
    }
-   if (convert) {
+   if (!src->sameFormat(*dst)) {
       hr = blit_bgra_targets(dev->slot.state, R(dst->resource()), dstSub, b, R(src->resource()), srcSub, a);
       if (hr == DXGI_ERROR_UNSUPPORTED) return D3DERR_NOTAVAILABLE;
       if (hr == DXGI_ERROR_INVALID_CALL) return D3DERR_INVALIDCALL;
@@ -1228,6 +1251,10 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
    }
    if ((!res->isBuffer() || res->bufferUpload.ready) && !(res->system && res->texture))
       dev->graphics.pfnDestroyResource(dev->handle(),res->resource());
+   if (res->late) {
+      const auto last = dev->late.begin() + --dev->lateCount;
+      *std::find(dev->late.begin(), last, res) = *last;
+   }
    unregister_surface(dev, res);
    delete res;
    return dev->error;
@@ -1241,21 +1268,13 @@ static void copy_lack(const Surface *buffer, const BufferUploadState::Lack &lack
    });
 }
 
-// There has not been a lock for many draws. The one which does this needs
-// nothing of it, so only a lost device matters to it.
-[[gnu::noinline]]
-static HRESULT do_chore(Surface *buffer)
+// Uploads what no draw needs now, unless something is in the way. Only a lost
+// device matters to whoever does this.
+static HRESULT upload_early(Surface *buffer, const BufferUploadState::Lack &lack)
 {
    auto *dev = buffer->owner;
    auto &upload = buffer->bufferUpload;
-   const BufferUses uses{buffer};
-   upload.release(uses);
-   const auto lack = upload.chore_lack();
-   if (lack.empty()) {
-      upload.settle();
-      return dev->error;
-   }
-   if (!upload.fits_in_place(lack, uses) || FAILED(dev->error)) return dev->error;
+   if (!upload.fits_in_place(lack, BufferUses{buffer}) || FAILED(dev->error)) return dev->error;
    D3D10DDI_MAPPED_SUBRESOURCE map{};
    dev->graphics.pfnDynamicIABufferMapNoOverwrite(dev->handle(), buffer->resource(), 0, D3D10_DDI_MAP_WRITE_NOOVERWRITE, 0, &map);
    if (SUCCEEDED(dev->error) && map.pData) {
@@ -1265,6 +1284,51 @@ static HRESULT do_chore(Surface *buffer)
    }
    dev->begin();
    return dev->error;
+}
+
+// There has not been a lock for many draws.
+[[gnu::noinline]]
+static HRESULT do_chore(Surface *buffer)
+{
+   auto &upload = buffer->bufferUpload;
+   upload.release(BufferUses{buffer});
+   if (const auto lack = upload.chore_lack(); !lack.empty()) return upload_early(buffer, lack);
+   upload.settle();
+   return buffer->owner->error;
+}
+
+// While calls wait a draw must not look at the rest of a dynamic buffer: the
+// application may be writing there. When a frame ends no call waits, and nobody
+// writes into a buffer which is not locked.
+static void put_off(Surface *buffer)
+{
+   auto *dev = buffer->owner;
+   if (buffer->late || dev->lateCount == dev->late.size()) return;
+   buffer->late = true;
+   dev->late[dev->lateCount++] = buffer;
+}
+static void do_late_chores(LegacyDevice *dev)
+{
+   dev->begin();
+   while (dev->lateCount && SUCCEEDED(dev->error)) {
+      Surface *const buffer = dev->late[--dev->lateCount];
+      buffer->late = false;
+      if (buffer->locked) continue;
+      auto &upload = buffer->bufferUpload;
+      upload.release(BufferUses{buffer});
+      const auto reserved = upload.reserved();
+      // Some more of it in every frame, from front to back.
+      for (UINT i = 0; i < 8 && SUCCEEDED(dev->error); ++i) {
+         UINT first = buffer->lateAt;
+         if (first >= reserved.first) first = std::max(first, reserved.end);
+         UINT end = first + std::min(BufferUploadState::chore_bytes, buffer->width - first);
+         if (first < reserved.first) end = std::min(end, reserved.first);
+         if (const auto lack = upload.lacks(first, end); !lack.empty()) upload_early(buffer, lack);
+         buffer->lateAt = end < buffer->width ? end : 0;
+         if (!buffer->lateAt) break;
+      }
+      upload.settle();
+   }
 }
 
 HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use)
@@ -1285,16 +1349,20 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       desc.Usage = D3D10_DDI_USAGE_DEFAULT;
       desc.BindFlags = buffer->indexSize ? D3D10_DDI_BIND_INDEX_BUFFER : D3D10_DDI_BIND_VERTEX_BUFFER;
       desc.pMipInfoList = &mip;
-      desc.pInitialDataUP = &initial;
+      desc.pInitialDataUP = buffer->concurrent ? nullptr : &initial;
       desc.SampleDesc.Count = desc.MipLevels = desc.ArraySize = 1;
       table.pfnCreateResource(dev->handle(), &desc, buffer->resource(), {});
       if (FAILED(dev->error)) return dev->error;
-      upload.created(buffer->width);
-   } else if (auto lack = upload.lacks(first, end); !lack.empty()) {
+      upload.created(buffer->width, !buffer->concurrent);
+   }
+   if (auto lack = upload.lacks(first, end); !lack.empty()) {
       bool busy = false;
       if (!upload.unhindered()) {
-         busy = !upload.widen_in_place(&lack, BufferUses{buffer});
+         const BufferUses uses{buffer};
+         // The application may be writing beside it.
+         busy = !(buffer->concurrent ? upload.fits_in_place(lack, uses) : upload.widen_in_place(&lack, uses));
          if (FAILED(dev->error)) return dev->error;
+         if (buffer->concurrent && upload.scattered()) put_off(buffer);
          if (busy && copyable && upload.prefer_copy(end - first)) {
             *use = BufferUse::Copy;
             return S_OK;
@@ -1318,8 +1386,8 @@ HRESULT tgd3d::legacy9::use_buffer(Surface *buffer, UINT first, UINT end, bool c
       if (FAILED(dev->error)) return dev->error;
       upload.uploaded(lack);
    } else if (upload.chore()) {
-      const HRESULT hr = do_chore(buffer);
-      if (FAILED(hr)) return hr;
+      if (buffer->concurrent) put_off(buffer);
+      else if (const HRESULT hr = do_chore(buffer); FAILED(hr)) return hr;
    }
    upload.read(first, end);
    return S_OK;
@@ -1355,6 +1423,16 @@ void tgd3d::legacy9::install_query_functions(D3DDDI_DEVICEFUNCS *table)
    TGD3D_LEGACY9_ENTRY(table, pfnGetQueryData, get_query_data);
 }
 
+// Whether a thread of the driver is to make the calls, see QueuedDevice.
+static bool wants_worker(const VulkanAdapter &vk, const D3DDDIARG_CREATEDEVICE *args)
+{
+   using Threads = VulkanAdapter::ShaderThreads;
+   if (vk.callThread == Threads::Never || (vk.callThread == Threads::Allowed && !args->Flags.AllowMultithreading) ||
+       !args->pCallbacks->pfnSetAsyncCallbacksCb) return false;
+   DWORD_PTR process = 0, system = 0;
+   return GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && (process & (process - 1));
+}
+
 HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *args)
 {
    if (!adapter || !args || !args->hDevice || !args->pCallbacks || !args->pDeviceFuncs) return E_INVALIDARG;
@@ -1369,6 +1447,7 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    dev->interfaceVersion=args->Interface;
    dev->shaderCompiler.limit=shader_compiler_threads(adapter, args->Flags.AllowMultithreading);
    legacy->present=args->pCallbacks->pfnPresentCb;
+   legacy->queued=wants_worker(adapter->vk, args);
    runtime_copy_callbacks(&dev->kt,args->pCallbacks);
    HRESULT hr=initialize_graphics_device(dev,dev->nvk,true);
    if (FAILED(hr)) { release_device(&legacy->slot); return hr; }
@@ -1393,6 +1472,14 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    TGD3D_LEGACY9_ENTRY(table, pfnSetMarker, set_marker);
    table->pfnDestroyDevice=destroy_device;
    install_draw_functions(table);
-   args->hDevice=legacy.release();
+   if (legacy->queued) {
+      std::unique_ptr<QueuedDevice> queue(new (std::nothrow) QueuedDevice(legacy.get(), args->hDevice, args->pCallbacks->pfnSetAsyncCallbacksCb));
+      legacy->queued = queue && prepare_draw_state(legacy.get()) && queue->install(table);
+      if (legacy->queued) args->hDevice = queue.release();
+   }
+   trace(TGD3D_TRACE_LEGACY9, S_OK, (UINT64_C(14) << 32) | args->Flags.Value,
+         UINT(adapter->vk.callThread) << 8 | (args->pCallbacks->pfnSetAsyncCallbacksCb ? 2 : 0) | legacy->queued);
+   if (legacy->queued) legacy.release();
+   else args->hDevice=legacy.release();
    return S_OK;
 }

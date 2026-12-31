@@ -486,6 +486,19 @@ static HRESULT APIENTRY bind_decl(HANDLE handle, HANDLE object)
    return S_OK;
 }
 
+bool declared_streams(LegacyDevice *dev, HANDLE declaration, DeclaredStreams *streams)
+{
+   *streams = {};
+   if (!declaration) return true;
+   const Declaration *decl = find_linked(dev->draw->declarationIndex, dev->draw->declarations, declaration);
+   if (!decl) return false;
+   streams->firstBytes = decl->extent[0];
+   for (UINT i = 0; i < max_vertex_streams; ++i) streams->mask |= uint32_t(decl->extent[i] != 0) << i;
+   return true;
+}
+
+bool prepare_draw_state(LegacyDevice *dev) { return draw_state(dev); }
+
 static HRESULT APIENTRY delete_decl(HANDLE handle, HANDLE object)
 {
    auto *dev = static_cast<LegacyDevice *>(handle);
@@ -1861,21 +1874,6 @@ static DrawResult draw_in_place(LegacyDevice *dev, const Args &args)
    return dev->error;
 }
 
-// Nearly always a few vertices. The call of memcpy() alone takes as long, and
-// an emulated program leaves the emulation for it.
-static inline void copy_vertices(BYTE *out, const BYTE *vertices, UINT bytes)
-{
-   if (bytes < 16 || bytes > 1024) {
-      std::memcpy(out, vertices, bytes);
-      return;
-   }
-   const UINT last = bytes - 16;
-   UINT at = 0;
-   for (; at + 64 <= last; at += 64) std::memcpy(out + at, vertices + at, 64);
-   for (; at < last; at += 16) std::memcpy(out + at, vertices + at, 16);
-   std::memcpy(out + last, vertices + last, 16);
-}
-
 // Has the common device read vertices of this size from the whole ring. If it
 // has this layout and the ring it also has whatever else belongs to them,
 // because bind_vertex_buffers() binds all of that together.
@@ -1989,8 +1987,7 @@ static DrawResult submit_draw(LegacyDevice *dev, D3DPRIMITIVETYPE primitive, UIN
       return D3DERR_NOTAVAILABLE;
    }
    if (primitives > max_primitives) return D3DERR_INVALIDCALL;
-   const UINT count = primitive == D3DPT_POINTLIST ? primitives : primitive == D3DPT_LINELIST ? primitives * 2 :
-      primitive == D3DPT_LINESTRIP ? primitives + 1 : primitive == D3DPT_TRIANGLELIST ? primitives * 3 : primitives + 2;
+   const UINT count = vertex_count(primitive, primitives);
    UINT minimum = 0, verticesInRange = count;
    if (indices) {
       if (!indices->vertices || indices->minimum > max_vertex_index ||
