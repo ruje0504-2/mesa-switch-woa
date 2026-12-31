@@ -33,12 +33,29 @@ constexpr uint32_t NATIVE_ROOM = 512;
 
 uint32_t *native_more(Device *dev, uint32_t words);
 
+/* Who writes more words than asked for is not noticed as long as there are
+ * more, which is nearly always. So the tests look at each function. */
+#ifdef TGD3D_NATIVE_CHECKS
+static inline void native_asks(NativeState &n, uint32_t words) { n.asked = n.next + words; }
+static inline void native_kept(const NativeState &n)
+{
+   if (n.next > n.asked)
+      __builtin_trap();
+}
+#else
+static inline void native_asks(NativeState &, uint32_t) { }
+static inline void native_kept(const NativeState &) { }
+#endif
+
 /* Where to write up to so many words. They count as soon as Device::native.next
  * is behind them. */
 static inline uint32_t *native_room(Device *dev, uint32_t words)
 {
-   const NativeState &n = dev->native;
-   return __builtin_expect(n.end - n.next >= ptrdiff_t(words), true) ? n.next : native_more(dev, words);
+   NativeState &n = dev->native;
+   native_kept(n);
+   uint32_t *p = __builtin_expect(n.end - n.next >= ptrdiff_t(words), true) ? n.next : native_more(dev, words);
+   native_asks(n, words);
+   return p;
 }
 
 /* ---- Passes ---- */

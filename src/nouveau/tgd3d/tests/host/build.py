@@ -84,17 +84,21 @@ def main():
     if args.gm20b_test_lib:
         defines.append('-DTGD3D_GM20B_TEST_BACKEND')
     jobs = []
+    compiled = {}
 
-    def compile_one(src, extra=()):
-        obj = objects / (str(src.relative_to(source) if src.is_relative_to(source) else
-                             src.relative_to(here.parents[4]) if src.is_relative_to(here.parents[4]) else
-                             src.name).replace('/', '_') + '.o')
-        jobs.append([args.cxx, *flags, *defines, *includes, *extra, '-c', str(src), '-o', str(obj)])
-        return obj
+    # What the driver can check about itself is in the checks. The benchmarks
+    # have the driver as it ships.
+    def compile_one(src, checks):
+        if (src, checks) not in compiled:
+            obj = objects / (('checks_' if checks else '') +
+                             str(src.relative_to(source) if src.is_relative_to(source) else
+                                 src.relative_to(here.parents[4]) if src.is_relative_to(here.parents[4]) else
+                                 src.name).replace('/', '_') + '.o')
+            extra = ['-DTGD3D_NATIVE_CHECKS'] if checks else []
+            jobs.append([args.cxx, *flags, *defines, *includes, *extra, '-c', str(src), '-o', str(obj)])
+            compiled[src, checks] = obj
+        return compiled[src, checks]
 
-    # An older tree does not have all of them.
-    core = [compile_one(f) for f in (tgd3d / f'tgd3d_{n}.cpp' for n in CORE) if f.exists()]
-    host = {}
     programs = {}
     for n in args.programs:
         if n == 'contracts':
@@ -103,18 +107,16 @@ def main():
             parts = {'host': ['windows', 'absent', 'runtime'], 'driver': [], 'tests': []}
         else:
             parts = {'host': AROUND + EXTRA[n], 'driver': [], 'tests': []}
-        objs = [compile_one(here / f'tgd3d_{n}.cpp')]
-        for f in parts['host']:
-            if f not in host:
-                host[f] = compile_one(here / f'host_{f}.cpp')
-            objs.append(host[f])
-        objs += [compile_one(tgd3d / f'tgd3d_{f}.cpp') for f in parts['driver']]
-        objs += [compile_one(tgd3d / 'tests' / f'{f}.cpp') for f in parts['tests']]
-        programs[n] = objs
-        if n in COUNTED:
-            if 'memory' not in host:
-                host['memory'] = compile_one(here / 'host_memory.cpp')
-            programs[f'{n}-counts'] = objs + [host['memory']]
+        checks = n not in COUNTED
+        objs = [compile_one(here / f'tgd3d_{n}.cpp', checks)]
+        objs += [compile_one(here / f'host_{f}.cpp', checks) for f in parts['host']]
+        objs += [compile_one(tgd3d / f'tgd3d_{f}.cpp', checks) for f in parts['driver']]
+        objs += [compile_one(tgd3d / 'tests' / f'{f}.cpp', checks) for f in parts['tests']]
+        # An older tree does not have all of them.
+        core = [compile_one(f, checks) for f in (tgd3d / f'tgd3d_{c}.cpp' for c in CORE) if f.exists()]
+        programs[n] = objs + core
+        if not checks:
+            programs[f'{n}-counts'] = objs + [compile_one(here / 'host_memory.cpp', checks)] + core
     dxbc_lib = args.dxbc_lib
     dxbc_objects = []
     if not dxbc_lib:
@@ -158,7 +160,7 @@ def main():
         if args.gm20b_test_lib:
             parts.append(str(args.gm20b_test_lib))
         wrap = ['-Wl,--wrap=memcpy'] if name.endswith('-counts') else []
-        r = subprocess.run([args.cxx, '-o', str(out), *wrap, *map(str, objs), *map(str, core), str(dxbc_lib),
+        r = subprocess.run([args.cxx, '-o', str(out), *wrap, *map(str, objs), str(dxbc_lib),
                             '-Wl,--start-group', *parts, '-Wl,--end-group',
                             '-ldl', '-lpthread', '-lm', '-lz', '-lzstd'], capture_output=True, text=True)
         if r.returncode:

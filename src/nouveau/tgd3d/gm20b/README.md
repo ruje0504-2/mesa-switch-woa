@@ -181,10 +181,14 @@ to have all passes from NVK.
 * Slot n of Direct3D's constant buffers is hardware buffer n + 2 in every
   shader, whether from NAK or UAM. A buffer which is bound once stays there
   when shaders change.
-* At most 512 words are written at a time, into room which NVK reserves. The
-  cursor goes back to NVK for everything it records in between, also for
-  queries in an open pass. If anybody else has moved it meanwhile the device
-  is lost, and the commands are not submitted.
+* At most 512 words are written at a time, into room which NVK reserves. A
+  function asks for all it may need when nothing is known about the
+  hardware. The tests are built with `TGD3D_NATIVE_CHECKS` and stop when one
+  writes more than that.
+* The cursor goes back to NVK for everything it records in between, also for
+  queries in an open pass. If anybody else has moved it meanwhile, or there
+  are words behind the end of the room, the device is lost, and the commands
+  are not submitted.
 * The KMD only accepts packets in certain forms. Keep the comments about these
   in mind when changing the order of methods.
 * Unordered access, captured vertices, textures in slots without a handle,
