@@ -1174,6 +1174,10 @@ nvk_shader_fill_push(struct nvk_device *dev,
 
    memcpy(shader->push_dw, push_dw, dw_count * sizeof(*push_dw));
 
+#if NVK_WDDM_STREAM
+   nvk_tgd3d_init_native_shader(shader);
+#endif
+
    return VK_SUCCESS;
 }
 

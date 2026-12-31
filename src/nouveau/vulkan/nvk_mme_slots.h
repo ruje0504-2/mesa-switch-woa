@@ -42,4 +42,85 @@ enum nvk_mme {
    NVK_MME_COUNT,
 };
 
+#define NVK_MME_VIEWPORTS 16
+
+/*
+ * For the compute MME, as tested in scratch_limit_compute in the unit tests,
+ * we only have 8 registers. Using more than 8 leads to a MMU fault.
+ * Moreover, as tested in scratch_share_3d_to_compute, scratch space isn't
+ * shared between compute and 3D.
+ */
+enum nvk_mme_scratch {
+   /* These are reserved for communicating with FALCON */
+   NVK_MME_SCRATCH_FALCON_0 = 0,
+   NVK_MME_SCRATCH_FALCON_1 = 1,
+   NVK_MME_SCRATCH_FALCON_2 = 2,
+
+   /* These need to stay at the top since they get accessed by the compute MME */
+   NVK_MME_SCRATCH_CS_INVOCATIONS_HI,
+   NVK_MME_SCRATCH_CS_INVOCATIONS_LO,
+
+   NVK_MME_SCRATCH_DRAW_COUNT,
+   NVK_MME_SCRATCH_DRAW_PAD_DW,
+   NVK_MME_SCRATCH_DRAW_IDX,
+   NVK_MME_SCRATCH_VIEW_MASK,
+   NVK_MME_SCRATCH_WRITE_MASK_DYN,
+   NVK_MME_SCRATCH_WRITE_MASK_PIPELINE,
+   NVK_MME_SCRATCH_CONSERVATIVE_RASTER_STATE,
+   NVK_MME_SCRATCH_STATISTICS_COUNTER_STATE,
+
+   /* Copy of SET_WINDOW_CLIP_ENABLE */
+   NVK_MME_SCRATCH_WINDOW_CLIP_ENABLED, /* TODO: can we use shadow-ram? */
+
+   /* Bitfield of enabled vertex buffer bindings */
+   NVK_MME_SCRATCH_VB_ENABLES,
+
+   /* Tessellation parameters */
+   NVK_MME_SCRATCH_TESS_PARAMS,
+
+   /* Anti-aliasing state */
+   NVK_MME_SCRATCH_SAMPLE_MASKS_2PASS_0,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_2PASS_1,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_2PASS_2,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_2PASS_3,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_4PASS_0,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_4PASS_1,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_4PASS_2,
+   NVK_MME_SCRATCH_SAMPLE_MASKS_4PASS_3,
+   NVK_MME_SCRATCH_ANTI_ALIAS,
+
+   /* Shading rate control */
+   NVK_MME_SCRATCH_SHADING_RATE_CONTROL,
+
+   /* Addres of cb0 */
+   NVK_MME_SCRATCH_CB0_ADDR_HI,
+   NVK_MME_SCRATCH_CB0_ADDR_LO,
+
+   /* Addres of zero page */
+   NVK_MME_SCRATCH_ZERO_ADDR_HI,
+   NVK_MME_SCRATCH_ZERO_ADDR_LO,
+
+   /* Shadow copies of values in CB0 */
+   NVK_MME_SCRATCH_CB0_FIRST_VERTEX,
+   NVK_MME_SCRATCH_CB0_MESH_GROUP_COUNT_X,
+   NVK_MME_SCRATCH_CB0_MESH_GROUP_COUNT_Y,
+   NVK_MME_SCRATCH_CB0_MESH_GROUP_COUNT_Z,
+   NVK_MME_SCRATCH_CB0_DRAW_INDEX,
+   NVK_MME_SCRATCH_CB0_VIEW_INDEX,
+
+   NVK_MME_SCRATCH_VIEWPORT0_MIN_Z,
+   NVK_MME_SCRATCH_VIEWPORT0_MAX_Z,
+   NVK_MME_SCRATCH_Z_CLAMP = NVK_MME_SCRATCH_VIEWPORT0_MIN_Z
+                             + (NVK_MME_VIEWPORTS * 2),
+
+#ifdef HAVE_SWITCH_PLATFORM
+   /* Depth-target IOVA >> 8.  Keep this last so the upstream scratch layout
+    * and all existing macro state offsets remain unchanged.
+    */
+#endif
+
+   /* Must be at the end */
+   NVK_MME_NUM_SCRATCH,
+};
+
 #endif /* NVK_MME_SLOTS_H */

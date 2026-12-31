@@ -518,6 +518,12 @@ struct nvk_cmd_buffer {
       struct nvk_graphics_state gfx;
       struct nvk_compute_state cs;
       VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
+#if NVK_WDDM_STREAM
+      /* The 3D engine has the state of the tgd3d frontend, of which we know
+       * nothing, see struct nvk_tgd3d_native_api.
+       */
+      bool tgd3d_graphics;
+#endif
    } state;
 
    /** List of nvk_cmd_mem
@@ -667,6 +673,18 @@ void nvk_cmd_buffer_begin_compute(struct nvk_cmd_buffer *cmd,
 
 void nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd);
 void nvk_cmd_invalidate_compute_state(struct nvk_cmd_buffer *cmd);
+
+/** Has to come before anything else that begins a render pass */
+static inline void
+nvk_cmd_take_graphics(struct nvk_cmd_buffer *cmd)
+{
+#if NVK_WDDM_STREAM
+   if (unlikely(cmd->state.tgd3d_graphics)) {
+      cmd->state.tgd3d_graphics = false;
+      nvk_cmd_invalidate_graphics_state(cmd);
+   }
+#endif
+}
 
 void nvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd,
                           uint32_t stage_count,

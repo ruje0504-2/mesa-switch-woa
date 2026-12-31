@@ -302,6 +302,50 @@ StreamModel::matters(uint32_t m, bool indexed) const
    }
 }
 
+bool
+StreamModel::matters_to_clear(uint32_t m, uint32_t surfaces) const
+{
+   const auto within = [m](uint32_t first, uint32_t last) { return m >= first && m <= last; };
+   const uint32_t control = reg3d(NVB197_SET_CLEAR_SURFACE_CONTROL);
+   const bool depth = NVVAL_GET(surfaces, NVB197, CLEAR_SURFACE, Z_ENABLE);
+   const bool stencil = NVVAL_GET(surfaces, NVB197, CLEAR_SURFACE, STENCIL_ENABLE);
+   const uint32_t color = NVDEF(NVB197, CLEAR_SURFACE, R_ENABLE, TRUE) | NVDEF(NVB197, CLEAR_SURFACE, G_ENABLE, TRUE) |
+                          NVDEF(NVB197, CLEAR_SURFACE, B_ENABLE, TRUE) | NVDEF(NVB197, CLEAR_SURFACE, A_ENABLE, TRUE);
+
+   if (surfaces & color) {
+      const unsigned j = NVVAL_GET(surfaces, NVB197, CLEAR_SURFACE, MRT_SELECT);
+      if (within(NVB197_SET_COLOR_TARGET_A(j), NVB197_SET_COLOR_TARGET_LAYER(j)) ||
+          within(NVB197_SET_COLOR_CLEAR_VALUE(0), NVB197_SET_COLOR_CLEAR_VALUE(3)) ||
+          m == NVB197_SET_COLOR_COMPRESSION(j))
+         return true;
+   }
+   const char *name = strstr(stream_method_name(m), "SET_");
+   if (m == NVB197_SET_ZT_SELECT || m == NVB197_SET_Z_COMPRESSION ||
+       (name && (!strncmp(name, "SET_ZT_", 7) || strstr(name, "ZCULL"))))
+      return (depth || stencil) && matters(m, false);
+
+   switch (m) {
+   case NVB197_SET_Z_CLEAR_VALUE: return depth;
+   case NVB197_SET_STENCIL_CLEAR_VALUE: return stencil;
+   case NVB197_SET_CLEAR_RECT_HORIZONTAL: case NVB197_SET_CLEAR_RECT_VERTICAL:
+      return NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT);
+   case NVB197_SET_SCISSOR_ENABLE(0): case NVB197_SET_SCISSOR_HORIZONTAL(0): case NVB197_SET_SCISSOR_VERTICAL(0):
+      return NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0);
+   case NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(0): case NVB197_SET_VIEWPORT_CLIP_VERTICAL(0):
+      return NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_VIEWPORT_CLIP0);
+   case NVB197_SET_STENCIL_MASK: case NVB197_SET_BACK_STENCIL_MASK:
+      return stencil && NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, RESPECT_STENCIL_MASK);
+   case NVB197_SET_CLEAR_SURFACE_CONTROL:
+   case NVB197_SET_SURFACE_CLIP_HORIZONTAL: case NVB197_SET_SURFACE_CLIP_VERTICAL:
+   case NVB197_SET_ANTI_ALIAS: case NVB197_SET_ANTI_ALIAS_ENABLE:
+   case NVB197_SET_RENDER_ENABLE_A: case NVB197_SET_RENDER_ENABLE_B: case NVB197_SET_RENDER_ENABLE_C:
+   case NVB197_SET_RENDER_ENABLE_OVERRIDE: case NVB197_SET_ZPASS_PIXEL_COUNT:
+      return true;
+   default:
+      return name && !strncmp(name, "SET_WINDOW_CLIP_", 16) && matters(m, false);
+   }
+}
+
 /* A primary command buffer starts: what others left behind means nothing. */
 void
 StreamModel::begin_commands()

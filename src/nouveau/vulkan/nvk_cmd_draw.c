@@ -1446,6 +1446,8 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    struct nvk_rendering_state *render = &cmd->state.gfx.render;
    struct nvk_pass_shadow *hw = &cmd->state.gfx.pass;
 
+   nvk_cmd_take_graphics(cmd);
+
    /* nvk_CmdEndRendering2KHR() leaves nothing behind */
    assert(render->color_att_count == 0 && render->color_att[0].iview == NULL);
    assert(render->depth_att.iview == NULL && render->stencil_att.iview == NULL);

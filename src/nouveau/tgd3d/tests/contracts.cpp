@@ -3,6 +3,7 @@
  */
 #include "tgd3d.h"
 #include "gm20b/signature.h"
+#include "nouveau/vulkan/nvk_mme_slots.h"
 #include "util/disk_cache.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include <algorithm>
@@ -3784,17 +3785,18 @@ static void gm20b_draw_contract()
    dev.cmd = VK_NULL_HANDLE;
 }
 
-/* Any process asks NVK for the direct draws and for its own shaders, unless
- * the environment leaves one of them out. What NVK does not grant for this very
- * device is not used. */
+/* Any process asks NVK for the direct draws, for its own shaders, and for what
+ * its own render passes take, unless the environment leaves one of them out.
+ * What NVK does not grant for this very device is not used. */
 namespace gm20b_request {
-static bool asked[2], granted;
+static bool asked[3], granted;
+static int missing = -1; // which function NVK leaves out
 static const VkDevice device = handle<VkDevice>(0x20b);
 
 static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *, VkDevice *out)
 {
    const VkDevice owner = granted ? device : handle<VkDevice>(0x20c);
-   asked[0] = asked[1] = false;
+   asked[0] = asked[1] = asked[2] = false;
    for (auto *next = static_cast<const VkBaseInStructure *>(info->pNext); next; next = next->pNext) {
       switch (int(next->sType)) {
       case int(VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA): {
@@ -3817,7 +3819,20 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
          api->upload = [](VkDevice, const tgd3d_gm20b_program *, VkShaderEXT *) VKAPI_CALL -> VkResult { return VK_ERROR_UNKNOWN; };
          break;
       }
-      case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The shaders depend on it.
+      case int(VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA): {
+         auto *api = reinterpret_cast<const nvk_tgd3d_native_query *>(next)->api;
+         CHECK(!asked[2] && api->version == NVK_TGD3D_NATIVE_VERSION && api->size == sizeof(*api) && !api->owner);
+         CHECK(api->macros == NVK_MME_COUNT && api->scratches == NVK_MME_NUM_SCRATCH);
+         asked[2] = true;
+         api->owner = missing == 5 ? handle<VkDevice>(0x20c) : owner; // of another device
+         if (missing != 0) api->get_shader = [](VkShaderEXT) VKAPI_CALL -> const nvk_tgd3d_native_shader * { return nullptr; };
+         if (missing != 1) api->get_target = [](VkImageView) VKAPI_CALL -> const uint32_t * { return nullptr; };
+         if (missing != 2) api->get_vertex_format = [](VkDevice, VkFormat) VKAPI_CALL { return 0u; };
+         if (missing != 3) api->take = [](VkCommandBuffer) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
+         if (missing != 4) api->reserve = [](VkCommandBuffer, uint32_t) VKAPI_CALL {};
+         break;
+      }
+      case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The other two depend on it.
          auto *api = reinterpret_cast<const nvk_tgd3d_binding_query *>(next)->api;
          api->owner = device;
          api->set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL {};
@@ -3858,7 +3873,7 @@ public:
 
 static void switches()
 {
-   const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), bindings(L"TGD3D_DIRECT_BINDINGS");
+   const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), state(L"TGD3D_GM20B_STATE"), bindings(L"TGD3D_DIRECT_BINDINGS");
    VulkanAdapter adapter;
    adapter.nvk = true;
    adapter.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
@@ -3874,53 +3889,63 @@ static void switches()
       VkQueue queue;
       CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
    };
-   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *b) { draw.set(d); shader.set(s); bindings.set(b); };
+   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *n, const wchar_t *b) {
+      draw.set(d); shader.set(s); state.set(n); bindings.set(b);
+   };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
-      for (int without = 0; without < 1 + 2 * 4; without++) { // Nothing, or one of the two in each way.
-         const wchar_t *value[2] = {on, on};
+      for (int without = 0; without < 1 + 3 * 4; without++) { // Nothing, or one of the three in each way.
+         const wchar_t *value[3] = {on, on, on};
          if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
-         set(value[0], value[1], nullptr);
+         set(value[0], value[1], value[2], nullptr);
          for (int match = 0; match < 2; match++) {
             granted = match != 0;
             VkDeviceApi api;
             open(api);
-            for (int i = 0; i < 2; i++) CHECK(asked[i] == (value[i] == on));
+            for (int i = 0; i < 3; i++) CHECK(asked[i] == (value[i] == on));
             CHECK((api.Gm20bDraw.bind != nullptr) == (granted && asked[0]));
             CHECK((api.GmShader.upload != nullptr) == (granted && asked[1]));
+            CHECK((api.Native.owner != nullptr) == (granted && asked[2] && asked[0])); // It writes where the draws do.
          }
       }
    }
    granted = true;
-   set(nullptr, nullptr, L"0"); // No buffers for the shaders.
+   set(nullptr, nullptr, nullptr, L"0"); // No buffers for the shaders.
    VkDeviceApi unbound;
    open(unbound);
-   CHECK(asked[0] && asked[1] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload);
-   set(nullptr, nullptr, nullptr);
+   CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner);
+   set(nullptr, nullptr, nullptr, nullptr);
+   for (missing = 0; missing < 6; missing++) {
+      VkDeviceApi incomplete;
+      open(incomplete);
+      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner);
+   }
+   missing = -1;
    adapter.nvk = false; // Another driver is not asked.
    VkDeviceApi other;
    open(other);
-   CHECK(!asked[0] && !asked[1] && !other.Gm20bDraw.bind && !other.GmShader.upload);
+   CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner);
 }
 
 /* The same whatever was set for this run, and that is still there after it. */
 static void contract()
 {
-   static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_DIRECT_BINDINGS"};
-   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2])};
+   static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_DIRECT_BINDINGS"};
+   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2]), variable(names[3])};
    {
-      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2])};
+      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3])};
       const std::wstring much(1000, L'1');
       const wchar_t *const presets[] = {nullptr, L"", L"0", L"1", L"something else", much.c_str()};
       for (int first = 0; first < 6; first++) for (int step = 0; step < 3; step++) { // All alike or all different.
          const auto preset = [&](int i) { return presets[(first + i * step) % 6]; };
-         for (int i = 0; i < 3; i++) settings[i].set(preset(i));
+         for (int i = 0; i < 4; i++) settings[i].set(preset(i));
          switches();
-         for (int i = 0; i < 3; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
+         for (int i = 0; i < 4; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
       }
    }
-   for (int i = 0; i < 3; i++) CHECK(variable(names[i]) == outside[i]);
-   std::puts("PASS: direct draws and native shaders are asked for unless one is switched off; bindings, other drivers, refusals and presets (CPU control)");
+   for (int i = 0; i < 4; i++) CHECK(variable(names[i]) == outside[i]);
+   std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off; bindings, other drivers, refusals, "
+             "incomplete interfaces and presets (CPU control)");
 }
 }
 
@@ -6920,6 +6945,7 @@ void legacy9_blend_contracts();
 void legacy9_blend_ddi_contracts();
 void legacy9_shader_contracts();
 void legacy9_shader_ddi_contracts();
+void native_contracts();
 void overlap_contracts();
 void offer_contracts();
 void video_contracts();
@@ -6971,7 +6997,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); lost_rotation_contract(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); lost_rotation_contract(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); native_contracts(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();

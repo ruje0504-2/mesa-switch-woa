@@ -285,7 +285,7 @@ private:
 
    struct {
       uint64_t draws, vertices, attributes, constants, promoted, unread, textures, samplers, indexed, user, moved, promises,
-         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later;
+         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later, native;
    } seen = {};
 
    Device9 *d3d_ = nullptr;
@@ -326,7 +326,7 @@ Check9::clear_seen(uint32_t v)
    log("clear %x\n", v);
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE))
       write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT))), "a clear");
-   state_seen(nullptr);
+   state_seen(nullptr, v);
 }
 
 /* Follows one attribute of all vertices the way the vertex fetch unit does. */
@@ -1352,6 +1352,7 @@ void
 Check9::expect(const Drawn &d)
 {
    Device *dev = state();
+   seen.native += native_pass(dev, 0);
    ExpectDraw e;
    const UINT count = d.count;
    [[maybe_unused]] const UINT (&strides)[3] = d.strides;
@@ -1391,10 +1392,8 @@ Check9::expect(const Drawn &d)
       const Shader *shader = dev->stage[s].shader;
       ExpectStage &out = e.stage[s];
       if (!shader) continue;
-      const VkShaderStageFlagBits bit = s == STAGE_VS ? VK_SHADER_STAGE_VERTEX_BIT : s == STAGE_GS ? VK_SHADER_STAGE_GEOMETRY_BIT :
-                                                                                                    VK_SHADER_STAGE_FRAGMENT_BIT;
       out.present = true;
-      out.shader = nvk_probe_bound_shader(dev->cmd, bit);
+      out.shader = nvk_probe_shader_object(dev->stage[s].bound);
       const ShaderRef *a = application[s];
       if (s != STAGE_GS) {
          const auto identity = shader->legacy->identity();
@@ -1805,7 +1804,7 @@ Check9::report() const
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), draws from locked buffers %" PRIu64
           ", late submissions %" PRIu64 ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises,
           s.discards, s.locked, gpu_.late, s.refused, s.queries);
-   printf("frames ended %" PRIu64 "\n", s.presents);
+   printf("frames ended %" PRIu64 ", draws recorded without NVK %" PRIu64 "\n", s.presents, s.native);
    if (s.by_others)
       printf("draws which a thread of the driver has made %" PRIu64 ", buffers completed between frames %" PRIu64 "\n",
              s.by_others, s.later);

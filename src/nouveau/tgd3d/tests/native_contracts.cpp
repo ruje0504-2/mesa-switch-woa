@@ -1,0 +1,1450 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Render passes which tgd3d records itself for GM20B, see gm20b/native.h, with
+ * a model of what NVK provides for them: memory for commands, shaders, views.
+ * As in the driver both sides write to the same place. So it shows here when
+ * one of them writes over words of the other, behind the end of the memory, or
+ * while it is not its turn.
+ *
+ * That all registers end up as they do with NVK is not checked here, but by the
+ * stream checks in tests/host, which run the real one.
+ */
+#include "gm20b/native.h"
+#include "gm20b/tgd3d_gm20b_shader.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+using namespace tgd3d;
+using namespace tgd3d::gm20b;
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
+
+namespace {
+template<typename H, typename T> H handle(T n) { return (H)(uintptr_t)n; }
+
+/* ---- What happens on the GPU, in this order ---- */
+
+/* Text, so that a failure can be read: a register gets a value, a macro is
+ * called, words go to the root table, or a command which NVK has recorded. */
+using Steps = std::vector<std::string>;
+
+std::string words(const char *what, uint32_t n, const std::vector<uint32_t> &values)
+{
+   char text[40];
+   std::snprintf(text, sizeof(text), "%s %x:", what, n);
+   std::string out = text;
+   for (uint32_t value : values) {
+      std::snprintf(text, sizeof(text), " %x", value);
+      out += text;
+   }
+   return out;
+}
+std::string write(uint32_t method, uint32_t value) { return words("write", method, {value}); }
+std::string call(uint32_t macro, const std::vector<uint32_t> &values) { return words("call", macro, values); }
+std::string root(uint32_t offset, const std::vector<uint32_t> &values) { return words("root", offset, values); }
+std::string draw(uint32_t count, uint32_t instances = 1, uint32_t start = 0, uint32_t first = 0)
+{
+   return call(NVK_MME_DRAW, {0, count, instances, start, first});
+}
+std::string draw_indexed(uint32_t count, uint32_t instances = 1, uint32_t start = 0, int base = 0, uint32_t first = 0)
+{
+   return call(NVK_MME_DRAW_INDEXED, {0, count, instances, start, uint32_t(base), first});
+}
+
+bool is_command(const std::string &step) { return !step.compare(0, 3, "Cmd") || !step.compare(0, 4, "set_"); }
+
+/* Every difference is in a line of its own. */
+bool same(const Steps &got, const Steps &want)
+{
+   for (size_t i = 0; got != want && i < std::max(got.size(), want.size()); ++i) {
+      const char *g = i < got.size() ? got[i].c_str() : "-", *w = i < want.size() ? want[i].c_str() : "-";
+      if (std::strcmp(g, w))
+         std::fprintf(stderr, "step %zu: %s, expected %s\n", i, g, w);
+   }
+   return got == want;
+}
+
+/* ---- What NVK provides ---- */
+
+constexpr uint32_t UNUSED = 0xdeadc0de; /* in memory which nobody has written */
+constexpr uint32_t COMMAND = 7u << 29;  /* no packet begins like this */
+
+struct Piece {
+   std::unique_ptr<uint32_t[]> memory;
+   uint32_t *end; /* behind the last word in use, once there is a next piece */
+};
+
+struct ConstantBuffer {
+   uint64_t address;
+   uint32_t size;
+   bool operator==(const ConstantBuffer &o) const { return address == o.address && size == o.size; }
+};
+
+struct Driver {
+   Device *dev = nullptr;
+
+   /* The command buffer, as nvk_tgd3d_gm20b_writer shows it. */
+   std::vector<Piece> pieces;
+   uint32_t *cursor, *bound, *limit, *last;
+   uint32_t dynamic[NVK_TGD3D_GM20B_DYNAMIC_WORDS] = {1}, descriptors = 0; /* always something left to do */
+   VkShaderStageFlags shaders = 0;
+   VkResult result = VK_SUCCESS;
+   uint32_t room = 4096;       /* of a new piece */
+   uint32_t most = 0;          /* the most words which were asked for at a time */
+   bool taken = false;         /* by tgd3d, since NVK last used the 3D engine */
+   bool rendering = false;     /* a pass of NVK's is open */
+   std::vector<std::string> names; /* of the commands in the memory */
+
+   /* How far the GPU is, and what it has. */
+   size_t piece = 0;
+   const uint32_t *position = nullptr;
+   std::map<uint32_t, uint32_t> registers;
+   std::map<uint32_t, std::vector<uint32_t>> calls; /* the last arguments of each macro */
+   std::vector<uint32_t> table = std::vector<uint32_t>(1024, UNUSED);
+   ConstantBuffer buffers[GROUP_COUNT][18];
+
+   /* What the last commands of these kinds have. */
+   VkRenderingInfo info;
+   VkRenderingAttachmentInfo color[8];
+   VkClearAttachment clear;
+   VkShaderEXT bound_shaders[6] = {};
+   std::map<uint32_t, uint32_t> handles;
+   std::map<uint32_t, ConstantBuffer> constants;
+
+   Driver() { more(room); position = cursor; }
+
+   void more(uint32_t words)
+   {
+      if (!pieces.empty()) {
+         check_end();
+         pieces.back().end = cursor;
+      }
+      constexpr uint32_t guard = 16;
+      uint32_t *memory = new uint32_t[words + guard];
+      std::fill_n(memory, words + guard, UNUSED);
+      pieces.push_back({std::unique_ptr<uint32_t[]>(memory), nullptr});
+      cursor = limit = memory;
+      bound = memory + words;
+      last = nullptr;
+   }
+   void check_end() const
+   {
+      CHECK(cursor <= bound && limit == cursor);
+      for (uint32_t i = 0; i < 16; ++i)
+         CHECK(bound[i] == UNUSED);
+   }
+   void begin()
+   {
+      pieces.clear();
+      names.clear();
+      cursor = nullptr;
+      more(room);
+      position = cursor;
+      piece = 0;
+      taken = rendering = false;
+      result = VK_SUCCESS;
+   }
+   /* NVK adds a command. tgd3d may not have anything of its own open then. */
+   void command(const char *name)
+   {
+      CHECK(!dev->native.next);
+      check_end();
+      if (cursor == bound)
+         more(room);
+      last = cursor;
+      *cursor++ = COMMAND | uint32_t(names.size());
+      limit = cursor;
+      names.push_back(name);
+   }
+
+   void run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps);
+   Steps run();
+   uint32_t reg(uint32_t method) const { return registers.count(method) ? registers.at(method) : UNUSED; }
+};
+Driver *driver;
+
+void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
+{
+   constexpr uint32_t macros = NVB197_CALL_MME_MACRO(0), constants = NVB197_LOAD_CONSTANT_BUFFER(0);
+   const uint32_t header = *p++;
+   const uint32_t type = header >> 29, count = header >> 16 & 0x1fff, subchannel = header >> 13 & 7;
+   uint32_t method = (header & 0x1fff) << 2;
+   if (type == COMMAND >> 29) {
+      steps.push_back(names.at(header & ~COMMAND));
+      return;
+   }
+   CHECK(!subchannel && (type == 1 || type == 4 || type == 5));
+   if (type == 4) {
+      if (method >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && method <= NVB197_BIND_GROUP_CONSTANT_BUFFER(GROUP_COUNT - 1)) {
+         const uint32_t group = (method - NVB197_BIND_GROUP_CONSTANT_BUFFER(0)) / 32, slot = count >> 4;
+         CHECK(slot < 18);
+         if (count & 1) {
+            buffers[group][slot] = {uint64_t(reg(NVB197_SET_CONSTANT_BUFFER_SELECTOR_B)) << 32 |
+                                       reg(NVB197_SET_CONSTANT_BUFFER_SELECTOR_C),
+                                    reg(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A)};
+            /* The KMD wants the root table selected again right behind. */
+            CHECK(end - p >= 2 && p[0] == macro(NVK_MME_SELECT_CB0, 1) && !p[1]);
+         } else {
+            buffers[group][slot] = {0, 0};
+         }
+      } else {
+         registers[method] = count;
+      }
+      steps.push_back(write(method, count));
+      return;
+   }
+   CHECK(count && count <= end - p);
+   const std::vector<uint32_t> values(p, p + count);
+   p += count;
+   if (method >= macros) {
+      const uint32_t n = (method - macros) / 8;
+      CHECK(type == 5 && !(method & 4) && n < NVK_MME_COUNT);
+      calls[n] = values;
+      steps.push_back(call(n, values));
+   } else if (method == NVB197_LOAD_CONSTANT_BUFFER_OFFSET) {
+      CHECK(type == 5 && count > 1 && !(values[0] & 3) && values[0] / 4 + count - 1 <= table.size());
+      std::copy(values.begin() + 1, values.end(), table.begin() + values[0] / 4);
+      steps.push_back(root(values[0], {values.begin() + 1, values.end()}));
+   } else {
+      CHECK(type == 1 && method != constants);
+      for (uint32_t value : values) {
+         registers[method] = value;
+         steps.push_back(write(method, value));
+         method += 4;
+      }
+   }
+}
+
+/* Everything recorded since the last time. */
+Steps Driver::run()
+{
+   Steps steps;
+   for (;;) {
+      const bool present = piece == pieces.size() - 1;
+      const uint32_t *const end = !present ? pieces[piece].end : dev->native.next ? dev->native.next : cursor;
+      if (dev->native.next) /* The words so far are not NVK's yet. */
+         CHECK(cursor == dev->native.base && cursor <= dev->native.next && dev->native.next <= dev->native.end &&
+               dev->native.end == bound);
+      while (position < end)
+         run_packet(position, end, steps);
+      CHECK(position == end);
+      if (present)
+         return steps;
+      position = pieces[++piece].memory.get();
+   }
+}
+
+template<typename F, typename Name> struct Recorded;
+template<typename R, typename... A, typename Name> struct Recorded<R(VKAPI_PTR *)(A...), Name> {
+   static R VKAPI_CALL call(A...) { driver->command(Name::name); if constexpr (!std::is_void_v<R>) return R{}; }
+};
+template<typename F> struct Stub;
+template<typename R, typename... A> struct Stub<R(VKAPI_PTR *)(A...)> {
+   static R VKAPI_CALL call(A...) { if constexpr (!std::is_void_v<R>) return R{}; }
+};
+#define X(n) struct name_##n { static constexpr const char *name = #n; };
+TGD3D_VK_DEVICE_FUNCS(X)
+TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+
+struct Program {
+   nvk_tgd3d_native_shader native = {};
+   uint32_t words[7];
+   bool fits = true;
+};
+struct Target {
+   uint32_t words[NVK_TGD3D_NATIVE_TARGET_WORDS];
+   bool fits = true;
+};
+
+constexpr uint32_t HANDLES = 0x400, SAMPLE_LOCATIONS = 0x20;
+constexpr uint64_t ZERO_PAGE = 0x12345000;
+
+void provide(Device &dev)
+{
+#define X(n) dev.vk.n = Stub<PFN_vk##n>::call;
+   TGD3D_VK_DEVICE_FUNCS(X)
+   TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, name_##n>::call;
+   TGD3D_VK_DEVICE_FUNCS(X)
+   TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+   /* These have packets of their own, which are the matter of others. */
+   dev.vk.SetRasterState = nullptr;
+   dev.vk.SetDepthStencilState = dev.vk.SetSingleBlendState = nullptr;
+   dev.vk.AllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo *, VkCommandBuffer *out) VKAPI_CALL {
+      *out = handle<VkCommandBuffer>(0x100); return VK_SUCCESS;
+   };
+   dev.vk.BeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo *) VKAPI_CALL {
+      driver->begin(); return VK_SUCCESS;
+   };
+   dev.vk.EndCommandBuffer = [](VkCommandBuffer) VKAPI_CALL {
+      CHECK(!driver->rendering && !driver->dev->native.next);
+      driver->check_end(); return driver->result;
+   };
+   dev.vk.CreateDescriptorPool = [](VkDevice, const VkDescriptorPoolCreateInfo *, const VkAllocationCallbacks *, VkDescriptorPool *out) VKAPI_CALL {
+      *out = handle<VkDescriptorPool>(8); return VK_SUCCESS;
+   };
+   dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+      *out = handle<VkDescriptorSet>(9); return VK_SUCCESS;
+   };
+   dev.vk.CreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo *, const VkAllocationCallbacks *, VkQueryPool *out) VKAPI_CALL {
+      *out = handle<VkQueryPool>(7); return VK_SUCCESS;
+   };
+   dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
+      CHECK(!driver->rendering);
+      driver->command("CmdBeginRendering");
+      driver->rendering = true;
+      driver->taken = false;
+      driver->info = *info;
+      std::copy_n(info->pColorAttachments, info->colorAttachmentCount, driver->color);
+   };
+   dev.vk.CmdEndRendering = [](VkCommandBuffer) VKAPI_CALL {
+      CHECK(driver->rendering);
+      driver->command("CmdEndRendering");
+      driver->rendering = false;
+   };
+   dev.vk.CmdDraw = [](VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) VKAPI_CALL {
+      CHECK(driver->rendering); driver->command("CmdDraw");
+   };
+   dev.vk.CmdDrawIndexed = [](VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) VKAPI_CALL {
+      CHECK(driver->rendering); driver->command("CmdDrawIndexed");
+   };
+   dev.vk.CmdDrawIndirect = [](VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t) VKAPI_CALL {
+      CHECK(driver->rendering); driver->command("CmdDrawIndirect");
+   };
+   dev.vk.CmdDrawIndirectByteCountEXT = [](VkCommandBuffer, uint32_t, uint32_t, VkBuffer, VkDeviceSize, uint32_t, uint32_t) VKAPI_CALL {
+      CHECK(driver->rendering); driver->command("CmdDrawIndirectByteCountEXT");
+   };
+   dev.vk.CmdClearAttachments = [](VkCommandBuffer, uint32_t count, const VkClearAttachment *clear, uint32_t, const VkClearRect *) VKAPI_CALL {
+      CHECK(driver->rendering && count == 1);
+      driver->command("CmdClearAttachments");
+      driver->clear = *clear;
+   };
+   dev.vk.CmdBindShadersEXT = [](VkCommandBuffer, uint32_t count, const VkShaderStageFlagBits *stages, const VkShaderEXT *shaders) VKAPI_CALL {
+      driver->command("CmdBindShadersEXT");
+      for (uint32_t i = 0; i < count; ++i) driver->bound_shaders[__builtin_ctz(stages[i])] = shaders[i];
+   };
+
+   auto &binding = dev.vk.Binding;
+   binding.owner = dev.vkdev;
+   binding.set_handles = [](VkCommandBuffer, uint32_t first, uint32_t count, const uint32_t *values) VKAPI_CALL {
+      driver->command("set_handles");
+      for (uint32_t i = 0; i < count; ++i) driver->handles[first + i] = values[i];
+   };
+   binding.set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t count, const nvk_tgd3d_constant_buffer *buffers) VKAPI_CALL {
+      driver->command("set_constant_buffers");
+      for (uint32_t i = 0; i < count; ++i) driver->constants[buffers[i].slot] = {buffers[i].address, uint32_t(buffers[i].size)};
+   };
+   binding.get_sampler_handle = [](VkSampler) VKAPI_CALL { return 1u << 20; };
+   binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
+   binding.get_texel_buffer_handle = [](VkBufferView) VKAPI_CALL { return 2u; };
+
+   auto &direct = dev.vk.Gm20bDraw;
+   direct.owner = dev.vkdev;
+   direct.draw = macro(NVK_MME_DRAW, 5);
+   direct.draw_indexed = macro(NVK_MME_DRAW_INDEXED, 6);
+   direct.bind = [](VkDevice, VkCommandBuffer, nvk_tgd3d_gm20b_writer *writer) VKAPI_CALL {
+      *writer = {&driver->cursor, &driver->bound, driver->dynamic, &driver->shaders, &driver->descriptors, &driver->result,
+                 &driver->limit, &driver->last};
+   };
+   direct.prepare = [](VkCommandBuffer) VKAPI_CALL { CHECK(!driver->dev->native.next); };
+
+   auto &native = dev.vk.Native;
+   native.owner = dev.vkdev;
+   native.handles = HANDLES;
+   native.sample_locations = SAMPLE_LOCATIONS;
+   native.zero_page = ZERO_PAGE;
+   native.get_shader = [](VkShaderEXT shader) VKAPI_CALL -> const nvk_tgd3d_native_shader * {
+      const auto *program = (const Program *)(uintptr_t)shader;
+      return program->fits ? &program->native : nullptr;
+   };
+   native.get_target = [](VkImageView view) VKAPI_CALL -> const uint32_t * {
+      const auto *target = (const Target *)(uintptr_t)view;
+      return target->fits ? target->words : nullptr;
+   };
+   native.get_vertex_format = [](VkDevice, VkFormat format) VKAPI_CALL -> uint32_t {
+      return format == VK_FORMAT_UNDEFINED ? 0 : uint32_t(format) << 21;
+   };
+   native.take = [](VkCommandBuffer) VKAPI_CALL -> VkBool32 {
+      CHECK(!driver->rendering);
+      const bool before = driver->taken;
+      driver->taken = true;
+      return before;
+   };
+   native.reserve = [](VkCommandBuffer, uint32_t words) VKAPI_CALL {
+      CHECK(words && words <= 512);
+      driver->most = std::max(driver->most, words);
+      driver->check_end();
+      if (driver->bound - driver->cursor < ptrdiff_t(words)) driver->more(std::max(words, driver->room));
+   };
+}
+
+/* ---- A device with something to draw ---- */
+
+struct Fixture {
+   Driver nvk;
+   Adapter adapter;
+   Device dev;
+   D3D10DDI_DEVICEFUNCS table = {};
+   const D3D10DDI_HDEVICE h = {&dev};
+
+   Shader vs, ps[3];
+   Program programs[4];
+   Resource images[4];     /* two colors, depth, a texture */
+   View views[4];
+   Target targets[4];
+   Chunk chunk;
+   Resource buffers[3];
+   RasterizerState raster{};
+   ElementLayout layout{};
+   HRESULT errors = S_OK;
+
+   /* As the device is made. `spoil` changes what NVK provides before that. */
+   explicit Fixture(void (*spoil)(Device &) = [](Device &) {})
+   {
+      driver = &nvk;
+      nvk.dev = &dev;
+      dev.adapter = &adapter;
+      auto &caps = adapter.vk.caps;
+      caps.cbSlots = D3D_CB_SLOTS;
+      caps.geometryShader = caps.drawIndirectFirstInstance = true;
+      caps.maxViewports = 16;
+      caps.maxFramebufferWidth = caps.maxFramebufferHeight = 1024;
+      dev.caps = &caps;
+      dev.vkdev = handle<VkDevice>(1);
+      dev.queue = handle<VkQueue>(2);
+      dev.fence = handle<VkSemaphore>(3);
+#ifndef TGD3D_CPU_SYNC_CONTROL
+      dev.ingress = handle<VkSemaphore>(4);
+      dev.runtimeFence = 0x20;
+      dev.runtimeIngress = 0x21;
+#endif
+      dev.hContext = handle<HANDLE>(0x3000);
+      dev.hRTDevice.handle = handle<HANDLE>(0x4000);
+      dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT) APIENTRY { };
+      dev.kt.pfnSignalSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT {
+         return S_OK;
+      };
+      dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT {
+         return S_OK;
+      };
+      provide(dev);
+      spoil(dev);
+      CHECK(device_layouts_create(&dev) == S_OK);
+      draw_fill_table(&table);
+      state_fill_table(&table);
+      shader_fill_table(&table);
+      query_fill_table(&table);
+      select_gm_draws(&dev, &table);
+
+      program(vs, STAGE_VS, 0, 0x11);
+      for (unsigned i = 0; i < 3; ++i)
+         program(ps[i], STAGE_PS, 1 + i, 0x55);
+      vs.cbMask = 1 << 0 | 1 << 13;
+      ps[0].cbMask = ps[1].cbMask = 1 << 3;
+      ps[1].srvMask[0] = 1 << 2;
+      ps[1].srvKind[2] = 5; /* Texture2D */
+      for (Shader *s : {&vs, &ps[0], &ps[1], &ps[2]})
+         s->srvs_known();
+
+      for (unsigned i = 0; i < 4; ++i) {
+         Resource &r = images[i];
+         View &v = views[i];
+         r.dev = &dev; r.kind = ResKind::Image; r.samples = VK_SAMPLE_COUNT_1_BIT;
+         r.storage.image = handle<VkImage>(0x70 + i); r.storage.layoutReady = true;
+         v.dev = &dev; v.res = &r; v.type = i < 2 ? ViewType::RTV : i == 2 ? ViewType::DSV : ViewType::SRV;
+         v.width = 32; v.height = 16; v.layers = 1;
+         v.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+         v.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+         v.cache[0] = {r.storage.image, handle<VkImageView>(&targets[i]), false, i == 3 ? uint32_t(uintptr_t(&targets[i])) : 0};
+         for (uint32_t w = 0; w < NVK_TGD3D_NATIVE_TARGET_WORDS; ++w)
+            targets[i].words[w] = (i + 1) << 8 | w << 4;
+      }
+      views[2].info.format = VK_FORMAT_D24_UNORM_S8_UINT;
+      views[2].formatFlags = FMT_DEPTH | FMT_STENCIL;
+
+      chunk.buffer = handle<VkBuffer>(500);
+      chunk.address = UINT64_C(0x3'0000'0000);
+      chunk.size = 1 << 20;
+      for (unsigned i = 0; i < 3; ++i) {
+         buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 0x1000;
+         buffers[i].slice = {&chunk, 0x1000 * (i + 1), 0x1000};
+         buffers[i].bind = D3D10_DDI_BIND_CONSTANT_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_VERTEX_BUFFER;
+      }
+
+      layout.count = 1;
+      layout.elements[0].Format = DXGI_FORMAT_R32G32B32_FLOAT;
+      layout.elements[0].InputSlot = 2;
+
+      target(&views[0]);
+      const D3D10_DDI_VIEWPORT viewport{0, 0, 32, 16, 0, 1};
+      table.pfnSetViewports(h, 1, 15, &viewport);
+      table.pfnIaSetTopology(h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      table.pfnVsSetShader(h, {&vs});
+      pixel_shader(&ps[0]);
+   }
+   ~Fixture()
+   {
+      cmd_destroy(&dev);
+      CHECK(!dev.native.next && !dev.native.end && !dev.gmWriter.cursor); /* That memory is gone. */
+      driver = nullptr;
+   }
+
+   /* `setup` is what it has in common with others of its stage. */
+   void program(Shader &s, Stage stage, unsigned n, uint64_t setup)
+   {
+      s.dev = &dev;
+      s.stage = stage;
+      const uint32_t g = native_group[stage];
+      Program &p = programs[n];
+      p.words[0] = immediate(NVB197_SET_PIPELINE_SHADER(g + 1), 1 | (g + 1) << 4);
+      p.words[1] = increasing(NVB197_SET_PIPELINE_PROGRAM(g + 1), 1);
+      p.words[2] = 0x10000 * (n + 1);
+      p.words[3] = immediate(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), 4 + n);
+      p.words[4] = immediate(NVB197_SET_PIPELINE_BINDING(g + 1), g);
+      p.words[5] = immediate(NVB197_SET_ATTRIBUTE_POINT_SIZE, n);
+      p.native.words = p.words;
+      p.native.setup = setup;
+      p.native.last_setup = stage == STAGE_PS ? 0 : 0x22;
+      p.native.program = p.words[2];
+      p.native.count = 5;
+      p.native.last_count = stage == STAGE_PS ? 5 : 6;
+      p.native.registers = 4 + n;
+      s.variants.push_back({0, handle<VkShaderEXT>(&p)});
+   }
+
+   void target(View *color, View *depth = nullptr)
+   {
+      const D3D10DDI_HRENDERTARGETVIEW v{color};
+      table.pfnSetRenderTargets(h, &v, 1, 7, {depth});
+   }
+   void pixel_shader(Shader *s) { table.pfnPsSetShader(h, {s}); }
+   void constants(Stage stage, UINT slot, Resource *b)
+   {
+      const D3D10DDI_HRESOURCE r{b};
+      (stage == STAGE_VS ? table.pfnVsSetConstantBuffers : table.pfnPsSetConstantBuffers)(h, slot, 1, &r);
+   }
+   void stream(UINT slot, Resource *b, UINT stride, UINT offset)
+   {
+      const D3D10DDI_HRESOURCE r{b};
+      table.pfnIaSetVertexBuffers(h, slot, 1, &r, &stride, &offset);
+   }
+   Steps draws(UINT count = 3, int line = __builtin_LINE())
+   {
+      if (!same(nvk.run(), {})) { /* Whatever is recorded between draws a test has to look at. */
+         std::fprintf(stderr, "%s:%d: something is recorded before this draw\n", __FILE__, line);
+         std::exit(1);
+      }
+      table.pfnDraw(h, count, 0);
+      return nvk.run();
+   }
+   Steps ends() { end_rendering(&dev); return nvk.run(); }
+   bool native() const { return dev.native.next && dev.rendering && !nvk.rendering; }
+   bool ordinary() const { return !dev.native.next && dev.rendering && nvk.rendering; }
+};
+
+bool contains(const Steps &steps, const std::string &step) { return std::count(steps.begin(), steps.end(), step) == 1; }
+bool unexpected(const Steps &steps, const char *what)
+{
+   std::fprintf(stderr, "%s among %zu steps up to %s\n", what, steps.size(), steps.empty() ? "none" : steps.back().c_str());
+   return false;
+}
+/* A pass from here has no commands but barriers in it, and ends with a draw. */
+bool begins(const Steps &steps, const std::string &last)
+{
+   for (const std::string &step : steps)
+      if (is_command(step) && step != "CmdPipelineBarrier2")
+         return unexpected(steps, step.c_str());
+   return (steps.size() > 60 && steps.back() == last) || unexpected(steps, "too little");
+}
+/* And one of NVK's nothing else. */
+bool begins_ordinary(const Steps &steps)
+{
+   for (const std::string &step : steps)
+      if (!is_command(step))
+         return unexpected(steps, step.c_str());
+   return (steps.size() > 20 && contains(steps, "CmdBeginRendering") && steps.back() == "CmdDraw") || unexpected(steps, "too little");
+}
+
+/* ---- Contracts ---- */
+
+/* It takes the interfaces for bindings, draws and passes, all for this device. */
+void availability()
+{
+   {
+      Fixture f;
+      CHECK(f.dev.native.enabled && begins(f.draws(), draw(3)) && f.native());
+   }
+   void (*const spoils[])(Device &) = {
+      [](Device &dev) { dev.vk.Native = {}; },
+      [](Device &dev) { dev.vk.Native.owner = handle<VkDevice>(5); },
+      [](Device &dev) { dev.vk.Binding = {}; },
+      [](Device &dev) { const_cast<VulkanCaps *>(dev.caps)->cbSlots = 13; },
+   };
+   for (const auto spoil : spoils) {
+      Fixture f(spoil);
+      CHECK(!f.dev.native.enabled);
+      const Steps steps = f.draws();
+      CHECK(f.ordinary() && contains(steps, "CmdBeginRendering") && steps.back() == "CmdDraw");
+      for (const std::string &step : steps) CHECK(is_command(step));
+      CHECK(same(f.draws(), {"CmdDraw"}) && same(f.ends(), {"CmdEndRendering"}));
+   }
+}
+
+/* Draws in one pass, and the passes behind it. */
+void passes()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   auto &hw = nvk.registers;
+   const Steps first = f.draws();
+   CHECK(begins(first, draw(3)) && f.native() && f.dev.passReady);
+   /* The one sample is in the middle, and that is what shaders are told. */
+   CHECK(nvk.table[SAMPLE_LOCATIONS / 4] == 0x88 && !nvk.table[SAMPLE_LOCATIONS / 4 + 1] && !nvk.table[SAMPLE_LOCATIONS / 4 + 3]);
+   CHECK(hw[NVB197_SET_ANTI_ALIAS_SAMPLE_POSITIONS(0)] == 0x88888888);
+   /* The target with the layers of the pass, where nothing else is one. */
+   for (uint32_t w = 0; w < 9; ++w) CHECK(hw[NVB197_SET_COLOR_TARGET_A(0) + 4 * w] == (w == COLOR_LAYERS ? 1 : f.targets[0].words[w]));
+   CHECK(hw[NVB197_SET_COLOR_COMPRESSION(0)] == f.targets[0].words[COLOR_COMPRESSION]);
+   for (uint32_t i = 1; i < 8; ++i) CHECK(hw[NVB197_SET_COLOR_TARGET_FORMAT(i)] == NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED);
+   CHECK(hw[NVB197_SET_SURFACE_CLIP_HORIZONTAL] == 32u << 16 && hw[NVB197_SET_SURFACE_CLIP_VERTICAL] == 16u << 16);
+   CHECK(!hw[NVB197_SET_ZT_SELECT] && hw[NVB197_SET_CT_SELECT] == target_select(1));
+   /* Every constant which nobody has bound is an empty buffer. */
+   CHECK((nvk.buffers[GROUP_PS][2 + 3] == ConstantBuffer{0, 0}) && contains(first, write(NVB197_BIND_GROUP_CONSTANT_BUFFER(GROUP_PS), 5 << 4)));
+
+   /* The same state again is the draw itself, five or six words behind the header. */
+   CHECK(same(f.draws(6), {draw(6)}) && same(f.draws(), {draw(3)}));
+   f.table.pfnDrawInstanced(f.h, 5, 9, 4, 7);
+   CHECK(same(nvk.run(), {draw(5, 9, 4, 7)}));
+   f.table.pfnDrawIndexed(f.h, 3, 1, -2); /* no index buffer */
+   CHECK(nvk.run().empty());
+   const uint64_t indices = f.buffers[0].slice.address();
+   f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[0]}, DXGI_FORMAT_R16_UINT, 0x40);
+   CHECK(same(f.draws(), {draw(3)}));
+   f.table.pfnDrawIndexed(f.h, 3, 1, -2);
+   CHECK(same(nvk.run(), {call(NVK_MME_BIND_IB, {uint32_t(indices >> 32), uint32_t(indices) + 0x40, (1 << 20) - 0x1040, VK_INDEX_TYPE_UINT16}),
+                          draw_indexed(3, 1, 1, -2)}));
+   f.table.pfnDrawIndexedInstanced(f.h, 12, 2, 37, -5, 19);
+   CHECK(same(nvk.run(), {draw_indexed(12, 2, 37, -5, 19)}) && f.buffers[0].sliceLastUse == f.dev.recordingSeq());
+
+   /* A pass has the layers which all of its targets have, and so do those
+    * places which have no target. */
+   f.ends();
+   f.views[0].layers = 5; f.views[1].layers = 3;
+   const D3D10DDI_HRENDERTARGETVIEW both[2] = {{&f.views[0]}, {&f.views[1]}}, upper[2] = {{}, {&f.views[1]}};
+   f.table.pfnSetRenderTargets(f.h, both, 2, 6, {&f.views[2]});
+   f.views[2].layers = 4;
+   f.draws();
+   for (uint32_t i = 0; i < 8; ++i) CHECK(hw[NVB197_SET_COLOR_TARGET_A(i) + 4 * COLOR_LAYERS] == 3);
+   CHECK(hw[NVB197_SET_ZT_SELECT] == 1 && hw[NVB197_SET_ZT_SIZE_C] == f.targets[2].words[DEPTH_LAYERS] + 3);
+   f.views[0].layers = f.views[1].layers = f.views[2].layers = 1;
+   f.target(&f.views[0]);
+   f.draws();
+   for (uint32_t i = 0; i < 8; ++i) CHECK(hw[NVB197_SET_COLOR_TARGET_A(i) + 4 * COLOR_LAYERS] == 1);
+
+   /* What is known stays known in the next pass, even with another target. */
+   const uint32_t *const words = f.dev.native.next;
+   CHECK(f.ends().empty() && nvk.cursor == words && nvk.limit == words && !nvk.last && !f.dev.native.next && !nvk.rendering);
+   CHECK(same(f.draws(), {"CmdPipelineBarrier2", draw(3)}) && f.native());
+   f.target(&f.views[1]);
+   Steps other = f.draws();
+   CHECK(other.size() == 2 + TARGET_WORDS && other[1 + 3] == write(NVB197_SET_COLOR_TARGET_A(0) + 4 * 3, f.targets[1].words[3]));
+
+   /* Nothing is written to a target which is not there, even below others. */
+   f.table.pfnSetRenderTargets(f.h, both, 2, 6, {});
+   CHECK(f.draws().back() == draw(3) && (nvk.calls[NVK_MME_SET_WRITE_MASK] == std::vector<uint32_t>{2, 0xff}));
+   f.table.pfnSetRenderTargets(f.h, upper, 2, 6, {});
+   CHECK(contains(f.draws(), call(NVK_MME_SET_WRITE_MASK, {2, 0xf0})));
+   CHECK(hw[NVB197_SET_COLOR_TARGET_FORMAT(0)] == NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED && hw[NVB197_SET_COLOR_TARGET_A(1) + 4] == f.targets[1].words[1]);
+   f.table.pfnSetRenderTargets(f.h, both, 2, 6, {});
+   CHECK(contains(f.draws(), call(NVK_MME_SET_WRITE_MASK, {2, 0xff})) && hw[NVB197_SET_COLOR_TARGET_A(0) + 4] == f.targets[0].words[1]);
+   f.target(&f.views[1]);
+   f.draws();
+
+   /* Not any more if NVK has used the 3D engine, for whatever it was. */
+   const auto registers = hw;
+   const auto calls = nvk.calls;
+   CHECK(f.ends().empty());
+   nvk.command("CmdBlitImage");
+   nvk.taken = false;
+   for (auto &r : hw) r.second = UNUSED;
+   nvk.calls.clear();
+   CHECK(same(nvk.run(), {"CmdBlitImage"}) && begins(f.draws(), draw(3)));
+   for (const auto &r : registers)
+      CHECK(hw[r.first] == r.second || !std::count_if(first.begin(), first.end(), [&](const std::string &step) {
+         return !step.compare(0, step.find(':'), write(r.first, 0), 0, step.find(':')); }));
+   for (uint32_t n : {NVK_MME_SET_WRITE_MASK, NVK_MME_SET_VIEWPORT_MIN_MAX_Z, NVK_MME_SET_Z_CLAMP, NVK_MME_SET_VB_ENABLES, NVK_MME_SET_ANTI_ALIAS})
+      CHECK(!nvk.calls[n].empty() && nvk.calls[n] == calls.at(n));
+
+   /* Or in another command buffer. */
+   CHECK(f.dev.stats.nativePasses == 10 && f.dev.stats.renderPasses == 10);
+   CHECK(SUCCEEDED(flush(&f.dev, false)) && !f.dev.native.next && !f.dev.stats.nativePasses && !f.dev.stats.nativeDraws);
+   f.table.pfnDraw(f.h, 3, 0);
+   CHECK(begins(nvk.run(), draw(3)) && f.dev.stats.nativePasses == 1 && !f.dev.stats.nativeDraws);
+   CHECK(same(f.draws(), {draw(3)}) && f.ends().empty() && f.dev.stats.nativeDraws == 2 && f.dev.stats.draws == 2);
+   f.draws();
+   CHECK(f.ends().empty() && f.dev.stats.nativeDraws == 3 && f.dev.stats.nativePasses == 2);
+
+   /* Nothing is drawn, or even begun, without a device. */
+   f.dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+   CHECK(f.draws().empty() && !f.dev.native.next);
+}
+
+/* A shader which reads its own target waits for every draw before. Those are
+ * recorded here nevertheless. */
+void feedback()
+{
+   Fixture f;
+   View &texture = f.views[3];
+   texture.res = &f.images[0];
+   texture.cache[0].image = f.images[0].storage.image;
+   const D3D10DDI_HSHADERRESOURCEVIEW srv{&texture};
+   f.table.pfnPsSetShaderResources(f.h, 2, 1, &srv);
+   f.pixel_shader(&f.ps[1]);
+   CHECK(begins(f.draws(), draw(3)) && f.native() && !f.dev.passReady);
+   CHECK(same(f.draws(4), {"CmdPipelineBarrier2", draw(4)}) && f.native() && !f.dev.passReady);
+   f.pixel_shader(&f.ps[0]);
+   f.draws();
+   CHECK(f.dev.passReady && same(f.draws(), {draw(3)}));
+}
+
+/* What only NVK does is in a pass of its own with everything bound again, and
+ * so is whatever comes behind it until that pass ends. */
+void refusals()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   f.constants(STAGE_VS, 13, &f.buffers[1]);
+   f.constants(STAGE_PS, 3, &f.buffers[2]);
+   const D3D10DDI_HSHADERRESOURCEVIEW srv{&f.views[3]};
+   f.table.pfnPsSetShaderResources(f.h, 2, 1, &srv);
+   f.pixel_shader(&f.ps[1]);
+   CHECK(begins(f.draws(), draw(3)) && same(f.draws(), {draw(3)}));
+
+   /* All that is bound, where NVK looks for it. */
+   auto bound_for_nvk = [&] {
+      const uint32_t srv = f.dev.vk.Binding.get_image_handle(handle<VkImageView>(&f.targets[3]));
+      const bool all[] = {
+         nvk.bound_shaders[0] == handle<VkShaderEXT>(&f.programs[0]), nvk.bound_shaders[4] == handle<VkShaderEXT>(&f.programs[2]),
+         nvk.constants[13] == ConstantBuffer{f.buffers[1].slice.address(), 0x1000},
+         nvk.constants[STAGE_PS * D3D_CB_SLOTS + 3] == ConstantBuffer{f.buffers[2].slice.address(), 0x1000},
+         nvk.handles[STAGE_PS * 48 + 16 + 2] == srv};
+      for (unsigned i = 0; i < std::size(all); ++i)
+         if (!all[i]) std::fprintf(stderr, "binding %u is not there\n", i);
+      return all[0] && all[1] && all[2] && all[3] && all[4];
+   };
+   auto forget = [&] { nvk.constants.clear(); nvk.handles.clear(); std::fill_n(nvk.bound_shaders, 6, VkShaderEXT(VK_NULL_HANDLE)); };
+   /* `change` makes the next draw one for NVK, `restore` those behind it not. */
+   auto refused = [&](auto change, auto restore) {
+      forget();
+      CHECK(f.native());
+      const uint32_t passes = f.dev.stats.renderPasses, native = f.dev.stats.nativePasses;
+      change();
+      CHECK(begins_ordinary(f.draws()) && f.ordinary() && bound_for_nvk());
+      CHECK(f.dev.stats.renderPasses == passes + 1 && f.dev.stats.nativePasses == native && same(f.draws(), {"CmdDraw"}));
+      restore();
+      f.ends();
+      CHECK(begins(f.draws(), draw(3)) && f.native() && same(f.draws(), {draw(3)}));
+      CHECK(f.dev.stats.nativePasses == native + 1 && f.dev.stats.renderPasses == passes + 2);
+   };
+   RasterizerState several = f.raster, forced = f.raster;
+   several.samples = VK_SAMPLE_COUNT_4_BIT;
+   f.adapter.vk.caps.tirColorSamples = VK_SAMPLE_COUNT_4_BIT;
+   forced.forceSampleCount = true;
+   for (RasterizerState *state : {&several, &forced})
+      refused([&] { f.table.pfnSetRasterizerState(f.h, {state}); }, [&] { f.table.pfnSetRasterizerState(f.h, {}); });
+   /* A target which NVK does not give the words of. */
+   f.targets[1].fits = false;
+   refused([&] { f.target(&f.views[1]); }, [&] { f.targets[1].fits = true; });
+   f.target(&f.views[0]);
+   f.draws();
+   f.targets[2].fits = false;
+   refused([&] { f.target(&f.views[0], &f.views[2]); }, [&] { f.target(&f.views[0]); });
+   f.targets[2].fits = true;
+
+   /* Shaders with something in descriptor sets, or which streams out. */
+   Shader sets[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      Shader &s = sets[i];
+      s.dev = &f.dev; s.stage = STAGE_PS; s.cbMask = f.ps[1].cbMask; s.samplerMask = f.ps[1].samplerMask;
+      s.srvMask[0] = 1 << 2; s.srvKind[2] = 5;
+      s.variants = f.ps[1].variants;
+   }
+   sets[0].uavMask = 1;
+   sets[1].srvMask[1] = 1 << 0; sets[1].srvKind[32] = 5;
+   sets[2].so = std::make_shared<StreamOutput>(StreamOutput{{}, 0, false});
+   for (Shader &s : sets) {
+      s.srvs_known();
+      CHECK(s.native == Shader::Native::Unknown);
+      forget();
+      f.pixel_shader(&s);
+      const Steps steps = f.draws();
+      CHECK(f.ordinary() && begins_ordinary(steps) && bound_for_nvk() && s.native == Shader::Native::Unfit);
+      f.pixel_shader(&f.ps[1]);
+      CHECK(f.draws().back() == "CmdDraw" && f.ordinary() && same(f.ends(), {"CmdEndRendering"}) && begins(f.draws(), draw(3)));
+   }
+   CHECK(f.ps[1].native == Shader::Native::Fits && f.vs.native == Shader::Native::Fits);
+
+   /* The arguments of a draw may be on the GPU. */
+   Resource &args = f.buffers[0];
+   args.misc = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+   forget();
+   DrawIndirect11(f.h, {&args}, 0);
+   const Steps indirect = nvk.run();
+   CHECK(f.ordinary() && !f.dev.native.refused && contains(indirect, "CmdBeginRendering") && indirect.back() == "CmdDrawIndirect" && bound_for_nvk());
+   CHECK(same(f.draws(), {"CmdDraw"}) && same(f.ends(), {"CmdEndRendering"}) && begins(f.draws(), draw(3)));
+   DrawIndirect11(f.h, {&args}, 2); /* This is not one, and so nothing ends. */
+   CHECK(f.native() && nvk.run().empty() && !f.dev.native.refused);
+   f.dev.lost = S_OK;
+   /* Or only the number of vertices, if a draw before has made them. */
+   Resource &captured = f.buffers[1];
+   f.adapter.vk.caps.transformFeedback = true;
+   f.stream(0, &captured, 16, 0);
+   f.table.pfnDrawAuto(f.h);
+   CHECK(f.native() && nvk.run().empty()); /* none did */
+   captured.soCounter = {&f.chunk, 0x8000, 4};
+   captured.soVertexStride = 16;
+   forget();
+   f.table.pfnDrawAuto(f.h);
+   const Steps automatic = nvk.run();
+   CHECK(f.ordinary() && !f.dev.native.refused && automatic.back() == "CmdDrawIndirectByteCountEXT" && bound_for_nvk());
+   CHECK(same(f.ends(), {"CmdEndRendering"}) && begins(f.draws(), draw(3)));
+
+   /* NVK may know only when a shader is bound that it has to do that. The draw
+    * is there once then, and the next one with this shader does not try. */
+   f.programs[3].fits = false;
+   f.pixel_shader(&f.ps[2]);
+   const Steps late = f.draws();
+   CHECK(f.ordinary() && !f.dev.native.again && f.ps[2].native == Shader::Native::Unfit);
+   CHECK(contains(late, "CmdBeginRendering") && contains(late, "CmdDraw") && late.back() == "CmdDraw");
+   CHECK(nvk.bound_shaders[4] == handle<VkShaderEXT>(&f.programs[3]) && nvk.bound_shaders[0] == handle<VkShaderEXT>(&f.programs[0]));
+   for (const std::string &step : late) CHECK(step.compare(0, 6, "call 0") && step != draw(3));
+   CHECK(same(f.ends(), {"CmdEndRendering"}) && same(f.draws(), {"CmdPipelineBarrier2", "CmdBeginRendering", "CmdDraw"}));
+   f.pixel_shader(&f.ps[1]);
+   CHECK(f.draws().back() == "CmdDraw" && same(f.ends(), {"CmdEndRendering"}) && begins(f.draws(), draw(3)));
+   /* Or when the same shader needs another variant for the next blend state. */
+   BlendState dual{};
+   dual.dualSource = dual.dualSourceEncoded = true;
+   f.ps[0].variants.push_back({1u << 31, handle<VkShaderEXT>(&f.programs[3])});
+   f.pixel_shader(&f.ps[0]);
+   CHECK(f.draws().back() == draw(3) && f.native());
+   const FLOAT factor[4] = {};
+   f.table.pfnSetBlendState(f.h, {&dual}, factor, ~0u);
+   const Steps variant = f.draws();
+   CHECK(f.ordinary() && !f.dev.native.again && contains(variant, "CmdBeginRendering") && variant.back() == "CmdDraw");
+   CHECK(nvk.bound_shaders[4] == handle<VkShaderEXT>(&f.programs[3]) && f.ps[0].native == Shader::Native::Unfit);
+}
+
+/* What is set again takes no words, and a part of it only its own. */
+void state()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   f.target(&f.views[0], &f.views[2]);
+   f.vs.inputRegisters = 1;
+   f.table.pfnIaSetInputLayout(f.h, {&f.layout});
+   const D3D10_DDI_VIEWPORT viewports[3] = {{0, 0, 32, 16, 0, 1}, {0, 0, 8, 8, 0, 1}, {4, 2, 8, 8, 0.25f, 0.5f}};
+   auto viewport = [&](UINT count, const D3D10_DDI_VIEWPORT *v) { f.table.pfnSetViewports(f.h, count, 16 - count, v); return f.draws(); };
+   CHECK(begins(f.draws(), draw(3)));
+   viewport(2, viewports);
+   for (unsigned i = 0; i < 2; ++i) {
+      f.dev.dirty |= DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS | DIRTY_TOPOLOGY | DIRTY_RASTERIZER | DIRTY_DEPTH_STENCIL | DIRTY_BLEND |
+                     DIRTY_VIEWPORTS | DIRTY_SCISSORS | DIRTY_SHADERS;
+      CHECK(same(f.draws(), {draw(3)}));
+   }
+
+   /* Applications may choose any bits for some registers. None of them are
+    * those of a register which nobody has set yet. */
+   {
+      Fixture fresh;
+      RasterizerState raster{};
+      FLOAT ones[4];
+      std::memset(ones, 0xff, sizeof(ones));
+      raster.desc = {D3D10_DDI_FILL_SOLID, D3D10_DDI_CULL_NONE, FALSE, 0, ones[0], ones[0], TRUE, FALSE, FALSE, FALSE};
+      fresh.table.pfnSetRasterizerState(fresh.h, {&raster});
+      fresh.table.pfnSetBlendState(fresh.h, {}, ones, ~0u);
+      const Steps first = fresh.draws();
+      for (uint32_t method : {NVB197_SET_SLOPE_SCALE_DEPTH_BIAS, NVB197_SET_DEPTH_BIAS_CLAMP, NVB197_SET_BLEND_CONST_RED, NVB197_SET_BLEND_CONST_ALPHA})
+         CHECK(contains(first, write(method, ~0u)));
+   }
+   driver = &nvk;
+
+   /* One rectangle more or less, and one which moves. */
+   CHECK(nvk.reg(NVB197_SET_SCISSOR_ENABLE(1)) == 1 && nvk.reg(NVB197_SET_SCISSOR_HORIZONTAL(1)) == 32u << 16);
+   for (unsigned i = 0; i < 2; ++i) CHECK(nvk.reg(NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE(i)) == viewport_swizzle);
+   Steps steps = viewport(1, viewports);
+   CHECK(same(steps, {write(NVB197_SET_SCISSOR_ENABLE(1), 0), draw(3)}));
+   steps = viewport(2, viewports + 1);
+   CHECK(nvk.reg(NVB197_SET_VIEWPORT_SCALE_X(0)) == float_bits(4) && nvk.reg(NVB197_SET_VIEWPORT_OFFSET_X(1)) == float_bits(8));
+   CHECK(nvk.reg(NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(1)) == (4 | 8 << 16) && nvk.reg(NVB197_SET_VIEWPORT_CLIP_VERTICAL(1)) == (2 | 8 << 16));
+   CHECK(contains(steps, call(NVK_MME_SET_VIEWPORT_MIN_MAX_Z, {1, float_bits(0.25f), float_bits(0.5f)})) && nvk.reg(NVB197_SET_SCISSOR_ENABLE(1)) == 1);
+   CHECK(!contains(steps, call(NVK_MME_SET_VIEWPORT_MIN_MAX_Z, {0, 0, float_bits(1)})));
+   /* The range of depth is what is between the two ends, in either order. */
+   const D3D10_DDI_VIEWPORT turned{0, 0, 32, 16, 0.75f, 0.5f};
+   steps = viewport(1, &turned);
+   CHECK(contains(steps, call(NVK_MME_SET_VIEWPORT_MIN_MAX_Z, {0, float_bits(0.5f), float_bits(0.75f)})));
+   CHECK(nvk.reg(NVB197_SET_VIEWPORT_SCALE_Z(0)) == float_bits(-0.25f) && nvk.reg(NVB197_SET_VIEWPORT_OFFSET_Z(0)) == float_bits(0.75f));
+   viewport(1, viewports);
+
+   /* Which face it is makes no difference as long as none is left out. */
+   constexpr uint32_t cull = NVB197_OGL_SET_CULL, face = NVB197_OGL_SET_CULL_FACE;
+   RasterizerState front{}, none{};
+   front.desc = {D3D10_DDI_FILL_SOLID, D3D10_DDI_CULL_FRONT, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, FALSE};
+   none.desc = front.desc;
+   none.desc.CullMode = D3D10_DDI_CULL_NONE;
+   auto raster = [&](RasterizerState *s) { f.table.pfnSetRasterizerState(f.h, {s}); return f.draws(); };
+   CHECK(same(raster(&front), {write(face, NVB197_OGL_SET_CULL_FACE_V_FRONT), draw(3)}));
+   CHECK(same(raster(&none), {write(cull, 0), draw(3)}) && same(raster(&front), {write(cull, 1), draw(3)}));
+   CHECK(same(raster(nullptr), {write(face, NVB197_OGL_SET_CULL_FACE_V_BACK), draw(3)}));
+
+   /* The same for a logic operation, which only integers have here. */
+   constexpr uint32_t logic = NVB197_SET_LOGIC_OP, function = NVB197_SET_LOGIC_OP_FUNC, constant = NVB197_SET_BLEND_CONST_RED;
+   BlendState states[2]{};
+   states[0].equations[0] = states[1].equations[0] = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                                                      VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
+   states[0].desc.RenderTargetWriteMask[0] = states[1].desc.RenderTargetWriteMask[0] = 0xf;
+   states[0].logicOpEnabled = states[1].logicOpEnabled = true;
+   states[0].logicOp = VK_LOGIC_OP_XOR;
+   states[1].logicOp = VK_LOGIC_OP_INVERT;
+   auto blend = [&](BlendState *s, FLOAT red) { const FLOAT c[4] = {red, 0, 0, 0}; f.table.pfnSetBlendState(f.h, {s}, c, ~0u); return f.draws(); };
+   blend(nullptr, 0);
+   CHECK(same(blend(&states[0], 0), {write(logic, 1), write(function, NVB197_SET_LOGIC_OP_FUNC_V_XOR), draw(3)}));
+   CHECK(same(blend(&states[1], 0), {write(function, NVB197_SET_LOGIC_OP_FUNC_V_INVERT), draw(3)}));
+   CHECK(same(blend(nullptr, 0), {write(logic, 0), draw(3)}) && same(blend(&states[1], 0), {write(logic, 1), draw(3)}));
+   CHECK(same(blend(nullptr, 0.5f), {write(logic, 0), write(constant, float_bits(0.5f)), write(constant + 4, 0), write(constant + 8, 0),
+                                     write(constant + 12, 0), draw(3)}));
+
+   /* Lines of Direct3D 9 are smooth if the application wants that. */
+   constexpr uint32_t one_sample = NVB197_SET_LINE_MULTISAMPLE_OVERRIDE, smooth = NVB197_SET_ANTI_ALIASED_LINE;
+   RasterizerState lines{};
+   lines.desc = front.desc;
+   blend(nullptr, 0);
+   raster(&lines);
+   f.adapter.vk.caps.bresenhamLines = true;
+   f.table.pfnIaSetTopology(f.h, legacy_line_list);
+   CHECK(contains(f.draws(), write(one_sample, 1)) && !nvk.reg(smooth));
+   RasterizerState antialiased = lines;
+   antialiased.legacySmoothLine = true;
+   CHECK(same(raster(&antialiased), {write(one_sample, 1), write(smooth, 1), draw(3)}));
+   CHECK(same(raster(&lines), {write(one_sample, 1), write(smooth, 0), draw(3)}));
+   f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   CHECK(contains(f.draws(), write(one_sample, 0)));
+
+   /* Only 16 of the bits are for samples, and a strip is what can be cut. */
+   const FLOAT zero[4] = {};
+   blend(nullptr, 0);
+   f.table.pfnSetBlendState(f.h, {}, zero, 0xffff);
+   CHECK(same(f.draws(), {draw(3)}));
+   f.table.pfnSetBlendState(f.h, {}, zero, 0);
+   constexpr uint32_t mask = NVB197_SET_SAMPLE_MASK_X0_Y0;
+   CHECK(same(f.draws(), {write(mask, 0), write(mask + 4, 0), write(mask + 8, 0), write(mask + 12, 0), draw(3)}));
+   f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+   CHECK(same(f.draws(), {write(NVB197_SET_PRIMITIVE_TOPOLOGY, NVB197_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP),
+                          write(NVB197_SET_DA_PRIMITIVE_RESTART, 1), draw(3)}));
+}
+
+/* Shaders which have most of their setup in common replace each other with what
+ * is different. */
+void shaders()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   constexpr uint32_t g = GROUP_PS;
+   Program &first = f.programs[1], &second = f.programs[3];
+   const std::string program[2] = {write(NVB197_SET_PIPELINE_PROGRAM(g + 1), first.native.program),
+                                   write(NVB197_SET_PIPELINE_PROGRAM(g + 1), second.native.program)};
+   const std::string registers[2] = {write(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), 5), write(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), 7)};
+   const std::string on = write(NVB197_SET_PIPELINE_SHADER(g + 1), 1 | (g + 1) << 4), off = write(NVB197_SET_PIPELINE_SHADER(g + 1), (g + 1) << 4);
+   f.draws();
+   f.pixel_shader(&f.ps[2]);
+   CHECK(same(f.draws(), {program[1], registers[1], draw(3)}) && same(f.draws(), {draw(3)}));
+   /* Without a pixel shader the last one is still set up. */
+   f.pixel_shader(nullptr);
+   CHECK(same(f.draws(), {off, draw(3)}) && same(f.draws(), {draw(3)}));
+   f.pixel_shader(&f.ps[2]);
+   CHECK(same(f.draws(), {on, draw(3)}));
+   f.pixel_shader(nullptr);
+   CHECK(same(f.draws(), {off, draw(3)}));
+   f.pixel_shader(&f.ps[0]);
+   CHECK(same(f.draws(), {on, program[0], registers[0], draw(3)}));
+
+   /* The data of a shader is the second buffer of its stage. */
+   second.native.data_address = UINT64_C(0x7'0000'0100);
+   second.native.data_size = 0x90;
+   second.native.registers = 5;
+   f.pixel_shader(&f.ps[2]);
+   const Steps data = f.draws();
+   CHECK(data.size() == 1 + 3 + 1 + 1 + 1 && data[0] == program[1] && data[4] == write(NVB197_BIND_GROUP_CONSTANT_BUFFER(g), 1 | 1 << 4));
+   CHECK((nvk.buffers[g][1] == ConstantBuffer{second.native.data_address, 0x100}));
+   f.pixel_shader(&f.ps[0]);
+   CHECK(same(f.draws(), {program[0], draw(3)}));
+   f.pixel_shader(&f.ps[2]);
+   CHECK(same(f.draws(), {program[1], draw(3)})); /* It is still there. */
+   second.native.data_size = 0x18000; /* more than a buffer can have */
+   f.pixel_shader(&f.ps[0]); f.draws();
+   f.pixel_shader(&f.ps[2]); f.draws();
+   CHECK((nvk.buffers[g][1] == ConstantBuffer{second.native.data_address, 0x10000}));
+
+   /* Behind another setup the last shader of the same kind is of no use. */
+   Program &third = f.programs[2];
+   second.native.setup = third.native.setup = 0x66;
+   second.native.registers = 7; /* as in its words */
+   third.native.registers = first.native.registers;
+   third.native.program = first.native.program;
+   for (Shader *s : {&f.ps[0], &f.ps[2], &f.ps[1]}) { f.pixel_shader(s); f.draws(); }
+   CHECK(nvk.reg(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1)) == third.native.registers);
+   CHECK(nvk.reg(NVB197_SET_PIPELINE_PROGRAM(g + 1)) == third.native.program);
+
+   /* Setup without a number is not like any other, and always complete. */
+   first.native.setup = third.native.setup = 0;
+   f.pixel_shader(&f.ps[0]);
+   f.draws();
+   f.pixel_shader(&f.ps[1]);
+   CHECK(f.draws().size() == 4 + 1);
+   for (unsigned i = 0; i < 2; ++i) {
+      f.pixel_shader(&f.ps[0]);
+      CHECK(f.draws().size() == 4 + 1);
+      f.pixel_shader(&f.ps[2]);
+      CHECK(f.draws().size() == 4 + 1);
+   }
+
+   /* The last stage before the rasterizer has something of its own. */
+   Shader other;
+   Program &vertex = f.programs[2];
+   f.program(other, STAGE_VS, 2, 0x11);
+   const std::string last = write(NVB197_SET_ATTRIBUTE_POINT_SIZE, 2);
+   f.table.pfnVsSetShader(f.h, {&other});
+   Steps steps = f.draws();
+   CHECK(steps.size() == 3 && !contains(steps, last)); /* as in the one before */
+   vertex.native.last_setup = 0x23;
+   f.table.pfnVsSetShader(f.h, {&f.vs}); f.draws();
+   f.table.pfnVsSetShader(f.h, {&other}); steps = f.draws();
+   CHECK(steps.size() == 4 && steps[2] == last && steps[3] == draw(3));
+   f.table.pfnVsSetShader(f.h, {&f.vs}); steps = f.draws();
+   CHECK(steps.size() == 4 && steps[2] == write(NVB197_SET_ATTRIBUTE_POINT_SIZE, 0));
+   vertex.native.last_setup = f.programs[0].native.last_setup = 0;
+   for (Shader *s : {&other, &f.vs}) {
+      f.table.pfnVsSetShader(f.h, {s});
+      CHECK(f.draws().size() == 4);
+   }
+   /* That is the geometry shader as long as there is one. */
+   Shader geometry;
+   f.program(geometry, STAGE_GS, 3, 0x44);
+   f.pixel_shader(&f.ps[0]);
+   f.draws();
+   f.programs[3].native.last_setup = 0x24;
+   f.programs[3].native.data_size = 0;
+   f.table.pfnGsSetShader(f.h, {&geometry});
+   steps = f.draws();
+   CHECK(steps.size() == 6 && steps[0] == write(NVB197_SET_PIPELINE_SHADER(GROUP_GS + 1), 1 | (GROUP_GS + 1) << 4) &&
+         steps[4] == write(NVB197_SET_ATTRIBUTE_POINT_SIZE, 3) && steps[5] == draw(3));
+   f.table.pfnVsSetShader(f.h, {&other});
+   CHECK(!contains(f.draws(), write(NVB197_SET_ATTRIBUTE_POINT_SIZE, 2)));
+   f.table.pfnGsSetShader(f.h, {});
+   CHECK(same(f.draws(), {write(NVB197_SET_PIPELINE_SHADER(GROUP_GS + 1), (GROUP_GS + 1) << 4), write(NVB197_SET_ATTRIBUTE_POINT_SIZE, 2), draw(3)}));
+}
+
+/* Constant buffers have the same place in every shader, and stay there. */
+void constants()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   auto expect = [&](uint32_t g, uint32_t slot, uint64_t address, uint32_t size) {
+      const uint32_t bind = NVB197_BIND_GROUP_CONSTANT_BUFFER(g);
+      if (!size)
+         return Steps{write(bind, (slot + 2) << 4), draw(3)};
+      return Steps{write(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, size), write(NVB197_SET_CONSTANT_BUFFER_SELECTOR_B, uint32_t(address >> 32)),
+                   write(NVB197_SET_CONSTANT_BUFFER_SELECTOR_C, uint32_t(address)), write(bind, 1 | (slot + 2) << 4),
+                   call(NVK_MME_SELECT_CB0, {0}), draw(3)};
+   };
+   Resource &b = f.buffers[1], &c = f.buffers[2];
+   f.draws();
+   f.constants(STAGE_PS, 3, &b);
+   CHECK(same(f.draws(), expect(GROUP_PS, 3, b.slice.address(), 0x1000)) && b.sliceLastUse == f.dev.recordingSeq() && same(f.draws(), {draw(3)}));
+   f.constants(STAGE_VS, 13, &c);
+   CHECK(same(f.draws(), expect(GROUP_VS, 13, c.slice.address(), 0x1000)));
+   /* Nobody reads this one yet. The next shader does, and then the last ones
+    * are still where they were. */
+   f.constants(STAGE_PS, 7, &c);
+   CHECK(same(f.draws(), {draw(3)}));
+   f.constants(STAGE_PS, 3, &c); /* nor when there is something else to do */
+   CHECK(same(f.draws(), expect(GROUP_PS, 3, c.slice.address(), 0x1000)));
+   f.constants(STAGE_PS, 3, &b);
+   f.draws();
+   f.ps[2].cbMask = 1 << 7;
+   f.pixel_shader(&f.ps[2]);
+   Steps steps = f.draws();
+   CHECK(steps.size() == 2 + 6 && (nvk.buffers[GROUP_PS][2 + 7] == ConstantBuffer{c.slice.address(), 0x1000}));
+   f.pixel_shader(&f.ps[0]);
+   CHECK(f.draws().size() == 3);
+   f.pixel_shader(&f.ps[2]);
+   CHECK(f.draws().size() == 3);
+   f.pixel_shader(&f.ps[0]);
+   f.draws();
+   f.constants(STAGE_PS, 3, nullptr);
+   CHECK(same(f.draws(), expect(GROUP_PS, 3, 0, 0)) && same(f.draws(), {draw(3)}));
+
+   /* As long as the hardware takes: in steps of 256 bytes, and up to 64 KiB. */
+   b.size = b.slice.size = 0x110;
+   f.constants(STAGE_PS, 3, &b);
+   CHECK(same(f.draws(), expect(GROUP_PS, 3, b.slice.address(), 0x200)));
+   Resource large = b;
+   large.size = large.slice.size = 0x20000;
+   large.slice.offset = 0x40000;
+   f.constants(STAGE_PS, 3, &large);
+   CHECK(same(f.draws(), expect(GROUP_PS, 3, large.slice.address(), 0x10000)));
+   /* Other storage for the same buffer, as after a rename. */
+   large.slice.offset = 0x60000;
+   constants_changed(&f.dev, STAGE_PS, 1 << 3);
+   CHECK(same(f.draws(), expect(GROUP_PS, 3, large.slice.address(), 0x10000)));
+   constants_changed(&f.dev, STAGE_PS, 1 << 3);
+   CHECK(same(f.draws(), {draw(3)}));
+
+   /* Between passes it is not known who takes them. */
+   CHECK(f.ends().empty());
+   f.constants(STAGE_PS, 3, &c);
+   CHECK(nvk.run().empty());
+   Steps next = expect(GROUP_PS, 3, c.slice.address(), 0x1000);
+   next.insert(next.begin(), "CmdPipelineBarrier2");
+   CHECK(same(f.draws(), next));
+   CHECK(nvk.constants.empty() && nvk.handles.empty());
+
+   /* UAM's shaders look up the length, in the root table as the handles are. */
+   f.dev.vk.GmShader.upload = [](VkDevice, const tgd3d_gm20b_program *, VkShaderEXT *) VKAPI_CALL -> VkResult { return VK_ERROR_UNKNOWN; };
+   f.constants(STAGE_VS, 13, &b);
+   steps = f.draws();
+   CHECK(steps.size() == 7 && steps[5] == root(HANDLES + 4 * (TGD3D_GM20B_VS_LENGTHS + 13), {0x11}));
+}
+
+/* Textures and samplers are words of the root table. */
+void handles()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   const uint32_t slot = HANDLES + 4 * (STAGE_PS * 48 + 16 + 2);
+   const uint32_t texture = f.dev.vk.Binding.get_image_handle(handle<VkImageView>(&f.targets[3]));
+   auto srv = [&](View *v) { const D3D10DDI_HSHADERRESOURCEVIEW s{v}; f.table.pfnPsSetShaderResources(f.h, 2, 1, &s); };
+   f.pixel_shader(&f.ps[1]);
+   CHECK(begins(f.draws(), draw(3)) && nvk.table[slot / 4] == 0);
+   srv(&f.views[3]);
+   CHECK(same(f.draws(), {root(slot, {texture}), draw(3)}) && same(f.draws(), {draw(3)}));
+   CHECK(f.images[3].storage.lastUse == f.dev.recordingSeq());
+   srv(nullptr);
+   srv(&f.views[3]);
+   CHECK(same(f.draws(), {draw(3)}));
+   CHECK(f.ends().empty() && same(f.draws(), {"CmdPipelineBarrier2", draw(3)}));
+   CHECK(nvk.handles.empty());
+}
+
+/* Vertices: what an application may ask for and the hardware does not have. */
+void vertices()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   f.vs.inputRegisters = 1;
+   auto &element = f.layout.elements[0];
+   f.stream(2, &f.buffers[0], 12, 0x20);
+   f.table.pfnIaSetInputLayout(f.h, {&f.layout});
+   CHECK(begins(f.draws(), draw(3)));
+   const uint64_t address = f.buffers[0].slice.address() + 0x20;
+   const uint32_t high = uint32_t(address >> 32), low = uint32_t(address);
+   CHECK((nvk.calls[NVK_MME_BIND_VB] == std::vector<uint32_t>{2, high, low, 0xfe0}) &&
+         (nvk.calls[NVK_MME_SET_VB_STRIDE] == std::vector<uint32_t>{2 << 16 | 12}) && (nvk.calls[NVK_MME_SET_VB_ENABLES] == std::vector<uint32_t>{4}));
+   CHECK(nvk.reg(NVB197_SET_VERTEX_ATTRIBUTE_A(0)) == (uint32_t(VK_FORMAT_R32G32B32_SFLOAT) << 21 | 2));
+   CHECK(!nvk.reg(NVB197_SET_VERTEX_STREAM_INSTANCE_A(2)) && f.buffers[0].sliceLastUse == f.dev.recordingSeq());
+   /* The stride alone, of which the macro has 16 bits. */
+   f.stream(2, &f.buffers[0], 16, 0x20);
+   CHECK(same(f.draws(), {call(NVK_MME_SET_VB_STRIDE, {2 << 16 | 16}), draw(3)}));
+   f.stream(2, &f.buffers[0], 0x50010, 0x20);
+   CHECK(same(f.draws(), {draw(3)}));
+   f.stream(2, &f.buffers[0], 16, 0x40);
+   CHECK(same(f.draws(), {call(NVK_MME_BIND_VB, {2, high, low + 0x20, 0xfc0}), draw(3)}));
+   /* Nothing there reads as zeros, from a page for that. The KMD wants its
+    * address right in front of the call. */
+   f.stream(2, nullptr, 0, 0);
+   CHECK(same(f.draws(), {write(scratch(NVK_MME_SCRATCH_ZERO_ADDR_HI), uint32_t(ZERO_PAGE >> 32)),
+                          write(scratch(NVK_MME_SCRATCH_ZERO_ADDR_HI) + 4, uint32_t(ZERO_PAGE)), call(NVK_MME_BIND_VB, {2, 0, 0, 0}),
+                          call(NVK_MME_SET_VB_STRIDE, {2 << 16}), draw(3)}));
+   f.stream(2, &f.buffers[0], 16, 0x1000); /* behind its end */
+   CHECK(same(f.draws(), {draw(3)}));
+   /* Any 32 bits are a step rate, so that there is none for "not known". */
+   ElementLayout steps[3] = {f.layout, f.layout, f.layout};
+   for (unsigned i = 0; i < 3; ++i) {
+      steps[i].elements[0].InputSlotClass = D3D10_DDI_INPUT_PER_INSTANCE_DATA;
+      steps[i].elements[0].InstanceDataStepRate = i ? 7 : ~0u;
+   }
+   CHECK(f.ends().empty());
+   nvk.taken = false; /* The first rate of all is this one. */
+   f.adapter.vk.caps.instanceDivisor = true;
+   const uint32_t frequency = NVB197_SET_VERTEX_STREAM_A_FREQUENCY(2), instanced = NVB197_SET_VERTEX_STREAM_INSTANCE_A(2);
+   f.table.pfnIaSetInputLayout(f.h, {&steps[0]});
+   Steps first = f.draws();
+   CHECK(begins(first, draw(3)) && contains(first, write(frequency, ~0u)) && contains(first, write(instanced, 1)));
+   f.table.pfnIaSetInputLayout(f.h, {&steps[1]});
+   CHECK(same(f.draws(), {write(frequency, 7), draw(3)}));
+   f.table.pfnIaSetInputLayout(f.h, {&steps[2]});
+   CHECK(same(f.draws(), {draw(3)}));
+   /* An attribute which is not in the next layout reads zeros there. */
+   steps[2].count = 2;
+   steps[2].elements[1] = element;
+   steps[2].elements[1].InputRegister = 3;
+   f.vs.inputRegisters = 9;
+   f.table.pfnVsSetShader(f.h, {}); f.table.pfnVsSetShader(f.h, {&f.vs});
+   f.table.pfnIaSetInputLayout(f.h, {&steps[1]}); f.draws();
+   f.table.pfnIaSetInputLayout(f.h, {&steps[2]}); f.draws();
+   CHECK(nvk.reg(NVB197_SET_VERTEX_ATTRIBUTE_A(3)) == (uint32_t(VK_FORMAT_R32G32B32_SFLOAT) << 21 | 2));
+   f.table.pfnIaSetInputLayout(f.h, {&steps[1]});
+   CHECK(contains(f.draws(), write(NVB197_SET_VERTEX_ATTRIBUTE_A(3), inactive_attribute)));
+
+   /* Neighbours share a packet, and those behind a gap do not. */
+   ElementLayout several{};
+   several.count = 5;
+   f.vs.inputRegisters = 0;
+   for (unsigned i = 0; i < 5; ++i) {
+      several.elements[i] = element;
+      several.elements[i].InputRegister = i < 2 ? 1 + i : 2 + i; /* 1, 2, 4, 5, 6 */
+      several.elements[i].AlignedByteOffset = 4 * i;
+      f.vs.inputRegisters |= 1 << several.elements[i].InputRegister;
+   }
+   f.table.pfnVsSetShader(f.h, {}); f.table.pfnVsSetShader(f.h, {&f.vs});
+   f.table.pfnIaSetInputLayout(f.h, {&several});
+   f.draws();
+   for (const auto &e : several.elements)
+      if (e.InputRegister)
+         CHECK(nvk.reg(NVB197_SET_VERTEX_ATTRIBUTE_A(e.InputRegister)) == (uint32_t(VK_FORMAT_R32G32B32_SFLOAT) << 21 | e.AlignedByteOffset << 7 | 2));
+   for (uint32_t i : {0, 3}) CHECK(nvk.reg(NVB197_SET_VERTEX_ATTRIBUTE_A(i)) == inactive_attribute);
+
+   /* The same place may be the start of another buffer, and hold indices of
+    * another size. */
+   f.stream(2, &f.buffers[0], 16, 0);
+   f.draws();
+   Resource shorter = f.buffers[0];
+   shorter.size = 0x100;
+   f.stream(2, &shorter, 16, 0);
+   CHECK(same(f.draws(), {call(NVK_MME_BIND_VB, {2, high, low - 0x20, 0x100}), draw(3)}));
+   f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[1]}, DXGI_FORMAT_R16_UINT, 0);
+   f.table.pfnDrawIndexed(f.h, 3, 0, 0);
+   nvk.run();
+   f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[1]}, DXGI_FORMAT_R32_UINT, 0);
+   f.table.pfnDrawIndexed(f.h, 3, 0, 0);
+   CHECK(nvk.run().size() == 2 && nvk.calls[NVK_MME_BIND_IB][3] == VK_INDEX_TYPE_UINT32);
+
+   /* An index buffer which is not there either. */
+   f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[1]}, DXGI_FORMAT_R32_UINT, 1 << 20);
+   f.table.pfnDrawIndexed(f.h, 3, 0, 0);
+   const Steps indices = nvk.run();
+   CHECK(indices.size() == 4 && indices[0] == write(scratch(NVK_MME_SCRATCH_ZERO_ADDR_HI), uint32_t(ZERO_PAGE >> 32)));
+   CHECK(nvk.calls[NVK_MME_BIND_IB][2] == 0 && nvk.calls[NVK_MME_BIND_IB][3] == VK_INDEX_TYPE_UINT32);
+}
+
+/* A clear in the open pass, at its beginning, or in a pass of its own. */
+void clears()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   const FLOAT red[4] = {1, 0, 0, 1};
+   const uint32_t one = float_bits(1.0f);
+   const std::string always = write(NVB197_SET_RENDER_ENABLE_OVERRIDE, NVB197_SET_RENDER_ENABLE_OVERRIDE_MODE_ALWAYS_RENDER),
+                     again = write(NVB197_SET_RENDER_ENABLE_OVERRIDE, NVB197_SET_RENDER_ENABLE_OVERRIDE_MODE_USE_RENDER_ENABLE);
+   const std::string rectangle[2] = {write(NVB197_SET_CLEAR_RECT_HORIZONTAL, 32 << 16), write(NVB197_SET_CLEAR_RECT_VERTICAL, 16 << 16)};
+   const std::string control = write(NVB197_SET_CLEAR_SURFACE_CONTROL, uint32_t(NVDEF(NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT, TRUE)));
+   const Steps color{control, rectangle[0], rectangle[1], write(NVB197_SET_COLOR_CLEAR_VALUE(0), one), write(NVB197_SET_COLOR_CLEAR_VALUE(1), 0),
+                     write(NVB197_SET_COLOR_CLEAR_VALUE(2), 0), write(NVB197_SET_COLOR_CLEAR_VALUE(3), one), call(NVK_MME_CLEAR, {clear_color(0), 1})};
+   auto clear_target = [&] { f.table.pfnClearRenderTargetView(f.h, {&f.views[0]}, const_cast<FLOAT *>(red)); };
+   auto clear_depth_stencil = [&](UINT flags) { f.table.pfnClearDepthStencilView(f.h, {&f.views[2]}, flags, 0.5f, 0x1ff & 0xff); };
+   /* Before the first draw it waits for the pass. */
+   clear_target();
+   CHECK(!f.dev.cmd && f.dev.pendingClears.size() == 1);
+   f.target(&f.views[0], &f.views[2]);
+   const Steps first = f.draws();
+   CHECK(begins(first, draw(3)) && f.dev.pendingClears.empty());
+   const auto start = std::find(first.begin(), first.end(), always);
+   Steps inside = color;
+   inside.push_back(again);
+   CHECK(start != first.end() && Steps(start + 1, start + 1 + inside.size()) == inside);
+   clear_target();
+   CHECK(same(nvk.run(), color) && f.native() && same(f.draws(), {draw(3)}));
+   clear_depth_stencil(D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL);
+   CHECK(same(nvk.run(), {control, write(NVB197_SET_Z_CLEAR_VALUE, float_bits(0.5f)), write(NVB197_SET_STENCIL_CLEAR_VALUE, 0xff), rectangle[0],
+                          rectangle[1], call(NVK_MME_CLEAR, {clear_depth | clear_stencil, 1})}));
+   clear_depth_stencil(D3D10_DDI_CLEAR_STENCIL);
+   CHECK(same(nvk.run(), {control, write(NVB197_SET_STENCIL_CLEAR_VALUE, 0xff), rectangle[0], rectangle[1], call(NVK_MME_CLEAR, {clear_stencil, 1})}));
+   CHECK(same(f.draws(), {draw(3)}));
+   /* Depth goes along with the first color. */
+   CHECK(f.ends().empty());
+   clear_target();
+   clear_depth_stencil(D3D10_DDI_CLEAR_DEPTH);
+   Steps both = f.draws();
+   CHECK(contains(both, call(NVK_MME_CLEAR, {clear_color(0) | clear_depth, 1})) && both.back() == draw(3) && f.native());
+   /* With the first one only, and in every layer. */
+   CHECK(f.ends().empty());
+   const D3D10DDI_HRENDERTARGETVIEW two[2] = {{&f.views[0]}, {&f.views[1]}};
+   for (View &v : f.views) v.layers = 6;
+   f.table.pfnSetRenderTargets(f.h, two, 2, 6, {&f.views[2]});
+   for (unsigned i = 0; i < 2; ++i) f.table.pfnClearRenderTargetView(f.h, {&f.views[i]}, const_cast<FLOAT *>(red));
+   clear_depth_stencil(D3D10_DDI_CLEAR_DEPTH);
+   both = f.draws();
+   CHECK(contains(both, call(NVK_MME_CLEAR, {clear_color(0) | clear_depth, 6})) && contains(both, call(NVK_MME_CLEAR, {clear_color(1), 6})));
+   for (View &v : f.views) v.layers = 1;
+   f.target(&f.views[0], &f.views[2]);
+   f.draws();
+   /* Something else is not cleared in this pass, and may never be a target
+    * again. Then that takes a pass without a draw. */
+   CHECK(f.ends().empty());
+   f.table.pfnClearRenderTargetView(f.h, {&f.views[1]}, const_cast<FLOAT *>(red));
+   CHECK(nvk.run().empty() && f.dev.pendingClears.size() == 1);
+   flush_pending_clears(&f.dev, nullptr);
+   const Steps alone = nvk.run();
+   CHECK(!f.dev.native.next && !f.dev.rendering && !nvk.rendering && contains(alone, always) && contains(alone, call(NVK_MME_CLEAR, {clear_color(0), 1})));
+   CHECK(contains(alone, write(NVB197_SET_ZT_SELECT, 0)) && !contains(alone, "CmdBeginRendering"));
+   CHECK(contains(f.draws(), write(NVB197_SET_ZT_SELECT, 1)) && f.native());
+   /* In a pass of NVK's it is NVK's. */
+   CHECK(f.ends().empty());
+   f.programs[3].fits = false;
+   f.pixel_shader(&f.ps[2]);
+   CHECK(f.draws().back() == "CmdDraw" && f.ordinary());
+   clear_target();
+   CHECK(same(nvk.run(), {"CmdClearAttachments"}) && nvk.clear.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && nvk.clear.clearValue.color.float32[0] == 1);
+   CHECK(same(f.draws(), {"CmdDraw"}));
+}
+
+/* NVK records queries, between the words from here. */
+void queries()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   alignas(Query) BYTE storage[sizeof(Query)];
+   D3D10DDIARG_CREATEQUERY desc = {};
+   desc.Query = D3D10DDI_QUERY_OCCLUSION;
+   f.table.pfnCreateQuery(f.h, &desc, {storage}, {});
+   f.draws();
+   f.table.pfnQueryBegin(f.h, {storage});
+   CHECK(nvk.run().empty() && f.native());
+   CHECK(same(f.draws(), {"CmdBeginQuery", draw(3)}) && f.native() && same(f.draws(), {draw(3)}));
+   f.table.pfnQueryEnd(f.h, {storage});
+   CHECK(same(f.draws(), {"CmdEndQuery", draw(3)}) && same(f.draws(), {draw(3)}));
+   /* One which is still counting when the pass ends goes on in the next. */
+   f.table.pfnQueryBegin(f.h, {storage});
+   CHECK(same(f.draws(), {"CmdBeginQuery", draw(3)}) && same(f.ends(), {"CmdEndQuery"}));
+   CHECK(same(f.draws(), {"CmdPipelineBarrier2", "CmdBeginQuery", draw(3)}));
+   /* No matter how little room is left. */
+   for (unsigned i = 0; i < 40; ++i) {
+      nvk.room = 1 + i;
+      CHECK(f.ends().size() == 1);
+      nvk.more(nvk.room);
+      const Steps steps = f.draws();
+      CHECK(same(steps, {"CmdPipelineBarrier2", "CmdBeginQuery", draw(3)}));
+   }
+   f.table.pfnQueryEnd(f.h, {storage});
+   CHECK(f.ends().size() == 1);
+   f.table.pfnDestroyQuery(f.h, {storage});
+}
+
+/* The memory comes in pieces, and nobody writes behind the end of one. */
+void room()
+{
+   Steps want;
+   for (uint32_t room = 4096; room; room = room > 700 ? 700 : room > 512 ? 512 : room / 3) {
+      Fixture f;
+      auto &nvk = f.nvk;
+      nvk.room = room;
+      Steps all;
+      auto also = [&](const Steps &steps) { all.insert(all.end(), steps.begin(), steps.end()); };
+      const FLOAT factor[4] = {};
+      RasterizerState raster{};
+      f.vs.inputRegisters = 1;
+      f.table.pfnIaSetInputLayout(f.h, {&f.layout});
+      for (unsigned i = 0; i < 60; ++i) {
+         f.constants(i & 1 ? STAGE_PS : STAGE_VS, i & 1 ? 3 : 0, &f.buffers[i % 3]);
+         f.stream(2, i % 5 ? &f.buffers[i % 3] : nullptr, 4 * i, 4 * (i % 7));
+         const D3D10_DDI_VIEWPORT viewport{float(i % 4), 0, 16, 16, 0, 1};
+         f.table.pfnSetViewports(f.h, 1, 15, &viewport);
+         raster.desc.ScissorEnable = i % 3 == 0;
+         f.table.pfnSetRasterizerState(f.h, {&raster});
+         f.table.pfnSetBlendState(f.h, {}, factor, i % 6 ? ~0u : 1u);
+         f.pixel_shader(&f.ps[i % 4 == 3]);
+         also(f.draws(i + 1));
+         if (i % 9 == 8) also(f.ends());
+      }
+      CHECK(f.nvk.most <= 512 && f.native());
+      if (want.empty()) want = all;
+      CHECK(same(all, want));
+      CHECK(room < 512 ? nvk.pieces.size() > 60 : nvk.pieces.size() < 12);
+   }
+}
+
+/* A draw which does not fit by a single word is in the next piece as a whole. */
+void last_words()
+{
+   for (uint32_t i = 0; i < 14; ++i) {
+      Fixture f;
+      f.nvk.room = 700 + i;
+      f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[0]}, DXGI_FORMAT_R16_UINT, 0);
+      CHECK(begins(f.draws(), draw(3)));
+      for (uint32_t n = 0; n < 200; ++n) {
+         if (i & 1) CHECK(same(f.draws(n), {draw(n)}));
+         f.table.pfnDrawIndexed(f.h, n, 0, 0);
+         CHECK(f.nvk.run().back() == draw_indexed(n));
+      }
+      CHECK(f.nvk.pieces.size() > 2 && f.ends().empty());
+      f.nvk.check_end();
+   }
+}
+
+/* What goes wrong elsewhere stays an error, and does no harm here. */
+void failures()
+{
+   {
+      Fixture f; /* NVK is out of memory: it goes on in memory which nobody looks at. */
+      f.draws();
+      f.nvk.result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      CHECK(same(f.draws(), {draw(3)}) && f.native() && f.ends().empty());
+      CHECK(f.draws().back() == "CmdDraw" && f.ordinary() && FAILED(flush(&f.dev, false)) && FAILED(f.dev.lost) && !f.dev.native.next);
+   }
+   {
+      Fixture f; /* A shader which cannot be used draws nothing. */
+      Shader broken;
+      broken.dev = &f.dev; broken.stage = STAGE_PS; broken.error = E_NOTIMPL;
+      f.draws();
+      f.pixel_shader(&broken);
+      f.table.pfnDraw(f.h, 3, 0);
+      for (const std::string &step : f.nvk.run()) CHECK(step != draw(3) && step != "CmdDraw");
+      f.pixel_shader(&f.ps[0]);
+      CHECK(f.draws().back() == draw(3));
+   }
+   {
+      Fixture f; /* Somebody else has written where the words from here go. */
+      f.draws();
+      f.nvk.limit = ++f.nvk.cursor;
+      end_rendering(&f.dev);
+      CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && f.dev.native.next == nullptr);
+   }
+}
+}
+
+void native_contracts()
+{
+   availability();
+   passes();
+   feedback();
+   refusals();
+   state();
+   shaders();
+   constants();
+   handles();
+   vertices();
+   clears();
+   queries();
+   room();
+   last_words();
+   failures();
+   std::puts("PASS: passes recorded without NVK: when, what is left out, who has the 3D engine and the memory, refused draws, shaders found "
+             "unfit late, constants, handles, vertices, clears, queries and errors (CPU control)");
+}

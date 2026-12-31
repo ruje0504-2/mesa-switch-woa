@@ -10,6 +10,7 @@
  * Flush limits outstanding submissions and Present limits outstanding frames.
  */
 #include "tgd3d.h"
+#include "gm20b/native.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include <winternl.h>
 
@@ -212,6 +213,7 @@ void cmd_destroy(Device *dev)
    dev->freeDeferred.clear();
    dev->sharedImages.clear();
    dev->gmWriter = {};
+   dev->native.next = dev->native.end = nullptr;
    if (dev->cmdPool)
       dev->vk.DestroyCommandPool(dev->vkdev, dev->cmdPool, nullptr);
    dev->cmdPool = VK_NULL_HANDLE;
@@ -219,6 +221,22 @@ void cmd_destroy(Device *dev)
 }
 
 /* ------------------------------------------------------------------ */
+
+void bindings_reset(Device *dev)
+{
+   dev->native.touched = false;
+   dev->dirty = DIRTY_ALL;
+   dev->emittedVB = {};
+   dev->emittedIB = VK_NULL_HANDLE;
+   for (auto &stage : dev->stage) {
+      stage.cbDirty = ~0u;
+      stage.textures_changed();
+      stage.bound = VK_NULL_HANDLE;
+   }
+   if (dev->directSrvs)
+      memset(dev->handles, 0xff, sizeof(dev->handles));
+   dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
+}
 
 static VkCommandBuffer ensure_cmd(Device *dev)
 {
@@ -257,18 +275,8 @@ static VkCommandBuffer ensure_cmd(Device *dev)
       direct.bind(dev->vkdev, cmd, &dev->gmWriter);
    dev->cmdHasWork = false;
    /* A new command buffer inherits no state. */
-   dev->dirty = DIRTY_ALL;
-   dev->emittedVB = {};
-   dev->emittedIB = VK_NULL_HANDLE;
+   bindings_reset(dev);
    dev->workSinceBarrier = true;
-   for (auto &stage : dev->stage) {
-      stage.cbDirty = ~0u;
-      stage.textures_changed();
-      stage.bound = VK_NULL_HANDLE;
-   }
-   if (dev->directSrvs)
-      memset(dev->handles, 0xff, sizeof(dev->handles));
-   dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
    /* Each submit waits for the preceding completion timeline value. */
    dev->barrierSerial = dev->writeSerial;
    dev->firstCommandQpc = trace_timing_enabled() ? qpc_now() : 0;
@@ -279,8 +287,13 @@ void end_rendering(Device *dev)
 {
    if (!dev->rendering)
       return;
-   queries_stop(dev);
-   dev->vk.CmdEndRendering(dev->cmd);
+   if (dev->native.next) {
+      native_end(dev);
+      queries_stop(dev);
+   } else {
+      queries_stop(dev);
+      dev->vk.CmdEndRendering(dev->cmd);
+   }
    dev->workSinceBarrier = true;
    dev->rendering = dev->passReady = dev->depthSampled = false;
 }
@@ -554,8 +567,12 @@ void flush_pending_clears(Device *dev, const View *except_bound)
          if (flags & FMT_STENCIL)
             info.pStencilAttachment = (clear.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? &attachment : &keep;
       }
-      dev->vk.CmdBeginRendering(cmd, &info);
-      dev->vk.CmdEndRendering(cmd);
+      if (native_begin(dev, info, view->info.format)) {
+         native_end(dev);
+      } else {
+         dev->vk.CmdBeginRendering(cmd, &info);
+         dev->vk.CmdEndRendering(cmd);
+      }
       dev->workSinceBarrier = true;
       if (trace_timing_enabled()) ++dev->stats.renderPasses;
    }
@@ -1006,10 +1023,14 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
             trace(TGD3D_TRACE_GM20B_STATE, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(flags) << 32) | dev->stats.gm20bPrepared);
          }
+         if (dev->native.enabled && dev->stats.renderPasses)
+            trace(TGD3D_TRACE_GM20B_NATIVE, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.nativeDraws) << 32) | dev->stats.nativePasses);
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
       dev->stats.gm20bDraws = dev->stats.gm20bFallbacks = dev->stats.gm20bPrepared = 0;
+      dev->stats.nativeDraws = dev->stats.nativePasses = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

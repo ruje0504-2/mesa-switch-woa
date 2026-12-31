@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "tgd3d_vk.h"
 #include "gm20b/tgd3d_gm20b_shader.h"
+#include "nouveau/vulkan/nvk_mme_slots.h"
 #include "util/disk_cache.h"
 #include "vulkan/util/vk_internal_exts.h"
 
@@ -598,8 +599,8 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    }
    nvk_tgd3d_gm20b_shader_api shader_api = {};
    nvk_tgd3d_gm20b_shader_query shader_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA};
-   /* Every process asks for both paths, and NVK grants them for the chips
-    * whose commands and shaders they consist of. Each can be left out for
+   /* Every process asks for all of these paths, and NVK grants them for the
+    * chips whose commands and shaders they consist of. Each can be left out for
     * comparisons: any value but 1 does that. A variable with nothing in it
     * is like none. */
    auto request_gm20b = [](const wchar_t *name) {
@@ -634,6 +635,17 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       draw_query.api = &gm20b;
       draw_query.pNext = info.pNext;
       info.pNext = &draw_query;
+   }
+   nvk_tgd3d_native_api native = {};
+   nvk_tgd3d_native_query native_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA};
+   if (nvk && request_gm20b(L"TGD3D_GM20B_STATE")) {
+      native.version = NVK_TGD3D_NATIVE_VERSION;
+      native.size = sizeof(native);
+      native.macros = NVK_MME_COUNT;
+      native.scratches = NVK_MME_NUM_SCRATCH;
+      native_query.api = &native;
+      native_query.pNext = info.pNext;
+      info.pNext = &native_query;
    }
    bool accepted = false;
    wsi_win32_runtime_device_info owner = {VK_STRUCTURE_TYPE_WSI_WIN32_RUNTIME_DEVICE_INFO_MESA};
@@ -701,6 +713,13 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
        shader_api.owner == *device && shader_api.upload &&
        api->Binding.owner == *device && api->Binding.set_constant_buffers)
       api->GmShader = shader_api;
+   /* This records into NVK's command buffers with the writer for draws, and the
+    * bindings have to be of the kind which it can write. */
+   if (native.version == NVK_TGD3D_NATIVE_VERSION && native.size == sizeof(native) &&
+       native.owner == *device && native.get_shader && native.get_target &&
+       native.get_vertex_format && native.take && native.reserve &&
+       api->Gm20bDraw.owner == *device && api->Binding.owner == *device)
+      api->Native = native;
    return VK_SUCCESS;
 }
 

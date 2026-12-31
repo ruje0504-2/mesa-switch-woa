@@ -440,3 +440,4 @@ struct nvk_tgd3d_gm20b_shader_api { VkDevice owner; void *opaque; };
 struct nvk_tgd3d_binding_api { VkDevice owner; void *opaque; };
 struct nvk_tgd3d_gm20b_draw_api { VkDevice owner; void *opaque; };
 struct nvk_tgd3d_gm20b_writer {};
+struct nvk_tgd3d_native_api { VkDevice owner; void *opaque; };

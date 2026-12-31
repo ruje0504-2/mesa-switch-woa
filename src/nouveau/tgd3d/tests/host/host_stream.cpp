@@ -574,11 +574,11 @@ state_methods()
 }
 
 void
-StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
+StreamCheck::state_seen(const StreamDraw *draw, uint32_t what)
 {
    std::vector<Change> changed;
    if (draw) {
-      streams_ = streams;
+      streams_ = what;
       const uint64_t now = ++clock_;
       for (uint64_t address : sampled_)
          surface_read_[address] = now;
@@ -605,6 +605,11 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
       if (draw && leftover && model_->matters(m.method, draw->indexed))
          error("the draw relies on what an earlier command buffer left in %s", stream_method_name(m.method));
       if (!comparable(m.method))
+         continue;
+      /* A driver need not write what makes no difference. Whether an index
+       * cuts strips is written down below, even if there are none. */
+      if (draw ? !model_->matters(m.method, draw->indexed) && m.method != NVB197_SET_DA_PRIMITIVE_RESTART_INDEX :
+                 !model_->matters_to_clear(m.method, what))
          continue;
       const uint32_t v = reg(m.method);
       Shown &last = shown_[m.method / 4];

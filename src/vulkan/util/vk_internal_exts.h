@@ -392,6 +392,71 @@ struct nvk_tgd3d_gm20b_draw_query {
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA (VkStructureType)1000001020
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA_cast struct nvk_tgd3d_gm20b_draw_query
 
+/* Render passes which the frontend records itself, state and all, in the words
+ * of GM20B.  NVK provides room in its command buffer, by way of the writer
+ * above, and tells what it knows about its own objects.
+ *
+ * The state of the 3D engine belongs to whoever has used it last.  take() makes
+ * it the frontend's, and says whether it was already.  If not, nothing is known
+ * about any register.  NVK takes it back by itself where a render pass begins,
+ * also one of its own for a copy, and then starts from nothing as well: what
+ * was bound for draws before is gone, as after vkCmdExecuteCommands().  Copies
+ * and fills in compute shaders or by the copy engine, dispatches, barriers and
+ * queries do not touch what the frontend has set.
+ *
+ * What the pointers below lead to lives as long as the object asked about.
+ */
+#define NVK_TGD3D_NATIVE_VERSION 1u
+/* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
+ * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
+ * The number of layers is missing in both. */
+#define NVK_TGD3D_NATIVE_TARGET_WORDS 10u
+/* The constant buffers of a stage of the hardware: the root table, the data of
+ * the shader, and from the third one on what is bound to descriptor set 0.
+ * Binding n of that has the same place in all shaders which read it. */
+#define NVK_TGD3D_NATIVE_FIRST_BINDING 2u
+#define NVK_TGD3D_NATIVE_BINDINGS 14u
+static inline uint32_t
+nvk_tgd3d_native_buffer(uint32_t binding)
+{
+   return NVK_TGD3D_NATIVE_FIRST_BINDING + binding % NVK_TGD3D_NATIVE_BINDINGS;
+}
+struct nvk_tgd3d_native_shader {
+   /* Methods.  Those from `count` to `last_count` are for the last stage before
+    * the rasterizer.  Shaders with the same `setup` have all but the program
+    * and the number of registers in common in the first part, and those with the
+    * same `last_setup` the second one.  Zero is always different. */
+   const uint32_t *words;
+   uint64_t setup, last_setup;
+   uint64_t data_address;    /* for constant buffer 1, unless the size is 0 */
+   uint32_t data_size, program;
+   uint16_t count, last_count;
+   uint8_t registers;
+};
+struct nvk_tgd3d_native_api {
+   uint32_t version, size;
+   VkDevice owner;
+   uint32_t macros, scratches;          /* NVK_MME_COUNT, NVK_MME_NUM_SCRATCH of the frontend */
+   uint32_t handles, sample_locations;  /* offsets in constant buffer 0 */
+   uint64_t zero_page;
+   /* Null if only NVK can bind this shader or draw into this view. */
+   const struct nvk_tgd3d_native_shader *(VKAPI_PTR *get_shader)(VkShaderEXT shader);
+   const uint32_t *(VKAPI_PTR *get_target)(VkImageView view);
+   /* The parts of SET_VERTEX_ATTRIBUTE_A which depend on the format, or 0. */
+   uint32_t (VKAPI_PTR *get_vertex_format)(VkDevice device, VkFormat format);
+   VkBool32 (VKAPI_PTR *take)(VkCommandBuffer command);
+   /* Room for up to 512 words of the 3D engine at the writer's cursor.  There
+    * always is some, even if the command buffer has run out of memory. */
+   void (VKAPI_PTR *reserve)(VkCommandBuffer command, uint32_t words);
+};
+struct nvk_tgd3d_native_query {
+   VkStructureType sType;
+   const void *pNext;
+   struct nvk_tgd3d_native_api *api;
+};
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA (VkStructureType)1000001022
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA_cast struct nvk_tgd3d_native_query
+
 /* The Windows tgd3d frontend supplies this marker when it creates its
  * embedded NVK instance. NVK uses it to attribute device telemetry.
  */

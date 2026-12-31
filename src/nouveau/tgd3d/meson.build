@@ -30,6 +30,7 @@ tgd3d_files = files(
   'tgd3d_legacy9_shader_ddi.cpp',
   'tgd3d_legacy9_texture.cpp',
   'tgd3d_format.cpp',
+  'tgd3d_native.cpp',
    'tgd3d_offer.cpp',
   'tgd3d_query.cpp',
   'tgd3d_resource.cpp',
@@ -48,7 +49,8 @@ tgd3d_files = files(
   '../vulkan/nvkmd/windows/nvdec_native.c',
 )
 
-tgd3d_inc = [inc_include, inc_src, inc_winddk]
+# The last one has nvtypes.h, which the headers of the 3D engine include.
+tgd3d_inc = [inc_include, inc_src, inc_winddk, include_directories('../headers')]
 tgd3d_args = ['-DDXBC_SPV_ENABLE_SM3', '-DDXBC_SPV_ENABLE_SM5', '-DDXBC_SPV_ENABLE_SPIRV', '-DNOMINMAX']
 tgd3d_deps = [dep_dxbc_spv, idep_mesautil, cpp.find_library('advapi32'), cpp.find_library('gdi32')]
 tgd3d_link_args = cc.get_argument_syntax() == 'gcc' ? ['-static', '-static-libgcc', '-static-libstdc++'] : []
