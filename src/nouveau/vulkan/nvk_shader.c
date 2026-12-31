@@ -8,6 +8,10 @@
 #include "nvk_descriptor_set_layout.h"
 #include "nvk_device.h"
 #include "nvk_instance.h"
+#if NVK_WDDM_STREAM
+#include "nvk_tgd3d_binding.h"
+#include "nouveau/tgd3d/gm20b/tgd3d_gm20b_shader.h"
+#endif
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_sampler.h"
@@ -1279,6 +1283,104 @@ nvk_shader_destroy(struct vk_device *vk_dev,
 
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
 }
+
+#if NVK_WDDM_STREAM
+static VkResult VKAPI_CALL
+nvk_gm20b_shader(VkDevice owner, const struct tgd3d_gm20b_program *p,
+                 VkShaderEXT *out)
+{
+   VK_FROM_HANDLE(nvk_device, dev, owner);
+   if (!out)
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   *out = VK_NULL_HANDLE;
+   if (!p || !dev->nvkmd || p->vertex > 1 || p->reserved ||
+       p->gprs < 4 || p->gprs > 255 ||
+       !p->code_bytes || p->code_bytes > sizeof(p->code) ||
+       (p->code_bytes & 63) || !p->instructions ||
+       p->instructions > p->code_bytes / 32 * 3 ||
+       p->sph[0] != (p->vertex ? 0x00060461 : 0x00065462) ||
+       p->sph[4] != 0x000ff000 ||
+       (p->vertex ? (p->sph[13] & 0xf000) != 0xf000 : p->sph[18] != 15))
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+
+   /* c0 remains the root descriptor and c1 is reserved for shader data.
+    * The UAM frontend accepts only statically indexed constant buffers.
+    * Set 0 contains fourteen bindings per stage in D3D order (VS, GS, PS).
+    * Match the descriptors produced for pushed UBOs in the NIR path. */
+   struct nvk_cbuf_map map = { .cbuf_count = 1 };
+   map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   STATIC_ASSERT(ARRAY_SIZE(p->cb_vectors) + 2 == ARRAY_SIZE(map.cbufs));
+   STATIC_ASSERT(3 * ARRAY_SIZE(p->cb_vectors) <= NVK_TGD3D_MAX_CONSTANT_BUFFERS);
+   STATIC_ASSERT(sizeof(p->sph) == GF100_SHADER_HEADER_SIZE);
+   STATIC_ASSERT(nvk_root_descriptor_offset(draw.vs.base_vertex) == TGD3D_GM20B_ROOT_BASE_VERTEX);
+   for (uint32_t i = 0; i < ARRAY_SIZE(p->cb_vectors); ++i) {
+      if (!p->cb_vectors[i])
+         continue;
+      if (p->cb_vectors[i] > 4096)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      const uint32_t slot = (p->vertex ? 0 : 2 * ARRAY_SIZE(p->cb_vectors)) + i;
+      map.cbufs[i + 2] = (struct nvk_cbuf) {
+         .type = NVK_CBUF_TYPE_UBO_DESC,
+         .desc_set = 0,
+         .dynamic_idx = NVK_PUSH_BUFFERS_START + slot,
+         .desc_offset = slot * sizeof(union nvk_buffer_descriptor),
+      };
+      map.cbuf_count = i + 3;
+   }
+
+   const mesa_shader_stage stage =
+      p->vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+   struct nvk_shader *shader = vk_shader_zalloc(&dev->vk, &nvk_shader_ops,
+                                                stage, NULL, sizeof(*shader));
+   if (!shader)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   shader->info.stage = stage;
+   shader->info.sm = 53;
+   shader->info.num_gprs = p->gprs;
+   shader->info.num_instrs = p->instructions;
+   memcpy(shader->info.hdr, p->sph, sizeof(p->sph));
+   shader->cbuf_map = map;
+   nvk_shader_init_cbuf_slots(shader);
+   /* Same lifetime as a deserialized shader. The helper and IPC mailbox
+    * need not be alive after this call. */
+   shader->code_size = p->code_bytes;
+   void *code = malloc(shader->code_size);
+   if (!code) {
+      nvk_shader_destroy(&dev->vk, &shader->vk, NULL);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   memcpy(code, p->code, shader->code_size);
+   shader->code_ptr = code;
+
+   VkResult result = nvk_shader_upload(dev, shader);
+   if (result == VK_SUCCESS)
+      result = nvk_shader_fill_push(dev, shader, NULL);
+   if (result != VK_SUCCESS) {
+      nvk_shader_destroy(&dev->vk, &shader->vk, NULL);
+      return result;
+   }
+
+   *out = vk_shader_to_handle(&shader->vk);
+   return VK_SUCCESS;
+}
+
+void
+nvk_tgd3d_negotiate_gm20b_shader(struct nvk_device *dev,
+                                 const struct nvk_tgd3d_gm20b_shader_query *query)
+{
+   const struct nv_device_info *info = &nvk_device_physical(dev)->info;
+   if (!query || !query->api ||
+       query->api->version != NVK_TGD3D_GM20B_SHADER_VERSION ||
+       query->api->size != sizeof(*query->api) ||
+       query->api->program_size != sizeof(struct tgd3d_gm20b_program) ||
+       (info->chipset != 0x12b && info->chipset != 0x12e) ||
+       info->cls_eng3d != MAXWELL_B || info->sm != 53)
+      return;
+   query->api->owner = nvk_device_to_handle(dev);
+   query->api->upload = nvk_gm20b_shader;
+}
+#endif
 
 static VkResult
 nvk_compile_shader(struct nvk_device *dev,

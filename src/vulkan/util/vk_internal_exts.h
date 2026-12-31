@@ -266,6 +266,26 @@ struct nvk_tgd3d_additional_state_query {
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_ADDITIONAL_STATE_QUERY_MESA (VkStructureType)1000001014
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_ADDITIONAL_STATE_QUERY_MESA_cast struct nvk_tgd3d_additional_state_query
 
+/* Matched in-tree D3D frontend only. The callback copies a freshly compiled
+ * program synchronously and returns an ordinary device-owned shader object.
+ * No shader object or address is transferable across devices. */
+struct tgd3d_gm20b_program;
+#define NVK_TGD3D_GM20B_SHADER_VERSION 1u
+typedef VkResult (VKAPI_PTR *PFN_nvk_tgd3d_gm20b_shader)(
+   VkDevice device, const struct tgd3d_gm20b_program *program, VkShaderEXT *out);
+struct nvk_tgd3d_gm20b_shader_api {
+   uint32_t version, size, program_size;
+   VkDevice owner;
+   PFN_nvk_tgd3d_gm20b_shader upload;
+};
+struct nvk_tgd3d_gm20b_shader_query {
+   VkStructureType sType;
+   const void *pNext;
+   struct nvk_tgd3d_gm20b_shader_api *api;
+};
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA (VkStructureType)1000001021
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA_cast struct nvk_tgd3d_gm20b_shader_query
+
 /* Resource bindings of the in-tree tgd3d frontend.
  *
  * Direct3D changes a few buffers and views between draws.  Vulkan describes

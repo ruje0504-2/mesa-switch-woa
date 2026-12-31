@@ -8,6 +8,10 @@
  */
 #include "host_bench.h"
 #include "host_d3d.h"
+#ifdef TGD3D_GM20B_TEST_BACKEND
+#include "../../gm20b/tgd3d_gm20b_shader.h"
+#include "../../gm20b/fixtures.h"
+#endif
 
 using namespace host;
 using namespace tgd3d;
@@ -270,6 +274,81 @@ struct Scene : D3D {
    }
 };
 
+#ifdef TGD3D_GM20B_TEST_BACKEND
+/* Optional CPU-side adapter exercise, using the real DDI and the model ICD.
+ * Count native imports instead of inferring the selected path from timing. */
+static void exercise_native(Scene &s)
+{
+   auto *dev = tgd3d::D(s.h);
+   static PFN_nvk_tgd3d_gm20b_shader upload;
+   static unsigned attempts, successes;
+   static bool reject;
+   upload = dev->vk.GmShader.upload;
+   std::printf("GM20B negotiated=%u cbSlots=%u bindings=%u\n", upload != nullptr, dev->caps->cbSlots, dev->vk.Binding.owner != nullptr);
+   std::fflush(stdout);
+   HOST_CHECK(upload && dev->vk.GmShader.owner == dev->vkdev);
+   dev->vk.GmShader.upload = [](VkDevice d, const tgd3d_gm20b_program *p, VkShaderEXT *out) VKAPI_CALL -> VkResult {
+      ++attempts;
+      if (reject) return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      VkResult r = upload(d, p, out);
+      if (r == VK_SUCCESS && *out) ++successes;
+      return r;
+   };
+   auto create = [&](bool vs, const UINT *tokens, bool vid, bool input) {
+      ShaderObject obj;
+      D3D11_1DDIARG_SIGNATURE_ENTRY2 in = {vid ? D3D10_SB_NAME_VERTEX_ID : D3D10_SB_NAME_UNDEFINED, 0,
+                                          (BYTE)(vid ? 1 : 15), 0, (UINT)(vid ? 1 : 3), 0};
+      D3D11_1DDIARG_SIGNATURE_ENTRY2 out = {vs ? D3D10_SB_NAME_POSITION : D3D10_SB_NAME_UNDEFINED, 0, 15, 0, 3, 0};
+      const D3D11_1DDIARG_STAGE_IO_SIGNATURES io = {input ? &in : nullptr, input ? 1u : 0u, &out, 1};
+      obj.reset(s.ddi.pfnCalcPrivateShaderSize(s.h, tokens, &io));
+      auto fn = vs ? s.ddi.pfnCreateVertexShader : s.ddi.pfnCreatePixelShader;
+      fn(s.h, tokens, obj.handle, {obj.memory.get()}, &io);
+      HOST_CHECK(!s.dev.errors);
+      const Shader *actual = static_cast<Shader *>(obj.handle.pDrvPrivate);
+      HOST_CHECK(actual->reflected && actual->variants.size() == 1);
+      return obj;
+   };
+   s.begin();
+   auto vs = create(true, rect_vs, true, true);
+   auto ps = create(false, rect_ps, false, false);
+   auto ps2 = create(false, rect_ps, false, false);
+   HOST_CHECK(successes == 3);
+   auto *a = static_cast<Shader *>(ps.handle.pDrvPrivate);
+   auto *b = static_cast<Shader *>(ps2.handle.pDrvPrivate);
+   HOST_CHECK(a->outputRegisters == 1 && !a->variants[0].program &&
+              a->variants[0].shader && a->variants[0].shader != b->variants[0].shader);
+   auto cb = create(false, cb_ps, false, true);
+   HOST_CHECK(successes == 4 && static_cast<Shader *>(cb.handle.pDrvPrivate)->cbMask == 1);
+   auto high = create(false, cb13_3, false, true);
+   HOST_CHECK(successes == 5 && static_cast<Shader *>(high.handle.pDrvPrivate)->cbMask == 8192);
+   // Numeric classes are compiled on demand on the regular path.
+   HOST_CHECK(shader_variant(a, 1));
+   HOST_CHECK(attempts == 5);
+   reject = true;
+   auto retry = create(false, rect_ps, false, false);
+   reject = false;
+   HOST_CHECK(attempts == 6 && successes == 5);
+   auto foreign = dev->vk.GmShader.owner;
+   dev->vk.GmShader.owner = VK_NULL_HANDLE;
+   auto fallback = create(false, rect_ps, false, false);
+   dev->vk.GmShader.owner = foreign;
+   HOST_CHECK(attempts == 6);
+   for (unsigned i = 0; i < 32; ++i) {
+      s.set_vs(vs); s.set_ps(i & 1 ? ps : ps2);
+      s.ddi.pfnDraw(s.h, 3, 0);
+      s.set_vs(s.vs[0]); s.set_ps(s.ps[0]); s.draw();
+      s.set_vs(vs); s.set_ps(i & 1 ? retry : fallback); s.ddi.pfnDraw(s.h, 3, 0);
+   }
+   s.end();
+   for (const auto *obj : { &vs, &ps, &ps2, &cb, &high, &retry, &fallback })
+      s.ddi.pfnDestroyShader(s.h, obj->handle);
+   s.end();
+   dev->vk.GmShader.upload = upload;
+   HOST_CHECK(!s.dev.errors && successes == 5 && attempts == 6);
+   std::printf("PASS DDI native=%u rejected=%u alternating draws=96\n", successes, attempts-successes);
+}
+#endif
+
 const BenchCase<Scene> cases[] = {
    {"draw", [](Scene &s, unsigned) { s.draw(); }, 1000, "nothing changes"},
    {"cb_discard", [](Scene &s, unsigned i) { s.update(s.objectConstants, 256, i); s.draw(); }, 1000,
@@ -412,7 +491,12 @@ int main(int argc, char **argv)
    Device11 device(adapter);
    {
       Scene scene(device);
-      bench_run(scene, cases, options);
+#ifdef TGD3D_GM20B_TEST_BACKEND
+      if (getenv("TGD3D_TEST_GM20B"))
+         exercise_native(scene);
+      else
+#endif
+         bench_run(scene, cases, options);
       /* Objects go with the device; the runtime destroys them one by one. */
       for (auto &b : scene.idle) scene.ddi.pfnDestroyResource(scene.h, b.handle);
       for (auto &v : scene.idleViews) scene.ddi.pfnDestroyShaderResourceView(scene.h, v.handle);

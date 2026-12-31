@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "tgd3d_vk.h"
+#include "gm20b/tgd3d_gm20b_shader.h"
 #include "util/disk_cache.h"
 #include "vulkan/util/vk_internal_exts.h"
 
@@ -593,6 +594,18 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       additional_query.pNext = info.pNext;
       info.pNext = &additional_query;
    }
+   nvk_tgd3d_gm20b_shader_api shader_api = {};
+   nvk_tgd3d_gm20b_shader_query shader_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA};
+   wchar_t gm_setting[2] = {};
+   if (nvk && GetEnvironmentVariableW(L"TGD3D_GM20B_UAM", gm_setting, 2) == 1 &&
+       gm_setting[0] == L'1') {
+      shader_api.version = NVK_TGD3D_GM20B_SHADER_VERSION;
+      shader_api.size = sizeof(shader_api);
+      shader_api.program_size = sizeof(tgd3d_gm20b_program);
+      shader_query.api = &shader_api;
+      shader_query.pNext = info.pNext;
+      info.pNext = &shader_query;
+   }
    nvk_tgd3d_binding_api binding_api = {};
    nvk_tgd3d_binding_query binding_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA};
    wchar_t binding_setting[2] = {};
@@ -660,6 +673,12 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    if (binding_api.version == NVK_TGD3D_BINDING_VERSION && binding_api.size == sizeof(binding_api) &&
        binding_api.owner == *device)
       api->Binding = binding_api;
+   if (shader_api.version == NVK_TGD3D_GM20B_SHADER_VERSION &&
+       shader_api.size == sizeof(shader_api) &&
+       shader_api.program_size == sizeof(tgd3d_gm20b_program) &&
+       shader_api.owner == *device && shader_api.upload &&
+       api->Binding.owner == *device && api->Binding.set_constant_buffers)
+      api->GmShader = shader_api;
    return VK_SUCCESS;
 }
 

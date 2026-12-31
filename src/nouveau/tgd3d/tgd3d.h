@@ -944,6 +944,7 @@ struct Device : DeviceSlot {
    bool nvk = false;
    /* Each table belongs to this VkDevice lifetime. Only referenced programs
     * are indexed; zero-reference objects wait on the ordinary retire fence. */
+   std::shared_ptr<struct GmCompiler> gmCompiler;
    SRWLOCK shaderProgramsLock = SRWLOCK_INIT;
    std::unordered_multimap<uint64_t, ShaderProgram *> shaderPrograms;
    ShaderProgram *retiredShaderPrograms = nullptr;

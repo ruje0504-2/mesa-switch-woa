@@ -1,0 +1,89 @@
+# Experimental ARM64 compiler for GM20B
+
+The tgd3d device may use a separate ARM64 compiler on Windows on Arm.
+This is opt-in, limited to matched tgd3d and NVK builds, and disabled by
+default. The ordinary translation path remains available. No helper is
+installed by the default build.
+
+The shader input is the DDI token stream for a small subset of SM 4.0,
+4.1 and 5.0 vertex and pixel shaders. The frontend lowers directly to
+TGSI and invokes the GM107 code generator in the pinned devkitPro UAM
+source distribution. Accepted programs skip container reconstruction,
+SPIR-V generation and NAK compilation. They still use NVK for the shader
+heap, graphics state, resource tracking, submission and destruction.
+This is not a replacement for the entire Vulkan backend.
+
+## Build and run
+
+Use the [UAM source archive](https://codeload.github.com/devkitPro/uam/tar.gz/5a5afc2bae8b55409ab36ba45be63fcb73f68993).
+The build verifies its digest, extracts into a temporary directory and
+uses its private headers only in the standalone compiler. Retain the
+upstream licenses when redistributing compiled code. No SDK or compiler
+binary belongs in this repository.
+
+From this directory, with LLVM-MinGW on the build machine, run
+
+```sh
+python3 build.py --archive "$UAM_ARCHIVE" --bin "$LLVM_MINGW_BIN" \
+    --out "$OUT" --client i686
+```
+
+The helper is always ARM64. Each optional `--client` just adds a CPU test
+program. Supported clients are `i686`, `x86_64`, `arm64ec` and `aarch64`.
+Run `test-gm20b-i686.exe` next to `tg-compiler-arm64.exe` on Windows on Arm.
+This checks IPC, the unsupported-shader case, repeated hits and shutdown
+without a graphics device or a service.
+
+For driver tests use the built helper beside the matched UMD, in a
+trusted driver directory. Set `TGD3D_GM20B_UAM=1` only in the test
+process environment before device creation. Remove it for the baseline.
+The working directory and executable search path do not select the helper.
+If the device cannot negotiate direct constant-buffer bindings, or if
+spawning the helper is unavailable, use the normal path.
+
+## Boundaries
+
+* The shared program cache covers concurrent devices of a single UMD
+  instance. It uses the complete shader input as its key and holds at
+  most 128 positive or negative entries. Each import makes a fresh
+  device-owned shader. There is no disk cache for native machine code.
+* A single worker serializes compilation requests. Anonymous events and
+  a bounded mapping carry fixed-width data. An inherited process handle
+  lets the worker exit if the parent disappears. A transport failure
+  disables further requests for this lifetime. The client waits up to
+  400 ms for the worker handshake and 80 ms for a compilation reply.
+  The last device signals
+  shutdown without blocking in teardown.
+* Up to 256 tokens, 16 registers per side, 16 temporaries, 48 instructions
+  before lowering, 32 immediate vectors. Constant loads use static
+  indices only. D3D b0 through b13 map to Maxwell c2 through c15.
+  The supported arithmetic includes MOV, ADD, MUL, MAD, DP2 through DP4,
+  and a limited set of bit operations and conversions.
+* The frontend subtracts the per-draw first or base vertex from the
+  hardware vertex ID. The NVK root-table offset for that field is checked
+  at build time. A non-indexed draw starts at ID zero and an indexed
+  draw sees the unadjusted indices.
+* The declarations and DDI signatures must agree. Variants with stream
+  output, numeric overrides or unsupported resources take the normal
+  path. D3D9, compute, tessellation, texture sampling and branch-heavy
+  shaders are outside this first subset.
+* Trace event 58 reports native imports. The low word of arg0 is the
+  stage. For S_OK, bit 32 of arg1 indicates a cache hit and its low word
+  is the code size. S_FALSE means fallback. Count successful imports
+  separately from draw calls, displayed frames and time spent compiling.
+
+## Host tests
+
+```sh
+python3 build.py --archive "$UAM_ARCHIVE" --host-tests --sanitize
+python3 build.py --archive "$UAM_ARCHIVE" --host-tests --out "$OUT"
+```
+
+The latter also writes `libgm20b_test.a`. Add
+`--gm20b-test-lib "$OUT/libgm20b_test.a"` to the usual host benchmark
+build in `../tests/host`. With a matched model ICD and GM20B configuration,
+run the benchmark with `TGD3D_GM20B_UAM=1 TGD3D_TEST_GM20B=1`.
+The host-only backend links the compiler for this exercise. It tests
+the DDI, actual NVK import, alternating native and fallback draws,
+resource retirement and cache ownership. It does not measure Windows
+IPC, the physical GPU, display timing or game performance.

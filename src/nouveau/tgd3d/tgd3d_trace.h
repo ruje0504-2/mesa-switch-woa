@@ -94,6 +94,7 @@ enum tgd3d_trace_event {
                                        * 256 primary, 512 displayable. */
    TGD3D_TRACE_SHADER_BACKEND_ERROR = 53, /* Raw VkResult; stage << 32 | binary-cache << 16 |
                                            * returned-handle << 8 | VkShaderCodeTypeEXT; Shader address. */
+   TGD3D_TRACE_GM20B_SHADER = 58, /* stage in arg0 low half; success: cache bit 32 and program bytes, miss: reason */
    TGD3D_TRACE_SHADER_SOURCE = 54, /* Version 3: tgd3d_trace_shader_source followed by byte_count bytes. */
    TGD3D_TRACE_SHADER_REJECT = 55, /* Final HRESULT; stage << 32 | token count; Shader address. */
    /* 56 and 57 are per-device records: each distinct one is written when first

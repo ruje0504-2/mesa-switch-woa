@@ -57,6 +57,7 @@ def main():
                    help='meson build directory of the same tree (generated headers, libmesa_util.a)')
     p.add_argument('--dxbc-spirv', type=pathlib.Path, required=True, help='patched dxbc-spirv source directory')
     p.add_argument('--out', type=pathlib.Path, required=True)
+    p.add_argument('--gm20b-test-lib', type=pathlib.Path, help='optional native shader model library')
     p.add_argument('--dxbc-lib', type=pathlib.Path, help='reuse this static library instead of building it')
     p.add_argument('--cxx', default=os.environ.get('CXX', 'c++'))
     p.add_argument('--cflags', default='-O3 -DNDEBUG', help='default matches the release build')
@@ -80,6 +81,8 @@ def main():
     if 'struct ResidencyRestore' not in (tgd3d / 'tgd3d.h').read_text():
         defines.append('-DHOST_DRIVER_SCANS_RESIDENCY')
 
+    if args.gm20b_test_lib:
+        defines.append('-DTGD3D_GM20B_TEST_BACKEND')
     jobs = []
 
     def compile_one(src, extra=()):
@@ -151,6 +154,8 @@ def main():
     for name, objs in programs.items():
         out = args.out / f'tgd3d-{name}'
         parts = [str(l) for l in (model if 'stream' in EXTRA.get(name, []) else []) + libs if l.exists()]
+        if args.gm20b_test_lib:
+            parts.append(str(args.gm20b_test_lib))
         wrap = ['-Wl,--wrap=memcpy'] if name.endswith('-counts') else []
         r = subprocess.run([args.cxx, '-o', str(out), *wrap, *map(str, objs), *map(str, core), str(dxbc_lib),
                             '-Wl,--start-group', *parts, '-Wl,--end-group',

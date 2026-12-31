@@ -596,6 +596,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct nvk_tgd3d_additional_state_query *additional =
          vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_ADDITIONAL_STATE_QUERY_MESA);
       nvk_tgd3d_negotiate_additional_state(&dev->vk, additional);
+      const struct nvk_tgd3d_gm20b_shader_query *program =
+         vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_GM20B_SHADER_QUERY_MESA);
+      nvk_tgd3d_negotiate_gm20b_shader(dev, program);
       const struct nvk_tgd3d_binding_query *binding =
          vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_BINDING_QUERY_MESA);
       nvk_tgd3d_negotiate_binding(dev, binding);

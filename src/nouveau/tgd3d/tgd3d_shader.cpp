@@ -11,6 +11,7 @@
 #include "tgd3d.h"
 #include "tgd3d_shader_shortcut.h"
 #include "tgd3d_legacy9_shader.h"
+#include "gm20b/driver.h"
 
 #include "dxbc/dxbc_api.h"
 #include "dxbc/dxbc_signature.h"
@@ -504,6 +505,42 @@ bool lower_stream_output(const Shader *shader, ir::Builder &builder, const Strea
    return lowered == components;
 }
 
+/* The bytecode describes registers. The runtime signature describes their
+ * use at the DDI boundary, including system names. Do not replace a numeric,
+ * tessellation, capture, dual-source or sample variant. */
+static bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
+{
+   const bool vs = s.stage == STAGE_VS;
+   if (p.vertex != unsigned(vs) || p.position > 16 || p.vertex_id > 16 ||
+       vs != bool(p.position) || (!vs && (p.vertex_id || p.outputs != 1)) ||
+       (p.inputs | p.outputs) >= (1u << 16))
+      return false;
+   for (unsigned side = 0; side < 2; ++side) {
+      const auto &entries = side ? s.outputs : s.inputs;
+      const uint8_t *masks = side ? p.output_mask : p.input_mask;
+      uint8_t seen[16] = {};
+      for (const auto &e : entries) {
+         if (e.Register >= 16 || !e.Mask || (e.Mask & ~15u) || (seen[e.Register] & e.Mask))
+            return false;
+         const bool vertex_id = !side && p.vertex_id == e.Register + 1;
+         const bool position = side && p.position == e.Register + 1;
+         if (e.SystemValue != (vertex_id ? D3D10_SB_NAME_VERTEX_ID :
+                              position ? D3D10_SB_NAME_POSITION : D3D10_SB_NAME_UNDEFINED))
+            return false;
+         if (e.RegisterComponentType && e.RegisterComponentType !=
+             (vertex_id ? D3D10_SB_REGISTER_COMPONENT_UINT32 : D3D10_SB_REGISTER_COMPONENT_FLOAT32))
+            return false;
+         seen[e.Register] |= e.Mask;
+      }
+      for (unsigned r = 0; r < 16; ++r) {
+         const unsigned expected = !side && p.vertex_id == r + 1 ? 1 : masks[r];
+         if (seen[r] != expected)
+            return false;
+      }
+   }
+   return true;
+}
+
 /* `background`: nobody needs the shader yet. If there is a program but no
  * handle, its code is still being generated; without both it is an error. */
 VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, ShaderProgram **program,
@@ -531,7 +568,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
       return VK_NULL_HANDLE;
    }
    const auto &sourceTokens = shader->legacy ? shader->legacy->code() : shader->tokens;
-   const std::vector<uint8_t> container = build_container(shader, in_classes, out_classes);
+   std::vector<uint8_t> container;
 
    VkShaderCreateInfoEXT info = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
    switch (shader->stage) {
@@ -590,6 +627,50 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
       return handle;
    };
 
+   const auto &native = dev->vk.GmShader;
+   if (native.upload && native.owner == dev->vkdev &&
+       dev->vk.Binding.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS &&
+       !key && !shader->legacy && !capture && !shader->so && !shader->soPassthrough &&
+       !shader->reflected && shader->patchConstants.empty() &&
+       (shader->stage == STAGE_VS || shader->stage == STAGE_PS) &&
+       sourceTokens.size() <= 256) {
+      const bool vs = shader->stage == STAGE_VS;
+      tgd3d_gm20b_program p = {};
+      GmResult code = gm_get_program(dev, sourceTokens.data(), sourceTokens.size(), vs, p);
+      if ((code == GmResult::Compiled || code == GmResult::Cached) && gm_signature(*shader, p)) {
+         DeferredReserveScope reserve(dev, 1);
+         if (!reserve.ok()) {
+            shader->error = E_OUTOFMEMORY;
+            return VK_NULL_HANDLE;
+         }
+         VkShaderEXT handle = VK_NULL_HANDLE;
+         VkResult uploaded = native.upload(dev->vkdev, &p, &handle);
+         if (uploaded == VK_SUCCESS && handle) {
+            reserve.commit();
+            if (vs)
+               shader->inputRegisters = p.inputs;
+            else
+               shader->outputRegisters = p.outputs;
+            for (unsigned i = 0; i < D3D_CB_SLOTS; ++i)
+               if (p.cb_vectors[i]) shader->cbMask |= 1u << i;
+            shader->srvs_known();
+            shader->reflected = true;
+            trace(TGD3D_TRACE_GM20B_SHADER, S_OK, frontend,
+                  (uint64_t(code == GmResult::Cached) << 32) | p.code_bytes);
+            trace(TGD3D_TRACE_SHADER_PHASE, S_OK, frontend, identity);
+            trace(TGD3D_TRACE_SHADER_PHASE, E_PENDING, backend, identity);
+            return finish(VK_SUCCESS, handle, true);
+         }
+         if (uploaded != VK_INCOMPATIBLE_SHADER_BINARY_EXT) {
+            shader->error = uploaded == VK_SUCCESS ? E_FAIL : shader_compile_status(uploaded);
+            trace(TGD3D_TRACE_GM20B_SHADER, shader->error, frontend, 0);
+            return VK_NULL_HANDLE;
+         }
+      }
+      /* A miss leaves reflection and the existing shader cache untouched. */
+      trace(TGD3D_TRACE_GM20B_SHADER, S_FALSE, frontend, uint32_t(code));
+   }
+   container = build_container(shader, in_classes, out_classes);
    GraphicsShaderShortcut shortcut;
    ShaderProgramRequest request{shader, key, capture, program, background};
    const bool observeLookup = dev->adapter->vk.graphicsShaderShortcut && trace_timing_enabled();

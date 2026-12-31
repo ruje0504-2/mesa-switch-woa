@@ -174,6 +174,7 @@ struct VkDeviceApi {
    PFN_nvk_tgd3d_set_raster_state SetRasterState = nullptr;
    PFN_nvk_tgd3d_set_state SetDepthStencilState = nullptr;
    PFN_nvk_tgd3d_set_state SetSingleBlendState = nullptr;
+   nvk_tgd3d_gm20b_shader_api GmShader = {};
    nvk_tgd3d_binding_api Binding = {}; /* without an owner everything goes through descriptor sets */
 #define X(n) PFN_vk##n n = nullptr;
    TGD3D_VK_DEVICE_FUNCS(X)
