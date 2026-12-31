@@ -54,7 +54,34 @@ struct Frontend {
    Instruction ops[48] = {};
    unsigned count = 0, imm_count = 0;
    uint32_t imm[32][4] = {};
-   bool refactor = false, flags_seen = false;
+   bool refactor = false, flags_seen = false, minimum = false;
+
+   /* D3D11.1 minimum float precision is a lower bound. Compute at fp32
+    * throughout. Accept exactly one known operand extension, with the
+    * original neg/abs modifier only on a source. No integer precision,
+    * non-uniform indexing, reserved bits or chained extensions. */
+   bool decode_register(uint32_t &token, uint8_t *modifier = nullptr)
+   {
+      if (!(token & (1u << 31))) return true;
+      if (cur == end) return false;
+      const uint32_t ext = *cur++;
+      const uint32_t mod = (ext >> 6) & 3;
+      if (mod && !modifier) return false;
+      switch (ext & ~0xc0u) {
+      case 1:
+         if (!mod) return false;
+         break;
+      case 0x4001: // min16float
+      case 0x8001: // min10float
+         if (!minimum) return false;
+         break;
+      default:
+         return false;
+      }
+      if (modifier) *modifier = uint8_t(mod);
+      token &= ~(1u << 31);
+      return true;
+   }
 
    bool declare(unsigned op, uint32_t flags)
    {
@@ -68,19 +95,44 @@ struct Frontend {
          return true;
       }
       if (op == DCL_GLOBAL_FLAGS) {
-         /* Permission to use minimum precision does not require reduced
-          * precision. Operands with precision extensions still fall back. */
          constexpr uint32_t allow_refactor = 1u << 11, allow_minimum = 1u << 16;
          if (n || flags_seen || (flags & ~(allow_refactor | allow_minimum)))
             return false;
          flags_seen = true;
          refactor = (flags & allow_refactor) != 0;
+         minimum = (flags & allow_minimum) != 0;
          return true;
       }
       if (op == DCL_TEMPS) {
          if (n != 1 || flags || temps || !*cur || *cur > MAX_TEMPS)
             return false;
          temps = *cur++;
+         return true;
+      }
+      if (op == DCL_INPUT || op == DCL_INPUT_PS || op == DCL_OUTPUT) {
+         if (n < 2) return false;
+         uint32_t decl = *cur++;
+         if (!decode_register(decl) || end - cur != 1 || *cur >= MAX_REG) return false;
+         const unsigned r = *cur++;
+         const uint32_t bit = 1u << r;
+         const uint8_t mask = uint8_t((decl >> 4) & 15);
+         if (!mask) return false;
+         if (op == DCL_OUTPUT) {
+            if (flags || (decl & ~0xf0u) != 0x00102002 || (outputs & bit) ||
+                (!vertex && (r != 0 || mask != 15)))
+               return false;
+            output_mask[r] = mask;
+            outputs |= bit;
+            return true;
+         }
+         /* One interpolation mode per input register, at pixel center. */
+         if ((decl & ~0xf0u) != 0x00101002 || vertex_id == int(r) || (inputs & bit) ||
+             (vertex ? op != DCL_INPUT || flags :
+                       op != DCL_INPUT_PS || (flags != (2u << 11) && flags != (4u << 11))))
+            return false;
+         if (flags == (4u << 11)) screen_linear |= bit;
+         input_mask[r] = mask;
+         inputs |= bit;
          return true;
       }
       if (n < 2 || cur[1] >= MAX_REG)
@@ -126,31 +178,11 @@ struct Frontend {
          cur = end;
          return true;
       }
-      const uint8_t mask = uint8_t((cur[0] >> 4) & 15);
-      if (!mask) return false;
-      if (op == DCL_INPUT || op == DCL_INPUT_PS) {
-         /* One interpolation mode per input register. Only pixel-center
-          * LINEAR and LINEAR_NOPERSPECTIVE are represented below. */
-         if (n != 2 || (cur[0] & ~0xf0u) != 0x00101002 || vertex_id == int(r) || (inputs & bit) ||
-             (vertex ? op != DCL_INPUT || flags :
-                       op != DCL_INPUT_PS || (flags != (2u << 11) && flags != (4u << 11))))
-            return false;
-         if (flags == (4u << 11)) screen_linear |= bit;
-         input_mask[r] = mask;
-         inputs |= bit;
-         cur += 2;
-         return true;
-      }
-      if (flags || (cur[0] & ~0xf0u) != 0x00102002 || (outputs & bit))
+      if (op != DCL_OUTPUT_SIV || !vertex || flags || n != 3 || position >= 0 ||
+          cur[0] != 0x001020f2 || (outputs & bit) || cur[2] != 1 /* SV_Position */)
          return false;
-      if (op == DCL_OUTPUT_SIV) {
-         if (n != 3 || !vertex || mask != 15 || position >= 0 || cur[2] != 1 /* SV_Position */)
-            return false;
-         position = (int)r;
-      } else if (op != DCL_OUTPUT || n != 2 || (!vertex && (r != 0 || mask != 15))) {
-         return false;
-      }
-      output_mask[r] = mask;
+      position = int(r);
+      output_mask[r] = 15;
       outputs |= bit;
       cur = end;
       return true;
@@ -174,13 +206,7 @@ struct Frontend {
          return true;
       }
 
-      if (tok & (1u << 31)) {
-         if (cur == end || (*cur != 0x41 && *cur != 0x81 && *cur != 0xc1))
-            return false;
-         src.modifier = uint8_t(*cur++ >> 6);
-         tok &= ~(1u << 31);
-      }
-      if (cur == end)
+      if (!decode_register(tok, &src.modifier) || cur == end)
          return false;
       const unsigned r = *cur++;
       if ((tok & ~0xff0u) == 0x00208006u || (tok & ~0x30u) == 0x0020800au) {
@@ -239,7 +265,10 @@ struct Frontend {
       }
       if (end - cur < 2 || count == 48)
          return false;
-      const uint32_t dst = *cur++, r = *cur++;
+      uint32_t dst = *cur++;
+      if (!decode_register(dst) || cur == end)
+         return false;
+      const uint32_t r = *cur++;
       Instruction &ins = ops[count++];
       ins.mask = (dst >> 4) & 15;
       if (!ins.mask)

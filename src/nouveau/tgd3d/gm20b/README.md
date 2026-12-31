@@ -73,8 +73,10 @@ spawning the helper is unavailable, use the normal path.
   indices only. D3D b0 through b13 map to Maxwell c2 through c15.
   The supported operations include MOV, ADD, MUL, MAD, DIV, GE, NE, DP2
   through DP4, and a limited set of bit operations and conversions.
-  GE and NE return full bitmasks. The minimum-precision permission flag
-  leaves arithmetic in full precision. Extended precision operands and
+  GE and NE return full bitmasks. With minimum precision enabled, ordinary
+  register operands with min16float or min10float annotations are evaluated
+  at full precision. Source negation and absolute value are preserved.
+  Integer precision extensions, system-value declaration extensions and
   forced early depth testing still use the regular path.
 * The frontend subtracts the per-draw first or base vertex from the
   hardware vertex ID. The NVK root-table offset for that field is checked

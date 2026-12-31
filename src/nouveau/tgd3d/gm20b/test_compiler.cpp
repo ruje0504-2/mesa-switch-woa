@@ -101,6 +101,36 @@ int main()
       miss(other, other[1], false);
    }
 
+   // Input, output, destination and source use minimum precision.
+   uint32_t small[] = {
+      0x50, 19, 0x0101086a,
+      0x04002062, 0x801010f2, 0x4001, 3,
+      0x04000065, 0x801020f2, 0x4001, 0,
+      0x07000036, 0x801020f2, 0x4001, 0, 0x80101e46, 0x4001, 3,
+      0x0100003e
+   };
+   for (unsigned prec : {0x4001u, 0x8001u}) {
+      small[5] = small[9] = small[13] = prec;
+      for (unsigned mod : {0u, 0x40u, 0x80u, 0xc0u}) {
+         small[16] = prec | mod;
+         auto s = exercise(small);
+         assert(s.inputs == 8 && s.input_mask[3] == 15 && s.outputs == 1);
+      }
+      for (unsigned i : {5u, 9u, 13u, 16u}) {
+         for (unsigned bad : {0u, 1u, 0x4002u, 0x4101u, 0x10001u, 0x14001u, 0x80004001u}) {
+            small[i] = bad;
+            miss(small, small[1], false);
+         }
+         if (i != 16) {
+            small[i] = prec | 0x40;
+            miss(small, small[1], false);
+         }
+         small[i] = prec;
+      }
+   }
+   small[2] = 0x0100086a; // Missing minimum precision permission.
+   miss(small, small[1], false);
+
    // SM4, window-space xy and an unextended sample.
    static const uint32_t screen[] = {
       0x00000040u, 26, 0x0300005au, 0x00106000u, 0,
