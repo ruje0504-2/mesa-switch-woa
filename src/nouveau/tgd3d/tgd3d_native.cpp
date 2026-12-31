@@ -40,11 +40,16 @@ static void return_cursor(Device *dev)
    NativeState &n = dev->native;
    const auto &w = dev->gmWriter;
    native_kept(n);
+   /* No draw may join a packet from before: when the memory is in use again, an
+    * unrelated word may be where that was. */
+   n.joins[0] = n.joins[1] = NativeState::NO_PACKET;
    /* Somebody else has written in the same place, or somebody here behind the
-    * end. This must not be executed. */
-   if (__builtin_expect(*w.cursor != n.base || n.next > n.end, false))
+    * end. None of this may be executed. What NVK has stays as it is. */
+   if (__builtin_expect(*w.cursor != n.base || n.next > n.end, false)) {
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
-   /* As in nvk_cmd_buffer_push_commit(), nobody may add to the last packet. */
+      return;
+   }
+   /* As in nvk_cmd_buffer_push_commit(), NVK may not add to the last packet. */
    *w.limit = *w.cursor = n.next;
    *w.last = nullptr;
 }
@@ -259,7 +264,9 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
 
 void native_end(Device *dev)
 {
-   dev->stats.nativeDraws += dev->stats.draws - dev->native.firstDraw;
+   const uint32_t draws = dev->stats.draws - dev->native.firstDraw;
+   dev->stats.nativeDraws += draws;
+   dev->stats.gm20bDraws += draws;
    return_cursor(dev);
    dev->native.next = dev->native.end = nullptr;
 }
@@ -390,6 +397,7 @@ void native_topology(Device *dev, VkPrimitiveTopology topology, bool restart, ui
       p[0] = increasing(NVB197_SET_PRIMITIVE_TOPOLOGY, 1);
       p[1] = hw.topology;
       p += 2;
+      dev->native.topology = begin_op(topology) << PACKED_TOPOLOGY_SHIFT;
    }
    if (change(hw.restart, restart))
       *p++ = immediate(NVB197_SET_DA_PRIMITIVE_RESTART, restart);
@@ -676,6 +684,7 @@ void native_index_buffer(Device *dev)
    indices.address = address;
    indices.size = size;
    indices.type = type;
+   dev->native.indexedPacket = repeated(packed_indices(type == VK_INDEX_TYPE_UINT32), 1);
    uint32_t *p = native_room(dev, 3 + 5);
    if (!size)
       p = zero_address(dev, p);
@@ -742,6 +751,8 @@ bool native_shaders(Device *dev, uint32_t stages)
          p = native_constant_buffer(hw, p, g, 1, shader->data_address, shader->data_size);
       n.next = p;
       hw.shaders[g] = shader;
+      if (g == GROUP_VS)
+         n.parameters = shader->draw_parameters | (n.batch ? 0 : NativeState::ALL_CALL);
    }
 
    if (stages & ~(1u << STAGE_PS)) {
@@ -799,5 +810,83 @@ void native_constant_buffers(Device *dev)
       }
    }
 }
+
+/* ---- Draws ---- */
+
+/* Is what a shader sees of this draw still there from an earlier one? */
+static inline bool shown(const NativeState &n, const NativeHardware &hw, uint32_t base, uint32_t vertex,
+                         uint32_t instance)
+{
+   return (!(n.parameters & NVK_TGD3D_NATIVE_READS_VERTEX) ||
+           (hw.shownBase == base && hw.shownVertex == vertex)) &&
+          (!(n.parameters & NVK_TGD3D_NATIVE_READS_INSTANCE) || hw.shownInstance == instance);
+}
+
+template<bool indexed>
+void native_draw_other(Device *dev, uint32_t count, uint32_t instances, uint32_t start, int32_t base, uint32_t firstInstance)
+{
+   NativeState &n = dev->native;
+   NativeHardware &hw = dev->hardware;
+   if (!count || !instances) {
+      ++dev->stats.nativeEmpty;
+      return;
+   }
+   const uint32_t vertexBase = indexed ? uint32_t(base) : 0, firstVertex = indexed ? uint32_t(base) : start;
+   uint32_t *p = native_room(dev, 2 + 2 + 5);
+
+   /* The first draw of a command buffer goes this way as well: the registers
+    * are known behind it, and the KMD sees who draws. For the macro it does
+    * not matter how many instances there are. */
+   if (!n.batch || hw.baseVertex > UINT32_MAX || instances != 1 ||
+       !shown(n, hw, vertexBase, firstVertex, firstInstance)) {
+      constexpr uint32_t words = indexed ? 6 : 5;
+      p[0] = macro(indexed ? NVK_MME_DRAW_INDEXED : NVK_MME_DRAW, words);
+      p[1] = 0; /* draw index */
+      p[2] = count;
+      p[3] = instances;
+      p[4] = start;
+      if constexpr (indexed)
+         p[5] = vertexBase;
+      p[words] = firstInstance;
+      n.next = p + 1 + words;
+      hw.baseVertex = hw.shownBase = vertexBase;
+      hw.baseInstance = hw.shownInstance = firstInstance;
+      hw.shownVertex = firstVertex;
+      ++dev->stats.nativeCalls;
+      return;
+   }
+
+   if (hw.baseVertex != vertexBase) {
+      hw.baseVertex = vertexBase;
+      p = set(p, NVB197_SET_GLOBAL_BASE_VERTEX_INDEX, vertexBase);
+   }
+   if (hw.baseInstance != firstInstance) {
+      hw.baseInstance = firstInstance;
+      p = set(p, NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX, firstInstance);
+   }
+   if (count >= PACKED_COUNT_END || start >= PACKED_START_END) {
+      *p++ = immediate(NVB197_BEGIN, n.topology >> PACKED_TOPOLOGY_SHIFT);
+      p[0] = increasing(indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START, 2);
+      p[1] = start;
+      p[2] = count;
+      p[3] = immediate(NVB197_END, 0);
+      n.next = p + 4;
+      ++dev->stats.nativeLarge;
+      return;
+   }
+
+   n.packet = p;
+   p[0] = indexed ? n.indexedPacket : repeated(PACKED_VERTICES, 1);
+   p[1] = packed_draw(start, count) | n.topology;
+   n.next = p + 2;
+   /* Another draw joins only with the same base and instance, so whatever a
+    * shader sees of these is right for it as well. The first vertex of a draw
+    * without indices is the one thing which may differ. */
+   if (indexed || !(n.parameters & NVK_TGD3D_NATIVE_READS_VERTEX))
+      n.joins[indexed] = p + 2;
+}
+
+template void native_draw_other<false>(Device *, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+template void native_draw_other<true>(Device *, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
 
 } // namespace tgd3d

@@ -1315,6 +1315,8 @@ nvk_gm20b_shader(VkDevice owner, const struct tgd3d_gm20b_program *p,
     * Match the descriptors produced for pushed UBOs in the NIR path. */
    struct nvk_cbuf_map map = { .cbuf_count = 1 };
    map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   /* The number of a vertex counts from the first one of the draw. */
+   map.root_reads.base_vertex = p->vertex_id != 0;
    STATIC_ASSERT(ARRAY_SIZE(p->cb_vectors) + 2 == ARRAY_SIZE(map.cbufs));
    STATIC_ASSERT(3 * ARRAY_SIZE(p->cb_vectors) <= NVK_TGD3D_MAX_CONSTANT_BUFFERS);
    STATIC_ASSERT(sizeof(p->sph) == GF100_SHADER_HEADER_SIZE);

@@ -178,6 +178,7 @@ struct VkDeviceApi {
    nvk_tgd3d_gm20b_shader_api GmShader = {};
    nvk_tgd3d_binding_api Binding = {}; /* without an owner everything goes through descriptor sets */
    nvk_tgd3d_native_api Native = {};   /* and without one here NVK records all render passes */
+   bool NativeBatch = false;           /* draws in these passes need not call its macro */
 #define X(n) PFN_vk##n n = nullptr;
    TGD3D_VK_DEVICE_FUNCS(X)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)

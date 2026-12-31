@@ -121,6 +121,7 @@ HRESULT device_layouts_create(Device *dev)
    if (dev->directSrvs)
       dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
    dev->native.enabled = dev->directSrvs && dev->vk.Native.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS;
+   dev->native.batch = dev->vk.NativeBatch;
    return S_OK;
 }
 
@@ -1723,33 +1724,23 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
    return true;
 }
 
+/* Most draws have the state of the one before or just other slots. */
+static inline bool pass_is_ready(Device *dev, bool indexed)
+{
+   if (!dev->passReady || FAILED(dev->lost))
+      return false;
+   const uint32_t dirty = dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER));
+   return !dirty || bind_changed_slots(dev, dirty);
+}
+
 /* Scope feedback to one draw. A pass split, failed state bind or internal
  * blit cannot leave feedback active. The next draw resumes the GPU cursor. */
-template<typename DrawCommand, typename FastDraw = std::nullptr_t>
-[[gnu::always_inline]] static inline void record_draw(Device *dev, bool indexed, DrawCommand draw, FastDraw fast = nullptr)
+template<typename DrawCommand>
+[[gnu::always_inline]] static inline void capture_draw(Device *dev, VkCommandBuffer cmd, DrawCommand draw)
 {
-   /* Most draws have the state of the one before or just other slots. */
-   if (dev->passReady && SUCCEEDED(dev->lost)) {
-      const uint32_t dirty = dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER));
-      if (!dirty || bind_changed_slots(dev, dirty)) {
-         ++dev->stats.draws;
-         if constexpr (!std::is_same_v<FastDraw, std::nullptr_t>) {
-            if (fast()) return;
-         }
-         draw(dev->cmd);
-         return;
-      }
-   }
-   RemovalOnlyErrorScope errors(dev);
-   VkCommandBuffer cmd = prepare_draw(dev, indexed);
-   if (!cmd) return;
-   ++dev->stats.draws;
    Shader *gs = dev->stage[STAGE_GS].shader;
    Resource *target = dev->soTargets[0];
    if (!gs || !gs->so || !gs->so->stride || !target) {
-      if constexpr (!std::is_same_v<FastDraw, std::nullptr_t>) {
-         if ((dev->passReady || dev->native.next) && fast()) return;
-      }
       draw(cmd);
       return;
    }
@@ -1764,6 +1755,21 @@ template<typename DrawCommand, typename FastDraw = std::nullptr_t>
    buffer_written(dev);
 }
 
+template<typename DrawCommand>
+[[gnu::always_inline]] static inline void record_draw(Device *dev, bool indexed, DrawCommand draw)
+{
+   if (pass_is_ready(dev, indexed)) {
+      ++dev->stats.draws;
+      draw(dev->cmd);
+      return;
+   }
+   RemovalOnlyErrorScope errors(dev);
+   VkCommandBuffer cmd = prepare_draw(dev, indexed);
+   if (!cmd) return;
+   ++dev->stats.draws;
+   capture_draw(dev, cmd, draw);
+}
+
 /* Flush through the NVK recorder only if shader, descriptor or dynamic
  * state changed. State emission can roll the push buffer. Never retain
  * the previous allocation's cursor, bounds or header across it. */
@@ -1775,13 +1781,53 @@ static inline uint32_t pending_state(const nvk_tgd3d_gm20b_writer &w)
    return bits;
 }
 
+/* One complete GM20B MME call in a pass of NVK's. False if NVK has to record
+ * the draw itself. */
 template<bool indexed>
-[[gnu::always_inline]] static inline void
-direct_draw(Device *dev, UINT count, UINT instances, UINT start,
-            INT base, UINT firstInstance)
+static bool macro_draw(Device *dev, UINT count, UINT instances, UINT start, INT base, UINT firstInstance)
 {
    const auto &api = dev->vk.Gm20bDraw;
-   auto ordinary = [&](VkCommandBuffer cmd) {
+   const auto &w = dev->gmWriter;
+   if (!w.cursor || !count || !instances || *w.result != VK_SUCCESS)
+      return false;
+   const bool prepare = pending_state(w) != 0;
+   if (prepare) {
+      api.prepare(dev->cmd);
+      if (*w.result != VK_SUCCESS || pending_state(w))
+         return false;
+   }
+
+   constexpr int words = indexed ? 7 : 6;
+   uint32_t *dst = *w.cursor;
+   if (!dst || !*w.bound || *w.bound - dst < words)
+      return false;
+
+   /* firstIndex is in elements. Preserve the two's-complement bits of a
+    * negative base vertex. */
+   dst[0] = indexed ? api.draw_indexed : api.draw;
+   dst[1] = 0; /* draw index */
+   dst[2] = count;
+   dst[3] = instances;
+   dst[4] = start;
+   if constexpr (indexed)
+      dst[5] = uint32_t(base);
+   dst[indexed ? 6 : 5] = firstInstance;
+   /* As in nvk_cmd_buffer_push_commit, no continuation may amend
+    * a completed packet. NVK alone rolls or allocates push memory. */
+   *w.limit = dst + words;
+   *w.cursor = dst + words;
+   *w.last = nullptr;
+   ++dev->stats.gm20bDraws;
+   dev->stats.gm20bPrepared += prepare;
+   return true;
+}
+
+template<bool indexed>
+[[gnu::noinline]] static void
+changed_draw(Device *dev, UINT count, UINT instances, UINT start,
+             INT base, UINT firstInstance)
+{
+   auto ordinary = [=](VkCommandBuffer cmd) {
       if (count && instances)
          ++dev->stats.gm20bFallbacks;
       if constexpr (indexed)
@@ -1789,46 +1835,37 @@ direct_draw(Device *dev, UINT count, UINT instances, UINT start,
       else
          dev->vk.CmdDraw(cmd, count, instances, start, firstInstance);
    };
-   record_draw(dev, indexed, ordinary, [&]() {
-      if (dev->native.next) {
+   if (pass_is_ready(dev, indexed)) {
+      ++dev->stats.draws;
+      if (dev->native.next)
          native_draw<indexed>(dev, count, instances, start, base, firstInstance);
-         ++dev->stats.gm20bDraws;
-         return true;
-      }
-      const auto &w = dev->gmWriter;
-      if (!w.cursor || !count || !instances || *w.result != VK_SUCCESS)
-         return false;
-      const bool prepare = pending_state(w) != 0;
-      if (prepare) {
-         api.prepare(dev->cmd);
-         if (*w.result != VK_SUCCESS || pending_state(w))
-            return false;
-      }
+      else if (!macro_draw<indexed>(dev, count, instances, start, base, firstInstance))
+         ordinary(dev->cmd);
+      return;
+   }
+   RemovalOnlyErrorScope errors(dev);
+   const VkCommandBuffer cmd = prepare_draw(dev, indexed);
+   if (!cmd) return;
+   ++dev->stats.draws;
+   if (dev->native.next)
+      native_draw<indexed>(dev, count, instances, start, base, firstInstance);
+   else if (!dev->passReady || !macro_draw<indexed>(dev, count, instances, start, base, firstInstance))
+      capture_draw(dev, cmd, ordinary);
+}
 
-      constexpr int words = indexed ? 7 : 6;
-      uint32_t *dst = *w.cursor;
-      if (!dst || !*w.bound || *w.bound - dst < words)
-         return false;
-
-      /* One complete GM20B MME call. firstIndex is in elements.
-       * Preserve the two's-complement bits of a negative base vertex. */
-      dst[0] = indexed ? api.draw_indexed : api.draw;
-      dst[1] = 0; /* draw index */
-      dst[2] = count;
-      dst[3] = instances;
-      dst[4] = start;
-      if constexpr (indexed)
-         dst[5] = uint32_t(base);
-      dst[indexed ? 6 : 5] = firstInstance;
-      /* As in nvk_cmd_buffer_push_commit, no continuation may amend
-       * a completed packet. NVK alone rolls or allocates push memory. */
-      *w.limit = dst + words;
-      *w.cursor = dst + words;
-      *w.last = nullptr;
-      ++dev->stats.gm20bDraws;
-      dev->stats.gm20bPrepared += prepare;
-      return true;
-   });
+template<bool indexed>
+[[gnu::always_inline]] static inline void
+direct_draw(Device *dev, UINT count, UINT instances, UINT start,
+            INT base, UINT firstInstance)
+{
+   /* The state of the draw before, in a pass which is recorded here. */
+   if (dev->native.next && !(dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER))) &&
+       dev->passReady && SUCCEEDED(dev->lost)) {
+      ++dev->stats.draws;
+      native_draw<indexed>(dev, count, instances, start, base, firstInstance);
+      return;
+   }
+   changed_draw<indexed>(dev, count, instances, start, base, firstInstance);
 }
 
 static void APIENTRY Draw(D3D10DDI_HDEVICE hDevice, UINT count, UINT start)

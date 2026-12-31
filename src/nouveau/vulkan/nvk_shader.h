@@ -106,7 +106,7 @@ nvk_cbufs_match(const struct nvk_cbuf *a, const struct nvk_cbuf *b)
 /** Parts of the root table in cbuf 0, for instance those a shader reads
  *
  * Whatever a graphics shader reads but is not listed here is sent by whoever
- * changes it: draw parameters and other words written by macros.
+ * changes it: other words written by macros.
  */
 struct nvk_root_reads {
    union {
@@ -126,7 +126,12 @@ struct nvk_root_reads {
          uint16_t group_count : 1;
          /** Everything else, only for compute shaders */
          uint16_t other : 1;
-         uint16_t _pad : 11;
+         /** nvk_root_descriptor_table::draw.vs, only for graphics shaders.
+          * The macros for draws always send both.
+          */
+         uint16_t base_vertex : 1;
+         uint16_t base_instance : 1;
+         uint16_t _pad : 9;
       };
       uint64_t bits;
    };

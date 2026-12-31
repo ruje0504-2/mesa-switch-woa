@@ -222,25 +222,60 @@ private:
    uint32_t first = 0, end = 0;
 };
 
-/* ---- Draws ---- */
+/* ---- Draws ----
+ *
+ * NVK has a macro for them, which the front end of the GPU runs for each one. It
+ * takes any draw, and is the only one who tells shaders where a draw starts. In
+ * its place most draws are a single word here. Those which follow each other
+ * without anything in between, as in an application which draws many pieces of
+ * a buffer, become one packet: that is the batch. */
 
-/* One call of NVK's macro for draws, which also provides the parameters which
- * shaders can ask for. */
+/* A draw which fits a word, with what the last one has left. It goes to the
+ * same packet if it can, or begins one. Otherwise nothing has happened. */
+template<bool indexed>
+[[gnu::always_inline]] static inline bool
+native_draw_word(Device *dev, uint32_t count, uint32_t instances, uint32_t start, int32_t base, uint32_t firstInstance)
+{
+   NativeState &n = dev->native;
+   const NativeHardware &hw = dev->hardware;
+   if (instances != 1 || count - 1 >= gm20b::PACKED_COUNT_END - 1 || start >= gm20b::PACKED_START_END ||
+       hw.baseVertex != (indexed ? uint32_t(base) : 0) || hw.baseInstance != firstInstance)
+      return false;
+   uint32_t *const p = n.next;
+   const uint32_t draw = gm20b::packed_draw(start, count) | n.topology;
+   if (p == n.joins[indexed] && p != n.end) {
+      const uint32_t header = *n.packet;
+      if (__builtin_expect(!(header & gm20b::NO_MORE_DRAWS), true)) {
+         native_asks(n, 1);
+         *n.packet = header + gm20b::ONE_MORE_DRAW;
+         *p = draw;
+         n.next = p + 1;
+         n.joins[indexed] = p + 1;
+         ++dev->stats.nativeJoined;
+         return true;
+      }
+   }
+   if (n.parameters || n.end - p < 2)
+      return false;
+   native_asks(n, 2);
+   n.packet = p;
+   p[0] = indexed ? n.indexedPacket : gm20b::repeated(gm20b::PACKED_VERTICES, 1);
+   p[1] = draw;
+   n.next = p + 2;
+   n.joins[indexed] = p + 2;
+   return true;
+}
+
+/* Any draw. */
+template<bool indexed>
+void native_draw_other(Device *dev, uint32_t count, uint32_t instances, uint32_t start, int32_t base, uint32_t firstInstance);
+
 template<bool indexed>
 [[gnu::always_inline]] static inline void
 native_draw(Device *dev, uint32_t count, uint32_t instances, uint32_t start, int32_t base, uint32_t firstInstance)
 {
-   constexpr uint32_t words = indexed ? 6 : 5;
-   uint32_t *p = native_room(dev, 1 + words);
-   p[0] = gm20b::macro(indexed ? NVK_MME_DRAW_INDEXED : NVK_MME_DRAW, words);
-   p[1] = 0; /* draw index */
-   p[2] = count;
-   p[3] = instances;
-   p[4] = start;
-   if constexpr (indexed)
-      p[5] = uint32_t(base);
-   p[words] = firstInstance;
-   dev->native.next = p + 1 + words;
+   if (!native_draw_word<indexed>(dev, count, instances, start, base, firstInstance))
+      native_draw_other<indexed>(dev, count, instances, start, base, firstInstance);
 }
 
 } // namespace tgd3d

@@ -406,7 +406,7 @@ struct nvk_tgd3d_gm20b_draw_query {
  *
  * What the pointers below lead to lives as long as the object asked about.
  */
-#define NVK_TGD3D_NATIVE_VERSION 1u
+#define NVK_TGD3D_NATIVE_VERSION 2u
 /* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
  * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
  * The number of layers is missing in both. */
@@ -432,6 +432,12 @@ struct nvk_tgd3d_native_shader {
    uint32_t data_size, program;
    uint16_t count, last_count;
    uint8_t registers;
+   /* What a vertex shader asks about a draw.  Of these only NVK's macros for
+    * draws take care: the number of a vertex or the first one, and the first
+    * instance.  The hardware by itself fetches the right vertices. */
+#define NVK_TGD3D_NATIVE_READS_VERTEX 1u
+#define NVK_TGD3D_NATIVE_READS_INSTANCE 2u
+   uint8_t draw_parameters;
 };
 struct nvk_tgd3d_native_api {
    uint32_t version, size;

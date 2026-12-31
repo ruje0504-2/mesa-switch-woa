@@ -3786,8 +3786,9 @@ static void gm20b_draw_contract()
 }
 
 /* Any process asks NVK for the direct draws, for its own shaders, and for what
- * its own render passes take, unless the environment leaves one of them out.
- * What NVK does not grant for this very device is not used. */
+ * its own render passes take, and puts draws in these together, unless the
+ * environment leaves one of them out. What NVK does not grant for this very
+ * device is not used. */
 namespace gm20b_request {
 static bool asked[3], granted;
 static int missing = -1; // which function NVK leaves out
@@ -3873,7 +3874,8 @@ public:
 
 static void switches()
 {
-   const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), state(L"TGD3D_GM20B_STATE"), bindings(L"TGD3D_DIRECT_BINDINGS");
+   const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), state(L"TGD3D_GM20B_STATE"), batch(L"TGD3D_GM20B_BATCH"),
+                 bindings(L"TGD3D_DIRECT_BINDINGS");
    VulkanAdapter adapter;
    adapter.nvk = true;
    adapter.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
@@ -3889,15 +3891,15 @@ static void switches()
       VkQueue queue;
       CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
    };
-   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *n, const wchar_t *b) {
-      draw.set(d); shader.set(s); state.set(n); bindings.set(b);
+   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *n, const wchar_t *p, const wchar_t *b) {
+      draw.set(d); shader.set(s); state.set(n); batch.set(p); bindings.set(b);
    };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
-      for (int without = 0; without < 1 + 3 * 4; without++) { // Nothing, or one of the three in each way.
-         const wchar_t *value[3] = {on, on, on};
+      for (int without = 0; without < 1 + 4 * 4; without++) { // Nothing, or one of the four in each way.
+         const wchar_t *value[4] = {on, on, on, on};
          if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
-         set(value[0], value[1], value[2], nullptr);
+         set(value[0], value[1], value[2], value[3], nullptr);
          for (int match = 0; match < 2; match++) {
             granted = match != 0;
             VkDeviceApi api;
@@ -3906,46 +3908,47 @@ static void switches()
             CHECK((api.Gm20bDraw.bind != nullptr) == (granted && asked[0]));
             CHECK((api.GmShader.upload != nullptr) == (granted && asked[1]));
             CHECK((api.Native.owner != nullptr) == (granted && asked[2] && asked[0])); // It writes where the draws do.
+            CHECK(api.NativeBatch == (api.Native.owner && value[3] == on)); // Only of these draws, and NVK need not know.
          }
       }
    }
    granted = true;
-   set(nullptr, nullptr, nullptr, L"0"); // No buffers for the shaders.
+   set(nullptr, nullptr, nullptr, nullptr, L"0"); // No buffers for the shaders.
    VkDeviceApi unbound;
    open(unbound);
-   CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner);
-   set(nullptr, nullptr, nullptr, nullptr);
+   CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner && !unbound.NativeBatch);
+   set(nullptr, nullptr, nullptr, nullptr, nullptr);
    for (missing = 0; missing < 6; missing++) {
       VkDeviceApi incomplete;
       open(incomplete);
-      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner);
+      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && !incomplete.NativeBatch);
    }
    missing = -1;
    adapter.nvk = false; // Another driver is not asked.
    VkDeviceApi other;
    open(other);
-   CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner);
+   CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner && !other.NativeBatch);
 }
 
 /* The same whatever was set for this run, and that is still there after it. */
 static void contract()
 {
-   static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_DIRECT_BINDINGS"};
-   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2]), variable(names[3])};
+   static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_GM20B_BATCH", L"TGD3D_DIRECT_BINDINGS"};
+   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2]), variable(names[3]), variable(names[4])};
    {
-      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3])};
+      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]), Setting(names[4])};
       const std::wstring much(1000, L'1');
       const wchar_t *const presets[] = {nullptr, L"", L"0", L"1", L"something else", much.c_str()};
       for (int first = 0; first < 6; first++) for (int step = 0; step < 3; step++) { // All alike or all different.
          const auto preset = [&](int i) { return presets[(first + i * step) % 6]; };
-         for (int i = 0; i < 4; i++) settings[i].set(preset(i));
+         for (int i = 0; i < 5; i++) settings[i].set(preset(i));
          switches();
-         for (int i = 0; i < 4; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
+         for (int i = 0; i < 5; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
       }
    }
-   for (int i = 0; i < 4; i++) CHECK(variable(names[i]) == outside[i]);
-   std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off; bindings, other drivers, refusals, "
-             "incomplete interfaces and presets (CPU control)");
+   for (int i = 0; i < 5; i++) CHECK(variable(names[i]) == outside[i]);
+   std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off, and packed draws in these; bindings, "
+             "other drivers, refusals, incomplete interfaces and presets (CPU control)");
 }
 }
 

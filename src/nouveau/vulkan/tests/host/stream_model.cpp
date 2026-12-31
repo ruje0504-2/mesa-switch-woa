@@ -44,6 +44,46 @@ stream_method_name(uint32_t method)
    return P_PARSE_NVB197_MTHD(method);
 }
 
+/* Draws of one word. Nobody uses the ones for further instances. */
+static bool
+is_packed_draw(uint32_t m, bool *indexed, uint32_t *index_size)
+{
+   *indexed = m != NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST;
+   switch (m) {
+   case NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST:
+      return true;
+   case NVB197_DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST:
+      *index_size = NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_TWO_BYTES;
+      return true;
+   case NVB197_DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_FIRST:
+      *index_size = NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES;
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* What the methods which begin a draw call the topology in the register. Nobody
+ * uses those which are missing here. */
+static uint32_t
+begin_op(uint32_t topology)
+{
+   switch (topology) {
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST: return NVB197_BEGIN_OP_POINTS;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINELIST: return NVB197_BEGIN_OP_LINES;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINESTRIP: return NVB197_BEGIN_OP_LINE_STRIP;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST: return NVB197_BEGIN_OP_TRIANGLES;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP: return NVB197_BEGIN_OP_TRIANGLE_STRIP;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_LEGACY_TRIANGLEFAN: return NVB197_BEGIN_OP_TRIANGLE_FAN;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINELIST_ADJCY: return NVB197_BEGIN_OP_LINELIST_ADJCY;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINESTRIP_ADJCY: return NVB197_BEGIN_OP_LINESTRIP_ADJCY;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST_ADJCY: return NVB197_BEGIN_OP_TRIANGLELIST_ADJCY;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLESTRIP_ADJCY: return NVB197_BEGIN_OP_TRIANGLESTRIP_ADJCY;
+   case NVB197_SET_PRIMITIVE_TOPOLOGY_V_PATCHLIST: return NVB197_BEGIN_OP_PATCH;
+   default: return UINT32_MAX;
+   }
+}
+
 bool
 stream_is_state(uint32_t m)
 {
@@ -58,6 +98,10 @@ stream_is_state(uint32_t m)
    if (m >= NVB197_SET_REPORT_SEMAPHORE_A && m <= NVB197_SET_REPORT_SEMAPHORE_D)
       return false;
    if (m >= NVB197_LINE_LENGTH_IN && m <= NVB197_LOAD_INLINE_DATA)
+      return false;
+   bool indexed;
+   uint32_t index_size;
+   if (is_packed_draw(m, &indexed, &index_size))
       return false;
    switch (m) {
    case NVB197_WAIT_FOR_IDLE:
@@ -165,7 +209,9 @@ StreamModel::call_macro(uint32_t slot, const uint32_t *params, uint32_t count)
    const Owner writer = writer_;
    if (nvk_probe_macro_keeps_state(slot))
       writer_ = KEEPING_MACRO;
+   expanding_ = true;
    mme_sim_core(&info, (MME_RAM - start) * 4, &mme_->ram[start], &ops, &run);
+   expanding_ = false;
    writer_ = writer;
    if (run.starved)
       fail("macro " + std::to_string(slot) + " read past its parameters");
@@ -177,6 +223,8 @@ StreamModel::finish_draw()
    if (!in_draw_)
       return;
    in_draw_ = false;
+   if (!pending_.count)
+      return;
    counters.draws++;
    if (on_draw)
       on_draw(pending_);
@@ -294,6 +342,14 @@ StreamModel::matters(uint32_t m, bool indexed) const
    case NVB197_SET_INDEX_BUFFER_E:
       return indexed;
    case NVB197_SET_DA_PRIMITIVE_RESTART_INDEX: return indexed && on(NVB197_SET_DA_PRIMITIVE_RESTART);
+   /* The hardware only adds this to the number which it shows to shaders, not
+    * to the one it fetches a vertex by. The header of a program tells whether
+    * that asks for the number, which is the attribute 0x2fc. */
+   case NVB197_SET_VERTEX_ID_BASE: {
+      const uint64_t program = address3d(NVB197_SET_PROGRAM_REGION_A) + reg3d(NVB197_SET_PIPELINE_PROGRAM(1));
+      const auto *header = static_cast<const uint32_t *>(nvk_stream_map(program, 80));
+      return !header || header[10] >> 31;
+   }
    case NVB197_OGL_SET_CULL_FACE: return on(NVB197_OGL_SET_CULL);
    case NVB197_SET_LINE_STIPPLE_PARAMETERS: return on(NVB197_SET_LINE_STIPPLE);
    case NVB197_SET_DEPTH_BOUNDS_MIN: case NVB197_SET_DEPTH_BOUNDS_MAX: return on(NVB197_SET_DEPTH_BOUNDS_TEST);
@@ -439,9 +495,42 @@ StreamModel::lost(StreamFault::Kind kind, uint64_t where, uint64_t old_value, ui
    return true;
 }
 
+/* The hardware takes a draw of one word apart by itself. */
+bool
+StreamModel::packed_draw(uint32_t m, uint32_t v)
+{
+   bool indexed;
+   uint32_t index_size = 0;
+   if (!is_packed_draw(m, &indexed, &index_size))
+      return false;
+   if (indexed && index_size != reg3d(NVB197_SET_INDEX_BUFFER_E))
+      fail("a packed draw has indices of another size than the buffer");
+   check_topology(v >> 28);
+   counters.packed_draws++;
+   expanding_ = true;
+   method3d(NVB197_BEGIN, NVDEF(NVB197, BEGIN, INSTANCE_ID, FIRST));
+   method3d(indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START, v & 0xffff);
+   method3d(indexed ? NVB197_DRAW_INDEX_BUFFER : NVB197_DRAW_VERTEX_ARRAY, v >> 16 & 0xfff);
+   method3d(NVB197_END, 0);
+   expanding_ = false;
+   return true;
+}
+
+/* NVK's macros leave the topology to its register. Whoever says it once more
+ * has to say the same, so that it does not matter what the hardware goes by. */
+void
+StreamModel::check_topology(uint32_t op)
+{
+   if (op != begin_op(reg3d(NVB197_SET_PRIMITIVE_TOPOLOGY)))
+      fail("a draw begins with another topology than the one in the register");
+}
+
 void
 StreamModel::method3d(uint32_t m, uint32_t v)
 {
+   if (packed_draw(m, v))
+      return;
+
    /* The instances of a draw follow each other with nothing in between, but
     * a macro can go on with the next view. */
    if (in_draw_) {
@@ -557,6 +646,12 @@ StreamModel::method3d(uint32_t m, uint32_t v)
       break;
    case NVB197_LOAD_CONSTANT_BUFFER_OFFSET: load_offset_ = v; break;
    case NVB197_BEGIN:
+      if (!expanding_) {
+         check_topology(NVVAL_GET(v, NVB197, BEGIN, OP));
+         counters.plain_draws += !in_draw_;
+      }
+      if (!in_draw_ && NVVAL_GET(v, NVB197, BEGIN, INSTANCE_ID) != NVB197_BEGIN_INSTANCE_ID_FIRST)
+         fail("a draw begins with an instance which is not the first");
       if (!in_draw_)
          pending_ = StreamDraw{};
       pending_.instances++;
@@ -865,6 +960,9 @@ StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push 
       const uint32_t length = NVVAL_GET(header, NVB06F, DMA_INCR, COUNT);
       counters.packets++;
       const bool macro = subc == 0 && addr >= NVB197_CALL_MME_MACRO(0);
+      bool indexed;
+      uint32_t index_size;
+      counters.packed_packets += subc == 0 && is_packed_draw(addr, &indexed, &index_size);
       if (op == NVB06F_DMA_IMMD_OPCODE_VALUE) {
          if (macro) {
             finish_draw();

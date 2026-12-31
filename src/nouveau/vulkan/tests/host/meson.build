@@ -44,7 +44,7 @@ foreach s : [
   ['scene_layer.vert', 'scene.vert', ['-DLAYER']],
   ['scene_stream.vert', 'scene.vert', ['-DSTREAM_OUT', '-DTABLE=2']],
   ['scene_material.vert', 'scene.vert', ['-DMATERIAL']],
-  ['scene_image.vert', 'scene.vert', ['-DIMAGE']],
+  ['scene_image.vert', 'scene.vert', ['-DIMAGE', '-DDRAW_PARAMETERS']],
   ['scene.tesc', 'scene.tesc', []],
   ['scene.tese', 'scene.tese', []],
   ['scene_odd.tese', 'scene.tese', ['-DODD']],

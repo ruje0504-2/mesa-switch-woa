@@ -723,6 +723,9 @@ StreamCheck::end_pass()
    total_.words += c.words;
    total_.packets += c.packets;
    total_.draws += c.draws;
+   total_.packed_draws += c.packed_draws;
+   total_.packed_packets += c.packed_packets;
+   total_.plain_draws += c.plain_draws;
    total_.clears += c.clears;
    total_.dispatches += c.dispatches;
    total_.cbuf_binds += c.cbuf_binds;
@@ -809,13 +812,23 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    for (uint64_t seed = first; seed <= last && !check->failed(); seed++)
       check->run(adapter, unsigned(seed), operations);
 
+   if (!check->failed())
+      check->finish();
    const StreamCounters &t = check->total_;
    for (const auto &s : check->shaders_)
       if (!check->failed() && s.all >= 1000 && !s.bare)
          check->error("all of %" PRIu64 " shaders have a texture or a sampler", s.all);
+   const auto &native = check->native_;
+   if (!check->failed() && native.able >= 1000 && !native.draws)
+      check->error("NVK has recorded all of %" PRIu64 " draws", native.able);
+   if (!check->failed() && native.batch && native.draws >= 1000 && !t.packed_draws)
+      check->error("no draw is a packed one, of %" PRIu64 " which are recorded without NVK", native.draws);
+
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
           t.words, t.cbuf_binds, t.validated_bytes);
+   printf("draws recorded without NVK %" PRIu64 "; draws of one word %" PRIu64 " in %" PRIu64 " packets, others without a macro %" PRIu64
+          "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
           compiled[1].load());
    check->report();

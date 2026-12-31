@@ -12,6 +12,7 @@
 #include "gm20b/native.h"
 #include "gm20b/tgd3d_gm20b_shader.h"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +59,10 @@ std::string draw_indexed(uint32_t count, uint32_t instances = 1, uint32_t start 
    return call(NVK_MME_DRAW_INDEXED, {0, count, instances, start, uint32_t(base), first});
 }
 
+/* Draws of one word each in a packet, and those which come to it later. */
+std::string packed(uint32_t method, const std::vector<uint32_t> &draws) { return words("packed", method, draws); }
+std::string joined(uint32_t method, const std::vector<uint32_t> &draws) { return words("joined", method, draws); }
+
 bool is_command(const std::string &step) { return !step.compare(0, 3, "Cmd") || !step.compare(0, 4, "set_"); }
 
 /* Every difference is in a line of its own. */
@@ -73,6 +78,9 @@ bool same(const Steps &got, const Steps &want)
 
 /* ---- What NVK provides ---- */
 
+constexpr uint32_t VERTICES = NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST;
+constexpr uint32_t INDICES16 = NVB197_DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST;
+constexpr uint32_t INDICES32 = NVB197_DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_FIRST;
 constexpr uint32_t UNUSED = 0xdeadc0de; /* in memory which nobody has written */
 constexpr uint32_t COMMAND = 7u << 29;  /* no packet begins like this */
 
@@ -98,6 +106,7 @@ struct Driver {
    VkResult result = VK_SUCCESS;
    uint32_t room = 4096;       /* of a new piece */
    uint32_t most = 0;          /* the most words which were asked for at a time */
+   bool same_memory = false;   /* the next command buffer gets the first piece of this one */
    bool taken = false;         /* by tgd3d, since NVK last used the 3D engine */
    bool rendering = false;     /* a pass of NVK's is open */
    std::vector<std::string> names; /* of the commands in the memory */
@@ -105,6 +114,8 @@ struct Driver {
    /* How far the GPU is, and what it has. */
    size_t piece = 0;
    const uint32_t *position = nullptr;
+   const uint32_t *packet = nullptr; /* the header behind which that is, if it has draws */
+   uint32_t draws = 0;               /* which it had then */
    std::map<uint32_t, uint32_t> registers;
    std::map<uint32_t, std::vector<uint32_t>> calls; /* the last arguments of each macro */
    std::vector<uint32_t> table = std::vector<uint32_t>(1024, UNUSED);
@@ -120,14 +131,15 @@ struct Driver {
 
    Driver() { more(room); position = cursor; }
 
-   void more(uint32_t words)
+   void more(uint32_t words, uint32_t *memory = nullptr)
    {
       if (!pieces.empty()) {
          check_end();
          pieces.back().end = cursor;
       }
       constexpr uint32_t guard = 16;
-      uint32_t *memory = new uint32_t[words + guard];
+      if (!memory)
+         memory = new uint32_t[words + guard];
       std::fill_n(memory, words + guard, UNUSED);
       pieces.push_back({std::unique_ptr<uint32_t[]>(memory), nullptr});
       cursor = limit = memory;
@@ -142,11 +154,13 @@ struct Driver {
    }
    void begin()
    {
+      uint32_t *const memory = same_memory ? pieces.front().memory.release() : nullptr;
       pieces.clear();
       names.clear();
       cursor = nullptr;
-      more(room);
+      more(room, memory);
       position = cursor;
+      packet = nullptr;
       piece = 0;
       taken = rendering = false;
       result = VK_SUCCESS;
@@ -176,11 +190,12 @@ void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
    const uint32_t header = *p++;
    const uint32_t type = header >> 29, count = header >> 16 & 0x1fff, subchannel = header >> 13 & 7;
    uint32_t method = (header & 0x1fff) << 2;
+   packet = nullptr;
    if (type == COMMAND >> 29) {
       steps.push_back(names.at(header & ~COMMAND));
       return;
    }
-   CHECK(!subchannel && (type == 1 || type == 4 || type == 5));
+   CHECK(!subchannel && (type == 1 || type == 3 || type == 4 || type == 5));
    if (type == 4) {
       if (method >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && method <= NVB197_BIND_GROUP_CONSTANT_BUFFER(GROUP_COUNT - 1)) {
          const uint32_t group = (method - NVB197_BIND_GROUP_CONSTANT_BUFFER(0)) / 32, slot = count >> 4;
@@ -203,7 +218,12 @@ void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
    CHECK(count && count <= end - p);
    const std::vector<uint32_t> values(p, p + count);
    p += count;
-   if (method >= macros) {
+   if (type == 3) {
+      CHECK((method == VERTICES || method == INDICES16 || method == INDICES32) && count <= 1024);
+      packet = p - count - 1;
+      draws = count;
+      steps.push_back(packed(method, values));
+   } else if (method >= macros) {
       const uint32_t n = (method - macros) / 8;
       CHECK(type == 5 && !(method & 4) && n < NVK_MME_COUNT);
       calls[n] = values;
@@ -232,6 +252,13 @@ Steps Driver::run()
       if (dev->native.next) /* The words so far are not NVK's yet. */
          CHECK(cursor == dev->native.base && cursor <= dev->native.next && dev->native.next <= dev->native.end &&
                dev->native.end == bound);
+      if (packet && (*packet >> 16 & 0x1fff) > draws) {
+         const uint32_t more = (*packet >> 16 & 0x1fff) - draws;
+         CHECK(position == packet + 1 + draws && more <= end - position && draws + more <= 1024);
+         steps.push_back(joined((*packet & 0x1fff) << 2, {position, position + more}));
+         position += more;
+         draws += more;
+      }
       while (position < end)
          run_packet(position, end, steps);
       CHECK(position == end);
@@ -843,6 +870,55 @@ void refusals()
    CHECK(nvk.bound_shaders[4] == handle<VkShaderEXT>(&f.programs[3]) && f.ps[0].native == Shader::Native::Unfit);
 }
 
+/* In a pass of NVK's a draw is a call of NVK's macro as well, as long as NVK
+ * has nothing left to do for it. */
+void ordinary_passes()
+{
+   Fixture f([](Device &dev) { dev.vk.Native = {}; });
+   auto &nvk = f.nvk;
+   auto &stats = f.dev.stats;
+   nvk.dynamic[0] = 0;
+   const Steps first = f.draws();
+   CHECK(f.ordinary() && first.back() == draw(3) && contains(first, "CmdBeginRendering"));
+   CHECK(same(f.draws(5), {draw(5)}));
+   f.constants(STAGE_PS, 3, &f.buffers[1]);
+   CHECK(same(f.draws(), {"set_constant_buffers", draw(3)}));
+   f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[0]}, DXGI_FORMAT_R16_UINT, 0x40);
+   f.table.pfnDrawIndexedInstanced(f.h, 3, 2, 1, -2, 7);
+   CHECK(nvk.run().back() == draw_indexed(3, 2, 1, -2, 7) && stats.gm20bDraws == 4 && stats.draws == 4);
+
+   /* Without vertices it is left to NVK, and does not count as refused. */
+   CHECK(same(f.draws(0), {"CmdDraw"}));
+   f.table.pfnDrawInstanced(f.h, 3, 0, 0, 0);
+   CHECK(same(nvk.run(), {"CmdDraw"}));
+   f.ends();
+   CHECK(f.draws(0).back() == "CmdDraw" && same(f.draws(), {draw(3)}));
+   CHECK(stats.gm20bDraws == 5 && !stats.gm20bFallbacks && stats.draws == 8);
+
+   /* One which is captured is between the commands which begin and end that,
+    * and so is every one behind it. */
+   Shader gs;
+   f.program(gs, STAGE_GS, 3, 0);
+   gs.so = std::make_shared<StreamOutput>(StreamOutput{{}, 16, false});
+   f.adapter.vk.caps.transformFeedback = true;
+   f.adapter.vk.caps.maxFeedbackBuffer = UINT_MAX;
+   f.buffers[2].bind |= D3D10_DDI_BIND_STREAM_OUTPUT;
+   f.buffers[2].soCounter = {&f.chunk, 0x8000, 4};
+   f.table.pfnGsSetShader(f.h, {&gs});
+   CHECK(f.draws().back() == draw(3));
+   const D3D10DDI_HRESOURCE output{&f.buffers[2]};
+   const UINT offset = UINT_MAX;
+   f.table.pfnSoSetTargets(f.h, 1, 3, &output, &offset);
+   const Steps captured{"CmdBindTransformFeedbackBuffersEXT", "CmdBeginTransformFeedbackEXT", "CmdDraw", "CmdEndTransformFeedbackEXT"};
+   for (unsigned i = 0; i < 3; ++i) {
+      const Steps steps = f.draws();
+      CHECK(steps.size() > 4 && same({steps.end() - 4, steps.end()}, captured) && !f.dev.passReady);
+   }
+   CHECK(stats.gm20bDraws == 6 && stats.gm20bFallbacks == 3 && f.buffers[2].soVertexStride == 16);
+   f.table.pfnSoSetTargets(f.h, 0, 4, nullptr, nullptr);
+   CHECK(f.draws().back() == draw(3) && same(f.draws(), {draw(3)}));
+}
+
 /* What is set again takes no words, and a part of it only its own. */
 void state()
 {
@@ -1389,7 +1465,7 @@ void last_words()
       f.nvk.room = 700 + i;
       f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[0]}, DXGI_FORMAT_R16_UINT, 0);
       CHECK(begins(f.draws(), draw(3)));
-      for (uint32_t n = 0; n < 200; ++n) {
+      for (uint32_t n = 1; n < 200; ++n) {
          if (i & 1) CHECK(same(f.draws(n), {draw(n)}));
          f.table.pfnDrawIndexed(f.h, n, 0, 0);
          CHECK(f.nvk.run().back() == draw_indexed(n));
@@ -1397,6 +1473,333 @@ void last_words()
       CHECK(f.nvk.pieces.size() > 2 && f.ends().empty());
       f.nvk.check_end();
    }
+}
+
+/* Most draws need no macro. One word is enough, and those which follow each
+ * other share a packet, until anything else is recorded. */
+void batches()
+{
+   constexpr auto on = [](Device &dev) { dev.vk.NativeBatch = true; };
+   const auto word = [](uint32_t count, uint32_t start = 0) { return 4u << 28 | count << 16 | start; };
+   const auto base = [](uint32_t v) { return write(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX, v); };
+   const auto first = [](uint32_t v) { return write(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX, v); };
+   const auto whole = [](bool indexed, uint32_t count, uint32_t start) -> Steps {
+      const uint32_t method = indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START;
+      return {write(NVB197_BEGIN, 4), write(method, start), write(method + 4, count), write(NVB197_END, 0)};
+   };
+   struct Drawing : Fixture {
+      using Fixture::Fixture;
+      void vertices(UINT count, UINT start = 0, UINT instances = 1, UINT first = 0)
+      {
+         table.pfnDrawInstanced(h, count, instances, start, first);
+      }
+      void indices(UINT count, UINT start = 0, INT base = 0, UINT instances = 1, UINT first = 0)
+      {
+         table.pfnDrawIndexedInstanced(h, count, instances, start, base, first);
+      }
+      void index_buffer(DXGI_FORMAT format, UINT offset = 0) { table.pfnIaSetIndexBuffer(h, {&buffers[0]}, format, offset); }
+      /* Of draws of one word. FrameStats knows that when the pass is over. */
+      uint32_t packets() const
+      {
+         const FrameStats &s = dev.stats;
+         return s.draws - s.nativeCalls - s.nativeLarge - s.nativeEmpty - s.nativeJoined;
+      }
+   };
+
+   {
+      Drawing f(on);
+      auto &nvk = f.nvk;
+      const auto &stats = f.dev.stats;
+      /* The macro does the first one, which leaves all that it writes known. */
+      CHECK(begins(f.draws(), draw(3)));
+      f.table.pfnDraw(f.h, 3, 0);
+      f.vertices(6, 7);
+      f.vertices(4095, 65535);
+      CHECK(same(nvk.run(), {packed(VERTICES, {word(3), word(6, 7), word(4095, 65535)})}));
+      f.vertices(1);
+      f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      f.vertices(2, 1);
+      CHECK(same(nvk.run(), {joined(VERTICES, {word(1), word(2, 1)})}));
+      CHECK(stats.nativeCalls == 1 && f.packets() == 1 && !stats.nativeLarge && !stats.nativeEmpty);
+
+      /* Larger numbers have registers of their own. Nothing joins these. */
+      f.vertices(4096);
+      CHECK(same(nvk.run(), whole(false, 4096, 0)));
+      f.vertices(3, 65536);
+      CHECK(same(nvk.run(), whole(false, 3, 65536)));
+      f.vertices(3);
+      CHECK(same(nvk.run(), {packed(VERTICES, {word(3)})}) && stats.nativeLarge == 2 && f.packets() == 2);
+
+      /* Indices are 16 or 32 bits wide, and another buffer ends the packet. */
+      const uint64_t address = f.buffers[0].slice.address();
+      const auto bind = [&](VkIndexType type) {
+         return call(NVK_MME_BIND_IB, {uint32_t(address >> 32), uint32_t(address), (1 << 20) - 0x1000, uint32_t(type)});
+      };
+      f.index_buffer(DXGI_FORMAT_R16_UINT);
+      f.vertices(4);
+      CHECK(same(nvk.run(), {joined(VERTICES, {word(4)})}));
+      f.indices(6, 2);
+      f.table.pfnDrawIndexed(f.h, 3, 8, 0);
+      CHECK(same(nvk.run(), {bind(VK_INDEX_TYPE_UINT16), packed(INDICES16, {word(6, 2), word(3, 8)})}));
+      f.index_buffer(DXGI_FORMAT_R32_UINT);
+      f.indices(6, 2);
+      CHECK(same(nvk.run(), {bind(VK_INDEX_TYPE_UINT32), packed(INDICES32, {word(6, 2)})}));
+      f.index_buffer(DXGI_FORMAT_R16_UINT);
+      f.indices(4097, 65537);
+      Steps large = whole(true, 4097, 65537);
+      large.insert(large.begin(), bind(VK_INDEX_TYPE_UINT16));
+      CHECK(same(nvk.run(), large) && stats.nativeLarge == 3);
+
+      /* What is added to indices is written if it changes. Without indices
+       * nothing is added, and the first vertex is part of the draw. */
+      f.indices(3, 8, -5);
+      f.indices(3, 9, -5);
+      f.indices(3, 9, 5);
+      CHECK(same(nvk.run(), {base(-5), packed(INDICES16, {word(3, 8), word(3, 9)}), base(5), packed(INDICES16, {word(3, 9)})}));
+      f.vertices(3, 5);
+      f.indices(3, 0, 0);
+      f.vertices(3, 5);
+      CHECK(same(nvk.run(), {base(0), packed(VERTICES, {word(3, 5)}), packed(INDICES16, {word(3)}), packed(VERTICES, {word(3, 5)})}));
+
+      /* The macro draws several instances. It ends the packet, and leaves
+       * known what it has written. */
+      const uint32_t calls = stats.nativeCalls;
+      f.vertices(3, 5);
+      f.vertices(3, 5, 2);
+      f.vertices(3, 5);
+      f.vertices(4096, 0, 7);
+      CHECK(same(nvk.run(), {joined(VERTICES, {word(3, 5)}), draw(3, 2, 5), packed(VERTICES, {word(3, 5)}), draw(4096, 7)}));
+      f.index_buffer(DXGI_FORMAT_R32_UINT);
+      f.indices(9, 1, 0, 3);
+      f.indices(9, 1);
+      f.indices(3, 0, 7, 5);
+      CHECK(same(nvk.run(), {bind(VK_INDEX_TYPE_UINT32), draw_indexed(9, 3, 1), packed(INDICES32, {word(9, 1)}),
+                             draw_indexed(3, 5, 0, 7)}) && stats.nativeCalls == calls + 4);
+      f.indices(3, 0, 7);
+      f.vertices(3, 0, 1, 9);
+      f.vertices(3, 1, 1, 9);
+      f.vertices(3, 1);
+      CHECK(same(nvk.run(), {packed(INDICES32, {word(3)}), base(0), first(9), packed(VERTICES, {word(3), word(3, 1)}), first(0),
+                             packed(VERTICES, {word(3, 1)})}));
+
+      /* Nothing is no draw, and does not come between others. */
+      f.vertices(0);
+      f.vertices(3, 0, 0);
+      f.indices(0, 7, 7);
+      f.vertices(5);
+      CHECK(same(nvk.run(), {joined(VERTICES, {word(5)})}) && stats.nativeEmpty == 3);
+      const uint32_t packed = stats.draws - stats.nativeCalls - stats.nativeLarge - stats.nativeEmpty;
+      CHECK(stats.draws == 35 && packed == 24);
+      const uint32_t packets = f.packets();
+      CHECK(f.ends().empty() && stats.nativeDraws == 35 && stats.gm20bDraws == 35);
+      CHECK(stats.nativePacked() == packed && stats.nativePackets() == packets && packets < packed);
+   }
+
+   /* Whatever is recorded in between ends the packet, also if NVK does it. */
+   {
+      Drawing f(on);
+      auto &nvk = f.nvk;
+      const auto one = [&](UINT start = 0) { return packed(VERTICES, {word(3, start)}); };
+      alignas(Query) BYTE storage[sizeof(Query)];
+      D3D10DDIARG_CREATEQUERY desc = {};
+      desc.Query = D3D10DDI_QUERY_OCCLUSION;
+      f.table.pfnCreateQuery(f.h, &desc, {storage}, {});
+      f.draws();
+      CHECK(same(f.draws(), {one()}));
+      f.table.pfnQueryBegin(f.h, {storage});
+      CHECK(same(f.draws(), {"CmdBeginQuery", one()}));
+      f.table.pfnQueryEnd(f.h, {storage});
+      CHECK(same(f.draws(), {"CmdEndQuery", one()}));
+      CHECK(f.ends().empty() && same(f.draws(), {"CmdPipelineBarrier2", one()}));
+      f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_LINELIST);
+      CHECK(same(f.draws(), {write(NVB197_SET_PRIMITIVE_TOPOLOGY, NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINELIST),
+                             packed(VERTICES, {1u << 28 | 3 << 16})}));
+      f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      f.draws();
+      f.constants(STAGE_VS, 13, &f.buffers[1]);
+      Steps steps = f.draws();
+      CHECK(steps.size() > 4 && steps.back() == one());
+      f.table.pfnClearRenderTargetView(f.h, {&f.views[0]}, std::array<FLOAT, 4>{1, 0, 0, 1}.data());
+      f.table.pfnDraw(f.h, 3, 0);
+      steps = nvk.run();
+      CHECK(steps.size() > 4 && steps.back() == one());
+      f.pixel_shader(&f.ps[2]);
+      steps = f.draws();
+      CHECK(steps.size() > 1 && steps.back() == one());
+      f.table.pfnDestroyQuery(f.h, {storage});
+
+      /* Nobody knows the registers when NVK has used the 3D engine. */
+      f.ends();
+      nvk.command("CmdBlitImage");
+      nvk.taken = false;
+      nvk.run();
+      CHECK(begins(f.draws(), draw(3)) && same(f.draws(), {one()}));
+      /* Or in another command buffer. */
+      CHECK(SUCCEEDED(flush(&f.dev, false)) && !f.dev.stats.nativeCalls && !f.packets());
+      f.table.pfnDraw(f.h, 3, 0);
+      CHECK(begins(nvk.run(), draw(3)) && same(f.draws(), {one()}));
+      /* A lost device draws nothing, not even into a packet which is there. */
+      f.dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+      f.vertices(3);
+      CHECK(nvk.run().empty());
+   }
+
+   /* The memory serves the next command buffer as well. There is no packet
+    * then where one has ended before, whatever that kept of it. */
+   for (const bool indexed : {false, true}) {
+      Drawing f(on);
+      auto &nvk = f.nvk;
+      const auto place = [&] { return f.dev.native.next - nvk.pieces.back().memory.get(); };
+      const auto one = [&](UINT count) { return indexed ? f.indices(count) : f.vertices(count); };
+      f.index_buffer(DXGI_FORMAT_R16_UINT);
+      nvk.same_memory = true;
+      one(3);
+      nvk.run();
+      const ptrdiff_t before = place();
+      one(4);
+      one(5);
+      const ptrdiff_t end = place();
+      CHECK(end == before + 3 && nvk.run().size() == 1);
+      CHECK(SUCCEEDED(flush(&f.dev, false)));
+      one(3);
+      const ptrdiff_t after = place();
+      CHECK(after < end && SUCCEEDED(flush(&f.dev, false)));
+      CHECK(cmd_begin(&f.dev, nullptr));
+      while (nvk.cursor - nvk.pieces.back().memory.get() < end - after)
+         nvk.command("CmdPipelineBarrier2");
+      nvk.run();
+      one(3);
+      CHECK(place() == end && nvk.run().back() == (indexed ? draw_indexed(3) : draw(3)));
+      one(6);
+      CHECK(same(nvk.run(), {packed(indexed ? INDICES16 : VERTICES, {word(6)})}) && f.ends().empty());
+   }
+
+   /* A vertex shader which numbers vertices or instances sees what the last
+    * macro has told it. All others can go without. */
+   for (const uint8_t reads : {0, 1, 2, 3}) {
+      constexpr uint32_t VERTEX = NVK_TGD3D_NATIVE_READS_VERTEX, INSTANCE = NVK_TGD3D_NATIVE_READS_INSTANCE;
+      static_assert((VERTEX | INSTANCE) == 3);
+      const bool vertex = reads & VERTEX, instance = reads & INSTANCE;
+      Drawing f(on);
+      auto &nvk = f.nvk;
+      f.programs[0].native.draw_parameters = reads;
+      f.index_buffer(DXGI_FORMAT_R16_UINT);
+      f.vertices(3, 10, 1, 7);
+      CHECK(begins(nvk.run(), draw(3, 1, 10, 7)));
+      f.vertices(6, 10, 1, 7);
+      f.vertices(6, 11, 1, 7);
+      if (vertex) /* counted from the first one of the draw */
+         CHECK(same(nvk.run(), {packed(VERTICES, {word(6, 10)}), draw(6, 1, 11, 7)}));
+      else
+         CHECK(same(nvk.run(), {packed(VERTICES, {word(6, 10), word(6, 11)})}));
+      f.vertices(6, 11, 1, 8);
+      CHECK(same(nvk.run(), instance ? Steps{draw(6, 1, 11, 8)} : Steps{first(8), packed(VERTICES, {word(6, 11)})}));
+      f.vertices(65536, 11, 1, 8);
+      CHECK(same(nvk.run(), whole(false, 65536, 11)));
+      f.vertices(65536, 12, 1, 8);
+      CHECK(same(nvk.run(), vertex ? Steps{draw(65536, 1, 12, 8)} : whole(false, 65536, 12)));
+
+      /* Indices only depend on what is added to them. */
+      f.indices(3, 0, 4, 1, 8);
+      f.indices(3, 1, 4, 1, 8);
+      f.indices(3, 2, 4, 1, 8);
+      Steps steps = nvk.run(), want = {packed(INDICES16, {word(3), word(3, 1), word(3, 2)})};
+      if (vertex)
+         want = {draw_indexed(3, 1, 0, 4, 8), packed(INDICES16, {word(3, 1), word(3, 2)})};
+      else
+         want.insert(want.begin(), base(4));
+      steps.erase(steps.begin()); /* the buffer */
+      CHECK(same(steps, want));
+      f.indices(3, 2, 5, 1, 8);
+      CHECK(same(nvk.run(), vertex ? Steps{draw_indexed(3, 1, 2, 5, 8)} : Steps{base(5), packed(INDICES16, {word(3, 2)})}));
+      /* The same start means something else without indices. */
+      f.vertices(3, 5, 1, 8);
+      CHECK(same(nvk.run(), vertex ? Steps{draw(3, 1, 5, 8)} : Steps{base(0), packed(VERTICES, {word(3, 5)})}));
+      f.indices(3, 5, 5, 1, 8);
+      CHECK(same(nvk.run(), vertex ? Steps{draw_indexed(3, 1, 5, 5, 8)} : Steps{base(5), packed(INDICES16, {word(3, 5)})}));
+
+      /* The next shader asks for both, one of which may have changed since the
+       * macro was called last. */
+      Shader next;
+      f.program(next, STAGE_VS, 3, 0x33);
+      next.srvs_known();
+      f.programs[3].native.draw_parameters = VERTEX | INSTANCE;
+      for (const bool other_base : {false, true}) {
+         const INT b = other_base ? 7 : 6;
+         const UINT i = other_base ? 9 : 10;
+         f.table.pfnVsSetShader(f.h, {&f.vs});
+         f.indices(3, 6, 6, 1, 9);
+         f.indices(3, 6, b, 1, i);
+         nvk.run();
+         f.table.pfnVsSetShader(f.h, {&next});
+         f.indices(3, 6, b, 1, i);
+         f.indices(3, 7, b, 1, i);
+         steps = nvk.run();
+         CHECK(steps.size() > 2);
+         if (other_base ? vertex : instance)
+            CHECK(steps.back() == packed(INDICES16, {word(3, 6), word(3, 7)}));
+         else
+            CHECK(steps[steps.size() - 2] == draw_indexed(3, 1, 6, b, i) && steps.back() == packed(INDICES16, {word(3, 7)}));
+      }
+      f.table.pfnVsSetShader(f.h, {&f.vs});
+   }
+
+   /* A packet ends with the memory, and never has more than 1024 draws. */
+   for (const uint32_t room : {8192u, 1030u, 700u, 40u, 13u}) {
+      Drawing f(on);
+      f.nvk.room = room;
+      CHECK(begins(f.draws(), draw(3)));
+      std::vector<std::string> want;
+      for (uint32_t i = 0; i < 3000; ++i) {
+         f.vertices(3, i);
+         want.push_back(words("", word(3, i), {}));
+      }
+      std::vector<std::string> got;
+      uint32_t most = 0, packets = 0;
+      for (const std::string &step : f.nvk.run()) {
+         const std::string head = words("packed", VERTICES, {});
+         CHECK(!step.compare(0, head.size(), head));
+         uint32_t draws = 0;
+         for (size_t at = head.size(); at < step.size(); ++draws) {
+            const size_t end = std::min(step.find(' ', at + 1), step.size());
+            got.push_back(step.substr(at, end - at) + ":");
+            at = end;
+         }
+         most = std::max(most, draws);
+         ++packets;
+      }
+      /* With less room the first piece is larger than the others, as the
+       * state before the first draw has to fit. */
+      CHECK(got == want && (room < 700 || most == std::min(room - 1, 1024u)));
+      CHECK(f.packets() == packets && f.ends().empty());
+      f.nvk.check_end();
+   }
+
+   /* A packet of its own takes two words, and there may be just one. */
+   for (const uint32_t room : {700u, 701u}) {
+      Drawing f(on);
+      f.nvk.room = room;
+      f.index_buffer(DXGI_FORMAT_R16_UINT);
+      f.indices(1);
+      f.nvk.run();
+      for (uint32_t n = 1; n < 1000; ++n) {
+         f.vertices(n);
+         f.indices(n);
+         CHECK(same(f.nvk.run(), {packed(VERTICES, {word(n)}), packed(INDICES16, {word(n)})}));
+      }
+      CHECK(f.nvk.pieces.size() > 5 && f.ends().empty());
+      f.nvk.check_end();
+   }
+
+   /* As the class describes them, and as the register has them. */
+   static constexpr struct { VkPrimitiveTopology topology; uint32_t begin, value; } topologies[] = {
+      {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 0, 1}, {VK_PRIMITIVE_TOPOLOGY_LINE_LIST, 1, 2}, {VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, 3, 3},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 4, 4}, {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 5, 5},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 6, 0x1015}, {VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, 10, 10},
+      {VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, 11, 11}, {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, 12, 12},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, 13, 13}, {VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, 14, 14}};
+   for (const auto &t : topologies)
+      CHECK(begin_op(t.topology) == t.begin && primitive_topology(t.topology) == t.value);
 }
 
 /* Every function asks for as many words as it can take when nothing is known
@@ -1480,6 +1883,13 @@ void reservations()
    clear.value = {0.5f, 0xff};
    clear.area = {0x4000, 0x4000};
    uint32_t handles[NVK_TGD3D_MAX_HANDLES] = {};
+   /* Both bases change, to what does not fit an immediate value. */
+   auto draw_without_macro = [&](uint32_t count) {
+      dev.hardware.baseVertex = dev.hardware.baseInstance = 0;
+      dev.native.batch = true;
+      native_draw<true>(&dev, count, 1, 0, -5, IMMEDIATE_END);
+      dev.native.batch = false;
+   };
    const std::vector<std::pair<const char *, std::function<void()>>> functions{
       {"static", [&] { native_static(&dev); }},
       {"sample mask", [&] { native_sample_mask(&dev, 0xffff); }},
@@ -1507,6 +1917,9 @@ void reservations()
       }},
       {"clear", [&] { native_clear(&dev, clear); }},
       {"handles", [&] { native_handles(&dev, 0, NVK_TGD3D_MAX_HANDLES, handles); }},
+      {"draw", [&] { native_draw<true>(&dev, 3, 1, 0, -5, 1); }},
+      {"packed draw", [&] { draw_without_macro(3); }},
+      {"large draw", [&] { draw_without_macro(PACKED_COUNT_END); }},
    };
    f.programs[0].native.data_size = f.programs[1].native.data_size = 256;
    for (const auto &function : functions) {
@@ -1563,12 +1976,28 @@ void failures()
       f.pixel_shader(&f.ps[0]);
       CHECK(f.draws().back() == draw(3));
    }
-   {
-      Fixture f; /* Somebody else has written where the words from here go. */
+   /* Somebody else has written where the words from here go, or these have gone
+    * too far. None of them is executed, and what NVK has stays as it is. */
+   for (const bool too_far : {false, true}) {
+      static unsigned submitted;
+      submitted = 0;
+      Fixture f([](Device &dev) {
+         dev.vk.QueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) VKAPI_CALL { ++submitted; return VK_SUCCESS; };
+      });
       f.draws();
-      f.nvk.limit = ++f.nvk.cursor;
+      CHECK(SUCCEEDED(flush(&f.dev, false)) && submitted == 1);
+      f.table.pfnDraw(f.h, 3, 0);
+      f.nvk.last = f.nvk.cursor;
+      if (too_far)
+         f.dev.native.end = f.dev.native.next - 1;
+      else
+         f.nvk.limit = ++f.nvk.cursor;
+      const uint32_t *const cursor = f.nvk.cursor, *const limit = f.nvk.limit, *const last = f.nvk.last;
       end_rendering(&f.dev);
-      CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && f.dev.native.next == nullptr);
+      CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && !f.dev.native.next && !f.dev.native.end);
+      CHECK(f.nvk.cursor == cursor && f.nvk.limit == limit && f.nvk.last == last);
+      f.table.pfnDraw(f.h, 3, 0);
+      CHECK(f.nvk.cursor == cursor && FAILED(flush(&f.dev, false)) && submitted == 1);
    }
 }
 }
@@ -1579,6 +2008,7 @@ void native_contracts()
    passes();
    feedback();
    refusals();
+   ordinary_passes();
    state();
    shaders();
    constants();
@@ -1589,7 +2019,8 @@ void native_contracts()
    room();
    last_words();
    reservations();
+   batches();
    failures();
    std::puts("PASS: passes recorded without NVK: when, what is left out, who has the 3D engine and the memory, refused draws, shaders found "
-             "unfit late, constants, handles, vertices, clears, queries and errors (CPU control)");
+             "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes and errors (CPU control)");
 }
