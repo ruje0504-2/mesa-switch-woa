@@ -3037,6 +3037,62 @@ static void direct_binding_contract()
       srv(1, &views[1]);
       CHECK(draw() && wrote({{first + 13, {7u << 20, UINT32_MAX, 0x55u << 20, 0, 0x81}}, {first + 25, {0}}}));
       CHECK(draw() && wrote({}));                                       // nothing changed
+      /* Moving a color quad on the same pass only updates its rectangles,
+       * including a texture change on the same draw. Track the actual
+       * viewport and clamped scissor, not just the number of calls. */
+      {
+         const auto oldViewport = dev.vk.CmdSetViewportWithCount;
+         const auto oldScissor = dev.vk.CmdSetScissorWithCount;
+         const auto oldDiscard = dev.vk.CmdSetRasterizerDiscardEnable;
+         static unsigned viewportCalls, scissorCalls, discards;
+         static VkViewport seen;
+         static VkRect2D clip;
+         viewportCalls = scissorCalls = discards = 0;
+         dev.vk.CmdSetViewportWithCount = [](VkCommandBuffer, uint32_t n, const VkViewport *v) VKAPI_CALL {
+            CHECK(n == 1); ++viewportCalls; seen = v[0];
+         };
+         dev.vk.CmdSetScissorWithCount = [](VkCommandBuffer, uint32_t n, const VkRect2D *r) VKAPI_CALL {
+            CHECK(n == 1); ++scissorCalls; clip = r[0];
+         };
+         dev.vk.CmdSetRasterizerDiscardEnable = [](VkCommandBuffer, VkBool32 discard) VKAPI_CALL {
+            CHECK(!discard); ++discards;
+         };
+         // This test uses the ordinary draw callback with a writer available.
+         uint32_t *cursor = nullptr;
+         dev.gmWriter.cursor = &cursor;
+         D3D10_DDI_VIEWPORT moved{3, 5, 17, 11, 0, 1};
+         table.pfnSetViewports({&dev}, 1, 0, &moved);
+         srv(1, &views[0]);
+         CHECK(draw() && wrote({{first + 17, {0x80}}}) && clean());
+         CHECK(viewportCalls == 1 && !scissorCalls && !discards);
+         CHECK(seen.x == 3 && seen.y == 16 && seen.width == 17 && seen.height == -11);
+         CHECK(seen.minDepth == 0 && seen.maxDepth == 1);
+         // No draw or binding changes while the viewport array is empty.
+         table.pfnSetViewports({&dev}, 0, 1, nullptr);
+         srv(1, &views[1]);
+         CHECK(!draw() && wrote({}) && viewportCalls == 1 && !scissorCalls && !discards);
+         table.pfnSetViewports({&dev}, 1, 0, &moved);
+         CHECK(draw() && wrote({{first + 17, {0x81}}}) && clean());
+         CHECK(viewportCalls == 2 && scissorCalls == 1 && !discards);
+         CHECK(!clip.offset.x && !clip.offset.y && clip.extent.width == 32 && clip.extent.height == 32);
+         RasterizerState raster{}; raster.desc.ScissorEnable = TRUE;
+         table.pfnSetRasterizerState({&dev}, {&raster});
+         CHECK(draw() && scissorCalls == 2);
+         const D3D10_DDI_RECT bounds{-5, 3, 27, 42};
+         table.pfnSetScissorRects({&dev}, 1, 0, &bounds);
+         CHECK(draw() && scissorCalls == 3 && clip.offset.x == 0 && clip.offset.y == 3);
+         CHECK(clip.extent.width == 27 && clip.extent.height == 29);
+         table.pfnSetRasterizerState({&dev}, {});
+         table.pfnSetScissorRects({&dev}, 0, 1, nullptr);
+         CHECK(draw() && scissorCalls == 4 && !discards);
+         dev.gmWriter.cursor = nullptr;
+         const D3D10_DDI_VIEWPORT restored{0, 0, 32, 32, 0, 0};
+         table.pfnSetViewports({&dev}, 1, 0, &restored);
+         CHECK(draw() && viewportCalls == 3 && discards == 1 && clean());
+         dev.vk.CmdSetViewportWithCount = oldViewport;
+         dev.vk.CmdSetScissorWithCount = oldScissor;
+         dev.vk.CmdSetRasterizerDiscardEnable = oldDiscard;
+      }
       // No index storage must mean no SRV reads, including lazy view creation.
       CHECK(dev.passReady && (dev.dirty & DIRTY_INDEX_BUFFER) && !dev.indexBuffer);
       srv(9, &views[2]);

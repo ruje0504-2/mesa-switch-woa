@@ -1045,6 +1045,53 @@ static inline void bind_index_buffer(Device *dev)
    buffer_use(dev, res);
 }
 
+constexpr uint32_t DIRTY_CLIP_RECTS = DIRTY_VIEWPORTS | DIRTY_SCISSORS;
+
+/* Keep these arrays out of the common draw stack frame. The short path
+ * and full state transition must use the same Y flip and clipping. */
+[[gnu::noinline]]
+static void emit_clip_rects(Device *dev, VkCommandBuffer cmd, uint32_t dirty)
+{
+   const VulkanCaps &caps = *dev->caps;
+   const auto &vk = dev->vk;
+   const uint32_t viewport_count = std::max(1u, std::min(dev->viewportCount, caps.maxViewports));
+   if (dirty & DIRTY_VIEWPORTS) {
+      VkViewport viewports[16];
+      for (uint32_t i = 0; i < viewport_count; i++) {
+         if (!dev->viewportCount) { viewports[i] = {0, 0, 1, 1, 0, 1}; continue; }
+         const D3D10_DDI_VIEWPORT &v = dev->viewports[i];
+         /* Negative height: Direct3D clip space has +Y up. */
+         viewports[i] = {(float)v.TopLeftX, (float)v.TopLeftY + (float)v.Height, (float)v.Width,
+                         -(float)v.Height, v.MinDepth, v.MaxDepth};
+      }
+      vk.CmdSetViewportWithCount(cmd, viewport_count, viewports);
+   }
+   if (dirty & DIRTY_SCISSORS) {
+      VkRect2D rects[16];
+      const bool enabled = dev->rasterizer && dev->rasterizer->desc.ScissorEnable;
+      for (uint32_t i = 0; i < viewport_count; i++) {
+         rects[i] = {{0, 0}, {dev->renderWidth, dev->renderHeight}};
+         if (!dev->viewportCount) { rects[i].extent = {0, 0}; continue; }
+         if (!enabled)
+            continue;
+         if (i >= dev->scissorCount) {
+            rects[i].extent = {0, 0};
+            continue;
+         }
+         const D3D10_DDI_RECT &r = dev->scissors[i];
+         const LONG left = r.left < 0 ? 0 : r.left, top = r.top < 0 ? 0 : r.top;
+         const LONG right = r.right > (LONG)dev->renderWidth ? (LONG)dev->renderWidth : r.right;
+         const LONG bottom = r.bottom > (LONG)dev->renderHeight ? (LONG)dev->renderHeight : r.bottom;
+         rects[i].offset = {left, top};
+         rects[i].extent = {right > left ? (uint32_t)(right - left) : 0,
+                            bottom > top ? (uint32_t)(bottom - top) : 0};
+         if (right <= left || bottom <= top)
+            rects[i].offset = {0, 0};
+      }
+      vk.CmdSetScissorWithCount(cmd, viewport_count, rects);
+   }
+}
+
 static void emit_state(Device *dev, VkCommandBuffer cmd)
 {
    const VulkanCaps &caps = *dev->caps;
@@ -1257,42 +1304,8 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
             packed ? 1 : 3 + (logic ? 1 : 0) + (count ? 3 : 0));
    }
 
-   const uint32_t viewport_count = std::max(1u, std::min(dev->viewportCount, caps.maxViewports));
-   if (dirty & DIRTY_VIEWPORTS) {
-      VkViewport viewports[16];
-      for (uint32_t i = 0; i < viewport_count; i++) {
-         if (!dev->viewportCount) { viewports[i] = {0, 0, 1, 1, 0, 1}; continue; }
-         const D3D10_DDI_VIEWPORT &v = dev->viewports[i];
-         /* Negative height: Direct3D clip space has +Y up. */
-         viewports[i] = {(float)v.TopLeftX, (float)v.TopLeftY + (float)v.Height, (float)v.Width,
-                         -(float)v.Height, v.MinDepth, v.MaxDepth};
-      }
-      vk.CmdSetViewportWithCount(cmd, viewport_count, viewports);
-   }
-   if (dirty & DIRTY_SCISSORS) {
-      VkRect2D rects[16];
-      const bool enabled = dev->rasterizer && dev->rasterizer->desc.ScissorEnable;
-      for (uint32_t i = 0; i < viewport_count; i++) {
-         rects[i] = {{0, 0}, {dev->renderWidth, dev->renderHeight}};
-         if (!dev->viewportCount) { rects[i].extent = {0, 0}; continue; }
-         if (!enabled)
-            continue;
-         if (i >= dev->scissorCount) {
-            rects[i].extent = {0, 0};
-            continue;
-         }
-         const D3D10_DDI_RECT &r = dev->scissors[i];
-         const LONG left = r.left < 0 ? 0 : r.left, top = r.top < 0 ? 0 : r.top;
-         const LONG right = r.right > (LONG)dev->renderWidth ? (LONG)dev->renderWidth : r.right;
-         const LONG bottom = r.bottom > (LONG)dev->renderHeight ? (LONG)dev->renderHeight : r.bottom;
-         rects[i].offset = {left, top};
-         rects[i].extent = {right > left ? (uint32_t)(right - left) : 0,
-                            bottom > top ? (uint32_t)(bottom - top) : 0};
-         if (right <= left || bottom <= top)
-            rects[i].offset = {0, 0};
-      }
-      vk.CmdSetScissorWithCount(cmd, viewport_count, rects);
-   }
+   if (dirty & DIRTY_CLIP_RECTS)
+      emit_clip_rects(dev, cmd, dirty);
 
    if (dirty & DIRTY_VERTEX_INPUT) {
       const ElementLayout *layout = dev->inputLayout;
@@ -1619,14 +1632,23 @@ static void bind_changed_buffers(Device *dev, uint32_t dirty)
       bind_vertex_buffers(dev);
 }
 
-/* Brings the bindings of a draw up to date for which nothing else changed but
- * queries. False if it has to go the general way. */
+/* A ready pass has already passed draw_valid() and has no UAV or stream
+ * output work. For a color draw without a GS, changing nonempty viewports
+ * cannot change validity or rasterizer discard. Revalidate empty viewports
+ * and depth/stencil draws in prepare_draw(). */
 static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
 {
-   if ((dirty & ~(DIRTY_SLOTS | DIRTY_INPUT_BUFFERS | DIRTY_QUERIES)) || !dev->directSrvs ||
+   if ((dirty & ~(DIRTY_SLOTS | DIRTY_INPUT_BUFFERS | DIRTY_QUERIES | DIRTY_CLIP_RECTS)) ||
+       !dev->directSrvs ||
+       ((dirty & DIRTY_CLIP_RECTS) && (!dev->gmWriter.cursor || !dev->viewportCount ||
+                                       dev->stage[STAGE_GS].shader || dev->dsv)) ||
        ((dirty & DIRTY_INDEX_BUFFER) && (!dev->indexBuffer || !dev->indexBuffer->slice)) ||
        ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)))
       return false;
+   // A new read can end the old pass. Update rectangles only after the
+   // texture path has established that it remains open.
+   if (dirty & DIRTY_CLIP_RECTS)
+      emit_clip_rects(dev, dev->cmd, dirty);
    if (dirty & DIRTY_INPUT_BUFFERS)
       bind_changed_buffers(dev, dirty);
    if (dirty & DIRTY_CONSTANTS)
