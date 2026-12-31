@@ -758,25 +758,26 @@ nir_compare_derefs(nir_deref_instr *a, nir_deref_instr *b)
 }
 
 nir_deref_path *
-nir_get_deref_path(void *mem_ctx, nir_deref_and_path *deref)
+nir_get_deref_path(linear_ctx *ctx, nir_deref_and_path *deref)
 {
    if (!deref->_path) {
-      deref->_path = ralloc(mem_ctx, nir_deref_path);
-      nir_deref_path_init(deref->_path, deref->instr, mem_ctx);
+      deref->_path = linear_alloc(ctx, nir_deref_path);
+      nir_deref_path_init(deref->_path, deref->instr,
+                          ralloc_parent_of_linear_context(ctx));
    }
    return deref->_path;
 }
 
 nir_deref_compare_result
-nir_compare_derefs_and_paths(void *mem_ctx,
+nir_compare_derefs_and_paths(linear_ctx *ctx,
                              nir_deref_and_path *a,
                              nir_deref_and_path *b)
 {
    if (a->instr == b->instr) /* nir_compare_derefs has a fast path if a == b */
       return nir_compare_derefs(a->instr, b->instr);
 
-   return nir_compare_deref_paths(nir_get_deref_path(mem_ctx, a),
-                                  nir_get_deref_path(mem_ctx, b));
+   return nir_compare_deref_paths(nir_get_deref_path(ctx, a),
+                                  nir_get_deref_path(ctx, b));
 }
 
 struct rematerialize_deref_state {

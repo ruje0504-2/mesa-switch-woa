@@ -117,4 +117,37 @@ TEST_F(nir_core_test, nir_instr_free_and_dce_multiple_src_test)
    nir_validate_shader(b->shader, "after remove_and_dce");
 }
 
+TEST_F(nir_core_test, nir_instr_free_and_dce_many_test)
+{
+   nir_def *kept = nir_imm_int(b, 1);
+   nir_def *user = nir_ineg(b, kept);
+
+   /* All components die at once, and each leaves a chain behind it whose links
+    * die one after the other, every one with a constant of its own. */
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < ARRAY_SIZE(comps); i++) {
+      comps[i] = kept;
+      for (unsigned j = 0; j < 8; j++)
+         comps[i] = nir_iadd(b, comps[i], nir_imm_int(b, j));
+   }
+   nir_def *vec = nir_vec(b, comps, ARRAY_SIZE(comps));
+   nir_def *last = nir_ineg(b, user);
+
+   nir_cursor c = nir_instr_free_and_dce(nir_def_instr(vec));
+
+   nir_def *left[] = { kept, user, last };
+   unsigned count = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         ASSERT_LT(count, ARRAY_SIZE(left));
+         ASSERT_EQ(nir_instr_def(instr), left[count++]);
+      }
+   }
+   ASSERT_EQ(count, ARRAY_SIZE(left));
+
+   ASSERT_TRUE(nir_cursors_equal(c, nir_before_def(last)));
+
+   nir_validate_shader(b->shader, "after remove_and_dce");
+}
+
 }

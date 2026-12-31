@@ -25,6 +25,7 @@
 #define NIR_DEREF_H
 
 #include "nir.h"
+#include "util/ralloc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,7 +59,10 @@ unsigned nir_deref_instr_get_const_offset(nir_deref_instr *deref,
 nir_def *nir_build_deref_offset(nir_builder *b, nir_deref_instr *deref,
                                 glsl_type_size_align_func size_align);
 
-nir_deref_path *nir_get_deref_path(void *mem_ctx, nir_deref_and_path *deref);
+/* The path is allocated when it is first asked for, and lives as long as the
+ * context.
+ */
+nir_deref_path *nir_get_deref_path(linear_ctx *ctx, nir_deref_and_path *deref);
 
 typedef enum {
    nir_derefs_do_not_alias = 0,
@@ -70,7 +74,7 @@ typedef enum {
 
 nir_deref_compare_result nir_compare_deref_paths(nir_deref_path *a_path, nir_deref_path *b_path);
 nir_deref_compare_result nir_compare_derefs(nir_deref_instr *a, nir_deref_instr *b);
-nir_deref_compare_result nir_compare_derefs_and_paths(void *mem_ctx,
+nir_deref_compare_result nir_compare_derefs_and_paths(linear_ctx *ctx,
                                                       nir_deref_and_path *a,
                                                       nir_deref_and_path *b);
 

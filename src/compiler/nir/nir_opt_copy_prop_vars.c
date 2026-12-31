@@ -324,7 +324,7 @@ static struct copies_dynarray *
 get_copies_dynarray(struct copy_prop_var_state *state)
 {
    struct copies_dynarray *cp_arr =
-      ralloc(state->mem_ctx, struct copies_dynarray);
+      linear_alloc(state->lin_ctx, struct copies_dynarray);
    util_dynarray_init(&cp_arr->arr, state->mem_ctx);
    return cp_arr;
 }
@@ -392,7 +392,7 @@ static struct util_dynarray *
 copies_array_for_deref(struct copy_prop_var_state *state,
                        struct copies *copies, nir_deref_and_path *deref)
 {
-   nir_get_deref_path(state->mem_ctx, deref);
+   nir_get_deref_path(state->lin_ctx, deref);
 
    struct util_dynarray *copies_array;
    if (deref->_path->path[0]->deref_type != nir_deref_type_var) {
@@ -467,7 +467,7 @@ lookup_entry_for_deref(struct copy_prop_var_state *state,
    struct copy_entry *entry = NULL;
    util_dynarray_foreach(copies_array, struct copy_entry, iter) {
       nir_deref_compare_result result =
-         nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
+         nir_compare_derefs_and_paths(state->lin_ctx, &iter->dst, deref);
       if (result & allowed_comparisons) {
          entry = iter;
          if (result & nir_derefs_equal_bit) {
@@ -492,7 +492,7 @@ kill_source_aliases_copy_array(struct copy_prop_var_state *state,
          continue;
 
       nir_deref_compare_result src_comp =
-         nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
+         nir_compare_derefs_and_paths(state->lin_ctx, &iter->src.deref, deref);
       if (src_comp & nir_derefs_may_alias_bit)
          copy_entry_remove(copies_array, iter, NULL);
    }
@@ -509,7 +509,7 @@ lookup_entry_and_kill_aliases_copy_array(struct copy_prop_var_state *state,
 {
    util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
       nir_deref_compare_result comp =
-         nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
+         nir_compare_derefs_and_paths(state->lin_ctx, &iter->dst, deref);
 
       if (comp & nir_derefs_equal_bit) {
          /* Make sure it is unique. */
@@ -524,7 +524,7 @@ lookup_entry_and_kill_aliases_copy_array(struct copy_prop_var_state *state,
          copy_entry_remove(copies_array, iter, entry);
       } else if (!iter->src.is_ssa) {
         nir_deref_compare_result src_comp =
-           nir_compare_derefs_and_paths(state->mem_ctx, &iter->src.deref, deref);
+           nir_compare_derefs_and_paths(state->lin_ctx, &iter->src.deref, deref);
         if (src_comp & nir_derefs_may_alias_bit)
            copy_entry_remove(copies_array, iter, entry);
       }
@@ -543,7 +543,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
    bool UNUSED entry_removed = false;
    struct copy_entry *entry = NULL;
 
-   nir_get_deref_path(state->mem_ctx, deref);
+   nir_get_deref_path(state->lin_ctx, deref);
 
    /* For any other variable types if the variables are different,
     * they don't alias. So we only need to compare different vars and loop
@@ -903,8 +903,8 @@ load_from_deref_entry_value(struct copy_prop_var_state *state,
 
    b->cursor = nir_instr_remove(&intrin->instr);
 
-   nir_deref_path *entry_dst_path = nir_get_deref_path(state->mem_ctx, &entry->dst);
-   nir_deref_path *src_path = nir_get_deref_path(state->mem_ctx, src);
+   nir_deref_path *entry_dst_path = nir_get_deref_path(state->lin_ctx, &entry->dst);
+   nir_deref_path *src_path = nir_get_deref_path(state->lin_ctx, src);
 
    bool need_to_specialize_wildcards = false;
    nir_deref_instr **entry_p = &entry_dst_path->path[1];
@@ -931,7 +931,7 @@ load_from_deref_entry_value(struct copy_prop_var_state *state,
        * from the source and guided by the entry dst.  Oof.
        */
       nir_deref_path *entry_src_path =
-         nir_get_deref_path(state->mem_ctx, &entry->src.deref);
+         nir_get_deref_path(state->lin_ctx, &entry->src.deref);
       value->deref.instr = specialize_wildcards(b, entry_src_path,
                                                 entry_dst_path, src_path);
    }
@@ -1340,7 +1340,7 @@ copy_prop_vars_block(struct copy_prop_var_state *state,
          }
 
          nir_deref_compare_result comp =
-            nir_compare_derefs_and_paths(state->mem_ctx, &src, &dst);
+            nir_compare_derefs_and_paths(state->lin_ctx, &src, &dst);
          if (comp & nir_derefs_equal_bit) {
             /* This is a no-op self-copy.  Get rid of it */
             nir_instr_remove(instr);
@@ -1366,7 +1366,7 @@ copy_prop_vars_block(struct copy_prop_var_state *state,
                nir_store_deref(b, dst.instr, value.ssa.def[0], full_mask);
             } else {
                /* If this would be a no-op self-copy, don't bother. */
-               comp = nir_compare_derefs_and_paths(state->mem_ctx, &value.deref, &dst);
+               comp = nir_compare_derefs_and_paths(state->lin_ctx, &value.deref, &dst);
                if (comp & nir_derefs_equal_bit)
                   continue;
 
