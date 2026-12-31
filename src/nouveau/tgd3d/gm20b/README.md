@@ -173,7 +173,8 @@ what `tgd3d_draw.cpp` calls. NVK offers the interface in
 `vk_internal_exts.h` only for this chip and a matching binding interface.
 Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
 to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
-the macro.
+the macro, and `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
+buffer at once.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -182,14 +183,24 @@ the macro.
 * Slot n of Direct3D's constant buffers is hardware buffer n + 2 in every
   shader, whether from NAK or UAM. A buffer which is bound once stays there
   when shaders change.
-* At most 512 words are written at a time, into room which NVK reserves. A
-  function asks for all it may need when nothing is known about the
-  hardware. The tests are built with `TGD3D_NATIVE_CHECKS` and stop when one
-  writes more than that.
-* The cursor goes back to NVK for everything it records in between, also for
-  queries in an open pass. If anybody else has moved it meanwhile, or there
-  are words behind the end of the room, the device is lost, and the commands
-  are not submitted.
+* The words go to memory of tgd3d's own, see `commands.h`: pieces of 64 KiB,
+  as long as the commands of a submission may be, with room for its header in
+  front. No GPU reads them there, the kernel takes a copy. Without the first
+  piece everything is written into NVK's command buffer as before.
+* At most 512 words are written at a time. A function asks for all it may
+  need when nothing is known about the hardware. The tests are built with
+  `TGD3D_NATIVE_CHECKS` and stop when one writes more than that.
+* Before NVK records anything, also a query in an open pass, its command
+  buffer takes over what is there so far: `cmd_nvk()` calls `append`, which
+  on Windows only notes where the words are. A recording for which that never
+  happens has nothing from NVK in it, and begins and ends with the words in
+  `packets.h` which drop caches and wait. Barriers between passes are such
+  words as well. Behind commands of NVK's they are its own, since the engine
+  which had the last ones matters. The first barrier of a depth buffer always
+  is, because only NVK knows about the memory for depth tiles.
+* If anybody writes behind the end, moves NVK's cursor while a pass uses it,
+  or there is no memory for another piece, the device is lost, and the
+  commands are not submitted.
 * The KMD only accepts packets in certain forms. Keep the comments about these
   in mind when changing the order of methods.
 * Unordered access, captured vertices, textures in slots without a handle,
@@ -213,7 +224,9 @@ the macro.
 * With submission timing enabled, event 61 reports the submit sequence with
   the draws and the passes recorded here in the high and low 32 bits. Event
   30 has the number of all draws and passes. Event 62 has the draws of one
-  word and the packets they are in.
+  word and the packets they are in. Event 63 has the words in memory of
+  tgd3d's own and how often NVK has joined before the end. It has recorded
+  nothing if that is 0.
 
 `../tests/native_contracts.cpp` checks this part alone. `stream_check` and
 `stream_check9` in `../tests/host` run random calls with the real NVK, decode

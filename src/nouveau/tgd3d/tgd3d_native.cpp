@@ -18,18 +18,35 @@ using namespace gm20b;
 
 /* ---- Room in the command buffer ---- */
 
-/* Takes the cursor over from NVK, with room for at least so many words. */
+static_assert(CommandMemory::PIECE_WORDS == NVK_TGD3D_NATIVE_PIECE && NATIVE_ROOM <= CommandMemory::PIECE_WORDS);
+
+[[gnu::noinline, gnu::cold]]
+void native_grow(Device *dev)
+{
+   if (!dev->commands.grow())
+      TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+}
+
+/* Takes the cursor over, with room for at least so many words. */
 static uint32_t *take_cursor(Device *dev, uint32_t words)
 {
    NativeState &n = dev->native;
-   const auto &w = dev->gmWriter;
-   dev->vk.Native.reserve(dev->cmd, words);
-   n.base = n.next = *w.cursor;
-   n.end = *w.bound;
-   /* NVK has this much even when it runs out of memory, and then fails the
-    * command buffer. Nobody may write behind it. */
-   if (n.end - n.next < ptrdiff_t(words))
-      __builtin_trap();
+   CommandMemory &m = dev->commands;
+   if (m.next) {
+      if (m.end - m.next < ptrdiff_t(words))
+         native_grow(dev);
+      n.next = m.next;
+      n.end = m.end;
+   } else {
+      const auto &w = dev->gmWriter;
+      dev->vk.Native.reserve(dev->cmd, words);
+      n.base = n.next = *w.cursor;
+      n.end = *w.bound;
+      /* NVK has this much even when it runs out of memory, and then fails the
+       * command buffer. Nobody may write behind it. */
+      if (n.end - n.next < ptrdiff_t(words))
+         __builtin_trap();
+   }
    native_asks(n, words);
    return n.next;
 }
@@ -38,15 +55,20 @@ static uint32_t *take_cursor(Device *dev, uint32_t words)
 static void return_cursor(Device *dev)
 {
    NativeState &n = dev->native;
-   const auto &w = dev->gmWriter;
+   CommandMemory &m = dev->commands;
    native_kept(n);
-   /* No draw may join a packet from before: when the memory is in use again, an
-    * unrelated word may be where that was. */
+   /* No draw may join a packet from before: it may be with NVK already, and when
+    * the memory is in use again, an unrelated word may be where that was. */
    n.joins[0] = n.joins[1] = NativeState::NO_PACKET;
    /* Somebody else has written in the same place, or somebody here behind the
     * end. None of this may be executed. What NVK has stays as it is. */
-   if (__builtin_expect(*w.cursor != n.base || n.next > n.end, false)) {
+   const auto &w = dev->gmWriter;
+   if (__builtin_expect((!m.next && *w.cursor != n.base) || n.next > n.end, false)) {
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+      return;
+   }
+   if (m.next) {
+      m.next = n.next;
       return;
    }
    /* As in nvk_cmd_buffer_push_commit(), NVK may not add to the last packet. */
@@ -111,7 +133,7 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
    NativeState &n = dev->native;
    const auto &w = dev->gmWriter;
    const auto &api = dev->vk.Native;
-   if (!n.enabled || info.pNext || !w.cursor || *w.result != VK_SUCCESS)
+   if (!n.enabled || info.pNext || (!dev->commands.next && (!w.cursor || *w.result != VK_SUCCESS)))
       return false;
 
    /* The ones with several samples are for NVK, and so are linear ones. */
@@ -132,7 +154,10 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
    }
 
    NativeHardware &hw = dev->hardware;
-   if (!api.take(dev->cmd)) {
+   if (dev->cmd && !api.take(dev->cmd))
+      n.known = false;
+   if (!n.known) {
+      n.known = true;
       memset(&hw, 0xff, offsetof(NativeHardware, shaders));
       memset(hw.shaders, 0, sizeof(hw.shaders));
       bindings_reset(dev);

@@ -16,6 +16,7 @@
 #include <d3d10umddi.h>
 
 #include "tgd3d_vk.h"
+#include "gm20b/commands.h"
 #include "gm20b/native_state.h"
 #include "tgd3d_trace.h"
 #include "tgd3d_frame_pacing.h"
@@ -919,6 +920,9 @@ struct FrameStats {
    uint32_t nativeCalls = 0, nativeLarge = 0, nativeEmpty = 0, nativeJoined = 0;
    uint32_t nativePacked() const { return nativeDraws - nativeCalls - nativeLarge - nativeEmpty; }
    uint32_t nativePackets() const { return nativePacked() - nativeJoined; }
+   /* Words in Device::commands, and how often NVK has recorded something in
+    * between. */
+   uint32_t commandWords = 0, commandGaps = 0;
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -989,6 +993,7 @@ struct Device : DeviceSlot {
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    nvk_tgd3d_gm20b_writer gmWriter = {};
    NativeState native;
+   CommandMemory commands; /* of what NVK does not record, if there is any */
    bool cmdHasWork = false;
    bool barrierDedup = true;
    bool workSinceBarrier = true; // Preserve the first dependency in each recording.
@@ -1118,6 +1123,8 @@ struct Device : DeviceSlot {
 
    NativeHardware hardware{};
 
+   /* Has a recording begun? It is in one of these, or partly in each. */
+   bool recording() const { return cmd || commands.next; }
    /* Sequence the command buffer being recorded will signal. */
    uint64_t recordingSeq() const { return submitted + 1; }
    uint64_t lastSeq() const { return cmdHasWork ? recordingSeq() : submitted; }
@@ -1274,6 +1281,8 @@ VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write = nullptr);
 VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to, const CopyRange &from);
 bool prepare_image_writes(Device *dev, const ImageStorage *const *images, UINT count);
 VkCommandBuffer cmd_draw(Device *dev);        /* mark subsequent recording without inserting another barrier */
+bool cmd_mark(Device *dev);                   /* the same if it is not settled that NVK records what comes next */
+VkCommandBuffer cmd_nvk(Device *dev);         /* NVK's command buffer behind everything which is recorded so far */
 void end_rendering(Device *dev);
 void bindings_reset(Device *dev); /* the command buffer has none of the state for draws */
 HRESULT flush(Device *dev, bool waitForSpace);

@@ -13,14 +13,16 @@ namespace tgd3d {
 
 struct NativeState {
    /* Where the next words go while a render pass is recorded here, and where
-    * they have to end. Null if none is open. NVK owns the memory, and its
-    * cursor stays at `base` until it is to write something, see NativeGap. */
+    * they have to end. Null if none is open. The memory is that of
+    * Device::commands, or NVK's. The cursor there stays where it was until
+    * somebody else is to write something, see NativeGap: NVK's is at `base`. */
    uint32_t *next = nullptr, *end = nullptr;
    const uint32_t *base = nullptr;
 #ifdef TGD3D_NATIVE_CHECKS
    const uint32_t *asked = nullptr; /* where the room ends which somebody has asked for */
 #endif
    bool enabled = false;       /* the device has everything this takes */
+   bool known = false;         /* Device::hardware is that of this recording, unless NVK has taken the engine */
    bool touched = false;       /* what is bound is not bound for NVK's draws, see native_leave() */
    bool refused = false;       /* the next draw is one which only NVK records */
    bool again = false;         /* a shader turned out to be for NVK only while it was bound */

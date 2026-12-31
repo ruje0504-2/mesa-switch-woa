@@ -2085,6 +2085,7 @@ Check::step()
 void
 Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
 {
+   set_pieces<tgd3d::Device>(seed, 0);
    for (const bool flushing : {false, true}) {
       if (failed())
          return;

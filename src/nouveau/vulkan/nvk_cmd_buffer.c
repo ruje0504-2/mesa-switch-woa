@@ -326,6 +326,59 @@ nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd)
    }
 }
 
+#if NVK_WDDM_STREAM
+void
+nvk_cmd_buffer_push_words(struct nvk_cmd_buffer *cmd, uint32_t *words,
+                          uint32_t dw_count, bool has_header)
+{
+   assert(dw_count <= NVK_CMD_MEM_SIZE / 4);
+   if (dw_count == 0)
+      return;
+
+#if NVK_HOST_PUSH
+   /* Such a queue is done with them when vkQueueSubmit2() returns. */
+   const bool in_place = nvk_cmd_buffer_device(cmd)->vk.submit_mode ==
+                         VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+#else
+   const bool in_place = false;
+#endif
+
+   if (in_place) {
+      nvk_cmd_buffer_flush_push(cmd, false);
+      struct nvk_cmd_push push = {
+         .map = words,
+         .range = dw_count * 4,
+         .has_header = has_header,
+      };
+      util_dynarray_append(&cmd->pushes, push);
+   } else {
+      if (cmd->push_mem_limit - cmd->push.end < (ptrdiff_t)dw_count)
+         nvk_cmd_buffer_new_push(cmd);
+
+      /* The command buffer has failed, and there is less room than usual */
+      if (cmd->push_mem == NULL)
+         return;
+
+      memcpy(cmd->push.end, words, dw_count * 4);
+      cmd->push.end += dw_count;
+      cmd->push.limit = cmd->push.end;
+   }
+
+   /* As in nvk_cmd_buffer_push_commit(), and barriers ask for the subchannel */
+   cmd->push.last_hdr = NULL;
+   cmd->push.last_hdr_dw =
+      NVC0_FIFO_PKHDR_SQ(SUBC_NV9097, NV9097_NO_OPERATION, 0);
+   cmd->prev_subc = SUBC_NV9097;
+}
+
+void
+nvk_cmd_buffer_drop_pushes(struct nvk_cmd_buffer *cmd)
+{
+   util_dynarray_clear(&cmd->pushes);
+   cmd->push.start = cmd->push.end;
+}
+#endif
+
 void
 nvk_cmd_buffer_push_indirect(struct nvk_cmd_buffer *cmd,
                              uint64_t addr, uint32_t range)

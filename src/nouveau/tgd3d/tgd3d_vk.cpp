@@ -717,10 +717,11 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
     * bindings have to be of the kind which it can write. */
    if (native.version == NVK_TGD3D_NATIVE_VERSION && native.size == sizeof(native) &&
        native.owner == *device && native.get_shader && native.get_target &&
-       native.get_vertex_format && native.take && native.reserve &&
+       native.get_vertex_format && native.take && native.reserve && native.append &&
        api->Gm20bDraw.owner == *device && api->Binding.owner == *device) {
       api->Native = native;
       api->NativeBatch = request_gm20b(L"TGD3D_GM20B_BATCH");
+      api->NativeCommands = request_gm20b(L"TGD3D_GM20B_COMMANDS");
    }
    return VK_SUCCESS;
 }

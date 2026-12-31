@@ -9,12 +9,17 @@
  * the hardware already has is in Device::hardware, and only the difference is
  * written.
  *
- * NVK provides the memory and what it knows about its shaders and image views,
- * see nvk_tgd3d_native_api. It still records everything else: copies, compute
- * shaders, blits, and the passes which native_fits() or native_begin() turn
- * down. Neither side knows what the other one did to the 3D engine. NVK notices
- * by itself when it needs that again, and then sets everything anew. The next
- * pass from here does the same.
+ * The words go to memory of tgd3d's own, see commands.h, and so do the barriers
+ * next to such passes and what a recording begins and ends with. NVK tells what
+ * it knows about its shaders and image views, see nvk_tgd3d_native_api, and
+ * still records everything else: copies, compute shaders, blits, queries, and
+ * the passes which native_fits() or native_begin() turn down. If a recording
+ * has any of that, its command buffer takes over what comes before, see
+ * cmd_nvk(). Without memory of its own tgd3d writes into NVK's from the start.
+ *
+ * Neither side knows what the other one did to the 3D engine. NVK notices by
+ * itself when it needs that again, and then sets everything anew. The next pass
+ * from here does the same.
  */
 #pragma once
 
@@ -32,6 +37,8 @@ namespace tgd3d {
 constexpr uint32_t NATIVE_ROOM = 512;
 
 uint32_t *native_more(Device *dev, uint32_t words);
+/* The next piece of Device::commands. */
+void native_grow(Device *dev);
 
 /* Who writes more words than asked for is not noticed as long as there are
  * more, which is nearly always. So the tests look at each function. */
@@ -56,6 +63,17 @@ static inline uint32_t *native_room(Device *dev, uint32_t words)
    uint32_t *p = __builtin_expect(n.end - n.next >= ptrdiff_t(words), true) ? n.next : native_more(dev, words);
    native_asks(n, words);
    return p;
+}
+
+/* Whole packets between two passes, in Device::commands. */
+template<typename... Words> static inline void native_words(Device *dev, Words... words)
+{
+   CommandMemory &m = dev->commands;
+   if (__builtin_expect(m.end - m.next < ptrdiff_t(sizeof...(words)), false))
+      native_grow(dev);
+   uint32_t *p = m.next;
+   ((*p++ = words), ...);
+   m.next = p;
 }
 
 /* ---- Passes ---- */

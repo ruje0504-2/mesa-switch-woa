@@ -15,6 +15,7 @@
 #include <vulkan/vulkan_core.h>
 
 #include "nouveau/headers/drf.h"
+#include "nouveau/headers/nvidia/classes/clb06f.h"
 #include "nouveau/headers/nvidia/classes/clb197.h"
 #include "nouveau/vulkan/nvk_mme_slots.h"
 
@@ -56,6 +57,39 @@ static inline uint32_t float_bits(float value)
    __builtin_memcpy(&bits, &value, sizeof(bits));
    return bits;
 }
+
+/* ---- Order and caches ----
+ *
+ * NVK's barriers for everything are made of the same words when the 3D engine
+ * has had the last ones. What compute shaders are launched with has a cache of
+ * its own, which only their engine can drop. */
+
+/* Waits until what came before is done and its writes are in memory. */
+constexpr uint32_t WAIT_FOR_WRITES =
+   immediate(NVB197_INVALIDATE_SHADER_CACHES, uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES, DATA, TRUE) |
+                                                       NVDEF(NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE)));
+/* What comes next reads textures, buffers and constants from memory again. */
+constexpr uint32_t DROP_TEXELS =
+   immediate(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
+             uint32_t(NVDEF(NVB197, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, LINES, ALL)));
+constexpr uint32_t DROP_CONSTANTS =
+   immediate(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI,
+             uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE)));
+constexpr uint32_t DROP_BUFFERS =
+   immediate(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI,
+             uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
+                      NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE)));
+/* No engine gets the next command before all of them are idle. */
+constexpr uint32_t WAIT_FOR_ENGINES = immediate(NVB06F_WFI, uint32_t(NVDEF(NVB06F, WFI, SCOPE, ALL)));
+
+/* The headers of samplers and textures, which the CPU writes. A recording
+ * begins with this packet, as it does for NVK. */
+constexpr uint32_t DROP_HEADERS[3] = {
+   increasing(NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI, 2),
+   uint32_t(NVDEF(NVB197, INVALIDATE_SAMPLER_CACHE_NO_WFI, LINES, ALL)),
+   uint32_t(NVDEF(NVB197, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, LINES, ALL)),
+};
+static_assert(NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI == NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI + 4);
 
 /* ---- Render targets ----
  *

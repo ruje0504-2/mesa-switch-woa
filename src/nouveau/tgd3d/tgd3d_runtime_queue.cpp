@@ -12,6 +12,9 @@ namespace tgd3d {
 static_assert(WSI_WIN32_RUNTIME_3D == D3DWDDM2_0DDI_CONTEXTTYPE_3D);
 static_assert(WSI_WIN32_RUNTIME_COMPUTE == D3DWDDM2_0DDI_CONTEXTTYPE_COMPUTE);
 static_assert(WSI_WIN32_RUNTIME_COPY == D3DWDDM2_0DDI_CONTEXTTYPE_COPY);
+static_assert(CommandMemory::PIECE_WORDS * sizeof(uint32_t) == TG_GPU_SUBMIT_MAX_BYTES &&
+              CommandMemory::HEADER_WORDS * sizeof(uint32_t) ==
+                 sizeof(tg_gpu_submit_request) + sizeof(tg_gpu_submit_indirect));
 
 struct RuntimeSubmitContext {
    RuntimeSubmitContext *next = nullptr;

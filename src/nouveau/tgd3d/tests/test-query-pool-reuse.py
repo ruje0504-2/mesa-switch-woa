@@ -164,6 +164,7 @@ struct Device {
    struct { void (*pfnSetErrorCb)(D3D10DDI_HRTCORELAYER, HRESULT) = nullptr; } um;
    D3D10DDI_HRTCORELAYER hRTCoreLayer{};
    /* Same as tgd3d.h. */
+   bool recording() const { return cmd; }
    uint64_t recordingSeq() const { return submitted + 1; }
    uint64_t lastSeq() const { return cmdHasWork ? recordingSeq() : submitted; }
    uint64_t completed();
@@ -306,6 +307,8 @@ static void end_rendering(Device *dev) {
 }
 static void flush_pending_clears(Device *, const void *) {}
 static VkCommandBuffer cmd_begin(Device *dev) { end_rendering(dev); dev->cmd = 1; dev->cmdHasWork = true; return dev->cmd; }
+/* For queries which begin and end in a render pass: there is a recording. */
+static VkCommandBuffer cmd_nvk(Device *dev) { CHECK(dev->cmd); return dev->cmd; }
 static HRESULT flush(Device *dev, bool) {
    end_rendering(dev);
    if (dev->cmd && dev->cmdHasWork) { ++dev->submitted; dev->cmdHasWork = false; dev->cmd = 0; }
