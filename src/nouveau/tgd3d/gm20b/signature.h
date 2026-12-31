@@ -6,11 +6,39 @@
 
 namespace tgd3d {
 
-/* The bytecode describes registers. The runtime signature describes their
- * use at the DDI boundary, including system names. Do not replace a numeric,
- * tessellation, capture, dual-source or sample variant. */
-inline bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
+/* Vertex fetch already supplies untyped dwords on GM20B. DXBC decides
+ * how each instruction consumes those bits. Honour every type provided
+ * by the DDI. Older signatures omit it, so allow an integer fetch for
+ * their ordinary user attributes as well. */
+inline bool gm_vertex_key(const Shader &s, uint64_t key)
 {
+   if (s.stage != STAGE_VS || (key >> 32)) return false;
+   uint32_t remaining = uint32_t(key);
+   for (const auto &e : s.inputs) {
+      if (e.SystemValue != D3D10_SB_NAME_UNDEFINED) continue;
+      if (e.Register >= 16) return false;
+      const unsigned shift = 2 * e.Register;
+      const unsigned kind = (key >> shift) & 3;
+      if (kind == 3) return false; // D3D9 missing w
+      const auto expected = kind == 1 ? D3D10_SB_REGISTER_COMPONENT_UINT32 :
+                            kind == 2 ? D3D10_SB_REGISTER_COMPONENT_SINT32 :
+                                        D3D10_SB_REGISTER_COMPONENT_FLOAT32;
+      if (e.RegisterComponentType && e.RegisterComponentType != expected) return false;
+      remaining &= ~(3u << shift);
+   }
+   return !remaining;
+}
+
+/* The bytecode describes registers. The runtime signature describes their
+ * use at the DDI boundary, including system names. */
+inline bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p, uint64_t key = 0)
+{
+   if (s.stage == STAGE_VS ? !gm_vertex_key(s, key) : key != 0) return false;
+   if (s.stage == STAGE_VS) {
+      for (uint16_t count : p.cb_vectors)
+         if (count && (!s.dev || s.dev->directSrvs != 32 || !s.dev->vk.Binding.set_handles))
+            return false;
+   }
    const bool vs = s.stage == STAGE_VS;
    if ((!vs && s.stage != STAGE_PS) || p.vertex != unsigned(vs) || p.position > 16 || p.vertex_id > 16 ||
        (vs && (!p.position || p.images || p.samplers)) ||
@@ -53,7 +81,7 @@ inline bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
          if (e.SystemValue != (vertex_id ? D3D10_SB_NAME_VERTEX_ID :
                               position ? D3D10_SB_NAME_POSITION : D3D10_SB_NAME_UNDEFINED))
             return false;
-         if (e.RegisterComponentType && e.RegisterComponentType !=
+         if ((!vs || side || vertex_id) && e.RegisterComponentType && e.RegisterComponentType !=
              (vertex_id ? D3D10_SB_REGISTER_COMPONENT_UINT32 : D3D10_SB_REGISTER_COMPONENT_FLOAT32))
             return false;
          seen[e.Register] |= e.Mask;

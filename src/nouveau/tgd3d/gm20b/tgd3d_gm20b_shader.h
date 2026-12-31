@@ -19,6 +19,10 @@ extern "C" {
 #define TGD3D_GM20B_PS_HANDLE 96u
 #define TGD3D_GM20B_SAMPLERS 16u
 
+/* The final 16 words follow the handles of the five graphics stages.
+ * 240..253 contain the VS buffer lengths in 16-byte vectors. */
+#define TGD3D_GM20B_VS_LENGTHS 240u
+
 /* Native GM20B code. The hardware reads a 20-word SPH immediately before
  * the first scheduling word. Code storage starts at a 128-byte boundary. */
 struct tgd3d_gm20b_program {
@@ -28,7 +32,7 @@ struct tgd3d_gm20b_program {
     * VS or the window-space input of a PS. */
    uint32_t vertex_id, position;
    uint8_t input_mask[16], output_mask[16];
-   /* Statically indexed D3D b0..b13 use c[2]..c[15] on Maxwell.
+   /* D3D b0..b13 use c[2]..c[15] on Maxwell.
     * Sizes are in 16-byte vectors. A zero denotes an unused binding. */
    uint16_t cb_vectors[14];
    uint32_t gprs;

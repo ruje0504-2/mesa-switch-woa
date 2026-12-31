@@ -15,9 +15,8 @@
 
 /* No global names, addresses, files, or game-state cross this boundary. Each
  * client owns a separate worker and at most one outstanding request. */
-/* A worker predating the D3D base-vertex adjustment cannot supply
- * SV_VertexID programs for this version. */
-#define TG_IPC_VERSION 0x55020003u
+/* Dynamic VS loads require a client that publishes the lengths. */
+#define TG_IPC_VERSION 0x55020004u
 #define TG_IPC_MAX 256u
 enum { TG_IPC_STOP = 1, TG_IPC_NOOP, TG_IPC_COMPILE };
 struct tg_mail {

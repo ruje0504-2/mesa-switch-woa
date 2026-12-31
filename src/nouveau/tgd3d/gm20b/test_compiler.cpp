@@ -49,6 +49,49 @@ int main()
       assert(pixel.outputs == 1 && pixel.output_mask[0] == 15);
       assert(!pixel.images && !pixel.samplers);
    }
+   // VS with SV_VertexID, one integer input, b0 and two dynamically
+   // indexed buffers. b2[1+vertex_id] is the triangle position, b13[r0.x]
+   // the color. The address for the latter adds the input to b0[0].x.
+   uint32_t cb_vs[] = {
+      0x00010040u, 0x0000003cu,
+      0x04000059u, 0x00208e46u, 0, 1,
+      0x04000859u, 0x00208e46u, 2, 4,
+      0x04000859u, 0x00208e46u, 13, 0x00000010u,
+      0x04000060u, 0x00101012u, 0, 6,
+      0x0300005fu, 0x00101012u, 1,
+      0x04000067u, 0x001020f2u, 0, 1,
+      0x03000065u, 0x001020f2u, 1,
+      0x02000068u, 1,
+      0x08000036u, 0x001020f2u, 0, 0x06208e46u, 2, 1, 0x0010100au, 0,
+      0x0800001eu, 0x00100012u, 0, 0x0020800au, 0, 0, 0x0010100au, 1,
+      0x07000036u, 0x00102072u, 1, 0x04208e46u, 13, 0x0010000au, 0,
+      0x0600002bu, 0x00102082u, 1, 0x0020801au, 0, 0,
+      0x0100003eu,
+   };
+   auto dynamic = exercise(cb_vs);
+   assert(dynamic.vertex_id == 1 && dynamic.input_mask[1] == 1);
+   assert(dynamic.cb_vectors[0] == 1 && dynamic.cb_vectors[2] == 4 && dynamic.cb_vectors[13] == 16);
+   auto reject_cb = [&](unsigned i, unsigned change) {
+      auto original = cb_vs[i];
+      cb_vs[i] = change;
+      miss(cb_vs, cb_vs[1], true);
+      cb_vs[i] = original;
+   };
+   reject_cb(6, 0x04000059u);    // Relative use of a static declaration.
+   reject_cb(10, 0x04001059u);   // Unknown access mode.
+   reject_cb(12, 14);            // Unknown slot.
+   reject_cb(13, 0);
+   reject_cb(13, 4097);
+   reject_cb(33, 0x02208e46u);   // Immediate64.
+   reject_cb(33, 0x06608e46u);   // Non-immediate slot.
+   reject_cb(36, 0x0010101au);   // v0.y is not part of SV_VertexID.
+   reject_cb(51, 0x0010001au);   // r0.y is not initialized.
+   reject_cb(51, 0x00100006u);   // Must select one index lane.
+   reject_cb(51, 0x8010000au);   // Extended index.
+   reject_cb(52, 1);
+   reject_cb(52, UINT32_MAX);
+   cb_vs[13] = 4096;
+   exercise(cb_vs);
    auto v = exercise(rect_vs);
    assert(!v.inputs && v.vertex_id == 1 && v.position == 1 && v.output_mask[0] == 15);
    auto p = exercise(rect_ps);

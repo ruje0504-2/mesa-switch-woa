@@ -595,7 +595,8 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
    const auto &native = dev->vk.GmShader;
    if (native.upload && native.owner == dev->vkdev &&
        dev->vk.Binding.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS &&
-       !key && !shader->legacy && !capture && !shader->so && !shader->soPassthrough &&
+       (!key || shader->stage == STAGE_VS) &&
+       !shader->legacy && !capture && !shader->so && !shader->soPassthrough &&
        !shader->reflected && shader->patchConstants.empty() &&
        (shader->stage == STAGE_VS || shader->stage == STAGE_PS) &&
        sourceTokens.size() <= 256) {
@@ -603,7 +604,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
       tgd3d_gm20b_program p = {};
       GmResult code = gm_get_program(dev, sourceTokens.data(), sourceTokens.size(), vs, p);
       const bool compiled = code == GmResult::Compiled || code == GmResult::Cached;
-      const bool signature = compiled && gm_signature(*shader, p);
+      const bool signature = compiled && gm_signature(*shader, p, key);
       auto record = [&](uint32_t bits) {
          dev->gm20bCompileFlags.fetch_or(bits << (vs ? 0 : 8), std::memory_order_relaxed);
       };
@@ -1111,6 +1112,10 @@ VkShaderEXT shader_variant(Shader *shader, uint64_t key, const std::shared_ptr<c
 {
    if (!shader || FAILED(shader->dev->lost) || FAILED(shader->error))
       return VK_NULL_HANDLE;
+   // A D3D10 signature can omit the numeric input type. Keep a single
+   // owning variant even if several layouts can consume its raw loads.
+   if (shader->gm20bBase && !capture && gm_vertex_key(*shader, key))
+      return shader->gm20bBase;
    for (auto it = shader->variants.begin(); it != shader->variants.end(); ++it) {
       if (it->key != key || !(it->capture == capture ||
           (it->capture && capture && *it->capture == *capture))) continue;

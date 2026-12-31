@@ -532,7 +532,7 @@ struct Shader {
    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> inputs, outputs, patchConstants;
    std::shared_ptr<const StreamOutput> so;
    bool soPassthrough = false;
-   VkShaderEXT gm20bBase = VK_NULL_HANDLE; /* Imported key-zero variant, owned by variants. */
+   VkShaderEXT gm20bBase = VK_NULL_HANDLE; /* Imported base program, owned by variants. */
    uint64_t tessIoMask = 0;             /* low: per-control-point registers, high: per-patch registers */
    UINT inputControlPoints = 0;
    UINT tessDomain = 0;

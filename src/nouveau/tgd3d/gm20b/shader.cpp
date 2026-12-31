@@ -20,7 +20,7 @@ namespace {
 /* Values from the Direct3D tokenized program format. Keep this frontend
  * independent of the Windows SDK, including in the host contract tests. */
 enum {
-   ADD = 0, BIT_AND = 1, DIV = 14, DP2 = 15, DP3 = 16, DP4 = 17, GE = 29, ISHL = 41,
+   ADD = 0, BIT_AND = 1, DIV = 14, DP2 = 15, DP3 = 16, DP4 = 17, GE = 29, IADD = 30, ISHL = 41, ITOF = 43,
    MAD = 50, MOV = 54, MUL = 56, NE = 57, RET = 62, UTOF = 86, BFI = 140,
    SAMPLE = 69, DCL_RESOURCE = 88, DCL_CBUFFER = 89, DCL_SAMPLER = 90,
    DCL_INPUT = 95, DCL_INPUT_SGV = 96, DCL_INPUT_PS = 98, DCL_INPUT_PS_SIV = 100, DCL_OUTPUT = 101,
@@ -31,6 +31,7 @@ enum {
 struct Source {
    uint8_t file, swizzle, modifier, binding;
    uint16_t index;
+   uint8_t address_file = TGSI_FILE_NULL, address_index = 0, address_lane = 0;
 };
 
 struct Instruction {
@@ -45,6 +46,8 @@ struct Frontend {
    int position = -1, vertex_id = -1;
    bool sm5;
    uint16_t cb_vectors[14] = {};
+   uint16_t indexed = 0;
+   bool indirect = false;
    uint16_t images = 0, samplers = 0;
    uint16_t used_images = 0, used_samplers = 0;
    unsigned temps = 0;
@@ -87,10 +90,12 @@ struct Frontend {
    {
       const unsigned n = end - cur;
       if (op == DCL_CBUFFER) {
-         if (flags || n != 3 || cur[0] != 0x00208e46 || cur[1] >= 14 ||
+         if ((flags && (!vertex || flags != (1u << 11))) || n != 3 ||
+             cur[0] != 0x00208e46 || cur[1] >= 14 ||
              cb_vectors[cur[1]] || !cur[2] || cur[2] > 4096)
             return false;
          cb_vectors[cur[1]] = uint16_t(cur[2]);
+         if (flags) indexed |= 1u << cur[1];
          cur = end;
          return true;
       }
@@ -209,13 +214,46 @@ struct Frontend {
       if (!decode_register(tok, &src.modifier) || cur == end)
          return false;
       const unsigned r = *cur++;
-      if ((tok & ~0xff0u) == 0x00208006u || (tok & ~0x30u) == 0x0020800au) {
-         if (r >= 14 || cur == end || *cur >= cb_vectors[r])
+      // b# is always immediate. Its vector can be immediate, relative or
+      // immediate plus relative. The address itself is a single component.
+      const unsigned repr = (tok >> 25) & 7u;
+      const uint32_t cb = tok & ~(7u << 25);
+      if ((cb & ~0xff0u) == 0x00208006u || (cb & ~0x30u) == 0x0020800au) {
+         if (r >= 14 || !cb_vectors[r] || cur == end)
             return false;
          src.file = TGSI_FILE_CONSTANT;
          src.binding = uint8_t(r + 1);
-         src.index = uint16_t(*cur++);
          src.swizzle = (tok & 8) ? uint8_t(((tok >> 4) & 3) * 0x55) : uint8_t(tok >> 4);
+         if (!repr) {
+            if (*cur >= cb_vectors[r])
+               return false;
+            src.index = uint16_t(*cur++);
+            return true;
+         }
+         if (!(indexed & (1u << r)) || (repr != 2 && repr != 3) || imm_count == 32)
+            return false;
+         const unsigned offset = repr == 3 ? *cur++ : 0;
+         if (end - cur < 2 || (*cur & ~0x1030u) != 0x0010000au)
+            return false;
+         const bool input = (*cur & 0x1000u) != 0;
+         const unsigned lane = (*cur++ >> 4) & 3;
+         const unsigned reg = *cur++;
+         if (input && reg < MAX_REG && int(reg) == vertex_id) {
+            if (lane) return false;
+            src.address_file = TGSI_FILE_SYSTEM_VALUE;
+         } else if (input && reg < MAX_REG && (input_mask[reg] & (1u << lane))) {
+            src.address_file = TGSI_FILE_INPUT;
+         } else if (!input && reg < temps && (temp[reg] & (1u << lane))) {
+            src.address_file = TGSI_FILE_TEMPORARY;
+         } else {
+            return false;
+         }
+         src.address_index = uint8_t(reg);
+         src.address_lane = uint8_t(lane);
+         src.index = uint16_t(imm_count++);
+         imm[src.index][0] = offset;
+         imm[src.index][1] = cb_vectors[r];
+         indirect = true;
          return true;
       }
       if ((tok & ~0x1ff0u) == 0x00100006u)
@@ -302,7 +340,7 @@ struct Frontend {
          cur = end;
          return true;
       }
-      const bool fp = op != UTOF && op != ISHL && op != BFI && op != BIT_AND;
+      const bool fp = op != UTOF && op != ITOF && op != IADD && op != ISHL && op != BFI && op != BIT_AND;
       /* GE and NE consume floats but return all-ones or zero bitmasks. */
       const bool comparison = op == GE || op == NE;
       if ((flags && (!fp || comparison || flags != (1u << 13))) || (op == BFI && !sm5))
@@ -312,6 +350,8 @@ struct Frontend {
       case BIT_AND: ins.opcode = TGSI_OPCODE_AND; break;
       case ISHL: ins.opcode = TGSI_OPCODE_SHL; break;
       case UTOF: ins.opcode = TGSI_OPCODE_U2F; break;
+      case ITOF: ins.opcode = TGSI_OPCODE_I2F; break;
+      case IADD: ins.opcode = TGSI_OPCODE_UADD; break;
       case BFI: ins.opcode = TGSI_OPCODE_BFI; break;
       case MOV: ins.opcode = TGSI_OPCODE_MOV; break;
       case ADD: ins.opcode = TGSI_OPCODE_ADD; break;
@@ -327,7 +367,7 @@ struct Frontend {
       }
       const unsigned width = op >= DP2 && op <= DP4 ? op - DP2 + 2 : 0;
       const unsigned lanes = width ? (1u << width) - 1 : ins.mask;
-      ins.nsrc = (op == MOV || op == UTOF) ? 1 : op == MAD ? 3 : op == BFI ? 4 : 2;
+      ins.nsrc = (op == MOV || op == UTOF || op == ITOF) ? 1 : op == MAD ? 3 : op == BFI ? 4 : 2;
       for (unsigned i = 0; i < ins.nsrc; ++i) {
          if (!source(ins.src[i], lanes) || (!fp && ins.src[i].modifier))
             return false;
@@ -400,18 +440,73 @@ struct Frontend {
 
 
 struct Tokens {
-   tgsi_token data[512] = {};
+   static constexpr unsigned capacity = 1024;
+   tgsi_token data[capacity] = {};
    tgsi_header header = tgsi_build_header();
    unsigned used = 2;
 
    template <typename T, typename E>
    bool add(const T &packet, E emit)
    {
-      unsigned written = emit(&packet, data + used, &header, 512 - used);
-      if (!written || written > 512 - used)
+      unsigned written = emit(&packet, data + used, &header, capacity - used);
+      if (!written || written > capacity - used)
          return false;
       used += written;
       return true;
+   }
+
+   /* A Maxwell cbuf is rounded to 256 bytes. Use the actual length in
+    * vectors from the root table, and the DXBC declaration. Select a
+    * safe element before the load and zero all lanes of a missed read.
+    * Perform the 32-bit vector addition before scaling to a byte offset.
+    * Defer the original swizzle and modifiers to the consuming operation.
+    */
+   bool read_constant(const Source &src, unsigned vertex_id, unsigned tmp, unsigned value)
+   {
+      auto scalar = [](unsigned file, unsigned index, unsigned lane) {
+         auto s = tgsi_default_full_instruction().Src[0];
+         auto &r = s.Register;
+         r.File = file;
+         r.Index = index;
+         r.SwizzleX = r.SwizzleY = r.SwizzleZ = r.SwizzleW = lane;
+         return s;
+      };
+      auto emit = [&](unsigned opcode, unsigned dest, unsigned mask,
+                      const tgsi_full_src_register &a, const tgsi_full_src_register &b) {
+         auto t = tgsi_default_full_instruction();
+         t.Instruction.Opcode = opcode;
+         t.Instruction.NumDstRegs = 1;
+         t.Instruction.NumSrcRegs = 2;
+         t.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+         t.Dst[0].Register.Index = dest;
+         t.Dst[0].Register.WriteMask = mask;
+         t.Src[0] = a;
+         t.Src[1] = b;
+         return add(t, tgsi_build_full_instruction);
+      };
+      const unsigned word = TGD3D_GM20B_VS_LENGTHS + src.binding - 1;
+      auto bound = scalar(TGSI_FILE_CONSTANT, TGD3D_GM20B_ROOT_HANDLES / 16 + word / 4, word % 4);
+      bound.Register.Dimension = 1;
+      bound.Dimension.Index = 17;
+      auto addr = src.address_file == TGSI_FILE_SYSTEM_VALUE ?
+         scalar(TGSI_FILE_TEMPORARY, vertex_id, 0) :
+         scalar(src.address_file, src.address_index, src.address_lane);
+      const auto x = scalar(TGSI_FILE_TEMPORARY, tmp, 0);
+      const auto y = scalar(TGSI_FILE_TEMPORARY, tmp, 1);
+      if (!emit(TGSI_OPCODE_UADD, tmp, 1, addr, scalar(TGSI_FILE_IMMEDIATE, src.index, 0)) ||
+          !emit(TGSI_OPCODE_UMIN, tmp, 2, bound, scalar(TGSI_FILE_IMMEDIATE, src.index, 1)) ||
+          !emit(TGSI_OPCODE_USLT, tmp, 2, x, y) ||
+          !emit(TGSI_OPCODE_AND, tmp, 1, x, y))
+         return false;
+      auto load = tgsi_default_full_instruction().Src[0];
+      load.Register.File = TGSI_FILE_CONSTANT;
+      load.Register.Dimension = 1;
+      load.Dimension.Index = src.binding;
+      load.Register.Indirect = 1;
+      load.Indirect.File = TGSI_FILE_TEMPORARY;
+      load.Indirect.Index = tmp;
+      load.Indirect.Swizzle = 0;
+      return emit(TGSI_OPCODE_AND, value, 15, load, y);
    }
 
    bool build(const Frontend &f)
@@ -475,7 +570,8 @@ struct Tokens {
       }
       const bool vertex_id = f.vertex_id >= 0;
       const bool position_w = !f.vertex && f.position >= 0 && (f.input_mask[f.position] & 8);
-      const unsigned temps = f.temps + (vertex_id || position_w);
+      const unsigned scratch = f.temps + (vertex_id || position_w);
+      const unsigned temps = scratch + (f.indirect ? 5 : 0);
       for (unsigned i = 0; vertex_id && i < 2; ++i) {
          auto d = tgsi_default_full_declaration();
          d.Declaration.File = TGSI_FILE_SYSTEM_VALUE;
@@ -492,6 +588,16 @@ struct Tokens {
          d.Declaration.Dimension = 1;
          d.Dim.Index2D = i + 1;
          d.Range.Last = f.cb_vectors[i] - 1;
+         if (!add(d, tgsi_build_full_declaration))
+            return false;
+      }
+      if (f.indirect) {
+         auto d = tgsi_default_full_declaration();
+         d.Declaration.File = TGSI_FILE_CONSTANT;
+         d.Declaration.Dimension = 1;
+         d.Dim.Index2D = 17; // UAM c[0], the root descriptor table
+         d.Range.First = TGD3D_GM20B_ROOT_HANDLES / 16 + TGD3D_GM20B_VS_LENGTHS / 4;
+         d.Range.Last = d.Range.First + 3;
          if (!add(d, tgsi_build_full_declaration))
             return false;
       }
@@ -579,7 +685,12 @@ struct Tokens {
             r.Negate = (s.modifier & 1) != 0;
             r.Absolute = (s.modifier & 2) != 0;
             r.Index = converted ? f.temps : s.index;
-            if (s.file == TGSI_FILE_CONSTANT) {
+            if (s.address_file != TGSI_FILE_NULL) {
+               if (!read_constant(s, f.temps, scratch, scratch + 1 + j))
+                  return false;
+               r.File = TGSI_FILE_TEMPORARY;
+               r.Index = scratch + 1 + j;
+            } else if (s.file == TGSI_FILE_CONSTANT) {
                r.Dimension = 1;
                t.Src[j].Dimension.Index = s.binding;
             }

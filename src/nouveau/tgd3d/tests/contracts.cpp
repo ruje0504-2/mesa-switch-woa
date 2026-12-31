@@ -3171,6 +3171,31 @@ static void direct_binding_contract()
       constants(STAGE_PS, 3, 1); srv(0, &views[1]);
       CHECK(draw() && wrote({{first + 16, {0x81}}}) && recorded({constant(STAGE_PS, 3, 1)}) && clean());
       srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x80}}}) && recorded({}));
+      if (!legacy) {
+         // Keep precise lengths across descriptor reuse. Populating these
+         // while the current VS is regular lets a native VS inherit them.
+         auto saved = dev.vk.GmShader.upload;
+         dev.vk.GmShader.upload = [](VkDevice, const tgd3d_gm20b_program *, VkShaderEXT *) VKAPI_CALL -> VkResult {
+            return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         };
+         const UINT word = TGD3D_GM20B_VS_LENGTHS + 1;
+         constants(STAGE_VS, 1, 0);
+         CHECK(draw() && wrote({{word, {16}}}));
+         constants(STAGE_VS, 1, 2);
+         CHECK(draw() && recorded({constant(STAGE_VS, 1, 2)}) && wrote({}));
+         dev.stage[STAGE_VS].cbBytes[1] = 48;
+         constants_changed(&dev, STAGE_VS, 1u << 1);
+         CHECK(draw() && wrote({{word, {3}}}));
+         buffers[2].size = 16;
+         constants_changed(&dev, STAGE_VS, 1u << 1);
+         CHECK(draw() && wrote({{word, {1}}}));
+         buffers[2].size = 256;
+         constants(STAGE_VS, 1, -1);
+         CHECK(draw() && wrote({{word, {0}}}));
+         constants(STAGE_VS, 1, 1);
+         CHECK(draw() && wrote({{word, {16}}}));
+         dev.vk.GmShader.upload = saved;
+      }
       /* An index buffer still waits for the first indexed draw. */
       table.pfnIaSetIndexBuffer({&dev}, {&buffers[0]}, DXGI_FORMAT_R16_UINT, 0); constants(STAGE_VS, 1, 2);
       CHECK(draw() && recorded({constant(STAGE_VS, 1, 2)}) && dev.dirty == DIRTY_INDEX_BUFFER);
@@ -3448,6 +3473,16 @@ static void gm20b_signature_contract()
    CHECK(!gm_signature(s, p));  // no exception for VS input
    s.inputs.pop_back();
    CHECK(gm_signature(s, p));
+   CHECK(!gm_signature(s, p, 1)); // An explicitly floating-point input.
+   s.inputs[0].RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_UINT32;
+   CHECK(!gm_signature(s, p) && gm_signature(s, p, 1));
+   CHECK(!gm_signature(s, p, 2) && !gm_signature(s, p, 3));
+   s.inputs[0].RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_SINT32;
+   CHECK(gm_signature(s, p, 2) && !gm_signature(s, p, 1));
+   s.inputs[0].RegisterComponentType = {};
+   CHECK(gm_signature(s, p) && gm_signature(s, p, 1) && gm_signature(s, p, 2));
+   CHECK(!gm_signature(s, p, 3) && !gm_signature(s, p, 4));
+   CHECK(!gm_signature(s, p, UINT64_C(1) << 32));
 }
 
 /* A live writer may refer to a different allocation at each draw.

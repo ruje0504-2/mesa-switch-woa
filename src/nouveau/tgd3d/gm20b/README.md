@@ -69,9 +69,17 @@ spawning the helper is unavailable, use the normal path.
   The last device signals
   shutdown without blocking in teardown.
 * Up to 256 tokens, 16 registers per side, 16 temporaries, 48 instructions
-  before lowering, 32 immediate vectors. Constant loads use static
-  indices only. D3D b0 through b13 map to Maxwell c2 through c15.
-  The supported operations include MOV, ADD, MUL, MAD, DIV, GE, NE, DP2
+  before lowering, 32 immediate vectors including generated bounds.
+  D3D b0 through b13 map to Maxwell c2 through c15. VS declarations
+  with dynamic indexing support a single address lane from an input,
+  vertex ID or temporary, plus an optional immediate vector offset.
+  A direct command buffer tracks the actual VS vector counts in words
+  240 through 253 after the graphics texture handles. Check both the
+  declaration and bound size before scaling the index. Out-of-range
+  indirect loads select element zero then mask all components to zero.
+  Helper protocol 0x55020004 requires the matching length table.
+  The PS continues to require static indices.
+  The supported operations include MOV, ADD, IADD, ITOF, MUL, MAD, DIV, GE, NE, DP2
   through DP4, and a limited set of bit operations and conversions.
   GE and NE return full bitmasks. With minimum precision enabled, ordinary
   register operands with min16float or min10float annotations are evaluated
@@ -82,8 +90,10 @@ spawning the helper is unavailable, use the normal path.
   hardware vertex ID. The NVK root-table offset for that field is checked
   at build time. A non-indexed draw starts at ID zero and an indexed
   draw sees the unadjusted indices.
-* The declarations and DDI signatures must agree. Variants with stream
-  output, numeric overrides or unsupported resources take the normal
+* The declarations and DDI signatures must agree. Raw vertex loads
+  accept integer fetch when the numeric class matches, or when the DDI
+  does not specify a component type. Variants with stream output,
+  numeric mismatches or unsupported resources take the normal
   path. D3D9, compute, tessellation and branch-heavy shaders are outside
   this subset.
 * Pixel shaders may also use ordinary float Texture2D samples at static

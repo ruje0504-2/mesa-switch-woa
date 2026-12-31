@@ -4,6 +4,7 @@
  * no pipeline objects to build, look up or compile at draw time.
  */
 #include "tgd3d.h"
+#include "gm20b/tgd3d_gm20b_shader.h"
 #include "vulkan/util/vk_internal_exts.h"
 
 #include <algorithm>
@@ -617,6 +618,9 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
 {
    nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
    uint32_t count = 0;
+   static_assert(GRAPHICS_STAGE_COUNT * (D3D_SAMPLER_SLOTS + 32) <= TGD3D_GM20B_VS_LENGTHS);
+   static_assert(TGD3D_GM20B_VS_LENGTHS + D3D_CB_SLOTS <= NVK_TGD3D_MAX_HANDLES);
+   HandleWriter lengths(dev, cmd);
    for (uint32_t dirty = dev->dirty & DIRTY_CONSTANTS; dirty; dirty &= dirty - 1) {
       const uint32_t s = __builtin_ctz(dirty) - DIRTY_CONSTANTS_SHIFT;
       StageBindings &stage = dev->stage[s];
@@ -635,6 +639,11 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
             buffer.size = uint32_t(std::min(bytes, res->size - offset));
             buffer_use(dev, res);
          }
+         // Track these even for a regular VS. A native shader can reuse
+         // the same binding without setting cbDirty. Emit changed lengths
+         // only, and use the real range before hardware alignment.
+         if (s == STAGE_VS && dev->vk.GmShader.upload && dev->directSrvs == 32)
+            lengths.set(TGD3D_GM20B_VS_LENGTHS + slot, buffer.size / 16);
       }
    }
    if (count)
