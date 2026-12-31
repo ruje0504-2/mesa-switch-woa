@@ -3707,6 +3707,112 @@ static void gm20b_draw_contract()
    dev.cmd = VK_NULL_HANDLE;
 }
 
+/* Any process asks NVK for the direct draws and for its own shaders, unless
+ * the environment leaves one of them out. What NVK does not grant for this very
+ * device is not used. */
+namespace gm20b_request {
+static bool asked[2], granted;
+static const VkDevice device = handle<VkDevice>(0x20b);
+
+static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *, VkDevice *out)
+{
+   const VkDevice owner = granted ? device : handle<VkDevice>(0x20c);
+   asked[0] = asked[1] = false;
+   for (auto *next = static_cast<const VkBaseInStructure *>(info->pNext); next; next = next->pNext) {
+      switch (int(next->sType)) {
+      case int(VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA): {
+         auto *api = reinterpret_cast<const nvk_tgd3d_gm20b_draw_query *>(next)->api;
+         CHECK(!asked[0] && api->version == NVK_TGD3D_GM20B_DRAW_VERSION && api->size == sizeof(*api) && !api->owner);
+         asked[0] = true;
+         api->owner = owner;
+         api->draw = 1;
+         api->draw_indexed = 2;
+         api->bind = [](VkDevice, VkCommandBuffer, nvk_tgd3d_gm20b_writer *) VKAPI_CALL {};
+         api->prepare = [](VkCommandBuffer) VKAPI_CALL {};
+         break;
+      }
+      case int(VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA): {
+         auto *api = reinterpret_cast<const nvk_tgd3d_gm20b_shader_query *>(next)->api;
+         CHECK(!asked[1] && api->version == NVK_TGD3D_GM20B_SHADER_VERSION && api->size == sizeof(*api) && !api->owner);
+         CHECK(api->program_size == sizeof(tgd3d_gm20b_program));
+         asked[1] = true;
+         api->owner = owner;
+         api->upload = [](VkDevice, const tgd3d_gm20b_program *, VkShaderEXT *) VKAPI_CALL -> VkResult { return VK_ERROR_UNKNOWN; };
+         break;
+      }
+      case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The shaders depend on it.
+         auto *api = reinterpret_cast<const nvk_tgd3d_binding_query *>(next)->api;
+         api->owner = device;
+         api->set_constant_buffers = [](VkCommandBuffer, uint32_t, uint32_t, const nvk_tgd3d_constant_buffer *) VKAPI_CALL {};
+         break;
+      }
+      default: break;
+      }
+   }
+   *out = device;
+   return VK_SUCCESS;
+}
+
+static void contract()
+{
+   static constexpr const wchar_t *names[2] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM"};
+   wchar_t saved[2][16] = {};
+   bool present[2];
+   for (int i = 0; i < 2; i++) {
+      const DWORD length = GetEnvironmentVariableW(names[i], saved[i], 16);
+      CHECK(length < 16);
+      present[i] = length != 0;
+   }
+   VulkanAdapter adapter;
+   adapter.nvk = true;
+   adapter.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
+   adapter.vk.CreateDevice = create;
+   adapter.vk.GetDeviceProcAddr = [](VkDevice, const char *name) VKAPI_CALL -> PFN_vkVoidFunction {
+      if (!strcmp(name, "vkGetDeviceQueue"))
+         return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_vkGetDeviceQueue>(
+            [](VkDevice, uint32_t, uint32_t, VkQueue *queue) VKAPI_CALL { *queue = VK_NULL_HANDLE; }));
+      return []() VKAPI_CALL {}; // Only has to be there.
+   };
+   auto open = [&](VkDeviceApi &api) {
+      VkDevice made = VK_NULL_HANDLE;
+      VkQueue queue;
+      CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
+   };
+   auto set = [&](const wchar_t *draw, const wchar_t *shader) {
+      CHECK(SetEnvironmentVariableW(names[0], draw) || !draw);
+      CHECK(SetEnvironmentVariableW(names[1], shader) || !shader);
+   };
+   static constexpr const wchar_t *off[] = {L"0", L"2", L"yes"};
+   for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"1"}) {
+      for (int without = 0; without < 1 + 2 * 3; without++) { // Nothing, or one of the two in each way.
+         const wchar_t *value[2] = {on, on};
+         if (without) value[(without - 1) / 3] = off[(without - 1) % 3];
+         set(value[0], value[1]);
+         for (int match = 0; match < 2; match++) {
+            granted = match != 0;
+            VkDeviceApi api;
+            open(api);
+            for (int i = 0; i < 2; i++) CHECK(asked[i] == (value[i] == on));
+            CHECK((api.Gm20bDraw.bind != nullptr) == (granted && asked[0]));
+            CHECK((api.GmShader.upload != nullptr) == (granted && asked[1]));
+         }
+      }
+   }
+   set(nullptr, nullptr);
+   granted = true;
+   CHECK(SetEnvironmentVariableW(L"TGD3D_DIRECT_BINDINGS", L"0")); // No buffers for the shaders.
+   VkDeviceApi unbound;
+   open(unbound);
+   CHECK(asked[0] && asked[1] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload);
+   CHECK(SetEnvironmentVariableW(L"TGD3D_DIRECT_BINDINGS", nullptr));
+   adapter.nvk = false; // Another driver is not asked.
+   VkDeviceApi other;
+   open(other);
+   CHECK(!asked[0] && !asked[1] && !other.Gm20bDraw.bind && !other.GmShader.upload);
+   set(present[0] ? saved[0] : nullptr, present[1] ? saved[1] : nullptr);
+}
+}
+
 namespace command_names {
 #define X(n) struct n { static constexpr const char *name = #n; };
 TGD3D_VK_DEVICE_FUNCS(X)
@@ -6754,7 +6860,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();

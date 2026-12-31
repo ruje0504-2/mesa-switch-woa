@@ -322,7 +322,6 @@ struct VulkanAdapter {
     * fence. False only in the controlled test build, where host pointers and
     * a device-local timeline semaphore stand in for both. */
    bool nvk = false;
-   bool desktopCompositor = false;
    char failure[160] = {};
 
    /* Opens the Vulkan driver and selects the physical device with this

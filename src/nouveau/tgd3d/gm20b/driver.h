@@ -36,13 +36,16 @@ struct GmCompiler {
       if (unavailable)
          return GmResult::Failed;
       uint64_t ticks;
-      bool unsupported = false;
-      if ((worker.process || tg_open(&worker)) &&
-          tg_request(&worker, words, count, out, &ticks, &unsupported))
-         return GmResult::Compiled;
-      if (unsupported)
-         return GmResult::Unsupported;
-      /* Process creation denied, helper missing, timeout or protocol mismatch.
+      tg_answer answer = worker.process ? TG_ANSWER_PROGRAM : tg_open(&worker);
+      if (answer == TG_ANSWER_PROGRAM)
+         answer = tg_request(&worker, words, count, out, &ticks);
+      switch (answer) {
+      case TG_ANSWER_PROGRAM: return GmResult::Compiled;
+      case TG_ANSWER_UNSUPPORTED: return GmResult::Unsupported;
+      case TG_ANSWER_LATE: return GmResult::Failed;
+      case TG_ANSWER_LOST: break;
+      }
+      /* Process creation denied, helper missing, gone or of another version.
        * Do not retry on every shader. No wait during device teardown. */
       unavailable = true;
       tg_close(&worker, false);

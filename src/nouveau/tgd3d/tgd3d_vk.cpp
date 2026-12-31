@@ -598,13 +598,13 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    }
    nvk_tgd3d_gm20b_shader_api shader_api = {};
    nvk_tgd3d_gm20b_shader_query shader_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA};
-   /* Default only for the compositor identified by the full system
-    * image path when the adapter was opened. Both paths have independent
-    * overrides for A/B runs. An invalid nonempty value disables a path. */
-   auto request_gm20b = [&](const wchar_t *name) {
+   /* Every process asks for both paths, and NVK grants them for the chips
+    * whose commands and shaders they consist of. Each can be left out for
+    * comparisons: any value but 1 does that. */
+   auto request_gm20b = [](const wchar_t *name) {
       wchar_t setting[2] = {};
       const DWORD length = GetEnvironmentVariableW(name, setting, 2);
-      return length ? (length == 1 && setting[0] == L'1') : desktopCompositor;
+      return !length || (length == 1 && setting[0] == L'1');
    };
    if (nvk && request_gm20b(L"TGD3D_GM20B_UAM")) {
       shader_api.version = NVK_TGD3D_GM20B_SHADER_VERSION;

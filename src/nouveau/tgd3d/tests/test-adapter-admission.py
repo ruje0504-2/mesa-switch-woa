@@ -35,7 +35,7 @@ struct D3DDDI_ADAPTERCALLBACKS {Query pfnQueryAdapterInfoCb;};
 static tg_gpu_adapter_info returned;
 static unsigned opened,closed,live,referenced;static HRESULT query_status,open_status;static bool ref_ok;
 struct Adapter {
- struct Vulkan {struct Caps {unsigned formatA8{},maintenance5{},apiVersion{};} caps;bool nvk{true},desktopCompositor{};const char *failure="";
+ struct Vulkan {struct Caps {unsigned formatA8{},maintenance5{},apiVersion{};} caps;bool nvk{true};const char *failure="";
   HRESULT open(uint64_t luid){assert(luid==7);++opened;return open_status;}
   void close(){++closed;}
  } vk;
@@ -84,12 +84,12 @@ int main(){
     case 13:cb.pfnQueryAdapterInfoCb=nullptr;break;
    }
    HRESULT h=open_native_adapter((void*)1,&cb,&adapter);
-   if(!failure){assert(h==0 && adapter && opened==1 && live==1 && referenced==1);assert(adapter->info.chipset==chip);assert(!adapter->vk.desktopCompositor && !adapter->desktopMpo3Ddi);delete adapter;}
+   if(!failure){assert(h==0 && adapter && opened==1 && live==1 && referenced==1);assert(adapter->info.chipset==chip);assert(!adapter->desktopMpo3Ddi);delete adapter;}
    else {assert(h<0 && !adapter && !live);if(failure==11)assert(opened==1&&!referenced);else if(failure==12)assert(opened==1&&closed==1&&referenced==1);else assert(!opened&&!referenced);}
    cb.pfnQueryAdapterInfoCb=query;++cases;
   }
   reset(chip);compositor=true;Adapter *adapter=nullptr;
-  assert(open_native_adapter((void*)1,&cb,&adapter)==0 && adapter && adapter->vk.desktopCompositor && adapter->desktopMpo3Ddi);
+  assert(open_native_adapter((void*)1,&cb,&adapter)==0 && adapter && adapter->desktopMpo3Ddi);
   delete adapter;compositor=false;++cases;
  }
  puts("PASS: production T210/T210B01 native adapter admission, invalid identities/ABI/callbacks, loader rollback and compositor (30 host controls)");
