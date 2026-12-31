@@ -49,13 +49,16 @@ program. Supported clients are `i686`, `x86_64`, `arm64ec` and `aarch64`.
 Run `test-gm20b-i686.exe` next to `tg-compiler-arm64.exe` on Windows on Arm.
 This checks IPC, the unsupported-shader case, repeated hits and shutdown
 without a graphics device or a service. `test-gm20b-late-i686.exe` stands
-in for the helper itself, so run it in a directory of its own, on any
-Windows. It checks slow, missing, hanging and terminated helpers.
+in for the helper itself and runs on any Windows. It works with copies of
+itself in a new directory for temporary files, which it removes, and leaves
+a helper beside it alone. It checks slow, missing, hanging and terminated
+helpers, answers to another question or of another version, and that no
+helper outlives its client.
 
 For driver tests use the built helper beside the matched UMD, in a
 trusted driver directory. Set `TGD3D_GM20B_UAM=0` in the environment of a
-test process before device creation for a baseline. Without the setting,
-or with 1, the compiler is used.
+test process before device creation for a baseline. The compiler is used if
+the variable does not exist, is empty or is 1. Any other value turns it off.
 The working directory and executable search path do not select the helper.
 If the device cannot negotiate direct constant-buffer bindings, or if
 spawning the helper is unavailable, use the normal path.
@@ -67,14 +70,18 @@ spawning the helper is unavailable, use the normal path.
   most 128 positive or negative entries. Each import makes a fresh
   device-owned shader. There is no disk cache for native machine code.
 * A single worker serializes compilation requests. Anonymous events and
-  a bounded mapping carry fixed-width data. An inherited process handle
-  lets the worker exit if the parent disappears. A transport failure
-  disables further requests for this lifetime. The client waits up to
-  400 ms for the worker handshake and 80 ms for a compilation reply.
-  If that is not enough the regular path compiles this shader, and also
-  the ones after it, without another wait, until the worker has caught up.
-  After ten seconds it is given up. The last device signals
-  shutdown without blocking in teardown.
+  a bounded mapping carry fixed-width data. A transport failure, or an
+  answer with another sequence number or version, disables further requests
+  for this lifetime. The client waits up to 400 ms for the worker handshake
+  and 80 ms for a compilation reply. If that is not enough the regular path
+  compiles this shader, and also the ones after it, without another wait,
+  until the worker has caught up.
+* The worker is created in a job of its own, which ends it as soon as the
+  last device is destroyed or the client process is gone, even in the middle
+  of a compilation. Teardown does not wait for that. A compilation which
+  takes more than ten seconds ends the worker from inside, whether or not
+  there is another request, and the next request finds that out. Without a
+  job there is no worker, and the regular path compiles all shaders.
 * Up to 256 tokens, 16 registers per side, 16 temporaries, 48 instructions
   before lowering, 32 immediate vectors including generated bounds.
   D3D b0 through b13 map to Maxwell c2 through c15. VS declarations
@@ -84,7 +91,7 @@ spawning the helper is unavailable, use the normal path.
   240 through 253 after the graphics texture handles. Check both the
   declaration and bound size before scaling the index. Out-of-range
   indirect loads select element zero then mask all components to zero.
-  Helper protocol 0x55020004 requires the matching length table.
+  Helper protocol 0x55020005 requires the matching length table.
   The PS continues to require static indices.
   The supported operations include MOV, ADD, IADD, ITOF, MUL, MAD, DIV, GE, NE, DP2
   through DP4, MIN, MAX, SQRT and a limited set of bit operations and

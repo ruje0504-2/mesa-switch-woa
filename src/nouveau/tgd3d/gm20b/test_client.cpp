@@ -23,7 +23,7 @@ int main()
       }
    };
    if (tg_open(&worker) != TG_ANSWER_PROGRAM) {
-      tg_close(&worker, true);
+      tg_close(&worker);
       std::fprintf(stderr, "Could not start ARM64 compiler\n");
       return 1;
    }
@@ -48,7 +48,11 @@ int main()
       }
       if (requests != before + 1) valid = false;
    }
-   if (!tg_close(&worker, true)) return 2;
+   HANDLE process;
+   if (!DuplicateHandle(GetCurrentProcess(), worker.process, GetCurrentProcess(), &process, SYNCHRONIZE, FALSE, 0))
+      return 2;
+   tg_close(&worker);
+   if (WaitForSingleObject(process, 2500) != WAIT_OBJECT_0) return 2;
    if (!valid) return 3;
    std::printf("PASS ARM64 compiler requests=%u cache=448 fallback=1\n", requests);
 }
