@@ -13,12 +13,20 @@ extern "C" {
  * first vertex if there are no indices. */
 #define TGD3D_GM20B_ROOT_BASE_VERTEX 0
 
+/* Inline image and sampler descriptors. Verified against NVK and DDI
+ * layout at compile time. Each hardware handle occupies a single word. */
+#define TGD3D_GM20B_ROOT_HANDLES 768u
+#define TGD3D_GM20B_PS_HANDLE 96u
+#define TGD3D_GM20B_SAMPLERS 16u
+
 /* Native GM20B code. The hardware reads a 20-word SPH immediately before
  * the first scheduling word. Code storage starts at a 128-byte boundary. */
 struct tgd3d_gm20b_program {
    uint32_t vertex;
    uint32_t inputs, outputs;
-   uint32_t vertex_id, position; /* Register plus one, or zero if unused. */
+   /* Register plus one, or zero if unused. Position is the output of a
+    * VS or the window-space input of a PS. */
+   uint32_t vertex_id, position;
    uint8_t input_mask[16], output_mask[16];
    /* Statically indexed D3D b0..b13 use c[2]..c[15] on Maxwell.
     * Sizes are in 16-byte vectors. A zero denotes an unused binding. */
@@ -26,7 +34,7 @@ struct tgd3d_gm20b_program {
    uint32_t gprs;
    uint32_t code_bytes, instructions;
    uint32_t sph[20];
-   uint32_t reserved; /* Fixed offset for the first 64-bit word on all ABIs. */
+   uint16_t images, samplers;   /* Regular Texture2D and sampler slots read by a PS. */
    uint64_t code[512];
 };
 

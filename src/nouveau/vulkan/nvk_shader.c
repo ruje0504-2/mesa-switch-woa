@@ -1293,7 +1293,9 @@ nvk_gm20b_shader(VkDevice owner, const struct tgd3d_gm20b_program *p,
    if (!out)
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    *out = VK_NULL_HANDLE;
-   if (!p || !dev->nvkmd || p->vertex > 1 || p->reserved ||
+   if (!p || !dev->nvkmd || p->vertex > 1 ||
+       (p->vertex && (p->images || p->samplers)) ||
+       (!!p->images != !!p->samplers) ||
        p->gprs < 4 || p->gprs > 255 ||
        !p->code_bytes || p->code_bytes > sizeof(p->code) ||
        (p->code_bytes & 63) || !p->instructions ||
@@ -1313,6 +1315,8 @@ nvk_gm20b_shader(VkDevice owner, const struct tgd3d_gm20b_program *p,
    STATIC_ASSERT(3 * ARRAY_SIZE(p->cb_vectors) <= NVK_TGD3D_MAX_CONSTANT_BUFFERS);
    STATIC_ASSERT(sizeof(p->sph) == GF100_SHADER_HEADER_SIZE);
    STATIC_ASSERT(nvk_root_descriptor_offset(draw.vs.base_vertex) == TGD3D_GM20B_ROOT_BASE_VERTEX);
+   STATIC_ASSERT(nvk_root_descriptor_offset(dynamic_buffers) == TGD3D_GM20B_ROOT_HANDLES);
+   STATIC_ASSERT(TGD3D_GM20B_PS_HANDLE + TGD3D_GM20B_SAMPLERS + 16 <= NVK_TGD3D_MAX_HANDLES);
    for (uint32_t i = 0; i < ARRAY_SIZE(p->cb_vectors); ++i) {
       if (!p->cb_vectors[i])
          continue;

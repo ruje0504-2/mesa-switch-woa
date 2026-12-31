@@ -66,8 +66,22 @@ spawning the helper is unavailable, use the normal path.
   draw sees the unadjusted indices.
 * The declarations and DDI signatures must agree. Variants with stream
   output, numeric overrides or unsupported resources take the normal
-  path. D3D9, compute, tessellation, texture sampling and branch-heavy
-  shaders are outside this first subset.
+  path. D3D9, compute, tessellation and branch-heavy shaders are outside
+  this subset.
+* Pixel shaders may also use ordinary float Texture2D samples at static
+  slots t0..t15 and s0..s15 with implicit derivatives, unmodified RGBA
+  results and a complete four-channel destination. Coordinates can come
+  from interpolated inputs or window-space SV_Position.xy. Comparison
+  samplers, arrays, sample offsets, dynamic indexing, conversions of
+  return type and unsupported swizzles still use normal translation.
+* The GM20B root table carries separate image and sampler handles.
+  The compiler combines them through the existing UAM lowering. NVK
+  checks the root offset and tgd3d checks the slot layout before import.
+  Rebuild the helper, UMD and NVK together when changing these bindings.
+  No texture data passes through the helper.
+* With submission timing enabled, event 59 reports the submit sequence
+  and the number of draws using an imported vertex or pixel program in
+  the high or low 32 bits. These counts may overlap.
 * Trace event 58 reports native imports. The low word of arg0 is the
   stage. For S_OK, bit 32 of arg1 indicates a cache hit and its low word
   is the code size. S_FALSE means fallback. Count successful imports

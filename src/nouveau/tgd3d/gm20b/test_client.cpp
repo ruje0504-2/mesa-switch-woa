@@ -28,9 +28,12 @@ int main()
    }
    tgd3d_gm20b_program p{};
    bool valid = true;
-   for (auto code : { rect_vs, rect_ps, cb_ps, cb13_3, uv_vs, tex_ps }) {
+   uint32_t shadow[sizeof(tex_ps) / sizeof(uint32_t)];
+   memcpy(shadow, tex_ps, sizeof(shadow));
+   shadow[3] |= 1u << 11; // comparison samplers use the regular path
+   for (auto code : { rect_vs, rect_ps, cb_ps, cb13_3, uv_vs, tex_ps, (const uint32_t *)shadow }) {
       bool vertex = (code[0] >> 16) != 0;
-      bool unsupported = code == tex_ps;
+      bool unsupported = code == shadow;
       unsigned before = requests;
       auto first = cache.get(code, code[1], vertex, p, compile);
       if (first != (unsupported ? GmResult::Unsupported : GmResult::Compiled)) {
@@ -46,5 +49,5 @@ int main()
    }
    if (!tg_close(&worker, true)) return 2;
    if (!valid) return 3;
-   std::printf("PASS ARM64 compiler requests=%u cache=384 fallback=1\n", requests);
+   std::printf("PASS ARM64 compiler requests=%u cache=448 fallback=1\n", requests);
 }

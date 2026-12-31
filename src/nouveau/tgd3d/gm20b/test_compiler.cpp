@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 static void miss(const uint32_t *tokens, uint32_t n, bool vs)
 {
@@ -33,7 +34,8 @@ static tgd3d_gm20b_program exercise(const uint32_t (&tokens)[N])
    assert(p.vertex == unsigned(vs) && p.instructions && p.gprs >= 4 && p.gprs <= 255);
    assert(p.code_bytes && !(p.code_bytes % 64) && p.code_bytes <= sizeof(p.code));
    assert(p.sph[0] == (vs ? 0x00060461u : 0x00065462u));
-   assert(!p.reserved);
+   assert(bool(p.images) == bool(p.samplers));
+   assert(!vs || !p.images);
    return p;
 }
 
@@ -48,7 +50,32 @@ int main()
    assert(exercise(cb13_3).cb_vectors[13] == 4);
    auto uv = exercise(uv_vs);
    assert(uv.vertex && uv.output_mask[1] == 3);
-   miss(tex_ps, tex_ps[1], false);
+   auto sample = exercise(tex_ps);
+   assert(sample.images == 1 && sample.samplers == 1 && sample.inputs == 1);
+   uint32_t other[sizeof(tex_ps) / sizeof(uint32_t)];
+   memcpy(other, tex_ps, sizeof(other));
+   other[5] = other[26] = 15; // s15
+   other[8] = other[24] = 7;  // t7
+   auto slots = exercise(other);
+   assert(slots.images == (1 << 7) && slots.samplers == (1 << 15));
+   for (unsigned word : { 3u, 5u, 6u, 7u, 8u, 9u, 17u, 18u, 23u, 24u, 25u, 26u }) {
+      memcpy(other, tex_ps, sizeof(other));
+      other[word] ^= 0x800;
+      miss(other, other[1], false);
+   }
+
+   // SM4, window-space xy and an unextended sample.
+   static const uint32_t screen[] = {
+      0x00000040u, 26, 0x0300005au, 0x00106000u, 0,
+      0x04001858u, 0x00107000u, 0, 0x5555,
+      0x04002064u, 0x00101032u, 0, 1,
+      0x03000065u, 0x001020f2u, 0,
+      0x09000045u, 0x001020f2u, 0, 0x00101046u, 0, 0x00107e46u, 0, 0x00106000u, 0,
+      0x0100003eu
+   };
+   auto xy = exercise(screen);
+   assert(xy.inputs == 1 && xy.position == 1 && xy.input_mask[0] == 3 && xy.images == 1);
+   assert((xy.sph[5] >> 28 & 3) == 3);
    uint32_t copy[sizeof(cb_ps)/sizeof(*cb_ps)];
    memcpy(copy, cb_ps, sizeof(cb_ps));
    copy[5] = 14; /* binding out of range */

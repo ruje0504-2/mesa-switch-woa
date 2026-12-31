@@ -22,7 +22,8 @@ namespace {
 enum {
    ADD = 0, BIT_AND = 1, DP2 = 15, DP3 = 16, DP4 = 17, ISHL = 41,
    MAD = 50, MOV = 54, MUL = 56, RET = 62, UTOF = 86, BFI = 140,
-   DCL_CBUFFER = 89, DCL_INPUT = 95, DCL_INPUT_SGV = 96, DCL_INPUT_PS = 98, DCL_OUTPUT = 101,
+   SAMPLE = 69, DCL_RESOURCE = 88, DCL_CBUFFER = 89, DCL_SAMPLER = 90,
+   DCL_INPUT = 95, DCL_INPUT_SGV = 96, DCL_INPUT_PS = 98, DCL_INPUT_PS_SIV = 100, DCL_OUTPUT = 101,
    DCL_OUTPUT_SIV = 103, DCL_TEMPS = 104, DCL_GLOBAL_FLAGS = 106,
    MAX_REG = 16, MAX_TEMPS = 16, MAX_WORDS = 256,
 };
@@ -44,6 +45,8 @@ struct Frontend {
    int position = -1, vertex_id = -1;
    bool sm5;
    uint16_t cb_vectors[14] = {};
+   uint16_t images = 0, samplers = 0;
+   uint16_t used_images = 0, used_samplers = 0;
    unsigned temps = 0;
    uint8_t input_mask[MAX_REG] = {}, output_mask[MAX_REG] = {};
    unsigned temp[MAX_TEMPS] = {}, out[MAX_REG] = {};
@@ -81,6 +84,34 @@ struct Frontend {
          return false;
       const unsigned r = cur[1];
       const uint32_t bit = 1u << r;
+      if (op == DCL_RESOURCE) {
+         /* One ordinary, float-returning Texture2D. No array, multisample,
+          * typed integer return, UAV, relative indexing or nonzero space. */
+         if (vertex || n != 3 || flags != (3u << 11) || cur[0] != 0x00107000 ||
+             cur[2] != 0x5555 || (images & bit))
+            return false;
+         images |= bit;
+         cur = end;
+         return true;
+      }
+      if (op == DCL_SAMPLER) {
+         if (vertex || n != 2 || flags || cur[0] != 0x00106000 || (samplers & bit))
+            return false;
+         samplers |= bit;
+         cur = end;
+         return true;
+      }
+      if (op == DCL_INPUT_PS_SIV) {
+         /* SV_Position.xy, noperspective at the pixel center. */
+         if (vertex || position >= 0 || flags != (4u << 11) || n != 3 ||
+             cur[0] != 0x00101032 || cur[2] != 1 || (inputs & bit))
+            return false;
+         position = int(r);
+         input_mask[r] = 3;
+         inputs |= bit;
+         cur = end;
+         return true;
+      }
       if (op == DCL_INPUT_SGV) {
          if (!vertex || vertex_id >= 0 || flags || n != 3 || cur[0] != 0x00101012 ||
              cur[2] != 6 /* SV_VertexID */ || (inputs & bit))
@@ -190,6 +221,14 @@ struct Frontend {
 
    bool execute(unsigned op, unsigned flags)
    {
+      if (op == SAMPLE && flags == 0x80000000u) {
+         /* SM5 extended tokens: dimension Texture2D and float4 return.
+          * Reject sample offsets and any other extensions. */
+         if (!sm5 || end - cur < 2 || cur[0] != 0x800000c2 || cur[1] != 0x00155543)
+            return false;
+         cur += 2;
+         flags = 0;
+      }
       if (end - cur < 2 || count == 48)
          return false;
       const uint32_t dst = *cur++, r = *cur++;
@@ -206,6 +245,26 @@ struct Frontend {
       if (ins.file == TGSI_FILE_OUTPUT && (ins.mask & ~output_mask[r]))
          return false;
       ins.index = r;
+      if (op == SAMPLE) {
+         if (vertex || flags || ins.mask != 15 || !source(ins.src[0], 3) ||
+             end - cur != 4 || cur[0] != 0x00107e46 || cur[2] != 0x00106000)
+            return false;
+         const unsigned image = cur[1], sampler = cur[3];
+         if (image >= 16 || sampler >= 16 || !(images & (1u << image)) ||
+             !(samplers & (1u << sampler)))
+            return false;
+         used_images |= 1u << image;
+         used_samplers |= 1u << sampler;
+         /* UAM lowers separate resource and sampler slots to a combined
+          * Maxwell texture handle. Samplers run in reverse before images. */
+         ins.opcode = TGSI_OPCODE_SAMPLE;
+         ins.nsrc = 3;
+         ins.src[1] = {TGSI_FILE_SAMPLER, 0xe4, 0, 0, uint16_t(TGD3D_GM20B_SAMPLERS + image)};
+         ins.src[2] = {TGSI_FILE_SAMPLER, 0xe4, 0, 0, uint16_t(TGD3D_GM20B_SAMPLERS - 1 - sampler)};
+         (ins.file == TGSI_FILE_TEMPORARY ? temp[r] : out[r]) |= ins.mask;
+         cur = end;
+         return true;
+      }
       const bool fp = op != UTOF && op != ISHL && op != BFI && op != BIT_AND;
       if ((flags && (!fp || flags != (1u << 13))) || (op == BFI && !sm5))
          return false;
@@ -281,7 +340,8 @@ struct Frontend {
          end = cur + (length - 1);
          if (op == RET)
             return !flags && length == 1 && cur == limit && finish();
-         if (op == DCL_CBUFFER || (op >= DCL_INPUT && op <= DCL_GLOBAL_FLAGS)) {
+         if ((op >= DCL_RESOURCE && op <= DCL_SAMPLER) ||
+             (op >= DCL_INPUT && op <= DCL_GLOBAL_FLAGS)) {
             if (body || !declare(op, flags))
                return false;
          } else {
@@ -337,7 +397,9 @@ struct Tokens {
             d.Range.First = d.Range.Last = reg;
             if (!input || !f.vertex) {
                d.Declaration.Semantic = 1;
-               if (input || (f.vertex && int(reg) != f.position)) {
+               if (input && int(reg) == f.position) {
+                  d.Semantic.Name = TGSI_SEMANTIC_POSITION;
+               } else if (input || (f.vertex && int(reg) != f.position)) {
                   d.Semantic.Name = TGSI_SEMANTIC_GENERIC;
                   d.Semantic.Index = reg;
                } else {
@@ -346,11 +408,27 @@ struct Tokens {
             }
             if (input && !f.vertex) {
                d.Declaration.Interpolate = 1;
-               d.Interp.Interpolate = TGSI_INTERPOLATE_PERSPECTIVE;
+               d.Interp.Interpolate = int(reg) == f.position ?
+                  TGSI_INTERPOLATE_LINEAR : TGSI_INTERPOLATE_PERSPECTIVE;
             }
             if (!add(d, tgsi_build_full_declaration))
                return false;
          }
+      }
+      /* For SAMPLE the two sampler-file operands are the indices of
+       * the corresponding hardware descriptors, not D3D slot numbers. */
+      for (unsigned i = 0; i < 16; ++i) {
+         const unsigned bit = 1u << i;
+         auto declare_handle = [&](unsigned index) {
+            auto d = tgsi_default_full_declaration();
+            d.Declaration.File = TGSI_FILE_SAMPLER;
+            d.Range.First = d.Range.Last = index;
+            return add(d, tgsi_build_full_declaration);
+         };
+         if ((f.used_images & bit) && !declare_handle(TGD3D_GM20B_SAMPLERS + i))
+            return false;
+         if ((f.used_samplers & bit) && !declare_handle(TGD3D_GM20B_SAMPLERS - 1 - i))
+            return false;
       }
       const bool vertex_id = f.vertex_id >= 0;
       const unsigned temps = f.temps + vertex_id;
@@ -414,6 +492,10 @@ struct Tokens {
          const auto &op = f.ops[i];
          auto t = tgsi_default_full_instruction();
          t.Instruction.Opcode = op.opcode;
+         if (op.opcode == TGSI_OPCODE_SAMPLE) {
+            t.Instruction.Texture = 1;
+            t.Texture.Texture = TGSI_TEXTURE_2D;
+         }
          t.Instruction.NumDstRegs = 1;
          t.Instruction.NumSrcRegs = op.nsrc;
          t.Instruction.Precise = !f.refactor;
@@ -465,11 +547,13 @@ static int assign_slots(nv50_ir_prog_info *info)
     * including gaps. Hardware attribute addresses are in dwords. */
    for (unsigned i = 0; i < info->numInputs; ++i) {
       auto &v = info->in[i];
-      if (v.mask && !vertex && (v.sn != TGSI_SEMANTIC_GENERIC ||
-          v.si != i || v.linear || v.flat || v.centroid))
+      const bool xy = !vertex && v.sn == TGSI_SEMANTIC_POSITION;
+      if (v.mask && !vertex && (v.flat || v.centroid ||
+          (xy ? (v.si || !v.linear || (v.mask & ~3u)) :
+                (v.sn != TGSI_SEMANTIC_GENERIC || v.si != i || v.linear))))
          return -1;
       for (unsigned k = 0; k < 4; ++k)
-         v.slot[k] = 32 + 4 * i + k;
+         v.slot[k] = (xy ? 28 : 32 + 4 * i) + k;
    }
    for (unsigned i = 0; i < info->numOutputs; ++i) {
       auto &v = info->out[i];
@@ -516,6 +600,8 @@ static bool assemble(const Frontend &f, const nv50_ir_prog_info &info,
    memcpy(out->output_mask, f.output_mask, sizeof(f.output_mask));
    out->inputs = f.inputs;
    out->outputs = f.outputs;
+   out->images = f.used_images;
+   out->samplers = f.used_samplers;
    memcpy(out->cb_vectors, f.cb_vectors, sizeof(f.cb_vectors));
 
    /* SPH version 3, Maxwell ISA. No local memory or culling. */
@@ -529,6 +615,8 @@ static bool assemble(const Frontend &f, const nv50_ir_prog_info &info,
       const auto &v = info.in[i];
       if (f.vertex) {
          out->sph[6 + i / 8] |= unsigned(v.mask) << ((i % 8) * 4);
+      } else if (int(i) == f.position) {
+         out->sph[5] |= unsigned(v.mask) << 28;
       } else {
          for (unsigned k = 0; k < 4; ++k)
             if (v.mask & (1u << k))
@@ -606,6 +694,7 @@ tgd3d_gm20b_compile_dxbc(const uint32_t *tokens, uint32_t count, bool vertex,
    info.bin.source = tgsi.data;
    info.io.auxCBSlot = 17; /* c[0], see UAM's numbering of constant buffers */
    info.io.drawInfoBase = TGD3D_GM20B_ROOT_BASE_VERTEX;
+   info.io.texBindBase = TGD3D_GM20B_ROOT_HANDLES + 4 * TGD3D_GM20B_PS_HANDLE;
    info.assignSlots = assign_slots;
    if (nv50_ir_generate_code(&info) < 0)
       return false;

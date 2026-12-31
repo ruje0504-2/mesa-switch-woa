@@ -512,9 +512,23 @@ static bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
 {
    const bool vs = s.stage == STAGE_VS;
    if (p.vertex != unsigned(vs) || p.position > 16 || p.vertex_id > 16 ||
-       vs != bool(p.position) || (!vs && (p.vertex_id || p.outputs != 1)) ||
+       (vs && (!p.position || p.images || p.samplers)) ||
+       (!vs && (p.vertex_id || p.outputs != 1)) ||
        (p.inputs | p.outputs) >= (1u << 16))
       return false;
+   if (p.images || p.samplers) {
+      /* D3D9 and partial binding tables may have different strides.
+       * Check both ends of each range before accepting a sampled program. */
+      const Device *dev = s.dev;
+      constexpr uint32_t base = TGD3D_GM20B_PS_HANDLE;
+      static_assert(D3D_SAMPLER_SLOTS == TGD3D_GM20B_SAMPLERS);
+      if (!p.images || !p.samplers || dev->directSrvs < 16 ||
+          direct_srv_binding(dev, STAGE_PS, 0) != base + 16 ||
+          direct_srv_binding(dev, STAGE_PS, 15) != base + 31 ||
+          direct_sampler_binding(dev, STAGE_PS, 0) != base + 15 ||
+          direct_sampler_binding(dev, STAGE_PS, 15) != base)
+         return false;
+   }
    for (unsigned side = 0; side < 2; ++side) {
       const auto &entries = side ? s.outputs : s.inputs;
       const uint8_t *masks = side ? p.output_mask : p.input_mask;
@@ -523,7 +537,7 @@ static bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
          if (e.Register >= 16 || !e.Mask || (e.Mask & ~15u) || (seen[e.Register] & e.Mask))
             return false;
          const bool vertex_id = !side && p.vertex_id == e.Register + 1;
-         const bool position = side && p.position == e.Register + 1;
+         const bool position = (bool(side) == vs) && p.position == e.Register + 1;
          if (e.SystemValue != (vertex_id ? D3D10_SB_NAME_VERTEX_ID :
                               position ? D3D10_SB_NAME_POSITION : D3D10_SB_NAME_UNDEFINED))
             return false;
@@ -653,6 +667,10 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
                shader->outputRegisters = p.outputs;
             for (unsigned i = 0; i < D3D_CB_SLOTS; ++i)
                if (p.cb_vectors[i]) shader->cbMask |= 1u << i;
+            shader->samplerMask |= p.samplers;
+            shader->srvMask[0] |= p.images;
+            for (uint32_t bits = p.images; bits; bits &= bits - 1)
+               shader->srvKind[__builtin_ctz(bits)] = srv_kind_flat;
             shader->srvs_known();
             shader->reflected = true;
             shader->gm20bBase = handle;

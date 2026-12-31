@@ -270,7 +270,7 @@ struct nvk_tgd3d_additional_state_query {
  * program synchronously and returns an ordinary device-owned shader object.
  * No shader object or address is transferable across devices. */
 struct tgd3d_gm20b_program;
-#define NVK_TGD3D_GM20B_SHADER_VERSION 1u
+#define NVK_TGD3D_GM20B_SHADER_VERSION 2u
 typedef VkResult (VKAPI_PTR *PFN_nvk_tgd3d_gm20b_shader)(
    VkDevice device, const struct tgd3d_gm20b_program *program, VkShaderEXT *out);
 struct nvk_tgd3d_gm20b_shader_api {
