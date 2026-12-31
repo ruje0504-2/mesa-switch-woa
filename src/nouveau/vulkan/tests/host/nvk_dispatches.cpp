@@ -540,8 +540,8 @@ Dispatches::check(const ExpectedDispatch &want, const uint32_t *qmd, StreamBindi
    const uint32_t push = nvk_probe_root_push(), base = nvk_probe_root_base_group(),
                   count = nvk_probe_root_group_count();
    uint32_t pushes_read = 0, others_read = 0;
-   stream_root_reads(probe, [&](uint32_t offset, uint32_t bytes) {
-      for (uint32_t b = offset; b < offset + bytes; b += 4) {
+   const bool listed = stream_root_reads(probe, [&](uint32_t offset, uint32_t bytes) {
+      for (uint32_t b = offset & ~3u; b < offset + bytes; b += 4) {
          uint32_t expect;
          const char *what;
          if (b >= push && b < push + sizeof(state.push)) {
@@ -564,6 +564,8 @@ Dispatches::check(const ExpectedDispatch &want, const uint32_t *qmd, StreamBindi
             wrong = text("%s at %x is %x instead of %x", what, b, got, expect);
       }
    });
+   if (!listed)
+      return text("%s has no listing", shader.name);
    if ((push_words(shader.reads) & ~pushes_read) || (shader.reads & (CS_GROUP | CS_COUNT) & ~others_read))
       return text("%s was compiled without some of what it reads", shader.name);
 

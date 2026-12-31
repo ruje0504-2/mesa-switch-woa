@@ -10,6 +10,8 @@
 #include "stream_model.h"
 
 #include <functional>
+#include <string>
+#include <vector>
 
 extern "C" {
 #include "nvk_probe.h"
@@ -22,13 +24,26 @@ struct StreamUbo {
    bool read = true;      /* false: the compiled shader does not look at it */
 };
 
-/* Goes through all reads of the root table in NAK's listing, or in the code if
- * another compiler made the shader, which is what the hardware will do. False
- * if there is neither. */
+/* Goes through all reads of the root table in NAK's listing, which is what the
+ * hardware will do. False if the shader was compiled without keeping one. */
 bool stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read);
-/* The same from the code, whether there is a listing or not */
+/* The same from the code, which is all that there is of the shaders of other
+ * compilers. False if there is none. */
 bool stream_code_root_reads(const nvk_probe_shader &shader,
                             const std::function<void(uint32_t offset, uint32_t bytes)> &read);
+/* Where both do not have the same reads, or empty. */
+std::string stream_root_reads_differ(const nvk_probe_shader &shader);
+
+/* What these are made of: one entry for each instruction which reads. If the
+ * place depends on a register that is all behind it in the same part. */
+struct RootRead {
+   uint32_t offset, bytes;
+   bool operator==(const RootRead &o) const { return offset == o.offset && bytes == o.bytes; }
+   bool operator<(const RootRead &o) const { return offset != o.offset ? offset < o.offset : bytes < o.bytes; }
+};
+std::vector<RootRead> root_reads_of_listing(const char *text);
+std::vector<RootRead> root_reads_of_code(const uint64_t *code, uint32_t bytes);
+std::string root_reads_differ(std::vector<RootRead> listing, std::vector<RootRead> code);
 
 class StreamBindings {
 public:

@@ -112,6 +112,9 @@ protected:
    /* Before a draw or a clear writes to a surface, have the draws which sample
     * it and all copies been waited for? Its texels are unknown afterwards. */
    void write_surface(uint64_t address, const char *what);
+   /* All reads of the root table: NAK lists them, of UAM's shaders there only
+    * is the code. */
+   void root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read);
    /* What a shader loads to address a texture, a texel buffer or a sampler. */
    enum class Slot { Sampler, Image, Buffer };
    struct SlotWord {

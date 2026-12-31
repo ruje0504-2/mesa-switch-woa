@@ -1,34 +1,115 @@
 /* SPDX-License-Identifier: MIT */
 #include "stream_bindings.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+/* Do the operands of an instruction have 64 bits? These are for doubles, or
+ * convert from such a type. */
+static bool
+wide_operands(uint64_t word)
+{
+   static constexpr struct { uint16_t op, mask; } doubles[] = {
+      {0x4c50, 0xfff8} /* dmnmx */, {0x4c70, 0xfff8} /* dadd */, {0x4c80, 0xfff8} /* dmul */,
+      {0x4b70, 0xfff0} /* dfma */, {0x5370, 0xfff0} /* dfma */, {0x4b80, 0xfff0} /* dsetp */};
+   static constexpr uint16_t conversions[] = {0x4ca8 /* f2f */, 0x4cb0 /* f2i */, 0x4cb8 /* i2f */, 0x4ce0 /* i2i */};
+   const uint16_t op = word >> 48;
+   for (const auto &d : doubles)
+      if ((op & d.mask) == d.op) return true;
+   for (const uint16_t c : conversions)
+      if ((op & 0xfff8) == c) return (word >> 10 & 3) == 3;
+   return false;
+}
+
 /* Maxwell's encoding: constants are an operand of most instructions, LDC loads
  * them with an offset from a register. */
-bool
-stream_code_root_reads(const nvk_probe_shader &shader,
-                       const std::function<void(uint32_t offset, uint32_t bytes)> &read)
+std::vector<RootRead>
+root_reads_of_code(const uint64_t *code, uint32_t bytes)
 {
-   uint32_t bytes = 0;
-   const uint64_t *code = nvk_probe_shader_code(&shader, &bytes);
-   for (uint32_t i = 0; code && i < bytes / 8; i++) {
+   static constexpr uint8_t widths[8] = {1, 1, 2, 2, 4, 8, 16, 0};
+   std::vector<RootRead> reads;
+   for (uint32_t i = 0; i < bytes / 8; i++) {
       if (i % 4 == 0) /* schedules the three which follow */
          continue;
       const uint64_t word = code[i];
       const uint32_t op = word >> 48;
       if (op >> 12 == 0x4 || op >> 8 == 0x51 || op >> 8 == 0x52 || op >> 8 == 0x53) {
          if ((word >> 34 & 0x1f) == 0)
-            read((word >> 20 & 0x3fff) * 4, 4);
+            reads.push_back({uint32_t(word >> 20 & 0x3fff) * 4, wide_operands(word) ? 8u : 4u});
       } else if ((op & 0xfff8) == 0xef90 && (word >> 36 & 0x1f) == 0) {
-         const uint32_t offset = word >> 20 & 0xffff, size = op & 7;
-         read(offset, (word >> 8 & 0xff) != 0xff ? nvk_probe_root_part_end(offset) - offset :
-                      size == 6 ? 16 : size == 5 ? 8 : 4);
+         const uint32_t offset = word >> 20 & 0xffff;
+         reads.push_back({offset, (word >> 8 & 0xff) != 0xff ? nvk_probe_root_part_end(offset) - offset : widths[op & 7]});
       }
    }
-   return code != nullptr;
+   return reads;
+}
+
+/* The same width from the name of an instruction, with its types. */
+static uint32_t
+listed_width(const std::string &name)
+{
+   std::vector<std::string> parts;
+   for (size_t at = 0; at <= name.size();) {
+      const size_t dot = std::min(name.find('.', at), name.size());
+      parts.push_back(name.substr(at, dot - at));
+      at = dot + 1;
+   }
+   uint32_t types[2] = {}, count = 0;
+   for (size_t i = 1; i < parts.size() && count < 2; i++) {
+      const std::string &t = parts[i];
+      if (t.size() > 1 && strchr("fiub", t[0]) && t.find_first_not_of("0123456789", 1) == std::string::npos)
+         types[count++] = strtoul(t.c_str() + 1, nullptr, 10);
+   }
+   if (parts[0] == "ldc")
+      return types[0] / 8;
+   for (const char *wide : {"dadd", "dfma", "dmnmx", "dmul", "dsetp"})
+      if (parts[0] == wide) return 8;
+   /* Conversions have the type of the result first. */
+   for (const char *conversion : {"f2f", "f2i", "i2f", "i2i"})
+      if (parts[0] == conversion && types[1] == 64) return 8;
+   return 4;
+}
+
+std::vector<RootRead>
+root_reads_of_listing(const char *text)
+{
+   static const char root[] = "c[0x0][";
+   std::vector<RootRead> reads;
+   for (const char *p = text; (p = strstr(p, root)) != nullptr;) {
+      const char *line = p;
+      while (line > text && line[-1] != '\n')
+         line--;
+      /* The name is behind the results. */
+      const std::string before(line, p - line);
+      const size_t results = before.find(" = "), name = before.find_first_not_of(' ', results == std::string::npos ? 0 : results + 3);
+      p += sizeof(root) - 1;
+      const std::string operand(p, strcspn(p, "]"));
+      const size_t hex = operand.find("0x");
+      const uint32_t offset = hex == std::string::npos ? 0 : strtoul(operand.c_str() + hex, nullptr, 16);
+      reads.push_back({offset, operand.find('r') != std::string::npos ? nvk_probe_root_part_end(offset) - offset :
+                               listed_width(before.substr(name, before.find(' ', name) - name))});
+   }
+   return reads;
+}
+
+std::string
+root_reads_differ(std::vector<RootRead> listing, std::vector<RootRead> code)
+{
+   std::sort(listing.begin(), listing.end());
+   std::sort(code.begin(), code.end());
+   const auto [l, c] = std::mismatch(listing.begin(), listing.end(), code.begin(), code.end());
+   if (l == listing.end() && c == code.end())
+      return "";
+   /* The lesser one of both is not among the others, or not as often. */
+   const bool listed = c == code.end() || (l != listing.end() && *l < *c);
+   const RootRead &read = listed ? *l : *c;
+   char text[120];
+   snprintf(text, sizeof(text), "%u bytes at %x of the root table are read more often in its %s", read.bytes, read.offset,
+            listed ? "listing than in its code" : "code than in its listing");
+   return text;
 }
 
 bool
@@ -36,27 +117,34 @@ stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint3
 {
    const char *text = nvk_probe_shader_asm(&shader);
    if (!text)
-      return stream_code_root_reads(shader, read);
-   static const char root[] = "c[0x0][";
-   for (const char *p = text; (p = strstr(p, root)) != nullptr;) {
-      const char *line = p;
-      while (line > text && line[-1] != '\n')
-         line--;
-      const std::string op(line, p - line);
-      p += sizeof(root) - 1;
-      const std::string operand(p, strcspn(p, "]"));
-      const size_t hex = operand.find("0x");
-      const uint32_t offset = hex == std::string::npos ? 0 : strtoul(operand.c_str() + hex, nullptr, 16);
-      uint32_t bytes = 4;
-      for (uint32_t bits = 64; bits <= 128; bits += 32) {
-         if (op.find("ldc") != std::string::npos && op.find(".b" + std::to_string(bits)) != std::string::npos)
-            bytes = bits / 8;
-      }
-      if (operand.find('r') != std::string::npos)
-         bytes = nvk_probe_root_part_end(offset) - offset;
-      read(offset, bytes);
-   }
+      return false;
+   for (const RootRead &r : root_reads_of_listing(text))
+      read(r.offset, r.bytes);
    return true;
+}
+
+bool
+stream_code_root_reads(const nvk_probe_shader &shader,
+                       const std::function<void(uint32_t offset, uint32_t bytes)> &read)
+{
+   uint32_t bytes = 0;
+   const uint64_t *code = nvk_probe_shader_code(&shader, &bytes);
+   if (!code || !bytes)
+      return false;
+   for (const RootRead &r : root_reads_of_code(code, bytes))
+      read(r.offset, r.bytes);
+   return true;
+}
+
+std::string
+stream_root_reads_differ(const nvk_probe_shader &shader)
+{
+   std::vector<RootRead> listing, code;
+   if (!stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { listing.push_back({offset, bytes}); }))
+      return "there is no listing";
+   if (!stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { code.push_back({offset, bytes}); }))
+      return "there is no code";
+   return root_reads_differ(listing, code);
 }
 
 void

@@ -29,6 +29,7 @@ struct nvk_probe_shader {
 };
 
 struct nvk_probe_shader nvk_probe_shader_object(VkShaderEXT handle);
+VkShaderEXT nvk_probe_shader_handle(const struct nvk_probe_shader *shader);
 /* What a command buffer being recorded would draw or dispatch with.  Used to
  * find the shaders inside pipelines. */
 struct nvk_probe_shader nvk_probe_bound_shader(VkCommandBuffer cmd, VkShaderStageFlagBits stage);
