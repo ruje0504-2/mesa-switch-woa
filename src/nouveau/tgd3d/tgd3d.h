@@ -532,6 +532,7 @@ struct Shader {
    std::vector<D3D11_1DDIARG_SIGNATURE_ENTRY2> inputs, outputs, patchConstants;
    std::shared_ptr<const StreamOutput> so;
    bool soPassthrough = false;
+   VkShaderEXT gm20bBase = VK_NULL_HANDLE; /* Imported key-zero variant, owned by variants. */
    uint64_t tessIoMask = 0;             /* low: per-control-point registers, high: per-patch registers */
    UINT inputControlPoints = 0;
    UINT tessDomain = 0;
@@ -890,6 +891,23 @@ struct SampleState {
 };
 
 struct FrameStats {
+   uint32_t gm20bDraws = 0, gm20bFallbacks = 0;
+   /* Count the draws in each span of identical bindings at its end. No
+    * extra work on the stable Draw/DrawIndexed path. */
+   uint32_t gm20bStart = 0;
+   uint64_t gm20bMask = 0, gm20bTotals = 0;
+
+   uint64_t gm20bUsage() const
+   {
+      return gm20bTotals + gm20bMask * (draws - gm20bStart);
+   }
+
+   void gm20bBound(bool vertex, bool pixel)
+   {
+      gm20bTotals = gm20bUsage();
+      gm20bStart = draws;
+      gm20bMask = (uint64_t(vertex) << 32) | uint64_t(pixel);
+   }
    uint32_t draws = 0, renderPasses = 0;
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
@@ -957,6 +975,7 @@ struct Device : DeviceSlot {
    bool hasA8 = false;                  /* VK_FORMAT_A8_UNORM is usable */
    VkCommandPool cmdPool = VK_NULL_HANDLE;
    VkCommandBuffer cmd = VK_NULL_HANDLE;
+   nvk_tgd3d_gm20b_writer gmWriter = {};
    bool cmdHasWork = false;
    bool barrierDedup = true;
    bool workSinceBarrier = true; // Preserve the first dependency in each recording.

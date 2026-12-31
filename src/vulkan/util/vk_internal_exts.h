@@ -356,6 +356,38 @@ struct nvk_tgd3d_binding_query {
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA (VkStructureType)1000001019
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA_cast struct nvk_tgd3d_binding_query
 
+/* Borrow live recorder fields only between Begin and End. The frontend
+ * never holds a pointer to a packet over an intervening call. The writer
+ * and limit fields themselves stay in the command object across splits.
+ * One DDI lock protects both the state changes and command emission. */
+#define NVK_TGD3D_GM20B_DRAW_VERSION 2u
+#define NVK_TGD3D_GM20B_DYNAMIC_WORDS 3u
+struct nvk_tgd3d_gm20b_writer {
+   uint32_t **cursor;
+   uint32_t *const *bound;
+   const uint32_t *dynamic;
+   const VkShaderStageFlags *shaders;
+   const uint32_t *descriptors;
+   const VkResult *result;
+   uint32_t **limit;
+   uint32_t **last;
+};
+typedef void (VKAPI_PTR *PFN_nvk_tgd3d_gm20b_bind_writer)(
+   VkDevice owner, VkCommandBuffer command, struct nvk_tgd3d_gm20b_writer *writer);
+struct nvk_tgd3d_gm20b_draw_api {
+   uint32_t version, size;
+   VkDevice owner;
+   uint32_t draw, draw_indexed;
+   PFN_nvk_tgd3d_gm20b_bind_writer bind;
+};
+struct nvk_tgd3d_gm20b_draw_query {
+   VkStructureType sType;
+   const void *pNext;
+   struct nvk_tgd3d_gm20b_draw_api *api;
+};
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA (VkStructureType)1000001020
+#define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA_cast struct nvk_tgd3d_gm20b_draw_query
+
 /* The Windows tgd3d frontend supplies this marker when it creates its
  * embedded NVK instance. NVK uses it to attribute device telemetry.
  */

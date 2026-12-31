@@ -258,8 +258,10 @@ HRESULT tgd3d::open_native_adapter(HANDLE runtime_handle, const D3DDDI_ADAPTERCA
       delete adapter;
       return hr;
    }
-   if (adapter->vk.nvk && is_system_dwm())
+   if (adapter->vk.nvk && is_system_dwm()) {
+      adapter->vk.desktopCompositor = true;
       adapter->desktopMpo3Ddi = query_desktop_mpo3_ddi(luid);
+   }
    /* A later failed final GPU wait can outlive the DDI device/adapter.
     * Acquire a counted module reference while failure can still unwind. */
    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,

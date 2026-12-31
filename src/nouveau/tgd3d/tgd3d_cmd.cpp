@@ -211,6 +211,7 @@ void cmd_destroy(Device *dev)
    dev->submittedCommands.clear();
    dev->freeDeferred.clear();
    dev->sharedImages.clear();
+   dev->gmWriter = {};
    if (dev->cmdPool)
       dev->vk.DestroyCommandPool(dev->vkdev, dev->cmdPool, nullptr);
    dev->cmdPool = VK_NULL_HANDLE;
@@ -251,6 +252,9 @@ static VkCommandBuffer ensure_cmd(Device *dev)
       return VK_NULL_HANDLE;
    }
    dev->cmd = cmd;
+   const auto &direct = dev->vk.Gm20bDraw;
+   if (direct.bind && direct.owner == dev->vkdev)
+      direct.bind(dev->vkdev, cmd, &dev->gmWriter);
    dev->cmdHasWork = false;
    /* A new command buffer inherits no state. */
    dev->dirty = DIRTY_ALL;
@@ -890,6 +894,8 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       dependency.pMemoryBarriers = &host;
       dev->vk.CmdPipelineBarrier2(dev->cmd, &dependency);
       const uint64_t submit_begin = timing ? qpc_now() : 0;
+      /* No borrowed writer may outlive a recording, even on a failed End. */
+      dev->gmWriter = {};
       if (dev->vk.EndCommandBuffer(dev->cmd) != VK_SUCCESS) {
          TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
          return dev->lost;
@@ -988,11 +994,17 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       if (submit_begin) {
          const uint64_t qpc[4] = {dev->firstCommandQpc, submit_begin, qpc_now(), 0};
          const uint64_t values[6] = {dev->stats.draws, dev->stats.renderPasses,
-            dev->stats.uploadBytes, dev->stats.copyBytes, dev->stats.readbackBytes, 0};
+            dev->stats.uploadBytes, dev->stats.copyBytes, dev->stats.readbackBytes,
+            (uint64_t(dev->stats.gm20bDraws) << 32) | dev->stats.gm20bFallbacks};
          trace_timing(TGD3D_TIMING_SUBMIT, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                       dev->completed(), qpc, values);
+         if (dev->vk.GmShader.upload && dev->stats.draws)
+            trace(TGD3D_TRACE_GM20B_USE, result == VK_SUCCESS ? S_OK : E_FAIL,
+                  value, dev->stats.gm20bUsage());
       }
+      dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
+      dev->stats.gm20bDraws = dev->stats.gm20bFallbacks = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

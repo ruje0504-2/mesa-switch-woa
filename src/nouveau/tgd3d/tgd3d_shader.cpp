@@ -655,6 +655,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
                if (p.cb_vectors[i]) shader->cbMask |= 1u << i;
             shader->srvs_known();
             shader->reflected = true;
+            shader->gm20bBase = handle;
             trace(TGD3D_TRACE_GM20B_SHADER, S_OK, frontend,
                   (uint64_t(code == GmResult::Cached) << 32) | p.code_bytes);
             trace(TGD3D_TRACE_SHADER_PHASE, S_OK, frontend, identity);

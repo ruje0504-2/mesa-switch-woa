@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string.h>
+#include <type_traits>
 
 namespace tgd3d {
 
@@ -1362,6 +1363,11 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
                             (vs_key != dev->vsKey ? VS : 0) | (ps_key != dev->psKey ? PS : 0);
    if (!changed && !(dev->dirty & DIRTY_STATIC))
       return true;
+   auto note_shaders = [&](VkShaderEXT vertex, VkShaderEXT pixel) {
+      if (dev->vk.GmShader.upload)
+         dev->stats.gm20bBound(vertex && vertex == vs->gm20bBase,
+                               ps && pixel && pixel == ps->gm20bBase);
+   };
    const bool passthrough = gs && gs->soPassthrough;
    if (!(changed & ~(VS | PS)) && !(dev->dirty & DIRTY_STATIC) && !passthrough) {
       /* The usual case. What the two are does not depend on each other, nor
@@ -1384,6 +1390,7 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
       }
       if (count)
          dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+      note_shaders(vertex, pixel);
       dev->vsKey = vs_key;
       dev->psKey = ps_key;
       return true;
@@ -1414,6 +1421,7 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    }
    if (count)
       dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+   note_shaders(handles[STAGE_VS], handles[STAGE_PS]);
    dev->vsKey = vs_key;
    dev->psKey = ps_key;
    return true;
@@ -1624,14 +1632,17 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
 
 /* Scope feedback to one draw. A pass split, failed state bind or internal
  * blit cannot leave feedback active. The next draw resumes the GPU cursor. */
-template<typename DrawCommand>
-static void record_draw(Device *dev, bool indexed, DrawCommand draw)
+template<typename DrawCommand, typename FastDraw = std::nullptr_t>
+[[gnu::always_inline]] static inline void record_draw(Device *dev, bool indexed, DrawCommand draw, FastDraw fast = nullptr)
 {
    /* Most draws have the state of the one before or just other slots. */
    if (dev->passReady && SUCCEEDED(dev->lost)) {
       const uint32_t dirty = dev->dirty & ~(indexed ? 0u : uint32_t(DIRTY_INDEX_BUFFER));
       if (!dirty || bind_changed_slots(dev, dirty)) {
          ++dev->stats.draws;
+         if constexpr (!std::is_same_v<FastDraw, std::nullptr_t>) {
+            if (fast(dirty)) return;
+         }
          draw(dev->cmd);
          return;
       }
@@ -1657,30 +1668,83 @@ static void record_draw(Device *dev, bool indexed, DrawCommand draw)
    buffer_written(dev);
 }
 
+/* Stable render pass, no feedback, complete bindings. Any split, error or
+ * dirty NVK state needs the regular path. A slot write generally makes
+ * descriptors dirty, so let CmdDraw handle it without probing the writer.
+ * No pointer into the actual push allocation survives this call. */
+template<bool indexed>
+[[gnu::always_inline]] static inline void
+direct_draw(Device *dev, UINT count, UINT instances, UINT start,
+            INT base, UINT firstInstance)
+{
+   const auto &api = dev->vk.Gm20bDraw;
+   auto ordinary = [&](VkCommandBuffer cmd) {
+      if (api.bind && count && instances)
+         ++dev->stats.gm20bFallbacks;
+      if constexpr (indexed)
+         dev->vk.CmdDrawIndexed(cmd, count, instances, start, base, firstInstance);
+      else
+         dev->vk.CmdDraw(cmd, count, instances, start, firstInstance);
+   };
+   record_draw(dev, indexed, ordinary, [&](uint32_t dirty) {
+      const auto &w = dev->gmWriter;
+      if (!w.cursor || !count || !instances || (dirty & DIRTY_SLOTS))
+         return false;
+      uint32_t pending = *w.shaders | *w.descriptors;
+      for (unsigned i = 0; i < NVK_TGD3D_GM20B_DYNAMIC_WORDS; ++i)
+         pending |= w.dynamic[i];
+      if (pending || *w.result != VK_SUCCESS)
+         return false;
+
+      constexpr int words = indexed ? 7 : 6;
+      uint32_t *dst = *w.cursor;
+      if (!dst || !*w.bound || *w.bound - dst < words)
+         return false;
+
+      /* One complete GM20B MME call. firstIndex is in elements.
+       * Preserve the two's-complement bits of a negative base vertex. */
+      dst[0] = indexed ? api.draw_indexed : api.draw;
+      dst[1] = 0; /* draw index */
+      dst[2] = count;
+      dst[3] = instances;
+      dst[4] = start;
+      if constexpr (indexed)
+         dst[5] = uint32_t(base);
+      dst[indexed ? 6 : 5] = firstInstance;
+      /* As in nvk_cmd_buffer_push_commit, no continuation may amend
+       * a completed packet. NVK alone rolls or allocates push memory. */
+      *w.limit = dst + words;
+      *w.cursor = dst + words;
+      *w.last = nullptr;
+      ++dev->stats.gm20bDraws;
+      return true;
+   });
+}
+
 static void APIENTRY Draw(D3D10DDI_HDEVICE hDevice, UINT count, UINT start)
 {
    Device *dev = D(hDevice);
-   record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, 1, start, 0); });
+   direct_draw<false>(dev, count, 1, start, 0, 0);
 }
 
 static void APIENTRY DrawIndexed(D3D10DDI_HDEVICE hDevice, UINT count, UINT start, INT base)
 {
    Device *dev = D(hDevice);
-   record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, 1, start, base, 0); });
+   direct_draw<true>(dev, count, 1, start, base, 0);
 }
 
 static void APIENTRY DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT instances, UINT start,
                                    UINT start_instance)
 {
    Device *dev = D(hDevice);
-   record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, instances, start, start_instance); });
+   direct_draw<false>(dev, count, instances, start, 0, start_instance);
 }
 
 static void APIENTRY DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT instances,
                                           UINT start, INT base, UINT start_instance)
 {
    Device *dev = D(hDevice);
-   record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, instances, start, base, start_instance); });
+   direct_draw<true>(dev, count, instances, start, base, start_instance);
 }
 
 static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed)

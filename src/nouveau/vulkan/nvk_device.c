@@ -602,6 +602,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct nvk_tgd3d_binding_query *binding =
          vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_BINDING_QUERY_MESA);
       nvk_tgd3d_negotiate_binding(dev, binding);
+      const struct nvk_tgd3d_gm20b_draw_query *draw =
+         vk_find_struct_const(pCreateInfo->pNext, NVK_TGD3D_GM20B_DRAW_QUERY_MESA);
+      nvk_tgd3d_negotiate_gm20b_draw(dev, draw);
    }
 #endif
 

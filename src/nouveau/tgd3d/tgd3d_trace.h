@@ -94,6 +94,7 @@ enum tgd3d_trace_event {
                                        * 256 primary, 512 displayable. */
    TGD3D_TRACE_SHADER_BACKEND_ERROR = 53, /* Raw VkResult; stage << 32 | binary-cache << 16 |
                                            * returned-handle << 8 | VkShaderCodeTypeEXT; Shader address. */
+   TGD3D_TRACE_GM20B_USE = 59,    /* submit sequence, draws with UAM VS << 32 | draws with UAM PS */
    TGD3D_TRACE_GM20B_SHADER = 58, /* stage in arg0 low half; success: cache bit 32 and program bytes, miss: reason */
    TGD3D_TRACE_SHADER_SOURCE = 54, /* Version 3: tgd3d_trace_shader_source followed by byte_count bytes. */
    TGD3D_TRACE_SHADER_REJECT = 55, /* Final HRESULT; stage << 32 | token count; Shader address. */
@@ -130,7 +131,8 @@ enum tgd3d_mpo1_stage {
 
 enum tgd3d_timing_kind {
    /* qpc: first command, submit enter, submit return.
-    * value: draws, render passes, upload bytes, GPU copy bytes, readback bytes. */
+    * value: draws, render passes, upload bytes, GPU copy bytes, readback bytes,
+    * GM20B direct draws << 32 | fallbacks for non-empty direct DDI draws. */
    TGD3D_TIMING_SUBMIT = 1,
    /* qpc: enter, after submit and fence gate, after backpressure, after PresentCb.
     * value: DDI flags, interval, in-flight submissions, backpressure ns. */

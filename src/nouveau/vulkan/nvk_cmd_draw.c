@@ -13,6 +13,9 @@
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_shader.h"
+#if NVK_WDDM_STREAM
+#include "nvk_tgd3d_binding.h"
+#endif
 
 #include "util/bitpack_helpers.h"
 #include "util/compiler.h"
@@ -4989,6 +4992,63 @@ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
        vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state))
       nvk_cmd_flush_dirty_gfx_state(cmd);
 }
+
+#if NVK_WDDM_STREAM
+static inline uint32_t
+gm20b_draw_header(bool indexed)
+{
+   return NVC0_FIFO_PKHDR_1I(SUBC_NV9097,
+      NV9097_CALL_MME_MACRO(indexed ? NVK_MME_DRAW_INDEXED : NVK_MME_DRAW),
+      indexed ? 6 : 5);
+}
+
+static void VKAPI_CALL
+nvk_tgd3d_bind_gm20b_writer(VkDevice owner, VkCommandBuffer command,
+                            struct nvk_tgd3d_gm20b_writer *writer)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
+   *writer = (struct nvk_tgd3d_gm20b_writer) {0};
+   if (!cmd || nvk_cmd_buffer_device(cmd) != nvk_device_from_handle(owner) ||
+       cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING ||
+       vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   /* Keep the same three dirty sets as nvk_cmd_flush_gfx_state().
+    * Opt out if a future runtime changes the size of the bitset. */
+   if (ARRAY_SIZE(cmd->vk.dynamic_graphics_state.dirty) !=
+       NVK_TGD3D_GM20B_DYNAMIC_WORDS)
+      return;
+
+   *writer = (struct nvk_tgd3d_gm20b_writer) {
+      .cursor = &cmd->push.end,
+      .bound = &cmd->push_mem_limit,
+      .dynamic = cmd->vk.dynamic_graphics_state.dirty,
+      .shaders = &cmd->state.gfx.shaders_dirty,
+      .descriptors = &cmd->state.gfx.descriptors.flush,
+      .result = &cmd->vk.record_result,
+      .limit = &cmd->push.limit,
+      .last = &cmd->push.last_hdr,
+   };
+}
+
+void
+nvk_tgd3d_negotiate_gm20b_draw(struct nvk_device *dev,
+                               const struct nvk_tgd3d_gm20b_draw_query *query)
+{
+   const struct nv_device_info *info = &nvk_device_physical(dev)->info;
+   if (!query || !query->api ||
+       query->api->version != NVK_TGD3D_GM20B_DRAW_VERSION ||
+       query->api->size != sizeof(*query->api) ||
+       (info->chipset != 0x12b && info->chipset != 0x12e) ||
+       info->cls_eng3d != MAXWELL_B)
+      return;
+
+   query->api->owner = nvk_device_to_handle(dev);
+   query->api->draw = gm20b_draw_header(false);
+   query->api->draw_indexed = gm20b_draw_header(true);
+   query->api->bind = nvk_tgd3d_bind_gm20b_writer;
+}
+#endif
 
 void
 nvk_mme_bind_ib(struct mme_builder *b)

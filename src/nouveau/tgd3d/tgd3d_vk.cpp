@@ -596,9 +596,15 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    }
    nvk_tgd3d_gm20b_shader_api shader_api = {};
    nvk_tgd3d_gm20b_shader_query shader_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA};
-   wchar_t gm_setting[2] = {};
-   if (nvk && GetEnvironmentVariableW(L"TGD3D_GM20B_UAM", gm_setting, 2) == 1 &&
-       gm_setting[0] == L'1') {
+   /* Default only for the compositor identified by the full system
+    * image path when the adapter was opened. Both paths have independent
+    * overrides for A/B runs. An invalid nonempty value disables a path. */
+   auto request_gm20b = [&](const wchar_t *name) {
+      wchar_t setting[2] = {};
+      const DWORD length = GetEnvironmentVariableW(name, setting, 2);
+      return length ? (length == 1 && setting[0] == L'1') : desktopCompositor;
+   };
+   if (nvk && request_gm20b(L"TGD3D_GM20B_UAM")) {
       shader_api.version = NVK_TGD3D_GM20B_SHADER_VERSION;
       shader_api.size = sizeof(shader_api);
       shader_api.program_size = sizeof(tgd3d_gm20b_program);
@@ -616,6 +622,15 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       binding_query.api = &binding_api;
       binding_query.pNext = info.pNext;
       info.pNext = &binding_query;
+   }
+   nvk_tgd3d_gm20b_draw_api gm20b = {};
+   nvk_tgd3d_gm20b_draw_query draw_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA};
+   if (nvk && request_gm20b(L"TGD3D_GM20B_DRAW")) {
+      gm20b.version = NVK_TGD3D_GM20B_DRAW_VERSION;
+      gm20b.size = sizeof(gm20b);
+      draw_query.api = &gm20b;
+      draw_query.pNext = info.pNext;
+      info.pNext = &draw_query;
    }
    bool accepted = false;
    wsi_win32_runtime_device_info owner = {VK_STRUCTURE_TYPE_WSI_WIN32_RUNTIME_DEVICE_INFO_MESA};
@@ -673,6 +688,10 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    if (binding_api.version == NVK_TGD3D_BINDING_VERSION && binding_api.size == sizeof(binding_api) &&
        binding_api.owner == *device)
       api->Binding = binding_api;
+   if (gm20b.version == NVK_TGD3D_GM20B_DRAW_VERSION && gm20b.size == sizeof(gm20b) &&
+       gm20b.owner == *device && gm20b.draw && gm20b.draw_indexed &&
+       gm20b.draw != gm20b.draw_indexed && gm20b.bind)
+      api->Gm20bDraw = gm20b;
    if (shader_api.version == NVK_TGD3D_GM20B_SHADER_VERSION &&
        shader_api.size == sizeof(shader_api) &&
        shader_api.program_size == sizeof(tgd3d_gm20b_program) &&

@@ -351,6 +351,27 @@ static void exercise_native(Scene &s)
 
 const BenchCase<Scene> cases[] = {
    {"draw", [](Scene &s, unsigned) { s.draw(); }, 1000, "nothing changes"},
+   {"desktop_tiles", [](Scene &s, unsigned i) {
+       if (i % 40 == 0 || i % 40 == 14 || i % 40 == 28) s.targets(i / 40 + i % 40 / 14);
+       if (i % 4 == 0) s.tex(0, i / 4);
+       s.ddi.pfnDraw(s.h, 6, 0);
+    }, 1000, "40 quad draws in three passes, new source every four draws"},
+   {"desktop_layers", [](Scene &s, unsigned i) {
+       s.tex(0, i);
+       s.ddi.pfnDraw(s.h, 6, 0);
+    }, 1000, "quad draws with a different source on each draw"},
+   {"draw_plain", [](Scene &s, unsigned i) { s.ddi.pfnDraw(s.h, 6, i % 32); }, 1000,
+    "non-indexed, changing first vertex"},
+   {"draw_instanced", [](Scene &s, unsigned i) { s.ddi.pfnDrawInstanced(s.h, 6, 3, i % 32, 9); }, 1000,
+    "non-indexed with three instances"},
+   {"draw_indexed_instanced", [](Scene &s, unsigned i) {
+       s.ddi.pfnDrawIndexedInstanced(s.h, 36, 3, i % 32, 2, 9); }, 1000,
+    "indexed with three instances"},
+   {"draw_mixed", [](Scene &s, unsigned i) {
+       if (!(i % 64)) s.mesh(i / 64);
+       if (i & 1) s.draw();
+       else s.ddi.pfnDraw(s.h, 6, i % 32); }, 8192,
+    "alternate indexed and plain draws across push buffer boundaries"},
    {"cb_discard", [](Scene &s, unsigned i) { s.update(s.objectConstants, 256, i); s.draw(); }, 1000,
     "map-discard one 256 byte constant buffer"},
    {"cb_discard2", [](Scene &s, unsigned i) {

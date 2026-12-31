@@ -171,6 +171,7 @@ struct VkInstanceApi {
 };
 
 struct VkDeviceApi {
+   nvk_tgd3d_gm20b_draw_api Gm20bDraw = {};
    PFN_nvk_tgd3d_set_raster_state SetRasterState = nullptr;
    PFN_nvk_tgd3d_set_state SetDepthStencilState = nullptr;
    PFN_nvk_tgd3d_set_state SetSingleBlendState = nullptr;
@@ -318,6 +319,7 @@ struct VulkanAdapter {
     * fence. False only in the controlled test build, where host pointers and
     * a device-local timeline semaphore stand in for both. */
    bool nvk = false;
+   bool desktopCompositor = false;
    char failure[160] = {};
 
    /* Opens the Vulkan driver and selects the physical device with this

@@ -457,6 +457,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_USE 59
 #define TGD3D_TIMING_SUBMIT 3
 #define TGD3D_TIMING_PRESENT 4
 #define TGD3D_TIMING_RESIDENCY_SCAN 5
@@ -558,6 +559,7 @@ struct Adapter {
    Device *undrainedDevices = nullptr;
 };
 struct VkDeviceApi {
+   struct { bool upload = false; } GmShader;
    struct {
       VkDevice owner = VK_NULL_HANDLE;
       uint64_t (*get_buffer_address)(VkBuffer) = nullptr;
@@ -687,8 +689,13 @@ struct Device : DeviceSlot {
    uint32_t dirtyUavs = 0;
    struct {
       uint32_t draws = 0, renderPasses = 0, submits = 0;
+      uint32_t gm20bDraws = 0, gm20bFallbacks = 0;
+      uint32_t gm20bStart = 0;
+      uint64_t gm20bTotals = 0, gm20bMask = 0;
+      uint64_t gm20bUsage() const { return 0; }
       uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0, backpressureNs = 0;
    } stats;
+   struct {} gmWriter;
    bool allowTeardown = true;
    bool forceGateFail = false;
 

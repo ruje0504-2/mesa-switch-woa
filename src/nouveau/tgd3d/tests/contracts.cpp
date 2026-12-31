@@ -3377,6 +3377,107 @@ template<typename F, typename Name> struct Recorded;
 template<typename R, typename... A, typename Name> struct Recorded<R(VKAPI_PTR *)(A...), Name> {
    static R VKAPI_CALL call(A...) { commands.push_back(Name::name); if constexpr (!std::is_void_v<R>) return R{}; }
 };
+/* A live writer may refer to a different allocation at each draw.
+ * A rejected draw must not consume space or change an earlier packet. */
+static void gm20b_draw_contract()
+{
+   FrameStats spans;
+   spans.draws = 2; // both stages ordinary
+   spans.gm20bBound(true, false);
+   spans.draws += 5;
+   spans.gm20bBound(true, true);
+   spans.draws += 7;
+   spans.gm20bBound(false, true);
+   spans.draws += 3;
+   CHECK(spans.gm20bUsage() == (uint64_t(12) << 32 | 10u));
+   spans.gm20bBound(false, false);
+   ++spans.draws;
+   CHECK(spans.gm20bUsage() == (uint64_t(12) << 32 | 10u));
+
+   reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+   D3D10DDI_DEVICEFUNCS table = {};
+   draw_fill_table(&table);
+   const D3D10DDI_HDEVICE h = {&dev};
+   static unsigned normal, indexed;
+   normal = indexed = 0;
+   dev.cmd = handle<VkCommandBuffer>(0x186);
+   dev.passReady = true;
+   dev.dirty = DIRTY_INDEX_BUFFER;
+   dev.vk.CmdDraw = [](VkCommandBuffer, UINT, UINT, UINT, UINT) VKAPI_CALL { ++normal; };
+   dev.vk.CmdDrawIndexed = [](VkCommandBuffer, UINT, UINT, UINT, INT, UINT) VKAPI_CALL { ++indexed; };
+   table.pfnDraw(h, 3, 0);
+   CHECK(normal == 1 && dev.stats.draws == 1 && !dev.stats.gm20bFallbacks);
+
+   auto &api = dev.vk.Gm20bDraw;
+   api.owner = dev.vkdev;
+   api.draw = 0xa0050e16u;
+   api.draw_indexed = 0xa0060e18u;
+   api.bind = [](VkDevice, VkCommandBuffer, nvk_tgd3d_gm20b_writer *) VKAPI_CALL {};
+   uint32_t dynamic[NVK_TGD3D_GM20B_DYNAMIC_WORDS] = {};
+   VkShaderStageFlags shaders = 0;
+   uint32_t descriptors = 0;
+   VkResult result = VK_SUCCESS;
+   uint32_t a[14], b[16];
+   memset(a, 0xff, sizeof(a));
+   memset(b, 0xff, sizeof(b));
+   uint32_t *cursor = a + 1, *bound = a + 13, *limit = cursor, *last = a;
+   dev.gmWriter = {&cursor, &bound, dynamic, &shaders, &descriptors, &result, &limit, &last};
+   table.pfnDraw(h, 6, 17);
+   CHECK(cursor == a + 7 && limit == cursor && !last && a[0] == UINT_MAX && a[7] == UINT_MAX);
+   CHECK(a[1] == api.draw && !a[2] && a[3] == 6 && a[4] == 1 && a[5] == 17 && !a[6]);
+   CHECK(dev.dirty == DIRTY_INDEX_BUFFER && normal == 1 && !indexed);
+   table.pfnDrawIndexed(h, 3, 1, -2); /* No index buffer. */
+   CHECK(cursor == a + 7 && !indexed && dev.stats.draws == 2);
+   table.pfnDrawInstanced(h, 5, 9, 4, 7);
+   CHECK(a[7] == api.draw && !a[8] && a[9] == 5 && a[10] == 9);
+   CHECK(a[11] == 4 && a[12] == 7 && a[13] == UINT_MAX);
+   CHECK(cursor == bound && limit == bound);
+
+   dev.dirty = 0; /* Simulate a successfully bound index buffer. */
+   table.pfnDrawIndexed(h, 3, 0, 0);
+   CHECK(indexed == 1 && cursor == bound && a[13] == UINT_MAX);
+   /* Simulate the split in CmdDraw. Nothing in gmWriter is rebound. */
+   cursor = limit = b + 1;
+   bound = b + 15;
+   last = b;
+   table.pfnDrawIndexed(h, 9, 31, -3);
+   CHECK(b[1] == api.draw_indexed && !b[2] && b[3] == 9 && b[4] == 1);
+   CHECK(b[5] == 31 && b[6] == uint32_t(-3) && !b[7] && b[8] == UINT_MAX);
+   CHECK(b[0] == UINT_MAX && cursor == b + 8 && cursor == limit && !last);
+   table.pfnDrawIndexedInstanced(h, 12, 2, 37, -5, 19);
+   CHECK(b[8] == api.draw_indexed && !b[9] && b[10] == 12 && b[11] == 2);
+   CHECK(b[12] == 37 && b[13] == uint32_t(-5) && b[14] == 19 && b[15] == UINT_MAX);
+   CHECK(cursor == bound && limit == cursor && dev.stats.gm20bDraws == 4);
+
+   cursor = limit = b + 1;
+   last = b;
+   auto rejected = [&] {
+      const unsigned before = normal;
+      table.pfnDraw(h, 3, 0);
+      CHECK(normal == before + 1 && cursor == b + 1 && limit == cursor && last == b);
+      CHECK(b[1] == api.draw_indexed && b[14] == 19 && b[15] == UINT_MAX);
+   };
+   for (uint32_t &word : dynamic) {
+      word = 1; rejected(); word = 0;
+   }
+   shaders = VK_SHADER_STAGE_VERTEX_BIT; rejected(); shaders = 0;
+   descriptors = 1; rejected(); descriptors = 0;
+   result = VK_ERROR_OUT_OF_HOST_MEMORY; rejected(); result = VK_SUCCESS;
+   bound = cursor + 5; rejected(); bound = b + 15;
+   dev.gmWriter = {};
+   rejected();
+   const unsigned before = dev.stats.gm20bFallbacks;
+   CHECK(before == NVK_TGD3D_GM20B_DYNAMIC_WORDS + 6);
+   table.pfnDraw(h, 0, 0);
+   table.pfnDrawIndexedInstanced(h, 3, 0, 1, 0, 0);
+   CHECK(indexed == 2 && dev.stats.gm20bFallbacks == before && dev.stats.gm20bDraws == 4);
+   const unsigned draws = dev.stats.draws;
+   dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+   table.pfnDraw(h, 3, 1);
+   CHECK(dev.stats.draws == draws);
+   dev.cmd = VK_NULL_HANDLE;
+}
+
 namespace command_names {
 #define X(n) struct n { static constexpr const char *name = #n; };
 TGD3D_VK_DEVICE_FUNCS(X)
@@ -6424,7 +6525,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();

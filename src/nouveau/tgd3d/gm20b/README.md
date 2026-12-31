@@ -1,9 +1,9 @@
 # Experimental ARM64 compiler for GM20B
 
 The tgd3d device may use a separate ARM64 compiler on Windows on Arm.
-This is opt-in, limited to matched tgd3d and NVK builds, and disabled by
-default. The ordinary translation path remains available. No helper is
-installed by the default build.
+The system compositor requests this when tgd3d and NVK match. Applications
+opt in per process. The ordinary translation path remains available. The
+default build does not install the compiler helper.
 
 The shader input is the DDI token stream for a small subset of SM 4.0,
 4.1 and 5.0 vertex and pixel shaders. The frontend lowers directly to
@@ -36,7 +36,8 @@ without a graphics device or a service.
 
 For driver tests use the built helper beside the matched UMD, in a
 trusted driver directory. Set `TGD3D_GM20B_UAM=1` only in the test
-process environment before device creation. Remove it for the baseline.
+process environment before device creation. Set it to 0 for a baseline.
+The system compositor can also use the compiler when the setting is absent.
 The working directory and executable search path do not select the helper.
 If the device cannot negotiate direct constant-buffer bindings, or if
 spawning the helper is unavailable, use the normal path.

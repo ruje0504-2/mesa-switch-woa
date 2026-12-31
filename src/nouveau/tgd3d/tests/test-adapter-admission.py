@@ -35,7 +35,7 @@ struct D3DDDI_ADAPTERCALLBACKS {Query pfnQueryAdapterInfoCb;};
 static tg_gpu_adapter_info returned;
 static unsigned opened,closed,live,referenced;static HRESULT query_status,open_status;static bool ref_ok;
 struct Adapter {
- struct Vulkan {struct Caps {unsigned formatA8{},maintenance5{},apiVersion{};} caps;bool nvk{true};const char *failure="";
+ struct Vulkan {struct Caps {unsigned formatA8{},maintenance5{},apiVersion{};} caps;bool nvk{true},desktopCompositor{};const char *failure="";
   HRESULT open(uint64_t luid){assert(luid==7);++opened;return open_status;}
   void close(){++closed;}
  } vk;
@@ -43,9 +43,10 @@ struct Adapter {
  bool desktopMpo3Ddi{};
  Adapter(){++live;}~Adapter(){--live;}
 };
-// Admission controls run as an ordinary client.
-static bool is_system_dwm(){return false;}
-static bool query_desktop_mpo3_ddi(uint64_t){assert(false);return false;}
+// Admission controls run as an ordinary client, the last one of each chip as the compositor.
+static bool compositor;
+static bool is_system_dwm(){return compositor;}
+static bool query_desktop_mpo3_ddi(uint64_t luid){assert(compositor && luid==7);return true;}
 template<class... A> static void trace(A...){}
 static void trace_message(const char*){}
 static void CloseAdapter(){}
@@ -83,13 +84,16 @@ int main(){
     case 13:cb.pfnQueryAdapterInfoCb=nullptr;break;
    }
    HRESULT h=open_native_adapter((void*)1,&cb,&adapter);
-   if(!failure){assert(h==0 && adapter && opened==1 && live==1 && referenced==1);assert(adapter->info.chipset==chip);delete adapter;}
+   if(!failure){assert(h==0 && adapter && opened==1 && live==1 && referenced==1);assert(adapter->info.chipset==chip);assert(!adapter->vk.desktopCompositor && !adapter->desktopMpo3Ddi);delete adapter;}
    else {assert(h<0 && !adapter && !live);if(failure==11)assert(opened==1&&!referenced);else if(failure==12)assert(opened==1&&closed==1&&referenced==1);else assert(!opened&&!referenced);}
    cb.pfnQueryAdapterInfoCb=query;++cases;
   }
+  reset(chip);compositor=true;Adapter *adapter=nullptr;
+  assert(open_native_adapter((void*)1,&cb,&adapter)==0 && adapter && adapter->vk.desktopCompositor && adapter->desktopMpo3Ddi);
+  delete adapter;compositor=false;++cases;
  }
- puts("PASS: production T210/T210B01 native adapter admission, invalid identities/ABI/callbacks and loader rollback (28 host controls)");
- assert(cases==28);
+ puts("PASS: production T210/T210B01 native adapter admission, invalid identities/ABI/callbacks, loader rollback and compositor (30 host controls)");
+ assert(cases==30);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='tgd3d-adapter-') as tmp:
