@@ -87,7 +87,9 @@ spawning the helper is unavailable, use the normal path.
 * Pixel shaders may also use ordinary float Texture2D samples at static
   slots t0..t15 and s0..s15 with implicit derivatives, unmodified RGBA
   results and a complete four-channel destination. Coordinates can come
-  from interpolated inputs or pixel-center SV_Position. For w the
+  from perspective-correct or noperspective inputs at pixel center,
+  or from SV_Position. Centroid, sample and constant interpolation use
+  the regular path. For position w the
   frontend takes the reciprocal of the interpolated 1/w. Comparison
   samplers, arrays, sample offsets, dynamic indexing, conversions of
   return type and unsupported swizzles still use normal translation.

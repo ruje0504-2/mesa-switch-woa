@@ -87,6 +87,20 @@ int main()
    reject_sample(24, 16);                       // outside the direct image table
    reject_sample(26, 16);                       // outside the sampler table
 
+   // The same varying must select a different interpolation mode in
+   // both TGSI and the two-bit per-component Maxwell pixel input map.
+   assert((sample.sph[6] & 255) == 0x0a);
+   memcpy(other, tex_ps, sizeof(other));
+   other[10] = 0x03002062u; // linear noperspective
+   assert((exercise(other).sph[6] & 255) == 0x0f);
+   other[12] = other[22] = 15;
+   auto sparse = exercise(other);
+   assert(sparse.inputs == (1u << 15) && (sparse.sph[9] >> 24) == 0x0f);
+   for (unsigned mode : {0u, 1u, 3u, 5u, 6u, 7u, 8u}) {
+      other[10] = 0x03000062u | (mode << 11);
+      miss(other, other[1], false);
+   }
+
    // SM4, window-space xy and an unextended sample.
    static const uint32_t screen[] = {
       0x00000040u, 26, 0x0300005au, 0x00106000u, 0,
@@ -132,7 +146,14 @@ int main()
    }
    ps[4] = 0x00101082u;
    ps[13] = 0x0010103au;
-   assert(exercise(ps).input_mask[0] == 8);
+   auto w = exercise(ps);
+   assert(w.input_mask[0] == 8 && (w.sph[5] >> 28) == 8);
+   ps[4] = 0x00101042u;
+   ps[13] = ps[15] = 0x0010102au;
+   auto z = exercise(ps);
+   assert(z.input_mask[0] == 4 && (z.sph[5] >> 28) == 12);
+   ps[4] = 0x00101082u;
+   ps[13] = ps[15] = 0x0010103au;
    ps[3] = 0x04002864u; // centroid
    miss(ps, ps[1], false);
    ps[3] = 0x04002064u;

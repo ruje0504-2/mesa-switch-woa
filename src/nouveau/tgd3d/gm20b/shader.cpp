@@ -41,7 +41,7 @@ struct Instruction {
 
 struct Frontend {
    bool vertex;
-   uint32_t inputs = 0, outputs = 0;
+   uint32_t inputs = 0, outputs = 0, screen_linear = 0;
    int position = -1, vertex_id = -1;
    bool sm5;
    uint16_t cb_vectors[14] = {};
@@ -129,11 +129,13 @@ struct Frontend {
       const uint8_t mask = uint8_t((cur[0] >> 4) & 15);
       if (!mask) return false;
       if (op == DCL_INPUT || op == DCL_INPUT_PS) {
-         /* PS linear means perspective-correct at the pixel center. */
+         /* One interpolation mode per input register. Only pixel-center
+          * LINEAR and LINEAR_NOPERSPECTIVE are represented below. */
          if (n != 2 || (cur[0] & ~0xf0u) != 0x00101002 || vertex_id == int(r) || (inputs & bit) ||
              (vertex ? op != DCL_INPUT || flags :
-                       op != DCL_INPUT_PS || flags != (2u << 11)))
+                       op != DCL_INPUT_PS || (flags != (2u << 11) && flags != (4u << 11))))
             return false;
+         if (flags == (4u << 11)) screen_linear |= bit;
          input_mask[r] = mask;
          inputs |= bit;
          cur += 2;
@@ -419,7 +421,8 @@ struct Tokens {
             }
             if (input && !f.vertex) {
                d.Declaration.Interpolate = 1;
-               d.Interp.Interpolate = int(reg) == f.position ?
+               const bool linear = int(reg) == f.position || (f.screen_linear & (1u << reg));
+               d.Interp.Interpolate = linear ?
                   TGSI_INTERPOLATE_LINEAR : TGSI_INTERPOLATE_PERSPECTIVE;
             }
             if (!add(d, tgsi_build_full_declaration))
@@ -585,7 +588,7 @@ static int assign_slots(nv50_ir_prog_info *info)
       const bool position = !vertex && v.sn == TGSI_SEMANTIC_POSITION;
       if (v.mask && !vertex && (v.flat || v.centroid ||
           (position ? (v.si || !v.linear) :
-                      (v.sn != TGSI_SEMANTIC_GENERIC || v.si != i || v.linear))))
+                      (v.sn != TGSI_SEMANTIC_GENERIC || v.si != i))))
          return -1;
       for (unsigned k = 0; k < 4; ++k)
          v.slot[k] = (position ? 28 : 32 + 4 * i) + k;
@@ -624,6 +627,15 @@ static bool assemble(const Frontend &f, const nv50_ir_prog_info &info,
    const unsigned padded = (end / 8 + 1) * 8;
    if ((end & 3) == 1 || padded > sizeof(out->code) / sizeof(out->code[0]))
       return false;
+   /* Check the generated inputs before touching the caller's result. */
+   if (!f.vertex) {
+      for (unsigned i = 0; i < info.numInputs; ++i) {
+         const auto &v = info.in[i];
+         const bool linear = int(i) == f.position || (f.screen_linear & (1u << i));
+         if (v.mask && bool(v.linear) != linear)
+            return false;
+      }
+   }
    memset(out, 0, sizeof(*out));
    out->vertex = f.vertex;
    out->gprs = bin.maxGPR >= 3 ? bin.maxGPR + 1 : 4;
@@ -653,9 +665,11 @@ static bool assemble(const Frontend &f, const nv50_ir_prog_info &info,
       } else if (int(i) == f.position) {
          out->sph[5] |= unsigned(v.mask) << 28;
       } else {
+         /* Maxwell IMAP 2 is perspective, 3 is screen-linear. */
+         const bool linear = v.linear;
          for (unsigned k = 0; k < 4; ++k)
             if (v.mask & (1u << k))
-               out->sph[6 + i / 4] |= 2u << (8 * (i % 4) + 2 * k);
+               out->sph[6 + i / 4] |= (linear ? 3u : 2u) << (8 * (i % 4) + 2 * k);
       }
    }
    if (f.vertex) {
