@@ -3399,8 +3399,13 @@ static void gm20b_signature_contract()
    s.outputs = {entry(0, 15)};
    p.outputs = 1;
    p.output_mask[0] = 15;
-   p.inputs = 2;
+   CHECK(gm_signature(s, p));   // constant PS, both signature inputs unused
+   s.stage = STAGE_GS;
+   CHECK(!gm_signature(s, p));
+   s.stage = STAGE_PS;
    p.input_mask[1] = 3;
+   CHECK(!gm_signature(s, p));  // missing declaration bit
+   p.inputs = 2;
    CHECK(gm_signature(s, p));   // TEXCOORD only, ignore SV_Position
    s.inputs[0].Mask = 3;
    CHECK(!gm_signature(s, p));  // unrecognized unused system signature
@@ -3424,6 +3429,10 @@ static void gm20b_signature_contract()
    p.input_mask[1] = 0;
    p.input_mask[0] = 3;
    CHECK(gm_signature(s, p));   // SV_Position.xy only, ignore TEXCOORD
+   s.inputs.push_back(pos);
+   s.inputs.back().Register = 2;
+   CHECK(!gm_signature(s, p));  // duplicate of live position
+   s.inputs.pop_back();
    s.inputs[1].RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_UINT32;
    CHECK(!gm_signature(s, p));
    s.inputs[1] = entry(1, 3);
@@ -3563,6 +3572,40 @@ static void gm20b_draw_contract()
    CHECK(cursor == next + 7 && limit == cursor && !last && b[1] == api.draw_indexed);
    CHECK(next[1] == api.draw && next[3] == 9 && next[5] == 23);
    CHECK(dev.stats.gm20bPrepared == 1 && dev.stats.gm20bDraws == 5);
+
+   // Failed state emission, leftover dirty bits and insufficient space
+   // after a segment change must all preserve the new buffer.
+   static decltype(&result) error;
+   static unsigned outcome;
+   error = &result;
+   api.prepare = [](VkCommandBuffer) VKAPI_CALL {
+      ++flushed;
+      *pc = *pl = next + 1;
+      *pb = next + (outcome == 2 ? 6 : 7);
+      *ph = next;
+      *mask = outcome == 1;
+      *error = outcome == 0 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+   };
+   for (outcome = 0; outcome < 3; ++outcome) {
+      result = VK_SUCCESS;
+      const auto calls = normal;
+      const auto priorFlushes = flushed;
+      cursor = limit = b + 1;
+      bound = b + 15;
+      last = b;
+      uint32_t previous[sizeof(b) / sizeof(*b)];
+      memcpy(previous, b, sizeof(b));
+      memset(next, 0xff, sizeof(next));
+      descriptors = 1;
+      table.pfnDraw(h, 9, 23);
+      CHECK(flushed == priorFlushes + 1 && bound == next + (outcome == 2 ? 6 : 7));
+      CHECK(descriptors == (outcome == 1) && !memcmp(previous, b, sizeof(b)));
+      CHECK(result == (outcome == 0 ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS));
+      CHECK(normal == calls + 1 && cursor == next + 1 && limit == cursor && last == next);
+      for (uint32_t word : next) CHECK(word == UINT32_MAX);
+      CHECK(dev.stats.gm20bPrepared == 1 && dev.stats.gm20bDraws == 5);
+   }
+   error = nullptr;
    dev.gmWriter = {};
    pc = pb = pl = ph = nullptr;
    mask = nullptr;
