@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "tgd3d_gm20b_shader.h"
 #include "fixtures.h"
+#include "test_folding.h"
 
 #include <cassert>
 #include <cstdio>
@@ -41,6 +42,13 @@ static tgd3d_gm20b_program exercise(const uint32_t (&tokens)[N])
 
 int main()
 {
+   // Exercise the exact pixel programs used in the hardware readback test.
+   // These assertions cover acceptance and linkage, not GPU arithmetic.
+   for (const auto &pixel : {exercise(folding_ps), exercise(strict_ps)}) {
+      assert(pixel.inputs == 2 && pixel.input_mask[1] == 3);
+      assert(pixel.outputs == 1 && pixel.output_mask[0] == 15);
+      assert(!pixel.images && !pixel.samplers);
+   }
    auto v = exercise(rect_vs);
    assert(!v.inputs && v.vertex_id == 1 && v.position == 1 && v.output_mask[0] == 15);
    auto p = exercise(rect_ps);
@@ -91,6 +99,57 @@ int main()
    auto xy = exercise(screen);
    assert(xy.inputs == 1 && xy.position == 1 && xy.input_mask[0] == 3 && xy.images == 1);
    assert((xy.sph[5] >> 28 & 3) == 3);
+   // Window coordinates can also consume z and the reciprocal of interpolated 1/w.
+   // GE and NE produce uint masks even though their sources are float.
+   uint32_t ps[] = {
+      0x00000050u, 18, 0x0101086au,
+      0x04002064u, 0x001010f2u, 0, 1,
+      0x03000065u, 0x001020f2u, 0,
+      0x0700000eu, 0x001020f2u, 0, 0x00101e46u, 0, 0x0010103au, 0,
+      0x0100003eu
+   };
+   for (uint32_t flags : {0u, 0x800u, 0x10000u, 0x10800u}) {
+      ps[2] = 0x0100006au | flags;
+      for (unsigned op : {14u, 29u, 57u}) {
+         ps[10] = 0x07000000u | op;
+         auto result = exercise(ps);
+         assert(result.position == 1 && result.input_mask[0] == 15);
+         assert((result.sph[5] >> 28) == 15);
+         ps[10] |= 1u << 13;
+         if (op == 14) exercise(ps);
+         else miss(ps, ps[1], false);
+      }
+   }
+   ps[10] = 0x0700000eu;
+   for (uint32_t extra : {0x1000u, 0x2000u, 0x4000u, 0x8000u, 0x20000u, 0x80000000u}) {
+      ps[2] = 0x0101086au | extra;
+      miss(ps, ps[1], false);
+   }
+   ps[2] = 0x0101086au;
+   for (uint32_t mask : {0u, 1u, 3u, 7u, 8u, 14u}) {
+      ps[4] = 0x00101002u | (mask << 4);
+      miss(ps, ps[1], false);
+   }
+   ps[4] = 0x00101082u;
+   ps[13] = 0x0010103au;
+   assert(exercise(ps).input_mask[0] == 8);
+   ps[3] = 0x04002864u; // centroid
+   miss(ps, ps[1], false);
+   ps[3] = 0x04002064u;
+   ps[4] |= 0x80000000u; // extended operand
+   miss(ps, ps[1], false);
+
+   // Different source swizzles for xy and zw, then consume the masks.
+   const uint32_t compare[] = {
+      0x40, 36, 0x04002064, 0x00101032, 0, 1, 0x03000065, 0x001020f2, 0,
+      0x02000068, 1,
+      0x0700001d, 0x00100032, 0, 0x00101046, 0, 0x4001, 0x41840000,
+      0x07000039, 0x001000c2, 0, 0x00101446, 0, 0x00101116, 0,
+      0x0a000001, 0x001020f2, 0, 0x00100e46, 0, 0x4002,
+      0x3b808081, 0x3b808081, 0x3b808081, 0, 0x0100003e
+   };
+   assert(exercise(compare).input_mask[0] == 3);
+
    uint32_t copy[sizeof(cb_ps)/sizeof(*cb_ps)];
    memcpy(copy, cb_ps, sizeof(cb_ps));
    copy[5] = 14; /* binding out of range */

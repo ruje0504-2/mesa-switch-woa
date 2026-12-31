@@ -17,9 +17,22 @@ This is not a replacement for the entire Vulkan backend.
 
 Use the [UAM source archive](https://codeload.github.com/devkitPro/uam/tar.gz/5a5afc2bae8b55409ab36ba45be63fcb73f68993).
 The build verifies its digest, extracts into a temporary directory and
-uses its private headers only in the standalone compiler. Retain the
-upstream licenses when redistributing compiled code. No SDK or compiler
-binary belongs in this repository.
+uses its private headers only in the standalone compiler. The extracted
+copy uses unsigned arithmetic for the three BitSet tail masks to avoid
+signed overflow with 31 bits. The same extraction step restricts comparison
+folding over masks, preserves absolute values and saturation, and keeps the
+floating point operations needed for strict zero, NaN and denormal behavior.
+It also propagates the precise flag to the dot product expansion. These
+edits require the pinned source and leave the input archive unchanged.
+Retain the upstream licenses when redistributing compiled code. No SDK or
+compiler binary belongs in this repository.
+
+The two synthetic SM4 programs in `test_folding.h` can also run through the
+pixel shader DDI. For readback use a 32 by 32 BGRA8 target with blending
+disabled or an additive draw over transparent black. Supply the normalized
+pixel centers in `v1.xy` and compare all four channels to the component
+formulas in that header. Use the same checks with UAM off and on. The host
+test only checks compilation and the stage interface.
 
 From this directory, with LLVM-MinGW on the build machine, run
 
@@ -58,8 +71,11 @@ spawning the helper is unavailable, use the normal path.
 * Up to 256 tokens, 16 registers per side, 16 temporaries, 48 instructions
   before lowering, 32 immediate vectors. Constant loads use static
   indices only. D3D b0 through b13 map to Maxwell c2 through c15.
-  The supported arithmetic includes MOV, ADD, MUL, MAD, DP2 through DP4,
-  and a limited set of bit operations and conversions.
+  The supported operations include MOV, ADD, MUL, MAD, DIV, GE, NE, DP2
+  through DP4, and a limited set of bit operations and conversions.
+  GE and NE return full bitmasks. The minimum-precision permission flag
+  leaves arithmetic in full precision. Extended precision operands and
+  forced early depth testing still use the regular path.
 * The frontend subtracts the per-draw first or base vertex from the
   hardware vertex ID. The NVK root-table offset for that field is checked
   at build time. A non-indexed draw starts at ID zero and an indexed
@@ -71,7 +87,8 @@ spawning the helper is unavailable, use the normal path.
 * Pixel shaders may also use ordinary float Texture2D samples at static
   slots t0..t15 and s0..s15 with implicit derivatives, unmodified RGBA
   results and a complete four-channel destination. Coordinates can come
-  from interpolated inputs or window-space SV_Position.xy. Comparison
+  from interpolated inputs or pixel-center SV_Position. For w the
+  frontend takes the reciprocal of the interpolated 1/w. Comparison
   samplers, arrays, sample offsets, dynamic indexing, conversions of
   return type and unsupported swizzles still use normal translation.
 * The GM20B root table carries separate image and sampler handles.

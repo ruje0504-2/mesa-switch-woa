@@ -20,8 +20,8 @@ namespace {
 /* Values from the Direct3D tokenized program format. Keep this frontend
  * independent of the Windows SDK, including in the host contract tests. */
 enum {
-   ADD = 0, BIT_AND = 1, DP2 = 15, DP3 = 16, DP4 = 17, ISHL = 41,
-   MAD = 50, MOV = 54, MUL = 56, RET = 62, UTOF = 86, BFI = 140,
+   ADD = 0, BIT_AND = 1, DIV = 14, DP2 = 15, DP3 = 16, DP4 = 17, GE = 29, ISHL = 41,
+   MAD = 50, MOV = 54, MUL = 56, NE = 57, RET = 62, UTOF = 86, BFI = 140,
    SAMPLE = 69, DCL_RESOURCE = 88, DCL_CBUFFER = 89, DCL_SAMPLER = 90,
    DCL_INPUT = 95, DCL_INPUT_SGV = 96, DCL_INPUT_PS = 98, DCL_INPUT_PS_SIV = 100, DCL_OUTPUT = 101,
    DCL_OUTPUT_SIV = 103, DCL_TEMPS = 104, DCL_GLOBAL_FLAGS = 106,
@@ -68,10 +68,13 @@ struct Frontend {
          return true;
       }
       if (op == DCL_GLOBAL_FLAGS) {
-         if (n || flags_seen || (flags && flags != (1u << 11)))
+         /* Permission to use minimum precision does not require reduced
+          * precision. Operands with precision extensions still fall back. */
+         constexpr uint32_t allow_refactor = 1u << 11, allow_minimum = 1u << 16;
+         if (n || flags_seen || (flags & ~(allow_refactor | allow_minimum)))
             return false;
          flags_seen = true;
-         refactor = flags != 0;
+         refactor = (flags & allow_refactor) != 0;
          return true;
       }
       if (op == DCL_TEMPS) {
@@ -102,12 +105,15 @@ struct Frontend {
          return true;
       }
       if (op == DCL_INPUT_PS_SIV) {
-         /* SV_Position.xy, noperspective at the pixel center. */
+         /* SV_Position, noperspective at the pixel center. Keep the
+          * precise set of lanes read by the shader for signature checks. */
+         const unsigned components = n == 3 ? (cur[0] >> 4) & 15 : 0;
          if (vertex || position >= 0 || flags != (4u << 11) || n != 3 ||
-             cur[0] != 0x00101032 || cur[2] != 1 || (inputs & bit))
+             !components || (cur[0] & ~0xf0u) != 0x00101002 ||
+             cur[2] != 1 || (inputs & bit))
             return false;
          position = int(r);
-         input_mask[r] = 3;
+         input_mask[r] = uint8_t(components);
          inputs |= bit;
          cur = end;
          return true;
@@ -266,7 +272,9 @@ struct Frontend {
          return true;
       }
       const bool fp = op != UTOF && op != ISHL && op != BFI && op != BIT_AND;
-      if ((flags && (!fp || flags != (1u << 13))) || (op == BFI && !sm5))
+      /* GE and NE consume floats but return all-ones or zero bitmasks. */
+      const bool comparison = op == GE || op == NE;
+      if ((flags && (!fp || comparison || flags != (1u << 13))) || (op == BFI && !sm5))
          return false;
       ins.saturate = flags != 0;
       switch (op) {
@@ -277,6 +285,9 @@ struct Frontend {
       case MOV: ins.opcode = TGSI_OPCODE_MOV; break;
       case ADD: ins.opcode = TGSI_OPCODE_ADD; break;
       case MUL: ins.opcode = TGSI_OPCODE_MUL; break;
+      case DIV: ins.opcode = TGSI_OPCODE_DIV; break;
+      case GE: ins.opcode = TGSI_OPCODE_FSGE; break;
+      case NE: ins.opcode = TGSI_OPCODE_FSNE; break;
       case MAD: ins.opcode = TGSI_OPCODE_MAD; break;
       case DP2: ins.opcode = TGSI_OPCODE_DP2; break;
       case DP3: ins.opcode = TGSI_OPCODE_DP3; break;
@@ -431,7 +442,8 @@ struct Tokens {
             return false;
       }
       const bool vertex_id = f.vertex_id >= 0;
-      const unsigned temps = f.temps + vertex_id;
+      const bool position_w = !f.vertex && f.position >= 0 && (f.input_mask[f.position] & 8);
+      const unsigned temps = f.temps + (vertex_id || position_w);
       for (unsigned i = 0; vertex_id && i < 2; ++i) {
          auto d = tgsi_default_full_declaration();
          d.Declaration.File = TGSI_FILE_SYSTEM_VALUE;
@@ -488,6 +500,29 @@ struct Tokens {
          if (!add(t, tgsi_build_full_instruction))
             return false;
       }
+      if (position_w) {
+         /* D3D11.3, pixel shader inputs. Maxwell interpolates 1/w linearly.
+          * D3D expects its reciprocal. Preserve xyz in the same temporary
+          * so mixed swizzles and modifiers apply after the conversion. */
+         auto position = [&](unsigned mask, bool reciprocal) {
+            auto t = tgsi_default_full_instruction();
+            t.Instruction.Opcode = reciprocal ? TGSI_OPCODE_RCP : TGSI_OPCODE_MOV;
+            t.Instruction.NumDstRegs = t.Instruction.NumSrcRegs = 1;
+            t.Instruction.Precise = 1;
+            t.Dst[0].Register.File = TGSI_FILE_TEMPORARY;
+            t.Dst[0].Register.Index = f.temps;
+            t.Dst[0].Register.WriteMask = mask;
+            auto &r = t.Src[0].Register;
+            r.File = TGSI_FILE_INPUT;
+            r.Index = f.position;
+            if (reciprocal)
+               r.SwizzleX = r.SwizzleY = r.SwizzleZ = r.SwizzleW = 3;
+            return add(t, tgsi_build_full_instruction);
+         };
+         const unsigned xyz = f.input_mask[f.position] & 7;
+         if ((xyz && !position(xyz, false)) || !position(8, true))
+            return false;
+      }
       for (unsigned i = 0; i < f.count; ++i) {
          const auto &op = f.ops[i];
          auto t = tgsi_default_full_instruction();
@@ -506,12 +541,12 @@ struct Tokens {
          for (unsigned j = 0; j < op.nsrc; ++j) {
             auto &r = t.Src[j].Register;
             const auto &s = op.src[j];
-            /* Only the vertex ID: the sum above. */
-            const bool id = s.file == TGSI_FILE_SYSTEM_VALUE;
-            r.File = id ? unsigned(TGSI_FILE_TEMPORARY) : s.file;
+            const bool converted = s.file == TGSI_FILE_SYSTEM_VALUE ||
+               (position_w && s.file == TGSI_FILE_INPUT && s.index == f.position);
+            r.File = converted ? unsigned(TGSI_FILE_TEMPORARY) : s.file;
             r.Negate = (s.modifier & 1) != 0;
             r.Absolute = (s.modifier & 2) != 0;
-            r.Index = id ? f.temps : s.index;
+            r.Index = converted ? f.temps : s.index;
             if (s.file == TGSI_FILE_CONSTANT) {
                r.Dimension = 1;
                t.Src[j].Dimension.Index = s.binding;
@@ -547,13 +582,13 @@ static int assign_slots(nv50_ir_prog_info *info)
     * including gaps. Hardware attribute addresses are in dwords. */
    for (unsigned i = 0; i < info->numInputs; ++i) {
       auto &v = info->in[i];
-      const bool xy = !vertex && v.sn == TGSI_SEMANTIC_POSITION;
+      const bool position = !vertex && v.sn == TGSI_SEMANTIC_POSITION;
       if (v.mask && !vertex && (v.flat || v.centroid ||
-          (xy ? (v.si || !v.linear || (v.mask & ~3u)) :
-                (v.sn != TGSI_SEMANTIC_GENERIC || v.si != i || v.linear))))
+          (position ? (v.si || !v.linear) :
+                      (v.sn != TGSI_SEMANTIC_GENERIC || v.si != i || v.linear))))
          return -1;
       for (unsigned k = 0; k < 4; ++k)
-         v.slot[k] = (xy ? 28 : 32 + 4 * i) + k;
+         v.slot[k] = (position ? 28 : 32 + 4 * i) + k;
    }
    for (unsigned i = 0; i < info->numOutputs; ++i) {
       auto &v = info->out[i];

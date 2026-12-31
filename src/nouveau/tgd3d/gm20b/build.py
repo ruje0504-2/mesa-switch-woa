@@ -15,6 +15,55 @@ REV = "5a5afc2bae8b55409ab36ba45be63fcb73f68993"
 SHA256 = "179a9485689d7fa4e1e0e6adc5bc2de279572588e88b5394370458c026348a50"
 HERE = Path(__file__).resolve().parent
 
+ANY_ZERO = "(imm0.isInteger(0)) {\n"
+FREE_ZERO = "(imm0.isInteger(0) && !(i->precise && isFloatType(i->dType))) {\n"
+# Corrections of the pinned compiler: file, text and replacement. They are
+# made in the extracted copy only, and each text has to be there once.
+CORRECTIONS = (
+    # Testing the result of a comparison against zero becomes a comparison
+    # of its operands. No other condition stands for an unordered operand,
+    # the predicate of a SET_AND, or a mask read as a float, which is NaN.
+    ("nv50_ir_peephole.cpp",
+     "      switch (ccZ) {\n      case CC_LT: cc = CC_FL; break;",
+     "      if (isFloatType(i->sType) && ccZ != CC_NE)\n         return false;\n"
+     "      switch (ccZ) {\n      case CC_LT: cc = CC_FL; break;"),
+    # The negation of -|x| is |x|, not x.
+    ("nv50_ir_peephole.cpp",
+     "            mod = mod & Modifier(~NV50_IR_MOD_ABS);\n"
+     "            if (mod == Modifier(0))\n               i->op = OP_MOV;\n",
+     "            mod = mod & Modifier(~NV50_IR_MOD_ABS);\n"),
+    # Zero times infinity or NaN is NaN without permission to refactor.
+    ("nv50_ir_peephole.cpp",
+     "      } else\n      if " + ANY_ZERO + "         i->op = OP_MOV;\n",
+     "      } else\n      if " + FREE_ZERO + "         i->op = OP_MOV;\n"),
+    ("nv50_ir_peephole.cpp",
+     "   case OP_MAD:\n      if " + ANY_ZERO, "   case OP_MAD:\n      if " + FREE_ZERO),
+    ("nv50_ir_from_tgsi.cpp",
+     "   mkOp2(OP_MUL, TYPE_F32, dotp, src0, src1)\n      ->dnz = info->io.mul_zero_wins;\n",
+     "   const bool precise = code->insns[ip].Instruction.Precise;\n"
+     "   Instruction *product = mkOp2(OP_MUL, TYPE_F32, dotp, src0, src1);\n"
+     "   product->dnz = info->io.mul_zero_wins;\n   product->precise = precise;\n"),
+    ("nv50_ir_from_tgsi.cpp",
+     "      mkOp3(OP_MAD, TYPE_F32, dotp, src0, src1, dotp)\n         ->dnz = info->io.mul_zero_wins;\n",
+     "      product = mkOp3(OP_MAD, TYPE_F32, dotp, src0, src1, dotp);\n"
+     "      product->dnz = info->io.mul_zero_wins;\n      product->precise = precise;\n"),
+    # An FP32 ADD or MUL flushes denormals. A MOV (or NEG) does not.
+    # Keep these arithmetic instructions when refactoring is forbidden.
+    ("nv50_ir_peephole.cpp",
+     "      if (!i->postFactor && (imm0.isInteger(1) || imm0.isInteger(-1))) {\n",
+     "      if (!i->postFactor && !(i->precise && isFloatType(i->dType)) &&\n"
+     "          (imm0.isInteger(1) || imm0.isInteger(-1))) {\n"),
+    ("nv50_ir_peephole.cpp",
+     "      if (i->usesFlags())\n         break;\n      if " + ANY_ZERO,
+     "      if (i->usesFlags())\n         break;\n      if " + FREE_ZERO),
+    # Three constants of a MAD with saturation.
+    ("nv50_ir_peephole.cpp",
+     "   i->getSrc(0)->reg.size = typeSizeof(i->dType);\n\n   i->op = OP_MOV;\n}",
+     "   i->getSrc(0)->reg.size = typeSizeof(i->dType);\n\n"
+     "   i->op = i->saturate ? OP_SAT : OP_MOV;\n"
+     "   if (i->saturate)\n      unary(i, *i->getSrc(0)->asImm());\n}"),
+)
+
 
 def extract(archive, out):
     # A single local input. No network, SDK, or floating branch.
@@ -40,6 +89,22 @@ def extract(archive, out):
 def build(a, tmp):
     src = extract(a.archive, tmp)
     mesa = src / "mesa-imported"
+    # UAM 5a5afc2: a 31-bit tail mask can overflow signed int at
+    # (1 << 31) - 1. Patch only the extracted copy, before compilation.
+    util = mesa / "codegen/nv50_ir_util.cpp"
+    code = util.read_bytes()
+    for size, occurrences in ((b"size", 2), (b"nBits", 1)):
+        mask = b"(1 << (" + size + b" % 32)) - 1"
+        if code.count(mask) != occurrences:
+            raise ValueError("unexpected UAM BitSet implementation")
+        code = code.replace(mask, mask.replace(b"1 <<", b"1u <<"))
+    util.write_bytes(code)
+    for name, old, new in CORRECTIONS:
+        path = mesa / "codegen" / name
+        text = path.read_bytes().decode("utf-8")
+        if text.count(old) != 1:
+            raise ValueError("unexpected UAM source in " + name)
+        path.write_bytes(text.replace(old, new).encode("utf-8"))
     units = sorted((mesa / "codegen").glob("*.cpp"))
     units.append(mesa / "util/bitscan.c")
     units += [mesa / "tgsi" / ("tgsi_" + name + ".c")
@@ -52,7 +117,8 @@ def build(a, tmp):
     if a.host_tests:
         flags += ["-DHAVE_POSIX_MEMALIGN", "-D_GNU_SOURCE", "-D_DARWIN_C_SOURCE"]
         cc, cxx = "clang", "clang++"
-        extra = ["-O1", "-fno-omit-frame-pointer", "-fsanitize=address,undefined"] if a.sanitize else []
+        extra = ["-O1", "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
+                 "-fno-sanitize-recover=undefined"] if a.sanitize else []
     else:
         cc = str(a.bin / "aarch64-w64-mingw32-clang")
         cxx = cc + "++"
