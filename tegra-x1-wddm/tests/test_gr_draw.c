@@ -15,6 +15,12 @@ int main(void)
     assert(tg_gpu_build_draw_packet(p,TG_GPU_DRAW_MAX_WORDS,0x2a0000,0x12004,0x76543210,&words));
     assert(words<TG_GPU_DRAW_MAX_WORDS && p[words]==0xa5a5a5a5);
     assert(tg_gpu_validate_command_stream(p,words*4));
+    struct tg_gpu_command_info info;
+    const struct tg_gpu_command_va va={TG_GPU_VA_LIMIT,0,0};
+    assert(tg_gpu_inspect_command_stream(p,words*4,&va,&info));
+    assert(!info.requires_program&&!info.requires_mme&&!info.requires_cb0&&info.may_use_cb0);
+    for(unsigned e=0;e<TG_GPU_PROGRAM_ENGINES;++e)for(unsigned i=0;i<TG_GPU_TEXTURE_POOLS;++i)
+        assert(!info.requires_texture_pool[e][i]);
     uint32_t regs[0x3000/4]={0};unsigned begins=0,draws=0,ends=0,reports=0;
     for(unsigned i=0;i<words;) {
         uint32_t h=p[i++],address=(h&0x1fff)*4,op=h>>29;

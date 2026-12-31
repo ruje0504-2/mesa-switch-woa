@@ -912,6 +912,19 @@ static inline void draw_call(struct tg_gpu_command_info *stream, bool *host_wfi)
     *host_wfi = false;
 }
 
+/* A draw without a macro. It does not write to CB0 as the macros do, and a
+ * context need not have one, or textures: see gr_draw.c. But if there are any,
+ * the shaders may read them.
+ */
+static inline void draw_without_macro(struct tg_gpu_command_info *stream, bool *host_wfi)
+{
+    require_program(stream, TG_GPU_PROGRAM_3D);
+    stream->may_use_cb0 |= !stream->cb0_end;
+    for (unsigned pool = 0; pool < TG_GPU_TEXTURE_POOLS; pool++)
+        stream->may_use_texture_pool[pool] |= !stream->texture_pool[TG_GPU_PROGRAM_3D][pool].end;
+    *host_wfi = false;
+}
+
 static inline void select_cb0_call(struct tg_gpu_command_info *stream, uint64_t cb0_setup_end)
 {
     require_mme(stream);
@@ -1379,7 +1392,7 @@ static inline size_t inspect_usual(const uint32_t *words, size_t remaining,
     case ONE_WORD_DRAW:
         if (packet_words(header) > remaining)
             return 0;
-        *host_wfi = false;
+        draw_without_macro(stream, host_wfi);
         return packet_words(header);
     case CBUF_BINDING:
         if (!usual_cbuf_binding(args, remaining, ranges, &address))
@@ -1426,7 +1439,7 @@ static inline size_t inspect_usual(const uint32_t *words, size_t remaining,
     case RAW_DRAW:
         if (!only_draws(&packet))
             return 0;
-        *host_wfi = false;
+        draw_without_macro(stream, host_wfi);
         return packet.words;
     default:
         return 0;
@@ -1503,7 +1516,7 @@ static bool inspect(const uint32_t *words, uint32_t *staging, size_t bytes,
                  stream_out_buffer_in_span(method, method)))
                 return false;
             if (subchannel == 0 && graphics_draw_packet(method, method))
-                host_wfi = false;
+                draw_without_macro(&stream, &host_wfi);
             if (subchannel == 0 && cbuf_group_in_span(method, method)) {
                 const uint32_t value = NVVAL_GET(header, NVB06F, DMA_IMMD, DATA);
                 if (!cbuf_binding_value(value, false))
@@ -1657,7 +1670,7 @@ static bool inspect(const uint32_t *words, uint32_t *staging, size_t bytes,
                 continue;
             }
             if (graphics_draw_packet(method, last) && last < NVB197_CALL_MME_MACRO(0))
-                host_wfi = false;
+                draw_without_macro(&stream, &host_wfi);
             const uint32_t program = pipeline_program_in_span(method, last);
             if (program) {
                 if (op != NVB06F_DMA_INCR_OPCODE_VALUE || method != program || count != 1 ||

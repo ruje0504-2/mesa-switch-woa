@@ -625,7 +625,7 @@ NTSTATUS TgGpuActivateContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *
                  (info->requires_cb0 && !w->Context->Cb0End))) {
         KeReleaseSpinLock(&e->Lock,irql);return STATUS_INVALID_PARAMETER;
     }
-    if (info && info->requires_cb0 && w->Context->Cb0End>w->Root.VaLimit) {
+    if (info && (info->requires_cb0 || info->may_use_cb0) && w->Context->Cb0End>w->Root.VaLimit) {
         KeReleaseSpinLock(&e->Lock,irql);return STATUS_DEVICE_NOT_READY;
     }
     if (info) {
@@ -648,7 +648,9 @@ NTSTATUS TgGpuActivateContextWork(TG_GPU_CONTEXT_ENGINE *e,TG_GPU_CONTEXT_WORK *
         for (UINT engine=0;engine<TG_GPU_PROGRAM_ENGINES;engine++) {
             for (UINT pool=0;pool<TG_GPU_TEXTURE_POOLS;pool++) {
                 const UINT64 end=w->Context->TexturePool[engine][pool].end;
-                if (info->requires_texture_pool[engine][pool] && (!end || end>w->Root.VaLimit)) {
+                const BOOLEAN needed=info->requires_texture_pool[engine][pool];
+                const BOOLEAN read=needed || (engine==TG_GPU_PROGRAM_3D && info->may_use_texture_pool[pool]);
+                if ((needed && !end) || (read && end>w->Root.VaLimit)) {
                     KeReleaseSpinLock(&e->Lock,irql);return STATUS_INVALID_PARAMETER;
                 }
             }
