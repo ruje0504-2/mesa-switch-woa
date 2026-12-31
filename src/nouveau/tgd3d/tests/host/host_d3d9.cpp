@@ -2,6 +2,14 @@
 #include "host_d3d9.h"
 
 #include "tgd3d_legacy9.h"
+#if __has_include("tgd3d_legacy9_queue.h")
+#include "tgd3d_legacy9_queue.h"
+#define HOST_DRIVER_QUEUE 1
+#endif
+
+#include <chrono>
+#include <memory>
+#include <thread>
 
 namespace host {
 
@@ -80,9 +88,19 @@ void Device9::check(HRESULT hr, const char *what) const
    abort();
 }
 
-Device9::Device9(Adapter &adapter, bool threads)
+Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
 {
    fill_callbacks(&callbacks);
+   callbacks.pfnSetAsyncCallbacksCb = [](HANDLE h, BOOL allow) APIENTRY -> HRESULT { return static_cast<Device9 *>(h)->async.set(allow); };
+   callbacks.pfnPresentCb = [](HANDLE h, D3DDDICB_PRESENT *args) APIENTRY -> HRESULT {
+      auto *const device = static_cast<Device9 *>(h);
+      HOST_CHECK(args->hContext && !args->hSrcAllocation && !args->hDstAllocation);
+      device->async.enter();
+      device->async.leave();
+      ++device->presents_;
+      if (device->showing) device->showing();
+      return S_OK;
+   };
    D3DDDIARG_CREATEDEVICE args = {};
    args.hDevice = this;
    args.Interface = tgd3d::D3D9_RUNTIME_INTERFACE;
@@ -92,6 +110,7 @@ Device9::Device9(Adapter &adapter, bool threads)
    args.Flags.AllowMultithreading = threads;
    check(tgd3d::legacy9_create_device(&adapter.state, &args), "CreateDevice");
    handle = args.hDevice;
+   if (how) watch(*how);
    initialize();
 }
 Device9::~Device9() { check(ddi.pfnDestroyDevice(handle), "DestroyDevice"); }
@@ -159,7 +178,7 @@ HANDLE Device9::system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMA
    return d.hResource;
 }
 
-HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
+HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked)
 {
    D3DDDI_SURFACEINFO info = {bytes, 1, 1, data, bytes, bytes};
    D3DDDIARG_CREATERESOURCE2 d = {};
@@ -171,13 +190,17 @@ HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_si
    d.Flags.IndexBuffer = index_size != 0;
    d.Flags.Dynamic = dynamic;
    d.Flags.WriteOnly = 1;
+   d.Flags.MightDrawFromLocked = locked;
    check(ddi.pfnCreateResource2(handle, &d), "CreateResource(buffer)");
    return d.hResource;
 }
-HANDLE Device9::vertex_buffer(UINT bytes, bool dynamic, const void *data) { return buffer(bytes, dynamic, data, 0); }
-HANDLE Device9::index_buffer(UINT bytes, bool dynamic, const void *data, UINT index_size)
+HANDLE Device9::vertex_buffer(UINT bytes, bool dynamic, const void *data, bool locked)
 {
-   return buffer(bytes, dynamic, data, index_size);
+   return buffer(bytes, dynamic, data, 0, locked);
+}
+HANDLE Device9::index_buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked)
+{
+   return buffer(bytes, dynamic, data, index_size, locked);
 }
 
 HANDLE Device9::declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements)
@@ -263,12 +286,12 @@ void Device9::scissor(LONG left, LONG top, LONG right, LONG bottom)
 void Device9::clear(UINT color, bool depth)
 {
    const D3DDDIARG_CLEAR d = {D3DCLEAR_TARGET | (depth ? D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL : 0u) | 8u, color, 1.0f, 0};
-   check(ddi.pfnClear(handle, &d, 0, nullptr), "Clear");
+   check(without_late(ddi.pfnClear(handle, &d, 0, nullptr)), "Clear");
 }
 void Device9::fill(HANDLE surface, const RECT &rect, UINT color)
 {
    const D3DDDIARG_COLORFILL d = {surface, 0, rect, color};
-   check(ddi.pfnColorFill(handle, &d), "ColorFill");
+   check(without_late(ddi.pfnColorFill(handle, &d)), "ColorFill");
 }
 void Device9::stretch(HANDLE to, HANDLE from, const RECT &rect)
 {
@@ -276,7 +299,7 @@ void Device9::stretch(HANDLE to, HANDLE from, const RECT &rect)
    d.hSrcResource = from;
    d.hDstResource = to;
    d.SrcRect = d.DstRect = rect;
-   check(ddi.pfnBlt(handle, &d), "Blt");
+   check(without_late(ddi.pfnBlt(handle, &d)), "Blt");
 }
 void Device9::update_texture(HANDLE to, HANDLE from, const RECT &rect)
 {
@@ -319,7 +342,7 @@ bool Device9::result(HANDLE query, UINT *count)
    return hr == S_OK;
 }
 
-void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind)
+void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind, bool drawn)
 {
    D3DDDIARG_LOCK d = {};
    d.hResource = buffer;
@@ -329,6 +352,7 @@ void *Device9::lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind)
    d.Flags.Discard = kind == Discard;
    d.Flags.ReadOnly = kind == ReadOnly;
    d.Flags.WriteOnly = kind == NoOverwrite || kind == Discard;
+   d.Flags.MightDrawFromLocked = drawn;
    check(ddi.pfnLock(handle, &d), "Lock");
    return d.pSurfData;
 }
@@ -342,14 +366,134 @@ void Device9::unlock(HANDLE buffer)
 void Device9::draw(UINT first_vertex, UINT triangles)
 {
    const D3DDDIARG_DRAWPRIMITIVE d = {D3DPT_TRIANGLELIST, first_vertex, triangles};
-   check(ddi.pfnDrawPrimitive(handle, &d, nullptr), "DrawPrimitive");
+   check(without_late(ddi.pfnDrawPrimitive(handle, &d, nullptr)), "DrawPrimitive");
 }
 void Device9::draw_indexed(INT base, UINT minimum, UINT vertices, UINT start, UINT triangles)
 {
    const D3DDDIARG_DRAWINDEXEDPRIMITIVE d = {D3DPT_TRIANGLELIST, base, minimum, vertices, start, triangles};
-   check(ddi.pfnDrawIndexedPrimitive(handle, &d), "DrawIndexedPrimitive");
+   check(without_late(ddi.pfnDrawIndexedPrimitive(handle, &d)), "DrawIndexedPrimitive");
 }
 void Device9::flush() { check(ddi.pfnFlush1(handle, 0), "Flush"); }
+void Device9::present()
+{
+   D3DDDIARG_PRESENT1 d = {};
+   d.Flags.ColorFill = 1;
+   const unsigned before = presents_;
+   check(ddi.pfnPresent1(handle, &d), "Present1");
+   HOST_CHECK(presents_ > before);
+}
+
+/* ------------------------------------------------------------------ */
+/* The driver behind its queue                                          */
+
+#ifdef HOST_DRIVER_QUEUE
+template<typename... Args, HRESULT (APIENTRY *D3DDDI_DEVICEFUNCS::*member)(HANDLE, Args...)>
+struct Device9::Watched<member> {
+   static HRESULT APIENTRY call(HANDLE h, Args... args)
+   {
+      auto *const legacy = static_cast<tgd3d::legacy9::LegacyDevice *>(h);
+      auto *const device = static_cast<Device9 *>(legacy->slot.state->hRTDevice.handle);
+      device->seen_by_driver();
+      const HRESULT hr = (device->behind_.*member)(h, args...);
+      device->drawn_ = hr;
+      device->drawn_by_others_ += NtCurrentTeb() != device->thread_;
+      if (FAILED(hr)) {
+         const unsigned at = device->failed_.load(std::memory_order_relaxed);
+         device->failures_[at % device->failures_.size()].store(hr, std::memory_order_relaxed);
+         device->failed_.store(at + 1, std::memory_order_relaxed);
+      }
+      return hr;
+   }
+};
+
+/* This never gets to the driver, and nothing else here makes such a call. */
+HRESULT APIENTRY Device9::waited(HANDLE h, const D3DDDIARG_WINFO *args)
+{
+   std::function<void()> *what = nullptr;
+   memcpy(&what, args, sizeof(what));
+   const std::unique_ptr<std::function<void()>> owner(what);
+   auto *const legacy = static_cast<tgd3d::legacy9::LegacyDevice *>(h);
+   static_cast<Device9 *>(legacy->slot.state->hRTDevice.handle)->seen_by_driver();
+   (*what)();
+   return S_OK;
+}
+
+HRESULT APIENTRY Device9::presented(HANDLE h, D3DDDIARG_PRESENT1 *args)
+{
+   auto *const legacy = static_cast<tgd3d::legacy9::LegacyDevice *>(h);
+   auto *const device = static_cast<Device9 *>(legacy->slot.state->hRTDevice.handle);
+   device->later_ += legacy->lateCount;
+   return device->behind_.pfnPresent1(h, args);
+}
+
+void Device9::seen_by_driver()
+{
+   if (NtCurrentTeb() == thread_) return;
+   dice_ = dice_ * 1664525 + 1013904223;
+   if (dice_ >> 24 < slow_) std::this_thread::sleep_for(std::chrono::microseconds(dice_ >> 12 & 255));
+}
+#endif
+
+void Device9::watch(const Watch &how)
+{
+#ifdef HOST_DRIVER_QUEUE
+   const char *const worker = getenv("TGD3D_D3D9_WORKER");
+   if (worker && worker[0] == '1') {
+      queue_ = static_cast<tgd3d::legacy9::QueuedDevice *>(handle);
+      HOST_CHECK(queue_->runtime == this && queue_->device->queued);
+      driver_ = queue_->device;
+      queue_->calls.batchBytes = how.batch;
+      queue_->calls.wakeBytes = how.wake;
+      queue_->calls.spinMicroseconds = how.spin;
+      slow_ = how.slow;
+      behind_ = queue_->direct;
+      queue_->direct.pfnUpdateWInfo = waited;
+      queue_->direct.pfnPresent1 = presented;
+      queue_->direct.pfnDrawPrimitive = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawPrimitive>::call;
+      queue_->direct.pfnDrawPrimitive2 = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawPrimitive2>::call;
+      queue_->direct.pfnDrawIndexedPrimitive = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawIndexedPrimitive>::call;
+      queue_->direct.pfnDrawIndexedPrimitive2 = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawIndexedPrimitive2>::call;
+      return;
+   }
+   using Wish = tgd3d::VulkanAdapter::ShaderThreads;
+   driver_ = static_cast<tgd3d::legacy9::LegacyDevice *>(handle);
+   HOST_CHECK(worker || driver_->slot.state->adapter->vk.callThread == Wish::Never); /* without a word */
+   HOST_CHECK(!driver_->queued);
+#else
+   driver_ = static_cast<tgd3d::legacy9::LegacyDevice *>(handle);
+#endif
+}
+
+void Device9::then(std::function<void()> what)
+{
+   if (!queue_) {
+      what();
+      return;
+   }
+   auto *const waiting = new std::function<void()>(std::move(what));
+   D3DDDIARG_WINFO args = {};
+   static_assert(sizeof(waiting) <= sizeof(args));
+   memcpy(static_cast<void *>(&args), &waiting, sizeof(waiting));
+   check(ddi.pfnUpdateWInfo(handle, &args), "UpdateWInfo");
+}
+
+void Device9::finish()
+{
+   D3DDDIARG_COUNTER_INFO info = {};
+   if (queue_) ddi.pfnCheckCounterInfo(handle, &info);
+}
+
+HRESULT Device9::without_late(HRESULT hr)
+{
+   if (!queue_ || SUCCEEDED(hr)) return hr;
+   const unsigned failed = failed_.load(std::memory_order_relaxed);
+   for (unsigned i = std::max<int64_t>(told_, int64_t(failed) - failures_.size()); i < failed; i++) {
+      if (failures_[i % failures_.size()].load(std::memory_order_relaxed) != hr) continue;
+      told_ = i + 1;
+      return S_OK;
+   }
+   return hr;
+}
 
 void Device9::initialize()
 {

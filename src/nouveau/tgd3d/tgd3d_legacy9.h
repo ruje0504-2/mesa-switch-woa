@@ -104,10 +104,13 @@ struct LegacyDevice {
    decltype(&constants_replace) replaceConstants = nullptr; // For shader registers, otherwise mapped like the rest.
    decltype(&texture_replace) replaceTexture = nullptr; // For textures and samplers, otherwise through `graphics`.
    HRESULT error = S_OK;
+   bool queued = false; // Calls wait in a queue, see QueuedDevice.
    uint32_t stale = STALE_ALL;
    PFND3DDDI_PRESENTCB present = nullptr;
    Surface *surfaces = nullptr;
    HandleIndex<Surface> surfaceIndex; // Addresses of `surfaces`, for handle lookup.
+   std::array<Surface *, 8> late{}; // Buffers for do_late_chores().
+   UINT lateCount = 0;
    std::unordered_set<LegacyQuery *> queries;
    std::array<Surface *, max_render_targets> targets{};
    std::array<UINT, max_render_targets> targetSubresources{};
@@ -190,7 +193,14 @@ struct LegacyQuery {
    alignas(Query) BYTE storage[sizeof(Query)];
    D3D10DDI_HQUERY handle() { return {storage}; }
    Query *common() { return reinterpret_cast<Query *>(storage); }
+   uint64_t issued = 0; // CallQueue::here() after the last call of IssueQuery.
 };
+
+inline LegacyQuery *find_query(LegacyDevice *dev, HANDLE handle)
+{
+   const auto found = dev->queries.find(static_cast<LegacyQuery *>(handle));
+   return found != dev->queries.end() ? *found : nullptr;
+}
 
 struct LegacyColorView { alignas(View) BYTE bytes[sizeof(View)]; };
 
@@ -202,6 +212,51 @@ struct TextureLevel {
    RECT area{}, pendingUpload{};
    D3D10_DDI_BOX volumeArea{}, pendingVolumeUpload{};
    bool locked = false, write = false, cpuCurrent = true;
+};
+
+/* Of a surface with a QueuedDevice: what the application's thread knows of it,
+ * while the driver may still have to come to that. */
+struct QueuedSurface {
+   char apart[64]; // From what the driver writes all the time.
+   UINT width = 0;         // Of a buffer that may be locked while calls wait which read it, otherwise zero.
+   UINT locks = 0;         // Outstanding ones.
+   bool waiting = false;   // There is one, and it went into the queue.
+   UINT stores = 0;        // Of a buffer, beyond the first.
+   BYTE *newest = nullptr; // The one which it will have when the queue is empty.
+   BYTE *spare = nullptr;  // Unused ones. Each begins with the address of the next.
+   char apartToo[64];
+   std::atomic<BYTE *> returned{nullptr}; // The same, from whoever makes the calls.
+
+   QueuedSurface() = default;
+   ~QueuedSurface() { drop(); }
+   QueuedSurface(const QueuedSurface &) = delete;
+   QueuedSurface &operator=(const QueuedSurface &) = delete;
+
+   static size_t bytes(UINT width) { return std::max<size_t>(width, sizeof(BYTE *)); }
+   void give_back(BYTE *store)
+   {
+      BYTE *next = returned.load(std::memory_order_relaxed);
+      do std::memcpy(store, &next, sizeof(next));
+      while (!returned.compare_exchange_weak(next, store, std::memory_order_release, std::memory_order_relaxed));
+   }
+   void keep(BYTE *store)
+   {
+      std::memcpy(store, &spare, sizeof(spare));
+      spare = store;
+   }
+   BYTE *take()
+   {
+      if (!spare) spare = returned.exchange(nullptr, std::memory_order_acquire);
+      BYTE *const store = spare;
+      if (store) std::memcpy(&spare, store, sizeof(spare));
+      return store;
+   }
+   /* All unused ones, while no call waits. */
+   void drop()
+   {
+      while (BYTE *const store = take()) delete[] store;
+      stores = 0;
+   }
 };
 
 struct Surface {
@@ -225,6 +280,12 @@ struct Surface {
    UINT lockedOffset = 0, lockedBytes = 0; // Of a buffer, with all of its locks.
    UINT furtherLocks = 0; // Of a locked buffer, beyond the first.
    bool mightDrawLocked = false, allowLockedDraw = false;
+   // The application may write to the store while a draw reads other parts of
+   // it, see QueuedDevice. The driver keeps to what the draw needs.
+   bool concurrent = false;
+   bool late = false; // It is in LegacyDevice::late,
+   UINT lateAt = 0;   // and that goes on here.
+   QueuedSurface queued;
    bool isBuffer() const { return format == DXGI_FORMAT_UNKNOWN; }
    BYTE *bufferData() const { return external ? external : ownedBytes.get(); }
    bool system, target, lockable, locked = false, write = false, hasShadow = false, shadowCurrent = false;
@@ -310,6 +371,8 @@ HRESULT prepare_texture_subresource(Surface *surface, UINT subresource);
 HRESULT texture_view(Surface *surface, bool srgb, D3D10DDI_HSHADERRESOURCEVIEW *view);
 HRESULT texture_target_view(Surface *surface, UINT subresource);
 HRESULT sync_texture_level(Surface *surface, UINT subresource, UINT mapFlags = 0);
+// Whether surfaces and rectangles are fit for that, and the copy itself.
+HRESULT check_copy(const Surface *dst, UINT dstSub, const RECT &dstRect, const Surface *src, UINT srcSub, const RECT &srcRect);
 HRESULT copy_color(Surface *dst, UINT dstSub, const RECT &dstRect, Surface *src, UINT srcSub, const RECT &srcRect);
 VkSampleCountFlags target_sample_counts(Adapter *adapter, DXGI_FORMAT format, UINT bind);
 /* How a draw gets a range of an owned buffer. */
@@ -322,6 +385,22 @@ enum class BufferUse {
 };
 // Only a caller which can make that copy passes copyable.
 HRESULT use_buffer(Surface *buffer, UINT first, UINT end, bool copyable, BufferUse *use);
+// Of a valid primitive type.
+inline UINT vertex_count(D3DPRIMITIVETYPE primitive, UINT primitives)
+{
+   return primitive == D3DPT_POINTLIST ? primitives : primitive == D3DPT_LINELIST ? primitives * 2 :
+      primitive == D3DPT_LINESTRIP ? primitives + 1 : primitive == D3DPT_TRIANGLELIST ? primitives * 3 : primitives + 2;
+}
+// Which streams the vertices of a declaration come from, and up to where the
+// elements in stream zero reach.
+struct DeclaredStreams {
+   uint32_t mask = 0;
+   UINT firstBytes = 0;
+};
+// False if there is no such declaration.
+bool declared_streams(LegacyDevice *dev, HANDLE declaration, DeclaredStreams *streams);
+// What draws otherwise create when they need it. False without memory.
+bool prepare_draw_state(LegacyDevice *dev);
 void install_resource_functions(D3DDDI_DEVICEFUNCS *table);
 void install_query_functions(D3DDDI_DEVICEFUNCS *table);
 HRESULT lock_texture(Surface *texture, D3DDDIARG_LOCK *args);

@@ -1416,7 +1416,7 @@ Check::ready(const QueryRef &q, bool flush, void *data, UINT bytes)
    if (done && !q.ended)
       error("%s which has not ended has a result", query_name(q.type));
    if (done && executed_ < q.draws)
-      error("%s was ready after %" PRIu64 " of %" PRIu64 " draws", query_name(q.type), executed_, q.draws);
+      error("%s was ready after %" PRIu64 " of %" PRIu64 " draws", query_name(q.type), executed_.load(), q.draws);
    return done && !failed();
 }
 

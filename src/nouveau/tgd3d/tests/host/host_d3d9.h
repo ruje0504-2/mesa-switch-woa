@@ -11,8 +11,13 @@
 
 #include <d3d9.h>
 #include <d3dumddi.h>
+#include <array>
+#include <atomic>
+#include <functional>
 #include <initializer_list>
 #include <vector>
+
+namespace tgd3d::legacy9 { struct LegacyDevice; struct QueuedDevice; }
 
 namespace host {
 
@@ -38,7 +43,12 @@ struct Vertex9 { float x, y, z; UINT color; float u, v; };
  * return an HRESULT. */
 class Device9 {
 public:
-   explicit Device9(Adapter &adapter, bool threads = true); /* may the driver have some? */
+   /* For programs which look at the driver itself: how soon its queue, if it
+    * has one, gives calls to its thread, and how many of 256 calls that takes
+    * its time for. */
+   struct Watch { uint32_t batch, wake, spin; unsigned slow; };
+   /* `threads`: may the driver have some? */
+   explicit Device9(Adapter &adapter, bool threads = true, const Watch *watch = nullptr);
    ~Device9();
    Device9(const Device9 &) = delete;
 
@@ -47,8 +57,9 @@ public:
    HANDLE target_texture(UINT width, UINT height, D3DDDIFORMAT format);
    /* in memory of the application, all levels of 4-byte texels in one place */
    HANDLE system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT format, void *data);
-   HANDLE vertex_buffer(UINT bytes, bool dynamic, const void *data = nullptr);
-   HANDLE index_buffer(UINT bytes, bool dynamic, const void *data = nullptr, UINT index_size = 2);
+   /* `locked`: draws may come while the application holds a lock */
+   HANDLE vertex_buffer(UINT bytes, bool dynamic, const void *data = nullptr, bool locked = false);
+   HANDLE index_buffer(UINT bytes, bool dynamic, const void *data = nullptr, UINT index_size = 2, bool locked = false);
    HANDLE declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements);
    HANDLE vertex_shader(const std::vector<UINT> &code);
    HANDLE pixel_shader(const std::vector<UINT> &code);
@@ -75,22 +86,62 @@ public:
    void issue(HANDLE query, bool begin);
    bool result(HANDLE query, UINT *count); /* whether it is there */
    enum Lock { Plain, NoOverwrite, Discard, ReadOnly };
-   void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind);
+   void *lock(HANDLE buffer, UINT offset, UINT bytes, Lock kind, bool drawn = false); /* while it is locked? */
    void unlock(HANDLE buffer);
    void draw(UINT first_vertex, UINT triangles);
    void draw_indexed(INT base, UINT minimum, UINT vertices, UINT start, UINT triangles);
    void flush();
+   /* Everything that ends a frame but the picture itself, of which the driver
+    * would need the allocation. `showing` is what the runtime does before it
+    * is through with that. */
+   void present();
+   std::function<void()> showing;
    void check(HRESULT hr, const char *what) const;
 
    /* What the runtime sets before the application gets the device. */
    void initialize();
 
+   /* Of a watched device. The driver may let calls wait in a queue, for a
+    * thread of its own.
+    *
+    * then() does something at this place in the order of the driver's calls,
+    * on the thread which makes them: now if there is no queue. It adds nothing
+    * that would keep the two threads in order. */
+   void then(std::function<void()> what);
+   void finish(); /* the driver gets all calls */
+   bool queued() const { return queue_ != nullptr; }
+   tgd3d::legacy9::LegacyDevice *driver() const { return driver_; }
+   HRESULT drawn() const { return drawn_; } /* the driver's answer to the last draw it got from the queue */
+   uint64_t drawn_by_others() const { return drawn_by_others_; } /* than the application's thread */
+   uint64_t later() const { return later_; } /* buffers of which more was uploaded at a Present, each time */
+   /* An answer may tell of a draw which has failed in the queue. The call's
+    * own one, as far as it is known then. */
+   HRESULT without_late(HRESULT hr);
+
    D3DDDI_DEVICEFUNCS ddi = {};
    HANDLE handle = nullptr;
+   AsyncCallbacks async{this};
 
 private:
-   HANDLE buffer(UINT bytes, bool dynamic, const void *data, UINT index_size);
+   HANDLE buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked);
+   template<auto member> struct Watched;
+   static HRESULT APIENTRY waited(HANDLE h, const D3DDDIARG_WINFO *args);
+   static HRESULT APIENTRY presented(HANDLE h, D3DDDIARG_PRESENT1 *args);
+   void watch(const Watch &how);
+   void seen_by_driver();
    D3DDDI_DEVICECALLBACKS callbacks = {};
+   unsigned presents_ = 0;
+
+   tgd3d::legacy9::LegacyDevice *driver_ = nullptr;
+   tgd3d::legacy9::QueuedDevice *queue_ = nullptr;
+   D3DDDI_DEVICEFUNCS behind_ = {}; /* the functions of the driver itself */
+   struct _TEB *const thread_ = NtCurrentTeb();
+   HRESULT drawn_ = S_OK;
+   uint64_t drawn_by_others_ = 0, later_ = 0;
+   uint32_t slow_ = 0, dice_ = 1;
+   std::array<std::atomic<HRESULT>, 4096> failures_ = {}; /* of draws from the queue, the last ones */
+   std::atomic<unsigned> failed_{0};
+   unsigned told_ = 0; /* the application knows of those before */
 };
 
 }

@@ -471,7 +471,8 @@ HRESULT APIENTRY texture_blt(HANDLE h, const D3DDDIARG_TEXBLT1 *args)
       if (src->target || !from.cpuCurrent) {
          const RECT a{r.left, r.top, r.left + LONG(width), r.top + LONG(height)};
          const RECT b{LONG(x), LONG(y), LONG(x + width), LONG(y + height)};
-         const HRESULT hr = copy_color(dst, dstFace + i, b, src, srcFace + first + i, a);
+         HRESULT hr = check_copy(dst, dstFace + i, b, src, srcFace + first + i, a);
+         if (SUCCEEDED(hr)) hr = copy_color(dst, dstFace + i, b, src, srcFace + first + i, a);
          if (FAILED(hr)) return hr;
          continue;
       }

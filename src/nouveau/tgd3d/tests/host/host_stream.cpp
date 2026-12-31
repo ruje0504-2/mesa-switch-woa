@@ -50,11 +50,11 @@ StreamCheck::set_latency(unsigned submissions)
 void
 StreamCheck::error(const char *format, ...)
 {
-   if (!error_.empty())
+   if (failed_.exchange(true))
       return;
    char text[500];
    const int prefix = snprintf(text, sizeof(text), "seed %u%s, draw %" PRIu64 " (of %u recorded): ", seed_,
-                               flushing_ ? " flushing" : "", executed_, draws_);
+                               flushing_ ? " flushing" : "", executed_.load(), draws_.load());
    va_list args;
    va_start(args, format);
    vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
@@ -587,6 +587,13 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
    /* Direct3D clips at z = 0. */
    if (draw && reg(NVB197_SET_VIEWPORT_Z_CLIP) != NVB197_SET_VIEWPORT_Z_CLIP_RANGE_ZERO_TO_POSITIVE_W)
       error("the near plane is at -w");
+   /* It cuts strips at the largest index there is. */
+   if (draw && model_->matters(NVB197_SET_DA_PRIMITIVE_RESTART_INDEX, draw->indexed)) {
+      const bool wide = reg(NVB197_SET_INDEX_BUFFER_E) == NVB197_SET_INDEX_BUFFER_E_INDEX_SIZE_FOUR_BYTES;
+      const uint32_t cut = reg(NVB197_SET_DA_PRIMITIVE_RESTART_INDEX);
+      if (cut != (wide ? UINT32_MAX : UINT16_MAX))
+         error("strips of indices with %u bytes are cut at %x", wide ? 4 : 2, cut);
+   }
    /* What is left over depends on where a command buffer begins. */
    if (std::exchange(begun_, model_->counters.command_buffers) != model_->counters.command_buffers)
       log("event begin\n");
@@ -601,12 +608,17 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t streams)
          continue;
       const uint32_t v = reg(m.method);
       Shown &last = shown_[m.method / 4];
-      if (last.logged != v) {
+      /* One driver can draw with indices where another one lays the vertices
+       * out in their order. */
+      const bool unused = m.method == NVB197_SET_DA_PRIMITIVE_RESTART_INDEX &&
+                          !(draw && model_->matters(m.method, draw->indexed));
+      if (last.unused != unused || (!unused && last.logged != v)) {
+         last.unused = unused;
          last.logged = v;
          char text[16];
          snprintf(text, sizeof(text), "%x", v);
          log("%s%04x %s = %s\n", m.compiler ? "~" : "  ", m.method, stream_method_name(m.method),
-             leftover ? "leftover" : text);
+             unused ? "unused" : leftover ? "leftover" : text);
       }
       if (draw && !m.compiler && !m.clear && last.drawn != v) {
          last.drawn = v;
@@ -682,7 +694,7 @@ StreamCheck::end_pass()
    if (!failed() && (driver_threads || thread_handles || module_references != references_))
       error("%d threads of the driver, %d handles of them and %d references to it are left", driver_threads.load(),
             thread_handles.load(), module_references - references_);
-   if (!failed() && !threads_allowed_ && compiled[1] != by_threads_)
+   if (!failed() && !threads_allowed_ && !with_worker_ && compiled[1] != by_threads_)
       error("a device which may not have threads has used some");
    if (!failed() && runtime_counters.allocations != runtime_counters.destroyed)
       error("%" PRIu64 " runtime allocations leaked", runtime_counters.allocations - runtime_counters.destroyed);
@@ -742,7 +754,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    unsigned first = 1, last = 10, operations = 1000;
    if (argc < 3 || (argc > 3 && !positive(argv[3], last)) || (argc > 4 && !positive(argv[4], operations))) {
       fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [with-threads] "
-              "[bind:N|constant:N|state:N]\n",
+              "[with-worker] [bind:N|constant:N|state:N]\n",
               argv[0]);
       return 2;
    }
@@ -753,6 +765,10 @@ StreamCheck::main(int argc, char **argv, const Create &create)
          queries = false;
       } else if (!strcmp(argv[i], "with-threads")) {
          processors = 4;
+      } else if (!strcmp(argv[i], "with-worker")) {
+         processors = 4;
+         with_worker_ = true;
+         setenv("TGD3D_D3D9_WORKER", "1", 1); /* only Direct3D 9 has one */
       } else if (!strncmp(argv[i], "from:", 5)) {
          if (have_first || !positive(argv[i] + 5, first) || first > last) {
             fprintf(stderr, "expected one starting seed in [1, %u], got %s\n", last, argv[i]);

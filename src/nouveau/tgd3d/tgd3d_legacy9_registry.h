@@ -16,6 +16,16 @@
 
 namespace tgd3d::legacy9 {
 
+/* Objects of one size mostly lie at regular distances. Some of those times the
+ * constant are almost a whole number of tables, so that without the exclusive
+ * or all objects would come to lie next to each other. The upper bits are the
+ * place in a table. */
+inline uint32_t spread_handle(const void *handle) noexcept
+{
+   const uint32_t key = uint32_t(reinterpret_cast<uintptr_t>(handle) >> 4);
+   return (key ^ key >> 5) * 0x9e3779b1u;
+}
+
 /* A hash table. An object is at the place which follows from its address or,
  * if others are there, at the next free one behind it. More than half of the
  * places are free, so a lookup mostly reads one of them, however many objects
@@ -68,14 +78,7 @@ public:
    size_t reads(const void *handle) const noexcept { return ((locate(handle) - place(handle)) & mask) + 1; }
 
 private:
-   /* Objects of one size mostly lie at regular distances. Some of those times
-    * the constant are almost a whole number of tables, so that without the
-    * exclusive or all objects would come to lie next to each other. */
-   size_t place(const void *handle) const noexcept
-   {
-      const uint32_t key = uint32_t(reinterpret_cast<uintptr_t>(handle) >> 4);
-      return (key ^ key >> 5) * 0x9e3779b1u >> shift;
-   }
+   size_t place(const void *handle) const noexcept { return spread_handle(handle) >> shift; }
    size_t next(size_t at) const noexcept { return (at + 1) & mask; }
    /* Where `handle` is, or the free place where it would have to be. */
    size_t locate(const void *handle) const noexcept

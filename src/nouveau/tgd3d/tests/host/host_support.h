@@ -32,6 +32,8 @@ extern uint64_t section_entries;
 /* What an ETW session would ask for; zero disables the provider. */
 void trace_control(uint8_t level, uint64_t keyword);
 extern std::atomic<uint64_t> trace_enabled_queries, trace_writes, trace_events[128]; /* the last ones by number */
+/* Gets the first part of every event, on whatever thread that happens. */
+extern std::function<void(unsigned number, const void *data, size_t bytes)> trace_seen;
 /* What RtlDllShutdownInProgress() says. */
 extern bool exiting;
 /* The system has no memory to give to VirtualAlloc(). */
@@ -134,6 +136,27 @@ void inject(Fault fault, const char *entry = nullptr, unsigned after = 0);
 
 /* Callback table of the kernel-mode thunks. */
 void fill_callbacks(D3DDDI_DEVICECALLBACKS *callbacks);
+/* Who may call back the runtime of a Direct3D 9 device, which is the handle
+ * here: one thread at a time, and that is the one which made this unless it
+ * has allowed another one with pfnSetAsyncCallbacksCb. */
+struct AsyncCallbacks {
+   explicit AsyncCallbacks(HANDLE device);
+   ~AsyncCallbacks();
+   HRESULT set(BOOL allow);
+   void enter();
+   void leave();
+
+   HRESULT refusal = S_OK;            /* what the driver gets when it asks */
+   std::function<void(BOOL)> changed; /* called before this has returned */
+   unsigned allowed = 0, ended = 0;   /* so many times */
+   std::atomic<unsigned> foreign{0};  /* callbacks from other threads */
+
+private:
+   const HANDLE m_device;
+   struct _TEB *const m_owner = NtCurrentTeb();
+   std::atomic<bool> m_allowed{false};
+   std::atomic<int> m_inside{0};
+};
 struct RuntimeCounters {
    uint64_t allocations = 0, destroyed = 0, residency_checks = 0, gates = 0, signals = 0;
 };

@@ -168,7 +168,8 @@ with tempfile.TemporaryDirectory(prefix='tgd3d-display-') as tmp:
     legacy = (root/'tgd3d_legacy9_device.cpp').read_text()
     header = (root/'tgd3d_legacy9.h').read_text()
     (out/'legacy_blt.inc').write_text('\n'.join(function(legacy, name) for name in (
-        'bool valid_rect(', 'HRESULT tgd3d::legacy9::copy_color(', 'HRESULT APIENTRY blt(')))
+        'bool valid_rect(', 'HRESULT tgd3d::legacy9::check_blt(', 'HRESULT tgd3d::legacy9::check_copy(',
+        'HRESULT tgd3d::legacy9::copy_color(', 'HRESULT APIENTRY blt(')))
     (out/'legacy_present.inc').write_text('\n'.join([function(header, 'struct BufferUses {')] + [
         function(legacy, name) for name in (
         'HRESULT APIENTRY buffer_blt(', 'static HRESULT present_rejected(', 'static HRESULT present_single(',

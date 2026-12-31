@@ -3,7 +3,7 @@
  * Vulkan/runtime substitutes only: no physical device or display is opened.
  */
 #include "tgd3d.h"
-#include "tgd3d_legacy9.h"
+#include "tgd3d_legacy9_queue.h"
 #include <ddraw.h>
 #include <array>
 #include <cstdio>
@@ -13,6 +13,7 @@
 #include <cstddef>
 
 using namespace tgd3d;
+int program_fail_new_after(int count);
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 namespace {
 template<typename T> T H(uintptr_t v) { return (T)v; }
@@ -950,9 +951,80 @@ static void legacy9_initialization_contract()
    std::puts("PASS: D3D9 WDDM2 device table, fixed-function initialization and teardown (CPU substitutes)");
 }
 
+/* Which Direct3D 9 devices get a thread that makes their calls. Every other one
+ * has the driver's own functions, and makes its buffers accordingly. */
+static void legacy9_worker_contract()
+{
+   using Wish = VulkanAdapter::ShaderThreads;
+   DWORD_PTR process = 0, system = 0;
+   CHECK(GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process);
+   const bool several = process & (process - 1);
+   static struct { DWORD thread; UINT begins, ends; bool worker; } told;
+   decltype(D3DDDI_DEVICEFUNCS::pfnSetRenderState) usual = nullptr;
+
+   // Returns how many allocations were left when the device was there.
+   const auto run = [&](Wish wish, bool allowed, bool callable, bool expected, int allocations = -1) {
+      Adapter adapter{};
+      D3DDDI_DEVICECALLBACKS callbacks{};
+      D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS unusedCore{};
+      s = {};
+      init(&adapter, &callbacks, &unusedCore);
+      adapter.vk.callThread = wish;
+      callbacks.pfnSetAsyncCallbacksCb = nullptr;
+      if (callable) callbacks.pfnSetAsyncCallbacksCb = [](HANDLE h, BOOL enable) APIENTRY -> HRESULT {
+         CHECK(h == H<HANDLE>(0x500) && GetCurrentThreadId() == told.thread && told.worker != bool(enable));
+         told.worker = enable;
+         ++(enable ? told.begins : told.ends);
+         return S_OK;
+      };
+      told = {};
+      told.thread = GetCurrentThreadId();
+      D3DDDI_DEVICEFUNCS table{};
+      D3DDDIARG_CREATEDEVICE create{};
+      create.hDevice = H<HANDLE>(0x500);
+      create.Interface = D3D9_RUNTIME_INTERFACE;
+      create.Version = 0x10000;
+      create.pDeviceFuncs = &table;
+      create.pCallbacks = &callbacks;
+      create.Flags.AllowMultithreading = allowed;
+      program_fail_new_after(allocations);
+      const HRESULT hr = legacy9_create_device(&adapter, &create);
+      const int left = program_fail_new_after(-1);
+      CHECK(hr == S_OK && create.hDevice && create.hDevice != H<HANDLE>(0x500));
+      if (!usual) usual = table.pfnSetRenderState;
+      CHECK((table.pfnSetRenderState != usual) == expected);
+      const auto *driver = expected ? static_cast<legacy9::QueuedDevice *>(create.hDevice)->device :
+                                      static_cast<legacy9::LegacyDevice *>(create.hDevice);
+      CHECK(driver->queued == expected);
+      // Of all calls the first one, when nothing has been drawn or created.
+      CHECK(table.pfnSetVertexShaderDecl(create.hDevice, H<HANDLE>(0x510)) == E_INVALIDARG);
+      const D3DDDIARG_RENDERSTATE state{D3DDDIRS_VERTEXBLEND, 0};
+      for (UINT i = 0; i < 3000; ++i) CHECK(table.pfnSetRenderState(create.hDevice, &state) == S_OK);
+      CHECK(told.worker == expected);
+      CHECK(table.pfnFlush1(create.hDevice, 0) == S_OK && told.begins == told.ends && bool(told.begins) == expected);
+      CHECK(table.pfnDestroyDevice(create.hDevice) == S_OK && !told.worker);
+      CHECK(s.ktCreates == 1 && s.contexts == s.deadContexts && s.devices == s.deadDevices &&
+            s.queues == s.deadQueues && s.objects == s.deadObjects && !s.errors);
+      return left;
+   };
+   CHECK(VulkanAdapter{}.callThread == Wish::Never);
+   for (const Wish wish : {Wish::Never, Wish::Allowed, Wish::Always})
+      for (const bool allowed : {false, true})
+         for (const bool callable : {false, true})
+            run(wish, allowed, callable, several && callable && (wish == Wish::Always || (wish == Wish::Allowed && allowed)));
+   // No memory for it is no reason to have no device.
+   constexpr int plenty = 1 << 20;
+   const int direct = plenty - run(Wish::Never, true, true, false, plenty);
+   const int all = plenty - run(Wish::Always, true, true, several, plenty);
+   CHECK(several ? all > direct : all == direct);
+   for (int i = direct; i < all; ++i) run(Wish::Always, true, true, false, i);
+   std::puts("PASS: D3D9 devices whose calls a thread of the driver makes: setting, runtime, processors, memory (CPU substitutes)");
+}
+
 void device_contracts()
 {
    legacy9_initialization_contract();
+   legacy9_worker_contract();
    for (bool withVideo : {false, true}) {
       Adapter adapter; D3DDDI_DEVICECALLBACKS kt = {};
       D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS oldCore = {};

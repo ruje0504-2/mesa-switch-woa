@@ -60,7 +60,12 @@ enum tgd3d_trace_event {
                                     * 9 SetDisplayMode subresource, opaque handle; E_PENDING then result.
                                     * 10 resource sample count, full 32-bit quality (request).
                                     * 11 Blt flags, src DXGI format << 16 | dst format (0 for unknown);
-                                    * cross-format success or any failure. */
+                                    * cross-format success or any failure.
+                                    * 14 device creation flags, 1 calls are queued, 2 the runtime has the
+                                    * callback for that, TGD3D_D3D9_WORKER << 8 (0 never, 1 allowed, 2 always).
+                                    * 15 and 16 so far, after some hundred frames and at the end of the queue:
+                                    * turns offered to the worker, KiB of calls << 32 | of those not made by it;
+                                    * times it was woken, waits for its call << 32 | long ones. */
    TGD3D_TRACE_COPY_FLAGS = 32,    /* arg0 raw D3D11.1 copy/update flags; result from flag validation */
    TGD3D_TRACE_PIPELINE_LEVELS = 33, /* arg0 advertised DDI level mask, arg1 graphics UAV slots */
    TGD3D_TRACE_PRESENT1 = 34,       /* arg0 input Reserved, arg1 negotiated interface; E_PENDING entry, result return */
@@ -150,6 +155,14 @@ enum tgd3d_timing_kind {
     * The outer interval includes any paging waits.
     * completed is unused. sequence is the attempted render timeline value. */
    TGD3D_TIMING_RESIDENCY_SCAN = 5,
+   /* A Present of a D3D9 device whose calls a worker makes: the time before
+    * the driver's own part of it. qpc: enter, worker stopped, runtime told,
+    * all calls made. The second and the third are zero if the worker had
+    * nothing to do. Values: bytes of calls left for this thread, then since
+    * the last such event: bytes of all calls, those made by this thread,
+    * high/low uint32 pairs offers/wakes and waits/sleeps, and at last whether
+    * this Present had to wait for the worker (1), and slept (2). */
+   TGD3D_TIMING_LEGACY9_QUEUE = 8,
    /* One Present interval. Values: submits, passes, draws, then high/low
     * uint32 pairs: slice allocations/reuses, chunk creates/barriers, VB/IB binds. */
    TGD3D_TIMING_FRAME = 6,

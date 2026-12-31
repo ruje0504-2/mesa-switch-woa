@@ -170,6 +170,8 @@ inline Surface *find_surface(LegacyDevice *dev, HANDLE handle)
 {
    return find_linked(dev->surfaceIndex, dev->surfaces, handle);
 }
+HRESULT check_blt(const Surface *,const Surface *,const D3DDDIARG_BLT *);
+HRESULT check_copy(const Surface *,UINT,const RECT &,const Surface *,UINT,const RECT &);
 HRESULT copy_color(Surface *,UINT,const RECT &,Surface *,UINT,const RECT &);
 }
 using namespace tgd3d::legacy9;
@@ -187,6 +189,9 @@ static HRESULT blit_bgra_targets(void *,Surface *dst,UINT d,const RECT &b,Surfac
    ++draws;
    return drawResult;
 }
+// The contracts have the real one. Here it counts when it is called.
+static UINT chores;
+static void do_late_chores(LegacyDevice *) { ++chores; }
 #include "legacy_blt.inc"
 #include "legacy_present.inc"
 
@@ -327,8 +332,8 @@ struct NotOurs {
 static void test_present_handles(LegacyDevice &dev, Surface &src, Surface &dst) {
    RuntimeResource owner{34};
    src.storage.runtime = dst.storage.runtime = &owner;
-   static UINT presented; presented = 0;
-   dev.present = [](HANDLE,D3DDDICB_PRESENT *) { ++presented; return S_OK; };
+   static UINT presented, choresBefore; presented = 0;
+   dev.present = [](HANDLE,D3DDDICB_PRESENT *) { ++presented; choresBefore = chores; return S_OK; };
    NotOurs bad(dev, src, &owner);
    D3DDDIARG_PRESENT classic{}; classic.Flags.Flip = 1; classic.FlipInterval = 1;
    classic.hSrcResource = &src; classic.hDstResource = &dst;
@@ -357,9 +362,11 @@ static void test_present_handles(LegacyDevice &dev, Surface &src, Surface &dst) 
    D3DDDIARG_PRESENTSURFACE surface{&src,0};
    D3DDDIARG_PRESENT1 one{}; one.phSrcResources = &surface; one.SrcResources = 1; one.Flags.Flip = 1; one.FlipInterval = 1;
    one.DirtyRects = 1; one.pDirtyRects = &whole;
+   const UINT earlier = chores;
    assert(one.Flags.Value == 4 && present1(&dev,&one) == S_OK && presented == 2);
+   assert(choresBefore == earlier+1 && chores == choresBefore); // The frame which is shown has them.
    const RECT outside{0,0,1281,720}; one.pDirtyRects = &outside;
-   assert(present1(&dev,&one) == E_INVALIDARG && presented == 2);
+   assert(present1(&dev,&one) == E_INVALIDARG && presented == 2 && chores == choresBefore);
    src.storage.runtime = dst.storage.runtime = nullptr; dev.present = nullptr;
 }
 

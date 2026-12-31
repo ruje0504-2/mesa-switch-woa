@@ -27,6 +27,7 @@
 namespace host {
 uint64_t section_entries;
 std::atomic<uint64_t> trace_enabled_queries, trace_writes, trace_events[128];
+std::function<void(unsigned, const void *, size_t)> trace_seen;
 bool exiting;
 unsigned processors = getenv("HOST_PROCESSORS") ? strtoul(getenv("HOST_PROCESSORS"), nullptr, 10) : 1;
 std::atomic<int> driver_threads, thread_handles, module_references, thread_budget{INT_MAX};
@@ -577,10 +578,11 @@ uint8_t EventEnabled(REGHANDLE, const EVENT_DESCRIPTOR *d)
    ++trace_enabled_queries;
    return trace_on && (!d->Level || d->Level <= trace_level) && (!d->Keyword || (d->Keyword & trace_keyword));
 }
-ULONG EventWrite(REGHANDLE, const EVENT_DESCRIPTOR *d, ULONG, EVENT_DATA_DESCRIPTOR *)
+ULONG EventWrite(REGHANDLE, const EVENT_DESCRIPTOR *d, ULONG parts, EVENT_DATA_DESCRIPTOR *data)
 {
    ++trace_writes;
    HOST_CHECK(d->Id < ARRAYSIZE(trace_events));
    ++trace_events[d->Id];
+   if (trace_seen && parts) trace_seen(d->Id, reinterpret_cast<const void *>(uintptr_t(data->Ptr)), data->Size);
    return 0;
 }

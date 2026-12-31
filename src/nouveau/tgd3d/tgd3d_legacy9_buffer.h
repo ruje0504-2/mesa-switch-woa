@@ -9,6 +9,20 @@
 
 namespace tgd3d::legacy9 {
 
+/* Nearly always a few vertices. The call of memcpy() alone takes as long, and
+ * an emulated program leaves the emulation for it. */
+inline void copy_vertices(uint8_t *out, const uint8_t *vertices, uint32_t bytes) {
+   if (bytes < 16 || bytes > 1024) {
+      std::memcpy(out, vertices, bytes);
+      return;
+   }
+   const uint32_t last = bytes - 16;
+   uint32_t at = 0;
+   for (; at + 64 <= last; at += 64) std::memcpy(out + at, vertices + at, 64);
+   for (; at < last; at += 16) std::memcpy(out + at, vertices + at, 16);
+   std::memcpy(out + last, vertices + last, 16);
+}
+
 /* Sorted, disjoint byte ranges. Nearly every buffer needs only a few of them.
  * One which has the geometry of a whole level, drawn in any order, may need
  * some hundred: the list grows, up to a limit and as long as there is memory.
@@ -20,6 +34,9 @@ public:
    RangeList() = default;
    RangeList(const RangeList &) = delete;
    RangeList &operator=(const RangeList &) = delete;
+
+   /* Another limit for this one. */
+   void may_grow_to(uint16_t limit) { m_limit = limit; }
 
    bool empty() const { return !m_count; }
    /* Whether it has closed gaps since it was empty or assigned: what is listed
@@ -79,6 +96,12 @@ public:
       }
       return result;
    }
+   Cover longest() const {
+      Cover result;
+      for (uint32_t i = 0; i < m_count; ++i)
+         if (m_ranges[i].end - m_ranges[i].first > result.end - result.first) result = {m_ranges[i].first, m_ranges[i].end};
+      return result;
+   }
    /* The same with all of the ranges in which it begins and ends. */
    Cover around(Cover cover) const {
       uint32_t at = skip([&](const Range &range) { return range.end <= cover.first; });
@@ -122,7 +145,7 @@ private:
    struct Range { uint32_t first, end; };
    Range *m_ranges = m_few;
    uint32_t m_count = 0;
-   uint16_t m_capacity = few;
+   uint16_t m_capacity = few, m_limit = most;
    bool m_coalesced = false;
    Range m_few[few];
    std::unique_ptr<Range[]> m_many;
@@ -201,8 +224,8 @@ private:
    }
 
    bool grow() {
-      if (m_capacity >= most) return false;
-      const uint32_t capacity = std::min(most, m_capacity * 8u);
+      if (m_capacity >= m_limit) return false;
+      const uint32_t capacity = std::min<uint32_t>(m_limit, m_capacity * 8u);
       std::unique_ptr<Range[]> many(new (std::nothrow) Range[capacity]);
       if (!many) return false;
       std::copy_n(m_ranges, m_count, many.get());
@@ -258,11 +281,15 @@ public:
    uint64_t contentVersion = 0;
    bool ready = false; // The GPU buffer exists.
 
-   void created(uint32_t bytes) {
+   /* With the contents of the store, or empty. In that case draws may not look
+    * beside what they need, the list of what is missing gets longer. */
+   void created(uint32_t bytes, bool filled = true) {
       ready = true;
       m_size = bytes;
-      m_uploaded = bytes;
-      m_missing.clear();
+      m_uploaded = filled ? bytes : 0;
+      m_followed = !filled;
+      m_missing.assign(0, filled ? 0 : bytes);
+      if (!filled) m_missing.may_grow_to(4096);
    }
    /* Every lock says whether it makes the promise, even one which only reads.
     * Discarding allows to write anywhere and so takes the promise back, even
@@ -356,6 +383,11 @@ public:
    static constexpr uint32_t chore_draws = 256, chore_bytes = 16384;
    bool chore() { return !(++m_quiet % chore_draws); }
    Lack chore_lack() const { return m_missing.front(chore_bytes); }
+   /* For whoever does this between two frames, because draws can not: whether
+    * it would shorten a long list, and what is not to be touched. Where most is
+    * missing the application is about to write, as long as there are locks. */
+   bool scattered() const { return m_missing.many(); }
+   Lack reserved() const { return m_quiet < 16 * chore_draws ? m_missing.longest() : Lack{}; }
    void settle() {
       if (!m_missing.empty() || !m_guarded.empty()) return;
       for (ByteRanges *list : {&m_missing, &m_promised, &m_guarded, &m_earlier}) list->reset();

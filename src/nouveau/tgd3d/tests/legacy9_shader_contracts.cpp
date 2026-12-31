@@ -1232,6 +1232,11 @@ void buffer_controls() {
    require(busy(upload, 0, 1024) && !busy(upload, 0, 399), "one byte of them may not");
    upload.locked(false, true, gpu);
    require(!current(upload, 0, 1) && !upload.prefer_copy(1), "a discarded, fully used storage is replaced at once");
+   for (const bool filled : {false, true}) {
+      BufferUploadState large;
+      large.created(1 << 20, filled);
+      require(current(large, 0, 1) == filled && large.prefer_copy(100) != filled, "an empty storage has cost nothing to fill");
+   }
    // A full list closes older gaps, but never that of the latest upload.
    {
       BufferUploadState sparse;
