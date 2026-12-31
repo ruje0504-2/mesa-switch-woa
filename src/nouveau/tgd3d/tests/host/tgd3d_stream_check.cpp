@@ -137,6 +137,10 @@ struct ExpectDraw {
    bool stencil = false;
 };
 
+/* What UAM made of a shader, for drivers which have it */
+template<typename S> auto uam_shader(const S *s, int) -> decltype(s->gm20bBase) { return s->gm20bBase; }
+template<typename S> VkShaderEXT uam_shader(const S *, long) { return VK_NULL_HANDLE; }
+
 class Check : public StreamCheck {
 public:
    Check(const char *log_path, StreamFault fault) : StreamCheck(log_path, fault) {}
@@ -212,7 +216,7 @@ private:
 
    struct {
       uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
-         readbacks, offers, dropped, sampled_depths, copies, rows, native;
+         readbacks, offers, dropped, sampled_depths, copies, rows, native, counting, uam_counting, uam[3];
    } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
 
@@ -688,6 +692,17 @@ Check::new_shader(Stage stage)
    d.inputs = stage == STAGE_VS ? 1 + pick(4) : stage == STAGE_PS ? 1 + pick(2) : 1;
    for (UINT i = 0; stage != STAGE_GS && i < d.inputs; i++)
       if (chance(40)) d.types |= (1 + pick(3)) << 2 * i;
+   if (stage == STAGE_VS) {
+      d.vertex_id = chance(30);
+      d.instance_id = chance(20);
+   }
+   if (stage != STAGE_GS && chance(50)) { /* what UAM can compile */
+      d.textures = stage == STAGE_PS ? (d.textures | d.textures >> 16) & 0xffff : 0;
+      d.high_texture = -1;
+      d.array_textures = d.instance_id = false;
+      d.texel_buffers = d.types = 0;
+      d.inputs = stage == STAGE_PS ? 1 : d.inputs;
+   }
    d.salt = serial_++;
    s->object = d3d_->shader(stage, d);
    s->name = std::string(stage_name[stage]) + " " + std::to_string(d.salt);
@@ -1716,6 +1731,19 @@ Check::recreate()
 template<typename S, typename = void> struct declares_outputs : std::false_type {};
 template<typename S> struct declares_outputs<S, std::void_t<decltype(S::outputClasses)>> : std::true_type {};
 
+/* One vertex shader of UAM is enough for all types which its declarations leave
+ * open. */
+static bool
+takes(const ShaderDesc &d, uint64_t key)
+{
+   for (unsigned i = 0; i < d.inputs; i++) {
+      const uint32_t declared = d.types >> 2 * i & 3;
+      if (declared != 3 && declared != (key >> 2 * i & 3))
+         return false;
+   }
+   return true;
+}
+
 static nvk_probe_shader
 variant(const ShaderRef &s, uint64_t key)
 {
@@ -1759,6 +1787,7 @@ Check::expect(ExpectDraw &e, bool indexed)
                                     f == DXGI_FORMAT_UNKNOWN && declared < 3 ? declared : 0) << (2 * i);
       }
    }
+   unsigned uams = 0;
    for (unsigned s = 0; s < STAGES; s++) {
       const StageState &now = now_.stage[s];
       ExpectStage &out = e.stage[s];
@@ -1767,9 +1796,18 @@ Check::expect(ExpectDraw &e, bool indexed)
       const ShaderDesc &d = now.shader->desc;
       out.present = true;
       out.name = now.shader->name + " variant " + std::to_string(keys[s]);
-      out.shader = variant(*now.shader, keys[s]);
+      const VkShaderEXT handle = uam_shader(static_cast<const Shader *>(now.shader->object.handle.pDrvPrivate), 0);
+      out.shader = handle && s == STAGE_VS && takes(d, keys[s]) ? nvk_probe_shader_object(handle) :
+                                                                  variant(*now.shader, keys[s]);
       if (!out.shader.shader)
          error("%s was not built", out.name.c_str());
+      const bool uam = handle && nvk_probe_shader_object(handle).shader == out.shader.shader;
+      uams += uam;
+      seen.uam[s == STAGE_PS] += uam;
+      if (d.vertex_id || d.instance_id) {
+         seen.counting++;
+         seen.uam_counting += uam;
+      }
       for (uint32_t mask = d.constant_buffers; mask; mask &= mask - 1) {
          const unsigned slot = __builtin_ctz(mask);
          out.constants.push_back({slot, range(now.cb[slot].buffer, now.cb[slot].offset, now.cb[slot].bytes)});
@@ -1804,6 +1842,7 @@ Check::expect(ExpectDraw &e, bool indexed)
          out.texels.push_back(std::move(t));
       }
    }
+   seen.uam[2] += uams == 2;
    uint32_t slots = 0;
    if (now_.layout)
       for (const auto &element : now_.layout->elements) slots |= 1u << element.InputSlot;
@@ -2077,6 +2116,9 @@ Check::report() const
    printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 ", draws recorded without NVK %" PRIu64 "\n",
           s.copies, s.rows, s.native);
    printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
+   printf("draws with vertex shaders of UAM %" PRIu64 ", pixel shaders %" PRIu64 ", both %" PRIu64
+          ", draws which count vertices or instances %" PRIu64 ", of these with UAM %" PRIu64 "\n", s.uam[0], s.uam[1],
+          s.uam[2], s.counting, s.uam_counting);
 }
 
 }

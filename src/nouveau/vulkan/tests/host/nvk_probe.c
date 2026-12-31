@@ -75,6 +75,14 @@ nvk_probe_shader_asm(const struct nvk_probe_shader *shader)
    return ((const struct nvk_shader *)shader->shader)->asm_str;
 }
 
+const uint64_t *
+nvk_probe_shader_code(const struct nvk_probe_shader *shader, uint32_t *bytes)
+{
+   const struct nvk_shader *s = shader->shader;
+   *bytes = s->code_size;
+   return s->code_ptr;
+}
+
 bool
 nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset, uint32_t bytes)
 {

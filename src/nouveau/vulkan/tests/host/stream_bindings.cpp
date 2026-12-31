@@ -6,12 +6,37 @@
 #include <cstdlib>
 #include <cstring>
 
+/* Maxwell's encoding: constants are an operand of most instructions, LDC loads
+ * them with an offset from a register. */
+bool
+stream_code_root_reads(const nvk_probe_shader &shader,
+                       const std::function<void(uint32_t offset, uint32_t bytes)> &read)
+{
+   uint32_t bytes = 0;
+   const uint64_t *code = nvk_probe_shader_code(&shader, &bytes);
+   for (uint32_t i = 0; code && i < bytes / 8; i++) {
+      if (i % 4 == 0) /* schedules the three which follow */
+         continue;
+      const uint64_t word = code[i];
+      const uint32_t op = word >> 48;
+      if (op >> 12 == 0x4 || op >> 8 == 0x51 || op >> 8 == 0x52 || op >> 8 == 0x53) {
+         if ((word >> 34 & 0x1f) == 0)
+            read((word >> 20 & 0x3fff) * 4, 4);
+      } else if ((op & 0xfff8) == 0xef90 && (word >> 36 & 0x1f) == 0) {
+         const uint32_t offset = word >> 20 & 0xffff, size = op & 7;
+         read(offset, (word >> 8 & 0xff) != 0xff ? nvk_probe_root_part_end(offset) - offset :
+                      size == 6 ? 16 : size == 5 ? 8 : 4);
+      }
+   }
+   return code != nullptr;
+}
+
 bool
 stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read)
 {
    const char *text = nvk_probe_shader_asm(&shader);
    if (!text)
-      return false;
+      return stream_code_root_reads(shader, read);
    static const char root[] = "c[0x0][";
    for (const char *p = text; (p = strstr(p, root)) != nullptr;) {
       const char *line = p;

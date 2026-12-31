@@ -474,7 +474,7 @@ StreamCheck::slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader,
       word = bindings_->root_word(shader.group, at);
       if (!stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { read |= at >= offset && at < offset + bytes; }))
          error("a shader has no listing");
-      if (read && !nvk_probe_root_read_known(&shader, at, 4))
+      if (read && nvk_probe_shader_asm(&shader) && !nvk_probe_root_read_known(&shader, at, 4))
          error("a shader reads handle %u behind the driver's back", handle);
       handles_.push_back(at);
       gpu_.handles++;
@@ -501,11 +501,27 @@ StreamCheck::slots_done(const nvk_probe_shader &shader, const char *name)
 {
    const uint32_t begin = nvk_probe_root_dynamic_buffer(0, 0), end = begin + 4 * 256;
    if (!handles_.empty()) {
+      const bool listed = nvk_probe_shader_asm(&shader);
+      std::vector<uint32_t> reads;
       stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
-         for (uint32_t at = std::max(offset, begin); at < std::min(offset + bytes, end); at += 4)
+         for (uint32_t at = std::max(offset, begin); at < std::min(offset + bytes, end); at += 4) {
             if (std::find(handles_.begin(), handles_.end(), at) == handles_.end())
                error("%s reads handle %u, which belongs to none of its slots", name, (at - begin) / 4);
+            if (listed)
+               reads.push_back(at);
+         }
       });
+      /* All that there is of UAM's shaders is their code: find the same there. */
+      if (listed) {
+         size_t found = 0;
+         stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
+            for (uint32_t at = std::max(offset, begin); at < std::min(offset + bytes, end); at += 4, found++)
+               if (std::find(reads.begin(), reads.end(), at) == reads.end())
+                  error("the code of %s reads handle %u, its listing does not", name, (at - begin) / 4);
+         });
+         if (found != reads.size())
+            error("%zu reads of handles in the listing of %s, %zu in its code", reads.size(), name, found);
+      }
    }
    handles_.clear();
 }
