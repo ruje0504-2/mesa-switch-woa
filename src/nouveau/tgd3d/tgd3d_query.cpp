@@ -209,6 +209,9 @@ static bool query_add(QueryCounter &counter, Query *q)
 static void counting_starts(Device *dev, QueryType type)
 {
    QueryCounter &counter = dev->queries[type];
+   const VkCommandBuffer cmd = cmd_nvk(dev);
+   if (!cmd)
+      return;
    const HRESULT hr = query_take(dev, type);
    if (FAILED(hr)) {
       query_error(counter.active.front(), hr);
@@ -221,14 +224,15 @@ static void counting_starts(Device *dev, QueryType type)
       if (q->type == D3D10DDI_QUERY_OCCLUSION && dev->caps->occlusionQueryPrecise)
          flags = VK_QUERY_CONTROL_PRECISE_BIT;
    }
-   dev->vk.CmdBeginQuery(dev->cmd, counter.current->pool, counter.current->used - 1, flags);
+   dev->vk.CmdBeginQuery(cmd, counter.current->pool, counter.current->used - 1, flags);
    counter.counting = true;
    counter.changed = false;
 }
 
 static void counting_ends(Device *dev, QueryCounter &counter)
 {
-   dev->vk.CmdEndQuery(dev->cmd, counter.current->pool, counter.current->used - 1);
+   if (const VkCommandBuffer cmd = cmd_nvk(dev))
+      dev->vk.CmdEndQuery(cmd, counter.current->pool, counter.current->used - 1);
    counter.counting = false;
 }
 
@@ -461,7 +465,7 @@ static void APIENTRY QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
       dev->vk.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, counter.current->pool, counter.current->used - 1);
    }
    /* Ready once everything recorded so far has executed. */
-   q->seq = dev->cmd && dev->cmdHasWork ? dev->recordingSeq() : dev->submitted;
+   q->seq = dev->recording() && dev->cmdHasWork ? dev->recordingSeq() : dev->submitted;
    q->state = QueryState::Ended;
 }
 

@@ -58,7 +58,7 @@ create_device(const struct nvk_tgd3d_native_api *question, bool interlock)
    CHECK(api.handles == nvk_root_descriptor_offset(dynamic_buffers));
    CHECK(api.sample_locations == nvk_root_descriptor_offset(draw.sample_locations));
    CHECK(api.zero_page && api.zero_page == dev->zero_page->va->addr);
-   CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.take && api.reserve);
+   CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.take && api.reserve && api.append);
    return true;
 }
 
@@ -398,6 +398,99 @@ check_commands(void)
    host.DestroyCommandPool(host.device, pool, NULL);
 }
 
+/* Words which tell their place.  Each one is a packet. */
+static uint32_t
+numbered(uint32_t n)
+{
+   return NVC0_FIFO_PKHDR_IL(SUBC_NV9097, NV9097_NO_OPERATION, n & 0x1fff);
+}
+
+static void
+check_pieces(void)
+{
+   enum { PIECES = 9 };
+   static const struct {
+      uint32_t count, flags;
+      uint32_t between; /* words of the driver after it */
+   } pieces[PIECES] = {
+      {5, NVK_TGD3D_NATIVE_HEADER, 0},
+      {NVK_TGD3D_NATIVE_PIECE, NVK_TGD3D_NATIVE_HEADER, 3},
+      {NVK_TGD3D_NATIVE_PIECE - 1, NVK_TGD3D_NATIVE_HEADER, 0},
+      {1, 0, 0},
+      {0, NVK_TGD3D_NATIVE_HEADER, 0},
+      {NVK_TGD3D_NATIVE_PIECE, NVK_TGD3D_NATIVE_HEADER, 0},
+      {NVK_TGD3D_NATIVE_PIECE, 0, 1},
+      {300, 0, 2},
+      {2, NVK_TGD3D_NATIVE_HEADER, 0},
+   };
+   VK_FROM_HANDLE(nvk_device, dev, host.device);
+   const bool in_place = NVK_HOST_PUSH && dev->vk.submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   VkCommandPool pool = nvk_host_command_pool(&host);
+   VkCommandBuffer handle = nvk_host_command_buffer(&host, pool);
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, handle);
+   uint32_t *const memory = malloc(PIECES * NVK_TGD3D_NATIVE_PIECE * sizeof(uint32_t));
+   CHECK(memory);
+
+   /* Without memory for more, as long as the pool has none left over.  Then
+    * behind what the driver begins with, and instead of that */
+   for (uint32_t round = 0; round < 3; round++) {
+      const bool lost = round == 0, alone = round == 2;
+      nvk_host_begin(&host, handle);
+      const uint32_t prologue = nv_push_dw_count(&cmd->push);
+      CHECK(prologue && !cmd->pushes.size);
+
+      const struct nvkmd_dev_ops *const ops = dev->nvkmd->ops;
+      struct nvkmd_dev_ops without = *ops;
+      without.alloc_mem = no_memory;
+      if (lost)
+         dev->nvkmd->ops = &without;
+
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < PIECES; i++) {
+         uint32_t *const words = memory + i * NVK_TGD3D_NATIVE_PIECE;
+         for (uint32_t j = 0; j < pieces[i].count; j++)
+            words[j] = numbered(n++);
+         api.append(handle, words, pieces[i].count, pieces[i].flags | (alone && !i ? NVK_TGD3D_NATIVE_ALONE : 0));
+         if (pieces[i].count && cmd->push_mem)
+            CHECK(!cmd->push.last_hdr && nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV9097);
+         for (uint32_t j = 0; j < pieces[i].between; j++) {
+            struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
+            P_IMMD(p, NV9097, NO_OPERATION, n++ & 0x1fff);
+         }
+         /* It takes no notice of the state */
+         CHECK(!cmd->state.tgd3d_graphics);
+      }
+      dev->nvkmd->ops = ops;
+      const VkResult result = host.EndCommandBuffer(handle);
+      CHECK(result == (lost && !NVK_HOST_PUSH ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS));
+      if (result != VK_SUCCESS)
+         continue;
+
+      uint32_t seen = 0, kept = 0, piece = 0;
+      util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {
+         const uint32_t *words = push->map;
+         uint32_t count = push->range / 4;
+         if (!alone && !kept) { /* The first one may have more behind it */
+            CHECK(count >= prologue);
+            kept = prologue;
+            words += kept;
+            count -= kept;
+         }
+         for (uint32_t j = 0; j < count; j++)
+            CHECK(words[j] == numbered(seen++));
+         for (; in_place && piece < PIECES && !pieces[piece].count; piece++);
+         if (in_place && piece < PIECES && push->map == memory + piece * NVK_TGD3D_NATIVE_PIECE) {
+            CHECK(push->range == pieces[piece].count * 4);
+            CHECK(push->has_header == !!(pieces[piece].flags & NVK_TGD3D_NATIVE_HEADER));
+            piece++;
+         }
+      }
+      CHECK(seen == n && piece == (in_place ? PIECES : 0));
+   }
+   free(memory);
+   host.DestroyCommandPool(host.device, pool, NULL);
+}
+
 int
 main(void)
 {
@@ -411,6 +504,7 @@ main(void)
       check_vertex_formats();
       check_shaders();
       check_commands();
+      check_pieces();
    }
    nvk_host_close(&host);
    printf("PASS: %s\n", found ? "the interface keeps its word" : "this chip does not have the interface");

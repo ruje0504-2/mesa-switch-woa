@@ -50,6 +50,12 @@ cmd_completed = "static unsigned completionCalls;\n" + cmd_completed.replace(
     "uint64_t Device::completed()\n{", "uint64_t Device::completed()\n{\n   ++completionCalls;", 1)
 cmd_defer_wait = slice_between(cmd_cpp, "static void destroy_deferred(", "bool cleanup_idle(")
 cmd_flush = cmd_cpp[cmd_cpp.index("static HRESULT flush_recorded(Device *dev, bool waitForSpace)\n{"):cmd_cpp.rindex("\n}")]
+cmd_hand_over = slice_between(cmd_cpp, "static VkCommandBuffer hand_over(", "\n}\n", include_end=True)
+cmd_records_here = slice_between(cmd_cpp, "static bool records_here(", "\n}\n", include_end=True)
+# Memory for commands is a class of its own, which needs nothing else.
+commands_h = slice_between((root / "gm20b/commands.h").read_text(), "class CommandMemory {", "\n};\n", include_end=True)
+native_words = slice_between((root / "gm20b/native.h").read_text(),
+                             "template<typename... Words> static inline void native_words(", "\n}\n", include_end=True)
 cmd_wait_sequence = slice_between(cmd_cpp, "HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason)\n{", "\n}\n", include_end=True)
 
 upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.rindex("\n}")]
@@ -458,6 +464,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_COMMANDS 63
 #define TGD3D_TRACE_GM20B_BATCH 62
 #define TGD3D_TRACE_GM20B_NATIVE 61
 #define TGD3D_TRACE_GM20B_STATE 60
@@ -562,7 +569,10 @@ struct Adapter {
    SRWLOCK teardownLock;
    Device *undrainedDevices = nullptr;
 };
+constexpr uint32_t NVK_TGD3D_NATIVE_HEADER = 1, NVK_TGD3D_NATIVE_ALONE = 2; /* as in vk_internal_exts.h */
+namespace gm20b { enum : uint32_t { WAIT_FOR_WRITES = 0x100, WAIT_FOR_ENGINES }; }
 struct VkDeviceApi {
+   struct { void (*append)(VkCommandBuffer, uint32_t *, uint32_t, uint32_t) = nullptr; } Native;
    struct { bool upload = false; } GmShader;
    struct {
       VkDevice owner = VK_NULL_HANDLE;
@@ -615,7 +625,7 @@ struct FramePacerStub {
 };
 struct ShaderBinding { uint32_t binding; VkDescriptorType type; };
 enum { DIRTY_GRAPHICS_UAVS = 1, DIRTY_TEXTURES = 2, DIRTY_TEXEL_BUFFERS = 4, DIRTY_BLEND = 8, DIRTY_DEPTH_STENCIL = 16 };
-''' + h_deferred_slice + "\n" + h_mutex_slice + h_stats_slice + r'''
+''' + commands_h + h_deferred_slice + "\n" + h_mutex_slice + h_stats_slice + r'''
 void ddi_lock_poll(unsigned) { std::this_thread::yield(); }
 struct Device : DeviceSlot {
    std::atomic<uint32_t> gm20bCompileFlags{0};
@@ -695,22 +705,27 @@ struct Device : DeviceSlot {
    FrameStats stats;
    struct {} gmWriter;
    struct { bool enabled = false, batch = false; } native;
+   CommandMemory commands;
+   uint64_t workSinceBarrier = 0;
    bool allowTeardown = true;
    bool forceGateFail = false;
 
-   uint64_t recordingSeq() const { return cmd && cmdHasWork ? submitted + 1 : submitted; }
+   bool recording() const { return cmd || commands.next; }
+   uint64_t recordingSeq() const { return recording() && cmdHasWork ? submitted + 1 : submitted; }
    uint64_t lastSeq() const { return recordingSeq(); }
    void setError(HRESULT hr, const char *file, int line);
    uint64_t completed();
 };
 
-static uint64_t nativeEvents[8], batchEvents[8];
-static unsigned nativeEventCount, batchEventCount;
+static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8];
+static unsigned nativeEventCount, batchEventCount, commandEventCount;
 static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
    if (kind == TGD3D_TRACE_GM20B_NATIVE)
       nativeEvents[nativeEventCount++ % 8] = arg1;
    else if (kind == TGD3D_TRACE_GM20B_BATCH)
       batchEvents[batchEventCount++ % 8] = arg1;
+   else if (kind == TGD3D_TRACE_GM20B_COMMANDS)
+      commandEvents[commandEventCount++ % 8] = arg1;
 }
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
@@ -799,7 +814,10 @@ static HRESULT prepare_resource_residency(Device *, ResidencyRestore *) { return
 static HRESULT gate_runtime(Device *dev) { return dev->forceGateFail ? DXGI_ERROR_DEVICE_REMOVED : S_OK; }
 static void retire_shader_programs(Device *, uint64_t) {}
 static VkResult reset_descriptor_pool_noop(VkDevice, VkDescriptorPool, uint32_t) { return VK_SUCCESS; }
-
+static bool open_recording(Device *dev, bool) { return SUCCEEDED(dev->lost) && dev->recording(); }
+static bool begin_nvk(Device *dev) { dev->cmd = 0x20; return true; }
+static void native_grow(Device *) { std::abort(); }
+''' + native_words + cmd_hand_over + cmd_records_here + r'''
 ''' + h_scope_slice + "\n" + h_reserve_scope + "\n" + dev_amortized + "\n" + dev_flush + "\n" + cmd_completed + "\n" + cmd_defer_wait + "\n" + cmd_wait_sequence + "\n" + upload_funcs + "\n" + cmd_flush + "\n" + res_image_storage + "\n" + rt_lifetime + "\n" + rt_park + "\n" + res_retire_image + "\n" + res_view_get + "\n" + res_view_destroy + "\n" + dxgi_present + "\n" + dxgi_present1 + "\n" + shader_layout + r'''
 
 static void negotiate_callbacks(Device *dev, const D3D10DDIARG_CREATEDEVICE *args, bool modern, bool ddi11) {
@@ -1211,6 +1229,16 @@ int main() {
             CHECK(slice.chunk->size == 320 * 1024);
             slice_release(&dev, slice, 0);
             dev.cmd = 0x10; dev.cmdHasWork = true;
+            if (i) { /* This one is in memory of its own up to here. */
+               CHECK(dev.commands.create());
+               dev.cmd = 0;
+               dev.commands.begin();
+               native_words(&dev, 1u, 2u, 3u);
+               dev.vk.Native.append = [](VkCommandBuffer cmd, uint32_t *words, uint32_t count, uint32_t flags) {
+                  CHECK(cmd == 0x20 && count == 5 && words[0] == 1 && words[4] == gm20b::WAIT_FOR_ENGINES);
+                  CHECK(flags == (NVK_TGD3D_NATIVE_ALONE | NVK_TGD3D_NATIVE_HEADER));
+               };
+            }
             dev.stats.draws = 3; dev.stats.renderPasses = 2;
             dev.native.enabled = true;
             dev.stats.nativeDraws = 15 + i; dev.stats.nativePasses = 1 + i;
@@ -1236,7 +1264,11 @@ int main() {
          /* So do those which put draws together, about all others than single ones. */
          CHECK(batchEventCount == unsigned(enabled) && (!enabled || batchEvents[0] == ((7ull << 32) | 5)));
          CHECK(!dev.stats.nativeCalls && !dev.stats.nativeLarge && !dev.stats.nativeEmpty && !dev.stats.nativeJoined);
-         nativeEventCount = batchEventCount = 0;
+         /* And how many words did not go through NVK, and how often it came in between. */
+         CHECK(commandEventCount == unsigned(enabled) && (!enabled || commandEvents[0] == 5ull << 32));
+         CHECK(!dev.recording() && !dev.stats.commandWords && !dev.stats.commandGaps);
+         dev.commands.destroy();
+         nativeEventCount = batchEventCount = commandEventCount = 0;
       }
       timingEnabled = false;
       CHECK(dev.chunks.size() == 1 && dev.idleDedicatedBytes);

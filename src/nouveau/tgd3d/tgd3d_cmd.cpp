@@ -214,6 +214,7 @@ void cmd_destroy(Device *dev)
    dev->sharedImages.clear();
    dev->gmWriter = {};
    dev->native.next = dev->native.end = nullptr;
+   dev->commands.finish();
    if (dev->cmdPool)
       dev->vk.DestroyCommandPool(dev->vkdev, dev->cmdPool, nullptr);
    dev->cmdPool = VK_NULL_HANDLE;
@@ -238,12 +239,9 @@ void bindings_reset(Device *dev)
    dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
 }
 
-static VkCommandBuffer ensure_cmd(Device *dev)
+/* NVK's part of a recording. */
+static bool begin_nvk(Device *dev)
 {
-   if (FAILED(dev->lost))
-      return VK_NULL_HANDLE;
-   if (dev->cmd)
-      return dev->cmd;
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    if (!dev->freeCommands.empty()) {
       cmd = dev->freeCommands.back();
@@ -259,7 +257,7 @@ static VkCommandBuffer ensure_cmd(Device *dev)
           * missing command cannot be skipped while keeping the device valid. */
          trace_error(resource_result(result), __FILE__, __LINE__);
          TG_ERROR(dev, D3DDDIERR_DEVICEREMOVED);
-         return VK_NULL_HANDLE;
+         return false;
       }
    }
    VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -267,20 +265,84 @@ static VkCommandBuffer ensure_cmd(Device *dev)
    if (dev->vk.BeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
       dev->freeCommands.push_back(cmd);
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
-      return VK_NULL_HANDLE;
+      return false;
    }
    dev->cmd = cmd;
    const auto &direct = dev->vk.Gm20bDraw;
    if (direct.bind && direct.owner == dev->vkdev)
       direct.bind(dev->vkdev, cmd, &dev->gmWriter);
+   /* It has to know that there are passes from here before it. */
+   if (dev->native.known)
+      dev->vk.Native.take(cmd);
+   return true;
+}
+
+/* Begins a recording if there is none. False if nothing can be recorded. With
+ * `nvk` its command buffer is the first to get something. */
+static bool open_recording(Device *dev, bool nvk = false)
+{
+   if (FAILED(dev->lost))
+      return false;
+   if (dev->recording())
+      return true;
+   dev->native.known = false;
+   if (dev->commands.usable()) {
+      dev->commands.begin();
+      /* What the CPU has written since the last recording may be in caches with
+       * other contents. A command buffer of NVK's begins with that as well. */
+      if (!nvk)
+         native_words(dev, gm20b::DROP_HEADERS[0], gm20b::DROP_HEADERS[1], gm20b::DROP_HEADERS[2], gm20b::DROP_CONSTANTS);
+   } else if (!begin_nvk(dev)) {
+      return false;
+   }
    dev->cmdHasWork = false;
-   /* A new command buffer inherits no state. */
+   /* A new recording inherits no state. */
    bindings_reset(dev);
    dev->workSinceBarrier = true;
    /* Each submit waits for the preceding completion timeline value. */
    dev->barrierSerial = dev->writeSerial;
    dev->firstCommandQpc = trace_timing_enabled() ? qpc_now() : 0;
-   return cmd;
+   return true;
+}
+
+/* NVK's command buffer behind everything which is recorded so far. Nothing
+ * comes after the `last` call. */
+static VkCommandBuffer hand_over(Device *dev, bool last)
+{
+#ifdef TGD3D_NATIVE_CHECKS
+   if (dev->native.next) /* The words of an open pass would come too late. */
+      __builtin_trap();
+#endif
+   if (!open_recording(dev, true))
+      return VK_NULL_HANDLE;
+   const bool joins = !dev->cmd, words = dev->commands.pending();
+   if (joins && !begin_nvk(dev))
+      return VK_NULL_HANDLE;
+   if (words) {
+      uint32_t flags = joins && last ? NVK_TGD3D_NATIVE_ALONE : 0;
+      dev->commands.hand_over([&](uint32_t *first, uint32_t count, bool header) {
+         dev->vk.Native.append(dev->cmd, first, count, flags | (header ? NVK_TGD3D_NATIVE_HEADER : 0));
+         flags = 0;
+         dev->stats.commandWords += count;
+      });
+      /* A barrier from here does not reach the caches of compute shaders. */
+      dev->workSinceBarrier = true;
+   }
+   if (!last && (joins || words))
+      ++dev->stats.commandGaps;
+   return dev->cmd;
+}
+
+VkCommandBuffer cmd_nvk(Device *dev)
+{
+   return hand_over(dev, false);
+}
+
+/* A barrier which either one can record is for who has recorded last. NVK's go
+ * to the engine which it used then, and those from here to the 3D engine. */
+static bool records_here(const Device *dev)
+{
+   return dev->commands.next && (!dev->cmd || dev->commands.pending());
 }
 
 void end_rendering(Device *dev)
@@ -298,12 +360,17 @@ void end_rendering(Device *dev)
    dev->rendering = dev->passReady = dev->depthSampled = false;
 }
 
+bool cmd_mark(Device *dev)
+{
+   if (!open_recording(dev))
+      return false;
+   dev->workSinceBarrier = dev->cmdHasWork = true;
+   return true;
+}
+
 VkCommandBuffer cmd_draw(Device *dev)
 {
-   VkCommandBuffer cmd = ensure_cmd(dev);
-   if (cmd)
-      dev->workSinceBarrier = dev->cmdHasWork = true;
-   return cmd;
+   return cmd_mark(dev) ? cmd_nvk(dev) : VK_NULL_HANDLE;
 }
 
 bool prepare_image_writes(Device *dev, const ImageStorage *const *images, UINT count)
@@ -340,7 +407,7 @@ VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write)
    const ImageStorage *image = write;
    if (!prepare_image_writes(dev, &image, 1))
       return VK_NULL_HANDLE;
-   VkCommandBuffer cmd = ensure_cmd(dev);
+   VkCommandBuffer cmd = cmd_nvk(dev);
    if (!cmd)
       return VK_NULL_HANDLE;
    dev->cmdHasWork = true;
@@ -378,7 +445,7 @@ VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to
       }
    }
    const ImageStorage *image = write;
-   if (!prepare_image_writes(dev, &image, 1) || !ensure_cmd(dev))
+   if (!prepare_image_writes(dev, &image, 1) || !cmd_nvk(dev))
       return VK_NULL_HANDLE;
    const uint32_t before = dev->copiesSinceBarrier;
    bool wait = !dev->barrierDedup || dev->workSinceBarrier || before == std::size(dev->copiesTo);
@@ -409,23 +476,44 @@ void command_barrier(Device *dev)
    // After this barrier, record further vk.Cmd* on the same command buffer through
    // cmd_draw/cmd_begin, or mark the work with buffer_written. Reads count for WAR.
    // A failed attachment setup can announce a write without recording a draw.
-   if (dev->cmd && dev->barrierDedup && !dev->workSinceBarrier && dev->writeSerial == dev->barrierSerial)
+   if (dev->recording() && dev->barrierDedup && !dev->workSinceBarrier && dev->writeSerial == dev->barrierSerial)
       return;
-   VkCommandBuffer cmd = ensure_cmd(dev);
-   if (!cmd)
+   if (!open_recording(dev))
       return;
-   VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-   barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-   barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-   barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-   VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-   info.memoryBarrierCount = 1;
-   info.pMemoryBarriers = &barrier;
-   dev->vk.CmdPipelineBarrier2(cmd, &info);
+   if (records_here(dev)) {
+      native_words(dev, gm20b::WAIT_FOR_WRITES, gm20b::DROP_TEXELS, gm20b::DROP_BUFFERS, gm20b::WAIT_FOR_ENGINES);
+   } else {
+      VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+      barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+      info.memoryBarrierCount = 1;
+      info.pMemoryBarriers = &barrier;
+      dev->vk.CmdPipelineBarrier2(dev->cmd, &info);
+   }
    dev->cmdHasWork = true;
    dev->barrierSerial = dev->writeSerial;
    dev->workSinceBarrier = false;
    ++dev->frame.commandBarriers;
+}
+
+/* Before the first use of an image in this recording, or at all. Nothing which
+ * is recorded has to be done first, only old contents have to go. */
+static void image_barrier(Device *dev, const ImageStorage &storage, const VkImageMemoryBarrier2 &barrier)
+{
+   /* A new depth buffer can have memory of which only NVK knows. */
+   if (records_here(dev) && !(storage.aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+      native_words(dev, gm20b::DROP_TEXELS, gm20b::DROP_BUFFERS, gm20b::WAIT_FOR_ENGINES);
+      return;
+   }
+   const VkCommandBuffer cmd = cmd_nvk(dev);
+   if (!cmd)
+      return;
+   VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   info.imageMemoryBarrierCount = 1;
+   info.pImageMemoryBarriers = &barrier;
+   dev->vk.CmdPipelineBarrier2(cmd, &info);
 }
 
 void image_use(Device *dev, ImageStorage &storage, bool write)
@@ -446,8 +534,7 @@ void image_use(Device *dev, ImageStorage &storage, bool write)
       runtime_use(dev, storage.runtime);
    if (storage.externalShared && storage.acquireSeq != dev->recordingSeq()) {
       end_rendering(dev);
-      VkCommandBuffer cmd = ensure_cmd(dev);
-      if (!cmd) return;
+      if (!open_recording(dev)) return;
       try {
          dev->sharedImages.push_back(storage.image);
       } catch (const std::bad_alloc &) {
@@ -463,9 +550,7 @@ void image_use(Device *dev, ImageStorage &storage, bool write)
       barrier.dstQueueFamilyIndex = storage.layoutReady ? dev->caps->queueFamily : VK_QUEUE_FAMILY_IGNORED;
       barrier.image = storage.image;
       barrier.subresourceRange = {storage.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-      VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-      info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &barrier;
-      dev->vk.CmdPipelineBarrier2(cmd, &info);
+      image_barrier(dev, storage, barrier);
       dev->workSinceBarrier = true;
       storage.layoutReady = true; storage.acquireSeq = dev->recordingSeq();
       dev->cmdHasWork = true;
@@ -473,8 +558,7 @@ void image_use(Device *dev, ImageStorage &storage, bool write)
       /* Every image lives in GENERAL. Imported runtime allocations already
        * hold another owner's pixels, which the transition must keep. */
       end_rendering(dev);
-      VkCommandBuffer cmd = ensure_cmd(dev);
-      if (!cmd)
+      if (!open_recording(dev))
          return;
       dev->cmdHasWork = true;
       VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -488,10 +572,7 @@ void image_use(Device *dev, ImageStorage &storage, bool write)
       barrier.image = storage.image;
       barrier.subresourceRange = {storage.aspects, 0, VK_REMAINING_MIP_LEVELS, 0,
                                   VK_REMAINING_ARRAY_LAYERS};
-      VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-      info.imageMemoryBarrierCount = 1;
-      info.pImageMemoryBarriers = &barrier;
-      dev->vk.CmdPipelineBarrier2(cmd, &info);
+      image_barrier(dev, storage, barrier);
       dev->workSinceBarrier = true;
       storage.layoutReady = true;
    }
@@ -535,8 +616,7 @@ void flush_pending_clears(Device *dev, const View *except_bound)
       if (!prepare_image_writes(dev, &image, 1)) return;
       command_barrier(dev);
       image_use(dev, view->res->storage, true);
-      VkCommandBuffer cmd = ensure_cmd(dev);
-      if (!cmd)
+      if (!open_recording(dev))
          return;
       dev->cmdHasWork = true;
       VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -570,6 +650,9 @@ void flush_pending_clears(Device *dev, const View *except_bound)
       if (native_begin(dev, info, view->info.format)) {
          native_end(dev);
       } else {
+         const VkCommandBuffer cmd = cmd_nvk(dev);
+         if (!cmd)
+            return;
          dev->vk.CmdBeginRendering(cmd, &info);
          dev->vk.CmdEndRendering(cmd);
       }
@@ -864,7 +947,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
    if (FAILED(dev->lost))
       return dev->lost;
    bool submittedWork = false;
-   if (dev->cmd && dev->cmdHasWork) {
+   if (dev->recording() && dev->cmdHasWork) {
       end_rendering(dev);
       if (FAILED(dev->lost))
          return dev->lost;
@@ -883,37 +966,46 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
        * before the real NVK fence is signaled. The runtime queue's GPU wait
        * then orders the next owner's access; no CPU completion is invented.
        * Track image handles, not Resource pointers, because DXGI may rotate
-       * logical resource identities before this command buffer is submitted. */
-      for (VkImage image : dev->sharedImages) {
-         VkImageMemoryBarrier2 release = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-         release.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-         release.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
-         release.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-         release.oldLayout = release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-         release.srcQueueFamilyIndex = dev->caps->queueFamily;
-         release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-         release.image = image;
-         release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
-                                     VK_REMAINING_ARRAY_LAYERS};
-         VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-         info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &release;
-         dev->vk.CmdPipelineBarrier2(dev->cmd, &info);
-      }
-      /* Coherent upload/readback storage still needs a device-to-host
+       * logical resource identities before this command buffer is submitted.
+       *
+       * Coherent upload/readback storage still needs a device-to-host
        * memory dependency before a CPU fence wait can expose GPU writes. */
-      VkMemoryBarrier2 host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-      host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-      host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-      host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-      host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-      VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-      dependency.memoryBarrierCount = 1;
-      dependency.pMemoryBarriers = &host;
-      dev->vk.CmdPipelineBarrier2(dev->cmd, &dependency);
+      if (records_here(dev)) {
+         /* That is one thing here: all writes are in memory. */
+         native_words(dev, gm20b::WAIT_FOR_WRITES, gm20b::WAIT_FOR_ENGINES);
+      } else {
+         for (VkImage image : dev->sharedImages) {
+            VkImageMemoryBarrier2 release = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            release.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            release.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+            release.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+            release.oldLayout = release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            release.srcQueueFamilyIndex = dev->caps->queueFamily;
+            release.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+            release.image = image;
+            release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                        VK_REMAINING_ARRAY_LAYERS};
+            VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &release;
+            dev->vk.CmdPipelineBarrier2(dev->cmd, &info);
+         }
+         VkMemoryBarrier2 host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+         host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+         host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+         host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+         VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+         dependency.memoryBarrierCount = 1;
+         dependency.pMemoryBarriers = &host;
+         dev->vk.CmdPipelineBarrier2(dev->cmd, &dependency);
+      }
       const uint64_t submit_begin = timing ? qpc_now() : 0;
+      const VkCommandBuffer cmd = hand_over(dev, true);
       /* No borrowed writer may outlive a recording, even on a failed End. */
       dev->gmWriter = {};
-      if (dev->vk.EndCommandBuffer(dev->cmd) != VK_SUCCESS) {
+      if (!cmd)
+         return dev->lost;
+      if (dev->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
          TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
          return dev->lost;
       }
@@ -963,7 +1055,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       signal.value = value;
       signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
       VkCommandBufferSubmitInfo buffer = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-      buffer.commandBuffer = dev->cmd;
+      buffer.commandBuffer = cmd;
       VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
       wsi_win32_written_primaries written = {VK_STRUCTURE_TYPE_WSI_WIN32_WRITTEN_PRIMARIES_MESA};
       written.version = 1; written.count = dev->writtenCount;
@@ -993,13 +1085,14 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          return dev->lost;
       }
       SubmittedCommands &done = pending.front();
-      done.cmd = dev->cmd;
+      done.cmd = cmd;
       done.seq = value;
       dev->sharedImages.clear();
       dev->writtenCount = 0;
       done.pools.swap(dev->framePools);
       dev->submittedCommands.splice(dev->submittedCommands.end(), pending);
       dev->cmd = VK_NULL_HANDLE;
+      dev->commands.finish();
       dev->cmdHasWork = false;
       dev->submitted = value;
       submittedWork = true;
@@ -1029,12 +1122,16 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->native.batch && dev->stats.nativeDraws)
             trace(TGD3D_TRACE_GM20B_BATCH, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativePacked()) << 32) | dev->stats.nativePackets());
+         if (dev->commands.usable())
+            trace(TGD3D_TRACE_GM20B_COMMANDS, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.commandWords) << 32) | dev->stats.commandGaps);
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
       dev->stats.gm20bDraws = dev->stats.gm20bFallbacks = dev->stats.gm20bPrepared = 0;
       dev->stats.nativeDraws = dev->stats.nativePasses = 0;
       dev->stats.nativeCalls = dev->stats.nativeLarge = dev->stats.nativeEmpty = dev->stats.nativeJoined = 0;
+      dev->stats.commandWords = dev->stats.commandGaps = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

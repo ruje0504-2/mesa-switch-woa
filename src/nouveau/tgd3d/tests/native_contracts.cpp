@@ -2,9 +2,11 @@
  *
  * Render passes which tgd3d records itself for GM20B, see gm20b/native.h, with
  * a model of what NVK provides for them: memory for commands, shaders, views.
- * As in the driver both sides write to the same place. So it shows here when
- * one of them writes over words of the other, behind the end of the memory, or
- * while it is not its turn.
+ * As in the driver both sides write to the same place, or NVK takes over words
+ * which are in memory of tgd3d's own. So it shows here when one of them writes
+ * over words of the other, behind the end of the memory, or while it is not its
+ * turn, and when words get lost on the way or come at the wrong time. Nearly
+ * all of this is done twice, once for each of the two places.
  *
  * That all registers end up as they do with NVK is not checked here, but by the
  * stream checks in tests/host, which run the real one.
@@ -23,12 +25,55 @@
 #include <type_traits>
 #include <vector>
 
+int program_fail_new_after(int count); /* contracts.cpp */
+long program_live_allocations();
+
+namespace tgd3d {
+/* What is in memory of tgd3d's own. */
+struct CommandMemoryCheck {
+   struct Words {
+      const uint32_t *begin, *end;
+      bool have(const uint32_t *p) const { return uintptr_t(p) >= uintptr_t(begin) && uintptr_t(p) <= uintptr_t(end); }
+   };
+   /* What NVK does not have yet, with the pass which is open. */
+   static std::vector<Words> pending(const Device &dev)
+   {
+      const CommandMemory &m = dev.commands;
+      std::vector<Words> all;
+      for (const CommandMemory::Piece *p = m.next ? m.handed : nullptr; p; p = p == m.piece ? nullptr : p->following)
+         all.push_back({p->words + p->from, p != m.piece ? p->words + p->to : dev.native.next ? dev.native.next : m.next});
+      return all;
+   }
+   /* The piece which is in use, starting with 0, and how many there are. */
+   static size_t piece(const CommandMemory &m)
+   {
+      size_t n = 0;
+      for (const CommandMemory::Piece *p = m.first; p != m.piece; p = p->following) ++n;
+      return n;
+   }
+   static uint32_t pieces(const CommandMemory &m) { return m.pieces; }
+   static bool is_start(const CommandMemory &m, const uint32_t *words)
+   {
+      const CommandMemory::Piece *p = m.first;
+      while (p && p->words != words) p = p->following;
+      return p;
+   }
+};
+}
+
 using namespace tgd3d;
 using namespace tgd3d::gm20b;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
 namespace {
 template<typename H, typename T> H handle(T n) { return (H)(uintptr_t)n; }
+
+/* Do the words go to memory of tgd3d's own? */
+bool own_memory;
+/* It then does some of these itself, and one step here is all words of it. */
+const std::string BEGIN = "own begin", BARRIER = "own barrier", FIRST_USE = "own first use", END = "own end";
+std::string barrier() { return own_memory ? BARRIER : "CmdPipelineBarrier2"; }
+constexpr uint32_t NOTHING = immediate(NVB197_NO_OPERATION, 0); /* fills up memory, and is no step */
 
 /* ---- What happens on the GPU, in this order ---- */
 
@@ -95,8 +140,10 @@ struct ConstantBuffer {
    bool operator==(const ConstantBuffer &o) const { return address == o.address && size == o.size; }
 };
 
+uint32_t next_room = 4096;
 struct Driver {
    Device *dev = nullptr;
+   using Own = CommandMemoryCheck;
 
    /* The command buffer, as nvk_tgd3d_gm20b_writer shows it. */
    std::vector<Piece> pieces;
@@ -104,18 +151,22 @@ struct Driver {
    uint32_t dynamic[NVK_TGD3D_GM20B_DYNAMIC_WORDS] = {1}, descriptors = 0; /* always something left to do */
    VkShaderStageFlags shaders = 0;
    VkResult result = VK_SUCCESS;
-   uint32_t room = 4096;       /* of a new piece */
+   uint32_t room = next_room;  /* of a new piece */
    uint32_t most = 0;          /* the most words which were asked for at a time */
    bool same_memory = false;   /* the next command buffer gets the first piece of this one */
    bool taken = false;         /* by tgd3d, since NVK last used the 3D engine */
    bool rendering = false;     /* a pass of NVK's is open */
    std::vector<std::string> names; /* of the commands in the memory */
+   std::vector<uint32_t> appended; /* flags of what the command buffer has taken over */
+   uint32_t appended_words = 0;
+   Steps ended;                    /* what the last command buffer had behind the last look at it */
 
    /* How far the GPU is, and what it has. */
    size_t piece = 0;
    const uint32_t *position = nullptr;
    const uint32_t *packet = nullptr; /* the header behind which that is, if it has draws */
    uint32_t draws = 0;               /* which it had then */
+   const uint32_t *ahead = nullptr;  /* the same in words which NVK does not have yet, if some of them have been executed */
    std::map<uint32_t, uint32_t> registers;
    std::map<uint32_t, std::vector<uint32_t>> calls; /* the last arguments of each macro */
    std::vector<uint32_t> table = std::vector<uint32_t>(1024, UNUSED);
@@ -157,6 +208,8 @@ struct Driver {
       uint32_t *const memory = same_memory ? pieces.front().memory.release() : nullptr;
       pieces.clear();
       names.clear();
+      appended.clear();
+      appended_words = 0;
       cursor = nullptr;
       more(room, memory);
       position = cursor;
@@ -169,6 +222,9 @@ struct Driver {
    void command(const char *name)
    {
       CHECK(!dev->native.next);
+      for (const Own::Words &words : Own::pending(*dev))
+         CHECK(words.begin == words.end);
+      CHECK(appended.empty() || !(appended[0] & NVK_TGD3D_NATIVE_ALONE));
       check_end();
       if (cursor == bound)
          more(room);
@@ -178,7 +234,40 @@ struct Driver {
       names.push_back(name);
    }
 
+   /* It takes over what tgd3d has in memory of its own. Some of this may have
+    * been executed there already. */
+   void append(uint32_t *words, uint32_t count, uint32_t flags)
+   {
+      CHECK(own_memory && !dev->native.next && !rendering && count && count <= CommandMemory::length);
+      if (flags & NVK_TGD3D_NATIVE_ALONE)
+         CHECK(names.empty() && appended.empty());
+      CHECK(!(flags & ~(NVK_TGD3D_NATIVE_ALONE | NVK_TGD3D_NATIVE_HEADER)));
+      CHECK(!!(flags & NVK_TGD3D_NATIVE_HEADER) == Own::is_start(dev->commands, words));
+      if (flags & NVK_TGD3D_NATIVE_HEADER)
+         std::fill_n(words - 8, 8, UNUSED);
+      appended.push_back(flags);
+      appended_words += count;
+      check_end();
+      if (bound - cursor < ptrdiff_t(count))
+         more(std::max(count, room));
+      std::copy_n(words, count, cursor);
+      if (ahead) {
+         const Own::Words these{words, words + count};
+         const uint32_t done = these.have(ahead) ? uint32_t(ahead - words) : count;
+         CHECK(piece + 2 >= pieces.size() && position == (piece == pieces.size() - 1 ? cursor : pieces[piece].end));
+         piece = pieces.size() - 1;
+         position = cursor + done;
+         if (packet)
+            packet = these.have(packet) ? cursor + (packet - words) : nullptr;
+         if (these.have(ahead))
+            ahead = nullptr;
+      }
+      limit = cursor += count;
+      last = nullptr;
+   }
+
    void run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps);
+   void run_words(const uint32_t *&p, const uint32_t *end, Steps &steps);
    Steps run();
    uint32_t reg(uint32_t method) const { return registers.count(method) ? registers.at(method) : UNUSED; }
 };
@@ -187,6 +276,23 @@ Driver *driver;
 void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
 {
    constexpr uint32_t macros = NVB197_CALL_MME_MACRO(0), constants = NVB197_LOAD_CONSTANT_BUFFER(0);
+   static const struct {
+      const std::string &name;
+      std::vector<uint32_t> words;
+   } own[] = {
+      {BEGIN, {DROP_HEADERS[0], DROP_HEADERS[1], DROP_HEADERS[2], DROP_CONSTANTS}},
+      {BARRIER, {WAIT_FOR_WRITES, DROP_TEXELS, DROP_BUFFERS, WAIT_FOR_ENGINES}},
+      {FIRST_USE, {DROP_TEXELS, DROP_BUFFERS, WAIT_FOR_ENGINES}},
+      {END, {WAIT_FOR_WRITES, WAIT_FOR_ENGINES}},
+   };
+   for (const auto &o : own) {
+      if (!own_memory || end - p < ptrdiff_t(o.words.size()) || !std::equal(o.words.begin(), o.words.end(), p))
+         continue;
+      p += o.words.size();
+      packet = nullptr;
+      steps.push_back(o.name);
+      return;
+   }
    const uint32_t header = *p++;
    const uint32_t type = header >> 29, count = header >> 16 & 0x1fff, subchannel = header >> 13 & 7;
    uint32_t method = (header & 0x1fff) << 2;
@@ -196,6 +302,8 @@ void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
       return;
    }
    CHECK(!subchannel && (type == 1 || type == 3 || type == 4 || type == 5));
+   if (header == NOTHING)
+      return;
    if (type == 4) {
       if (method >= NVB197_BIND_GROUP_CONSTANT_BUFFER(0) && method <= NVB197_BIND_GROUP_CONSTANT_BUFFER(GROUP_COUNT - 1)) {
          const uint32_t group = (method - NVB197_BIND_GROUP_CONSTANT_BUFFER(0)) / 32, slot = count >> 4;
@@ -242,29 +350,52 @@ void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
    }
 }
 
+void Driver::run_words(const uint32_t *&p, const uint32_t *end, Steps &steps)
+{
+   if (packet && p == packet + 1 + draws && (*packet >> 16 & 0x1fff) > draws) {
+      const uint32_t more = (*packet >> 16 & 0x1fff) - draws;
+      CHECK(more <= end - p && draws + more <= 1024);
+      steps.push_back(joined((*packet & 0x1fff) << 2, {p, p + more}));
+      p += more;
+      draws += more;
+   }
+   CHECK(!packet || p < packet || p >= packet + 1 + (*packet >> 16 & 0x1fff));
+   while (p < end)
+      run_packet(p, end, steps);
+   CHECK(p == end);
+}
+
 /* Everything recorded since the last time. */
 Steps Driver::run()
 {
    Steps steps;
+   const NativeState &open = dev->native;
+   const bool own = dev->commands.next;
+   if (open.next && own) /* The words of a pass come behind the others there. */
+      CHECK(dev->commands.next <= open.next && open.next <= open.end && open.end == dev->commands.end);
+   else if (open.next) /* The words so far are not NVK's yet. */
+      CHECK(cursor == open.base && cursor <= open.next && open.next <= open.end && open.end == bound);
    for (;;) {
       const bool present = piece == pieces.size() - 1;
-      const uint32_t *const end = !present ? pieces[piece].end : dev->native.next ? dev->native.next : cursor;
-      if (dev->native.next) /* The words so far are not NVK's yet. */
-         CHECK(cursor == dev->native.base && cursor <= dev->native.next && dev->native.next <= dev->native.end &&
-               dev->native.end == bound);
-      if (packet && (*packet >> 16 & 0x1fff) > draws) {
-         const uint32_t more = (*packet >> 16 & 0x1fff) - draws;
-         CHECK(position == packet + 1 + draws && more <= end - position && draws + more <= 1024);
-         steps.push_back(joined((*packet & 0x1fff) << 2, {position, position + more}));
-         position += more;
-         draws += more;
-      }
-      while (position < end)
-         run_packet(position, end, steps);
-      CHECK(position == end);
+      run_words(position, !present ? pieces[piece].end : open.next && !own ? open.next : cursor, steps);
       if (present)
-         return steps;
+         break;
       position = pieces[++piece].memory.get();
+   }
+   const std::vector<Own::Words> pending = Own::pending(*dev);
+   if (pending.empty())
+      return steps;
+   size_t i = 0;
+   if (ahead)
+      for (; !pending[i].have(ahead); ++i)
+         CHECK(i + 1 < pending.size());
+   else
+      ahead = pending[0].begin;
+   for (;;) {
+      run_words(ahead, pending[i].end, steps);
+      if (++i == pending.size())
+         return steps;
+      ahead = pending[i].begin;
    }
 }
 
@@ -315,7 +446,13 @@ void provide(Device &dev)
    };
    dev.vk.EndCommandBuffer = [](VkCommandBuffer) VKAPI_CALL {
       CHECK(!driver->rendering && !driver->dev->native.next);
-      driver->check_end(); return driver->result;
+      driver->check_end();
+      for (const CommandMemoryCheck::Words &words : CommandMemoryCheck::pending(*driver->dev))
+         CHECK(words.begin == words.end);
+      driver->ahead = nullptr;
+      driver->ended = driver->run();
+      driver->ahead = driver->packet = nullptr;
+      return driver->result;
    };
    dev.vk.CreateDescriptorPool = [](VkDevice, const VkDescriptorPoolCreateInfo *, const VkAllocationCallbacks *, VkDescriptorPool *out) VKAPI_CALL {
       *out = handle<VkDescriptorPool>(8); return VK_SUCCESS;
@@ -413,6 +550,8 @@ void provide(Device &dev)
       driver->check_end();
       if (driver->bound - driver->cursor < ptrdiff_t(words)) driver->more(std::max(words, driver->room));
    };
+   native.append = [](VkCommandBuffer, uint32_t *words, uint32_t count, uint32_t flags) VKAPI_CALL { driver->append(words, count, flags); };
+   dev.vk.NativeCommands = own_memory;
 }
 
 /* ---- A device with something to draw ---- */
@@ -522,8 +661,34 @@ struct Fixture {
    ~Fixture()
    {
       cmd_destroy(&dev);
-      CHECK(!dev.native.next && !dev.native.end && !dev.gmWriter.cursor); /* That memory is gone. */
+      CHECK(!dev.native.next && !dev.native.end && !dev.gmWriter.cursor && !dev.commands.next); /* That memory is gone. */
       driver = nullptr;
+   }
+   Fixture(const Fixture &) = delete;
+
+   /* NVK uses the 3D engine for something of its own. */
+   void blit()
+   {
+      CHECK(cmd_nvk(&dev));
+      nvk.command("CmdBlitImage");
+      nvk.taken = false;
+      const Steps steps = nvk.run();
+      CHECK(!steps.empty() && steps.back() == "CmdBlitImage");
+   }
+
+   /* The memory where the words of the passes go: which piece it is, how much
+    * of that is in use, and how much is to be left of it. */
+   size_t piece() const { return own_memory ? CommandMemoryCheck::piece(dev.commands) : nvk.pieces.size() - 1; }
+   const uint32_t *piece_start() const { return own_memory ? dev.commands.end - CommandMemory::length : nvk.pieces.back().memory.get(); }
+   ptrdiff_t place() const { return (dev.native.next ? dev.native.next : own_memory ? dev.commands.next : nvk.cursor) - piece_start(); }
+   void leave(uint32_t words)
+   {
+      if (!own_memory)
+         return nvk.more(words);
+      if (dev.commands.end - dev.commands.next < ptrdiff_t(words))
+         native_grow(&dev);
+      while (dev.commands.end - dev.commands.next > ptrdiff_t(words))
+         native_words(&dev, NOTHING);
    }
 
    /* `setup` is what it has in common with others of its stage. */
@@ -585,7 +750,8 @@ bool unexpected(const Steps &steps, const char *what)
    std::fprintf(stderr, "%s among %zu steps up to %s\n", what, steps.size(), steps.empty() ? "none" : steps.back().c_str());
    return false;
 }
-/* A pass from here has no commands but barriers in it, and ends with a draw. */
+/* A pass from here has no commands but barriers in it, and ends with a draw.
+ * So does a recording which begins with one. */
 bool begins(const Steps &steps, const std::string &last)
 {
    for (const std::string &step : steps)
@@ -593,11 +759,11 @@ bool begins(const Steps &steps, const std::string &last)
          return unexpected(steps, step.c_str());
    return (steps.size() > 60 && steps.back() == last) || unexpected(steps, "too little");
 }
-/* And one of NVK's nothing else. */
+/* And one of NVK's nothing else, unless something from here came before. */
 bool begins_ordinary(const Steps &steps)
 {
    for (const std::string &step : steps)
-      if (!is_command(step))
+      if (!is_command(step) && (step != BARRIER || step != steps.front()))
          return unexpected(steps, step.c_str());
    return (steps.size() > 20 && contains(steps, "CmdBeginRendering") && steps.back() == "CmdDraw") || unexpected(steps, "too little");
 }
@@ -679,8 +845,12 @@ void passes()
 
    /* What is known stays known in the next pass, even with another target. */
    const uint32_t *const words = f.dev.native.next;
-   CHECK(f.ends().empty() && nvk.cursor == words && nvk.limit == words && !nvk.last && !f.dev.native.next && !nvk.rendering);
-   CHECK(same(f.draws(), {"CmdPipelineBarrier2", draw(3)}) && f.native());
+   CHECK(f.ends().empty() && !f.dev.native.next && !nvk.rendering);
+   if (own_memory)
+      CHECK(f.dev.commands.next == words && !f.dev.cmd);
+   else
+      CHECK(nvk.cursor == words && nvk.limit == words && !nvk.last);
+   CHECK(same(f.draws(), {barrier(), draw(3)}) && f.native());
    f.target(&f.views[1]);
    Steps other = f.draws();
    CHECK(other.size() == 2 + TARGET_WORDS && other[1 + 3] == write(NVB197_SET_COLOR_TARGET_A(0) + 4 * 3, f.targets[1].words[3]));
@@ -700,11 +870,10 @@ void passes()
    const auto registers = hw;
    const auto calls = nvk.calls;
    CHECK(f.ends().empty());
-   nvk.command("CmdBlitImage");
-   nvk.taken = false;
+   f.blit();
    for (auto &r : hw) r.second = UNUSED;
    nvk.calls.clear();
-   CHECK(same(nvk.run(), {"CmdBlitImage"}) && begins(f.draws(), draw(3)));
+   CHECK(begins(f.draws(), draw(3)));
    for (const auto &r : registers)
       CHECK(hw[r.first] == r.second || !std::count_if(first.begin(), first.end(), [&](const std::string &step) {
          return !step.compare(0, step.find(':'), write(r.first, 0), 0, step.find(':')); }));
@@ -737,7 +906,7 @@ void feedback()
    f.table.pfnPsSetShaderResources(f.h, 2, 1, &srv);
    f.pixel_shader(&f.ps[1]);
    CHECK(begins(f.draws(), draw(3)) && f.native() && !f.dev.passReady);
-   CHECK(same(f.draws(4), {"CmdPipelineBarrier2", draw(4)}) && f.native() && !f.dev.passReady);
+   CHECK(same(f.draws(4), {barrier(), draw(4)}) && f.native() && !f.dev.passReady);
    f.pixel_shader(&f.ps[0]);
    f.draws();
    CHECK(f.dev.passReady && same(f.draws(), {draw(3)}));
@@ -1189,7 +1358,7 @@ void constants()
    f.constants(STAGE_PS, 3, &c);
    CHECK(nvk.run().empty());
    Steps next = expect(GROUP_PS, 3, c.slice.address(), 0x1000);
-   next.insert(next.begin(), "CmdPipelineBarrier2");
+   next.insert(next.begin(), barrier());
    CHECK(same(f.draws(), next));
    CHECK(nvk.constants.empty() && nvk.handles.empty());
 
@@ -1216,7 +1385,7 @@ void handles()
    srv(nullptr);
    srv(&f.views[3]);
    CHECK(same(f.draws(), {draw(3)}));
-   CHECK(f.ends().empty() && same(f.draws(), {"CmdPipelineBarrier2", draw(3)}));
+   CHECK(f.ends().empty() && same(f.draws(), {barrier(), draw(3)}));
    CHECK(nvk.handles.empty());
 }
 
@@ -1258,7 +1427,7 @@ void vertices()
       steps[i].elements[0].InstanceDataStepRate = i ? 7 : ~0u;
    }
    CHECK(f.ends().empty());
-   nvk.taken = false; /* The first rate of all is this one. */
+   f.blit(); /* The first rate of all is this one. */
    f.adapter.vk.caps.instanceDivisor = true;
    const uint32_t frequency = NVB197_SET_VERTEX_STREAM_A_FREQUENCY(2), instanced = NVB197_SET_VERTEX_STREAM_INSTANCE_A(2);
    f.table.pfnIaSetInputLayout(f.h, {&steps[0]});
@@ -1338,7 +1507,7 @@ void clears()
    auto clear_depth_stencil = [&](UINT flags) { f.table.pfnClearDepthStencilView(f.h, {&f.views[2]}, flags, 0.5f, 0x1ff & 0xff); };
    /* Before the first draw it waits for the pass. */
    clear_target();
-   CHECK(!f.dev.cmd && f.dev.pendingClears.size() == 1);
+   CHECK(!f.dev.recording() && f.dev.pendingClears.size() == 1);
    f.target(&f.views[0], &f.views[2]);
    const Steps first = f.draws();
    CHECK(begins(first, draw(3)) && f.dev.pendingClears.empty());
@@ -1415,23 +1584,38 @@ void queries()
    for (unsigned i = 0; i < 40; ++i) {
       nvk.room = 1 + i;
       CHECK(f.ends().size() == 1);
-      nvk.more(nvk.room);
+      f.leave(nvk.room);
       const Steps steps = f.draws();
-      CHECK(same(steps, {"CmdPipelineBarrier2", "CmdBeginQuery", draw(3)}));
+      CHECK(same(steps, {barrier(), "CmdBeginQuery", draw(3)}));
    }
    f.table.pfnQueryEnd(f.h, {storage});
    CHECK(f.ends().size() == 1);
    f.table.pfnDestroyQuery(f.h, {storage});
 }
 
+/* Makes the pieces of the memory shorter, wherever that is. */
+struct Length {
+   explicit Length(uint32_t words)
+   {
+      next_room = words;
+      if (own_memory)
+         CommandMemory::length = words;
+   }
+   ~Length()
+   {
+      next_room = 4096;
+      CommandMemory::length = CommandMemory::PIECE_WORDS;
+   }
+   Length(const Length &) = delete;
+};
+
 /* The memory comes in pieces, and nobody writes behind the end of one. */
 void room()
 {
    Steps want;
-   for (uint32_t room = 4096; room; room = room > 700 ? 700 : room > 512 ? 512 : room / 3) {
+   for (uint32_t room = 4096; room >= (own_memory ? 512 : 1); room = room > 700 ? 700 : room > 512 ? 512 : room / 3) {
+      const Length length(room);
       Fixture f;
-      auto &nvk = f.nvk;
-      nvk.room = room;
       Steps all;
       auto also = [&](const Steps &steps) { all.insert(all.end(), steps.begin(), steps.end()); };
       const FLOAT factor[4] = {};
@@ -1453,7 +1637,7 @@ void room()
       CHECK(f.nvk.most <= 512 && f.native());
       if (want.empty()) want = all;
       CHECK(same(all, want));
-      CHECK(room < 512 ? nvk.pieces.size() > 60 : nvk.pieces.size() < 12);
+      CHECK(room < 512 ? f.piece() >= 60 : f.piece() < 11 && (room > 1024 || f.piece() > 1));
    }
 }
 
@@ -1461,8 +1645,8 @@ void room()
 void last_words()
 {
    for (uint32_t i = 0; i < 14; ++i) {
+      const Length length(700 + i);
       Fixture f;
-      f.nvk.room = 700 + i;
       f.table.pfnIaSetIndexBuffer(f.h, {&f.buffers[0]}, DXGI_FORMAT_R16_UINT, 0);
       CHECK(begins(f.draws(), draw(3)));
       for (uint32_t n = 1; n < 200; ++n) {
@@ -1470,7 +1654,7 @@ void last_words()
          f.table.pfnDrawIndexed(f.h, n, 0, 0);
          CHECK(f.nvk.run().back() == draw_indexed(n));
       }
-      CHECK(f.nvk.pieces.size() > 2 && f.ends().empty());
+      CHECK(f.piece() >= 2 && f.ends().empty());
       f.nvk.check_end();
    }
 }
@@ -1610,7 +1794,7 @@ void batches()
       CHECK(same(f.draws(), {"CmdBeginQuery", one()}));
       f.table.pfnQueryEnd(f.h, {storage});
       CHECK(same(f.draws(), {"CmdEndQuery", one()}));
-      CHECK(f.ends().empty() && same(f.draws(), {"CmdPipelineBarrier2", one()}));
+      CHECK(f.ends().empty() && same(f.draws(), {barrier(), one()}));
       f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_LINELIST);
       CHECK(same(f.draws(), {write(NVB197_SET_PRIMITIVE_TOPOLOGY, NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINELIST),
                              packed(VERTICES, {1u << 28 | 3 << 16})}));
@@ -1630,9 +1814,7 @@ void batches()
 
       /* Nobody knows the registers when NVK has used the 3D engine. */
       f.ends();
-      nvk.command("CmdBlitImage");
-      nvk.taken = false;
-      nvk.run();
+      f.blit();
       CHECK(begins(f.draws(), draw(3)) && same(f.draws(), {one()}));
       /* Or in another command buffer. */
       CHECK(SUCCEEDED(flush(&f.dev, false)) && !f.dev.stats.nativeCalls && !f.packets());
@@ -1649,27 +1831,32 @@ void batches()
    for (const bool indexed : {false, true}) {
       Drawing f(on);
       auto &nvk = f.nvk;
-      const auto place = [&] { return f.dev.native.next - nvk.pieces.back().memory.get(); };
       const auto one = [&](UINT count) { return indexed ? f.indices(count) : f.vertices(count); };
       f.index_buffer(DXGI_FORMAT_R16_UINT);
       nvk.same_memory = true;
       one(3);
       nvk.run();
-      const ptrdiff_t before = place();
+      const ptrdiff_t before = f.place();
       one(4);
       one(5);
-      const ptrdiff_t end = place();
+      const ptrdiff_t end = f.place();
       CHECK(end == before + 3 && nvk.run().size() == 1);
       CHECK(SUCCEEDED(flush(&f.dev, false)));
       one(3);
-      const ptrdiff_t after = place();
+      const ptrdiff_t after = f.place();
       CHECK(after < end && SUCCEEDED(flush(&f.dev, false)));
-      CHECK(cmd_begin(&f.dev, nullptr));
-      while (nvk.cursor - nvk.pieces.back().memory.get() < end - after)
-         nvk.command("CmdPipelineBarrier2");
+      if (own_memory) {
+         CHECK(cmd_mark(&f.dev));
+         for (ptrdiff_t i = after; i < end; ++i)
+            native_words(&f.dev, NOTHING);
+      } else {
+         CHECK(cmd_begin(&f.dev, nullptr));
+         while (f.place() < end - after)
+            nvk.command("CmdPipelineBarrier2");
+      }
       nvk.run();
       one(3);
-      CHECK(place() == end && nvk.run().back() == (indexed ? draw_indexed(3) : draw(3)));
+      CHECK(f.place() == end && nvk.run().back() == (indexed ? draw_indexed(3) : draw(3)));
       one(6);
       CHECK(same(nvk.run(), {packed(indexed ? INDICES16 : VERTICES, {word(6)})}) && f.ends().empty());
    }
@@ -1746,8 +1933,10 @@ void batches()
 
    /* A packet ends with the memory, and never has more than 1024 draws. */
    for (const uint32_t room : {8192u, 1030u, 700u, 40u, 13u}) {
+      if (own_memory && room < NATIVE_ROOM)
+         break;
+      const Length length(room);
       Drawing f(on);
-      f.nvk.room = room;
       CHECK(begins(f.draws(), draw(3)));
       std::vector<std::string> want;
       for (uint32_t i = 0; i < 3000; ++i) {
@@ -1777,8 +1966,8 @@ void batches()
 
    /* A packet of its own takes two words, and there may be just one. */
    for (const uint32_t room : {700u, 701u}) {
+      const Length length(room);
       Drawing f(on);
-      f.nvk.room = room;
       f.index_buffer(DXGI_FORMAT_R16_UINT);
       f.indices(1);
       f.nvk.run();
@@ -1787,7 +1976,7 @@ void batches()
          f.indices(n);
          CHECK(same(f.nvk.run(), {packed(VERTICES, {word(n)}), packed(INDICES16, {word(n)})}));
       }
-      CHECK(f.nvk.pieces.size() > 5 && f.ends().empty());
+      CHECK(f.piece() >= 5 && f.ends().empty());
       f.nvk.check_end();
    }
 
@@ -1807,6 +1996,7 @@ void batches()
  * of the memory. */
 void reservations()
 {
+   const Length length(1024);
    Fixture f;
    auto &nvk = f.nvk;
    Device &dev = f.dev;
@@ -1816,18 +2006,20 @@ void reservations()
    auto record = [&](uint32_t left, auto &&function) {
       {
          NativeGap gap(&dev);
-         nvk.more(left);
+         f.leave(left);
       }
       nvk.run();
       std::memset(&dev.hardware, 0xff, offsetof(NativeHardware, shaders));
       std::memset(dev.hardware.shaders, 0, sizeof(dev.hardware.shaders));
       nvk.most = 0;
-      const size_t pieces = nvk.pieces.size();
+      const size_t piece = f.piece();
       const uint32_t *const start = dev.native.next;
       function();
       nvk.check_end();
-      const bool same_piece = nvk.pieces.size() == pieces;
-      return Result{nvk.most, uint32_t(dev.native.next - (same_piece ? start : dev.native.base)), nvk.pieces.size() - pieces, nvk.run()};
+      const size_t pieces = f.piece() - piece;
+      const uint32_t *const from = pieces ? f.piece_start() : start;
+      const uint32_t asked = !own_memory ? nvk.most : pieces ? uint32_t(dev.native.asked - from) : 0;
+      return Result{asked, uint32_t(dev.native.next - from), pieces, nvk.run()};
    };
 
    VkViewport viewports[16];
@@ -1924,7 +2116,7 @@ void reservations()
    f.programs[0].native.data_size = f.programs[1].native.data_size = 256;
    for (const auto &function : functions) {
       const Result r = record(1, function.second);
-      if (r.pieces && r.written && r.written <= r.asked && r.asked <= NATIVE_ROOM)
+      if ((own_memory ? r.pieces == 1 : r.pieces && r.asked <= NATIVE_ROOM) && r.written && r.written <= r.asked)
          continue;
       std::fprintf(stderr, "%s: %u words asked for, %u written, %zu pieces\n", function.first, r.asked, r.written, r.pieces);
       std::exit(1);
@@ -1944,8 +2136,8 @@ void reservations()
    info.pColorAttachments = colors;
    info.pDepthAttachment = info.pStencilAttachment = &depth;
    native_end(&dev);
-   nvk.taken = false;
-   nvk.more(1);
+   nvk.taken = dev.native.known = false;
+   f.leave(1);
    CHECK(native_begin(&dev, info, VK_FORMAT_D24_UNORM_S8_UINT));
    const Steps begin = nvk.run();
    CHECK(contains(begin, write(NVB197_SET_COLOR_COMPRESSION(7), IMMEDIATE_END)) && contains(begin, write(NVB197_SET_ZT_LAYER, IMMEDIATE_END)));
@@ -1955,10 +2147,265 @@ void reservations()
    CHECK(f.ends().empty());
 }
 
+/* The memory by itself. */
+void command_memory()
+{
+   constexpr uint32_t LENGTH = CommandMemory::PIECE_WORDS, KEPT = 16;
+   const long allocations = program_live_allocations();
+   {
+      CommandMemory m;
+      /* Others can see it: a compiler need not make an allocation, or let it
+       * fail, if it finds that nobody uses the memory. */
+      __asm__ volatile("" : : "r"(&m) : "memory");
+      using Check = CommandMemoryCheck;
+      struct Handed { uint32_t first, count; bool header; };
+      std::vector<Handed> handed;
+      auto hand_over = [&] {
+         handed.clear();
+         m.hand_over([&](uint32_t *words, uint32_t count, bool header) {
+            CHECK(!(uintptr_t(words - 8) & 7) || !header);
+            handed.push_back({*words, count, header});
+         });
+      };
+      auto was = [&](const std::vector<Handed> &want) {
+         return handed.size() == want.size() && std::equal(handed.begin(), handed.end(), want.begin(), [](const Handed &a, const Handed &b) {
+            return a.first == b.first && a.count == b.count && a.header == b.header; });
+      };
+      uint32_t serial = 0;
+      auto fill = [&](uint32_t count) { CHECK(m.end - m.next >= ptrdiff_t(count)); while (count--) *m.next++ = ++serial; };
+
+      program_fail_new_after(0);
+      CHECK(!m.create() && !m.usable());
+      program_fail_new_after(-1);
+      CHECK(m.create() && m.usable() && m.create() && Check::pieces(m) == 1 && !m.next && !m.end && !m.pending());
+
+      m.begin();
+      uint32_t *const first = m.next;
+      CHECK(first && m.end - first == ptrdiff_t(LENGTH) && !m.pending());
+      hand_over();
+      CHECK(was({}));
+      fill(7);
+      CHECK(m.pending());
+      hand_over();
+      CHECK(was({{1, 7, true}}) && !m.pending() && m.next == first + 7);
+      hand_over();
+      CHECK(was({}));
+      /* Two more, one of which nobody has written to, and in the middle of the last. */
+      fill(3);
+      CHECK(m.grow() && m.pending() && m.grow());
+      CHECK(m.pending() && Check::piece(m) == 2 && m.end - m.next == ptrdiff_t(LENGTH));
+      fill(LENGTH);
+      CHECK(m.next == m.end && m.grow());
+      fill(1);
+      hand_over();
+      CHECK(was({{8, 3, false}, {11, LENGTH, true}, {11 + LENGTH, 1, true}}) && !m.pending());
+      fill(2);
+      CHECK(m.grow());
+      hand_over(); /* the piece which is full now, and nothing of the next */
+      CHECK(was({{12 + LENGTH, 2, false}}) && !m.pending());
+      fill(1);
+      hand_over();
+      CHECK(was({{14 + LENGTH, 1, true}}));
+      m.finish();
+      CHECK(!m.next && !m.end && !m.pending() && m.usable() && Check::pieces(m) == 5);
+
+      /* They serve the next recording, which has nothing of the last one. */
+      m.begin();
+      CHECK(m.next == first && !m.pending());
+      fill(1);
+      CHECK(m.grow() && Check::pieces(m) == 5);
+      fill(2);
+      hand_over();
+      CHECK(was({{15 + LENGTH, 1, true}, {16 + LENGTH, 2, true}}));
+      m.finish();
+
+      /* A long one keeps its memory, until there is one which is not. */
+      for (const uint32_t length : {KEPT - 1, KEPT, KEPT + 1, 40u, 30u, 1u, KEPT + 1}) {
+         const uint32_t before = Check::pieces(m);
+         m.begin();
+         for (uint32_t i = 1; i < length; ++i) CHECK(m.grow());
+         CHECK(Check::piece(m) == length - 1 && Check::pieces(m) == std::max(before, length));
+         m.finish();
+         /* Beyond KEPT, only what this one has had stays. */
+         CHECK(Check::pieces(m) == std::max(std::min(before, KEPT), length));
+      }
+
+      /* Without memory for another piece it is this one from its start. */
+      m.begin();
+      for (uint32_t i = 1; i < KEPT + 1; ++i) CHECK(m.grow());
+      fill(5);
+      const uint32_t *const start = m.next - 5;
+      program_fail_new_after(0);
+      CHECK(!m.grow() && m.next == start && m.end - start == ptrdiff_t(LENGTH));
+      program_fail_new_after(-1);
+      CHECK(m.grow() && m.next != start);
+      m.destroy();
+      CHECK(!m.usable() && !m.next && !m.end && !m.pending() && !Check::pieces(m) && program_live_allocations() == allocations + 1);
+      m.finish();
+      CHECK(m.create());
+   }
+   CHECK(program_live_allocations() == allocations);
+}
+
+/* Recordings in memory of tgd3d's own: what they begin and end with, and what
+ * NVK gets when. */
+void own_recordings()
+{
+   constexpr uint32_t HEADER = NVK_TGD3D_NATIVE_HEADER, ALONE = NVK_TGD3D_NATIVE_ALONE;
+   using Flags = std::vector<uint32_t>;
+   static unsigned submitted;
+   submitted = 0;
+   const Length length(700);
+   Fixture f([](Device &dev) {
+      dev.vk.QueueSubmit2 = [](VkQueue, uint32_t count, const VkSubmitInfo2 *info, VkFence) VKAPI_CALL {
+         CHECK(count == 1 && info->commandBufferInfoCount == 1 && info->pCommandBufferInfos->commandBuffer == driver->dev->cmd);
+         ++submitted; return VK_SUCCESS;
+      };
+   });
+   auto &nvk = f.nvk;
+   Device &dev = f.dev;
+   const FrameStats &stats = dev.stats;
+   auto submit = [&] {
+      const unsigned before = submitted;
+      CHECK(SUCCEEDED(flush(&dev, false)) && !dev.recording() && !dev.cmd && !dev.gmWriter.cursor && !dev.native.next);
+      CHECK(!stats.commandWords && !stats.commandGaps);
+      return submitted == before + 1;
+   };
+   auto starts = [&](const Steps &steps) { return steps[0] == BEGIN && steps[1] == BARRIER && begins(steps, draw(3)); };
+
+   CHECK(SUCCEEDED(flush(&dev, false)) && !submitted && !dev.recording()); /* There is nothing yet. */
+
+   /* NVK's command buffer is there for the submission only. */
+   CHECK(starts(f.draws()) && !dev.cmd && !dev.gmWriter.cursor && dev.recording() && dev.native.known);
+   const uint32_t *const memory = f.piece_start();
+   CHECK(f.ends().empty() && same(f.draws(), {BARRIER, draw(3)}));
+   const ptrdiff_t used = f.place();
+   CHECK(submit() && nvk.appended == Flags{ALONE | HEADER} && ptrdiff_t(nvk.appended_words) == used + 2 && same(nvk.ended, {END}));
+   /* The next recording starts from nothing, in the same memory. */
+   CHECK(starts(f.draws()) && f.piece_start() == memory);
+   /* One which is longer than a piece still has nothing from NVK. */
+   const D3D10_DDI_VIEWPORT viewports[2] = {{0, 0, 32, 16, 0, 1}, {0, 0, 8, 8, 0, 1}};
+   while (f.piece() < 3) {
+      f.table.pfnSetViewports(f.h, 1, 15, &viewports[f.place() & 1]);
+      CHECK(f.draws().back() == draw(3));
+   }
+   CHECK(submit() && nvk.appended == (Flags{ALONE | HEADER, HEADER, HEADER, HEADER}) && same(nvk.ended, {END}));
+   CHECK(CommandMemoryCheck::pieces(dev.commands) == 4);
+
+   /* What NVK records comes behind all that is there by then. */
+   CHECK(starts(f.draws()));
+   CHECK(cmd_begin(&dev) == dev.cmd && dev.cmd && nvk.taken);
+   CHECK(nvk.appended == Flags{HEADER} && nvk.appended_words == stats.commandWords && stats.commandGaps == 1);
+   nvk.command("CmdCopyBuffer");
+   CHECK(same(nvk.run(), {"CmdPipelineBarrier2", "CmdCopyBuffer"}));
+   /* Barriers next to its commands are NVK's, but the 3D engine is as it was. */
+   CHECK(same(f.draws(), {"CmdPipelineBarrier2", draw(3)}) && nvk.appended.size() == 1 && f.native());
+   CHECK(cmd_begin(&dev) && nvk.appended == (Flags{HEADER, 0}) && stats.commandGaps == 2 && stats.commandWords == nvk.appended_words);
+   nvk.command("CmdCopyBuffer");
+   CHECK(cmd_begin(&dev) && stats.commandGaps == 2);
+   nvk.command("CmdCopyBuffer");
+   CHECK(same(nvk.run(), {"CmdPipelineBarrier2", "CmdCopyBuffer", "CmdPipelineBarrier2", "CmdCopyBuffer"}));
+   CHECK(submit() && nvk.appended.size() == 2 && same(nvk.ended, {"CmdPipelineBarrier2"}));
+
+   /* It may be the first, or have used the 3D engine. */
+   CHECK(cmd_begin(&dev) && !nvk.taken && !dev.native.known && nvk.appended.empty() && stats.commandGaps == 1);
+   nvk.command("CmdDispatch");
+   CHECK(same(nvk.run(), {"CmdPipelineBarrier2", "CmdDispatch"}));
+   Steps steps = f.draws();
+   CHECK(steps[0] == "CmdPipelineBarrier2" && begins(steps, draw(3)) && nvk.taken && dev.native.known);
+   f.ends();
+   f.blit();
+   steps = f.draws();
+   CHECK(steps[0] == "CmdPipelineBarrier2" && begins(steps, draw(3)));
+   f.ends();
+   CHECK(submit() && nvk.appended == (Flags{HEADER, 0, HEADER}) && same(nvk.ended, {END})); /* A piece ends in the second pass. */
+
+   /* A color which nobody has used yet, or somebody else in between. */
+   CHECK(starts(f.draws()));
+   ImageStorage &color = f.images[1].storage, &depth = f.images[2].storage;
+   color.layoutReady = false;
+   f.target(&f.views[1]);
+   steps = f.draws();
+   CHECK(contains(steps, FIRST_USE) && steps.back() == draw(3) && color.layoutReady && !dev.cmd);
+   f.target(&f.views[0]);
+   f.draws();
+   color.externalShared = true;
+   f.target(&f.views[1]);
+   steps = f.draws();
+   CHECK(contains(steps, FIRST_USE) && steps.back() == draw(3) && !dev.cmd && dev.sharedImages.size() == 1);
+   f.target(&f.views[0]);
+   f.draws();
+   f.target(&f.views[1]);
+   CHECK(!contains(f.draws(), FIRST_USE)); /* once in a recording */
+   CHECK(submit() && nvk.appended == Flags{ALONE | HEADER} && same(nvk.ended, {END}) && dev.sharedImages.empty());
+   /* With depth NVK may have more to do than anybody else knows of. */
+   CHECK(contains(f.draws(), FIRST_USE) && !dev.cmd);
+   depth.layoutReady = false;
+   depth.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   f.target(&f.views[1], &f.views[2]);
+   steps = f.draws();
+   CHECK(contains(steps, "CmdPipelineBarrier2") && steps.back() == draw(3) && dev.cmd && nvk.appended == Flags{HEADER} && stats.commandGaps == 1);
+   /* Behind something of NVK's both are NVK's. */
+   color.layoutReady = color.externalShared = false;
+   f.target(&f.views[0]);
+   f.ends();
+   CHECK(cmd_begin(&dev));
+   nvk.command("CmdCopyBuffer");
+   nvk.run();
+   f.target(&f.views[1]);
+   steps = f.draws();
+   CHECK(!contains(steps, FIRST_USE) && std::count(steps.begin(), steps.end(), "CmdPipelineBarrier2") == 2 && steps.back() == draw(3));
+   CHECK(submit());
+
+   /* A pass of NVK's ends before anything from here goes on. */
+   f.draws();
+   f.programs[3].fits = false;
+   f.pixel_shader(&f.ps[2]);
+   steps = f.draws();
+   CHECK(begins_ordinary(steps) && steps[0] == BARRIER && f.ordinary() && !dev.commands.pending());
+   f.pixel_shader(&f.ps[0]);
+   CHECK(submit() && same(nvk.ended, {"CmdEndRendering", "CmdPipelineBarrier2"}) && nvk.appended == Flags{HEADER});
+}
+
 /* What goes wrong elsewhere stays an error, and does no harm here. */
 void failures()
 {
-   {
+   if (own_memory) {
+      static unsigned submitted;
+      submitted = 0;
+      constexpr auto count = [](Device &dev) {
+         dev.vk.QueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) VKAPI_CALL { ++submitted; return VK_SUCCESS; };
+      };
+      /* What NVK does for the submission can fail. */
+      for (const bool begins : {true, false}) {
+         Fixture f(count);
+         if (begins)
+            f.dev.vk.BeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo *) VKAPI_CALL { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+         else
+            f.dev.vk.EndCommandBuffer = [](VkCommandBuffer) VKAPI_CALL { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+         CHECK(f.draws().back() == draw(3) && f.native() && SUCCEEDED(f.dev.lost));
+         CHECK(FAILED(flush(&f.dev, false)) && FAILED(f.dev.lost) && !submitted && !f.dev.native.next && !f.dev.gmWriter.cursor);
+         f.table.pfnDraw(f.h, 3, 0);
+         CHECK(!f.dev.native.next && FAILED(flush(&f.dev, false)) && !submitted);
+      }
+      /* There may be no memory for more, in a pass or between two. */
+      for (const bool between : {false, true}) {
+         const Length length(700);
+         Fixture f(count);
+         f.draws();
+         if (between) f.ends();
+         program_fail_new_after(0);
+         for (unsigned i = 0; i < 200 && SUCCEEDED(f.dev.lost); ++i) {
+            CHECK(f.piece() == 0);
+            if (between) native_words(&f.dev, NOTHING, NOTHING, NOTHING, NOTHING);
+            else f.table.pfnDraw(f.h, 3, i);
+         }
+         program_fail_new_after(-1);
+         CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && f.piece() == 0 && f.place() <= 8);
+         f.table.pfnDraw(f.h, 3, 0);
+         CHECK(FAILED(flush(&f.dev, false)) && !submitted && !f.dev.cmd);
+      }
+   } else {
       Fixture f; /* NVK is out of memory: it goes on in memory which nobody looks at. */
       f.draws();
       f.nvk.result = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1979,6 +2426,8 @@ void failures()
    /* Somebody else has written where the words from here go, or these have gone
     * too far. None of them is executed, and what NVK has stays as it is. */
    for (const bool too_far : {false, true}) {
+      if (own_memory && !too_far) /* There is nobody else. */
+         continue;
       static unsigned submitted;
       submitted = 0;
       Fixture f([](Device &dev) {
@@ -1992,9 +2441,9 @@ void failures()
          f.dev.native.end = f.dev.native.next - 1;
       else
          f.nvk.limit = ++f.nvk.cursor;
-      const uint32_t *const cursor = f.nvk.cursor, *const limit = f.nvk.limit, *const last = f.nvk.last;
+      const uint32_t *const cursor = f.nvk.cursor, *const limit = f.nvk.limit, *const last = f.nvk.last, *const own = f.dev.commands.next;
       end_rendering(&f.dev);
-      CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && !f.dev.native.next && !f.dev.native.end);
+      CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && !f.dev.native.next && !f.dev.native.end && f.dev.commands.next == own);
       CHECK(f.nvk.cursor == cursor && f.nvk.limit == limit && f.nvk.last == last);
       f.table.pfnDraw(f.h, 3, 0);
       CHECK(f.nvk.cursor == cursor && FAILED(flush(&f.dev, false)) && submitted == 1);
@@ -2004,23 +2453,30 @@ void failures()
 
 void native_contracts()
 {
-   availability();
-   passes();
-   feedback();
-   refusals();
    ordinary_passes();
-   state();
-   shaders();
-   constants();
-   handles();
-   vertices();
-   clears();
-   queries();
-   room();
-   last_words();
-   reservations();
-   batches();
-   failures();
+   for (const bool own : {false, true}) {
+      own_memory = own;
+      availability();
+      passes();
+      feedback();
+      refusals();
+      state();
+      shaders();
+      constants();
+      handles();
+      vertices();
+      clears();
+      queries();
+      room();
+      last_words();
+      reservations();
+      batches();
+      failures();
+   }
+   command_memory();
+   own_recordings();
+   own_memory = false;
    std::puts("PASS: passes recorded without NVK: when, what is left out, who has the 3D engine and the memory, refused draws, shaders found "
-             "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes and errors (CPU control)");
+             "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes and errors, with their "
+             "words in NVK's memory and in that of tgd3d; what goes to NVK from there, in which order and when (CPU control)");
 }

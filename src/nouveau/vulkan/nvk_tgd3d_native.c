@@ -21,6 +21,11 @@ static_assert(sizeof(((struct nvk_image_view *)0)->target.dw) ==
               NVK_TGD3D_NATIVE_TARGET_WORDS * sizeof(uint32_t),
               "The frontend knows the words of a target by their position");
 
+static_assert(NVK_TGD3D_NATIVE_PIECE * sizeof(uint32_t) == NVK_CMD_MEM_SIZE,
+              "A piece fits into the memory of a command buffer");
+static_assert(NVKMD_EXEC_HEADER_SIZE_B == 32,
+              "The frontend has room for the header of a submission");
+
 static_assert(NVK_TGD3D_NATIVE_FIRST_BINDING == NVK_FIRST_STABLE_CBUF_SLOT &&
               NVK_TGD3D_NATIVE_FIRST_BINDING + NVK_TGD3D_NATIVE_BINDINGS ==
               ARRAY_SIZE(((struct nvk_cbuf_map *)0)->cbufs),
@@ -181,6 +186,17 @@ nvk_tgd3d_reserve(VkCommandBuffer command, uint32_t words)
       NVC0_FIFO_PKHDR_SQ(SUBC_NV9097, NV9097_NO_OPERATION, 0);
 }
 
+static void VKAPI_CALL
+nvk_tgd3d_append(VkCommandBuffer command, uint32_t *words, uint32_t count,
+                 uint32_t flags)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
+   if (flags & NVK_TGD3D_NATIVE_ALONE)
+      nvk_cmd_buffer_drop_pushes(cmd);
+   nvk_cmd_buffer_push_words(cmd, words, count,
+                             flags & NVK_TGD3D_NATIVE_HEADER);
+}
+
 void
 nvk_tgd3d_negotiate_native(struct nvk_device *dev,
                            const struct nvk_tgd3d_native_query *query)
@@ -204,5 +220,6 @@ nvk_tgd3d_negotiate_native(struct nvk_device *dev,
    query->api->get_vertex_format = nvk_tgd3d_get_native_vertex_format;
    query->api->take = nvk_tgd3d_take_graphics;
    query->api->reserve = nvk_tgd3d_reserve;
+   query->api->append = nvk_tgd3d_append;
    query->api->owner = nvk_device_to_handle(dev);
 }

@@ -55,6 +55,7 @@ struct StreamCopy {
 struct StreamCounters {
    uint64_t submissions = 0, pushes = 0, words = 0;
    uint64_t packets = 0, macros = 0, command_buffers = 0;
+   uint64_t alone = 0; /* of these, the ones of which NVK has written nothing */
    uint64_t draws = 0, dispatches = 0, clears = 0, copies = 0;
    /* Draws of one word each and their packets, and those which begin and end
     * without a macro */

@@ -57,8 +57,8 @@ struct Level {
    std::vector<uint32_t> texels;
 };
 
-/* Did the driver record the last draw without NVK? Can it, and can it put draws
- * together? Older ones cannot. */
+/* Did the driver record the last draw without NVK? Can it, can it put draws
+ * together, and does it have memory for their commands? Older ones cannot. */
 template<typename Device> auto native_pass(const Device *dev, int) -> decltype(dev->native.next != nullptr)
 {
    return dev->native.next != nullptr;
@@ -68,6 +68,8 @@ template<typename Device> auto native_able(const Device *dev, int) -> decltype(b
 template<typename Device> bool native_able(const Device *, long) { return false; }
 template<typename Device> auto native_batch(const Device *dev, int) -> decltype(bool(dev->native.batch)) { return dev->native.batch; }
 template<typename Device> bool native_batch(const Device *, long) { return false; }
+template<typename Device> auto native_memory(const Device *dev, int) -> decltype(dev->commands.usable()) { return dev->commands.usable(); }
+template<typename Device> bool native_memory(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -107,6 +109,15 @@ protected:
 
    /* How many submissions the GPU is behind. */
    static void set_latency(unsigned submissions);
+   /* The memory for commands comes in pieces, if the driver has any of its own.
+    * For one seed in three they are short: most recordings reach the end of
+    * some then. */
+   template<typename Device> static auto set_pieces(unsigned seed, int) -> decltype(void(decltype(Device::commands)::length))
+   {
+      using Memory = decltype(Device::commands);
+      Memory::length = seed % 3 == 2 ? 512 + seed * 37 % 512 : Memory::PIECE_WORDS;
+   }
+   template<typename Device> static void set_pieces(unsigned, long) { }
    void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
    void log(const char *format, ...) __attribute__((format(printf, 2, 3)));
    bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
@@ -142,12 +153,16 @@ protected:
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
    bool chance(unsigned percent) { return pick(100) < percent; }
    template<typename T> T *any(std::vector<std::unique_ptr<T>> &v) { return v[pick(v.size())].get(); }
-   /* Whenever the driver has just made a draw. */
+   /* Whenever the driver has just made a draw. As total_ this is about the
+    * first run, without the additional flushes. */
    template<typename Device> void recorded_by(const Device *dev)
    {
+      if (flushing_)
+         return;
       native_.draws += native_pass(dev, 0);
       native_.able += native_able(dev, 0);
       native_.batch |= native_batch(dev, 0);
+      native_.memory |= native_memory(dev, 0);
    }
    /* Memory the commands being recorded now depend on. */
    void use(const tgd3d::RuntimeResource *runtime, const char *what) { used_.push_back({runtime, what}); }
@@ -212,8 +227,8 @@ private:
    std::vector<uint32_t> handles_;               /* offsets in the root table, since slots_done() */
    StreamFault fault_;
    uint64_t fault_points_[StreamFault::KINDS] = {};
-   StreamCounters total_;
-   struct { uint64_t draws, able; bool batch; } native_ = {}; /* without NVK, and those which could be */
+   StreamCounters total_; /* of the first run of each seed */
+   struct { uint64_t draws, able; bool batch, memory; } native_ = {}; /* without NVK, and those which could be */
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;

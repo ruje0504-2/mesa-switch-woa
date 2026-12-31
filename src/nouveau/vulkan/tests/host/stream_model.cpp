@@ -1018,10 +1018,14 @@ StreamModel::packets(const uint32_t *words, size_t count, const nvk_stream_push 
          continue;
       }
       /* Every command buffer starts with a NOP, and only primary ones go on
-       * with this. */
-      if (subc == 0 && addr == NVB197_NO_OPERATION && n < count &&
-          NVVAL_GET(words[n], NVB06F, DMA_INCR, SUBCHANNEL) == 1 &&
-          NVVAL_GET(words[n], NVB06F, DMA_INCR, ADDRESS) * 4 == NVB1C0_INVALIDATE_SKED_CACHES) {
+       * with this.  One which has nothing from NVK starts with the caches of
+       * samplers and texture headers. */
+      const bool primary = addr == NVB197_NO_OPERATION && n < count &&
+                           NVVAL_GET(words[n], NVB06F, DMA_INCR, SUBCHANNEL) == 1 &&
+                           NVVAL_GET(words[n], NVB06F, DMA_INCR, ADDRESS) * 4 == NVB1C0_INVALIDATE_SKED_CACHES;
+      const bool alone = writer_ == QUEUE && addr == NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI && length == 2;
+      if (subc == 0 && (primary || alone)) {
+         counters.alone += alone;
          finish_draw();
          begin_commands();
       }

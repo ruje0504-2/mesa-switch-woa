@@ -1763,6 +1763,7 @@ Check9::series()
 void
 Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
 {
+   set_pieces<tgd3d::Device>(seed, 0);
    for (const bool flushing : {false, true}) {
       if (failed()) return;
       begin_pass(seed, flushing);

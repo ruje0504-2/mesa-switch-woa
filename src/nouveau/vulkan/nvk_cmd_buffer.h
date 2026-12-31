@@ -600,6 +600,19 @@ nvk_cmd_buffer_pool(struct nvk_cmd_buffer *cmd)
 
 void nvk_cmd_buffer_new_push(struct nvk_cmd_buffer *cmd);
 
+#if NVK_WDDM_STREAM
+/** Continues with whole packets of the 3D engine from somewhere else
+ *
+ * They stay where they are if that is possible.  has_header is that of
+ * struct nvk_cmd_push.
+ */
+void nvk_cmd_buffer_push_words(struct nvk_cmd_buffer *cmd, uint32_t *words,
+                               uint32_t dw_count, bool has_header);
+
+/** Forgets every command so far, but not the state */
+void nvk_cmd_buffer_drop_pushes(struct nvk_cmd_buffer *cmd);
+#endif
+
 /** Ends an indirect call which was made with nvk_cmd_buffer_push_indirect()
  *
  * On Windows the arguments of the call end a submission and only an indirect

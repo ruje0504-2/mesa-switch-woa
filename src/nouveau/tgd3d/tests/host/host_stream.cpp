@@ -719,6 +719,8 @@ StreamCheck::end_pass()
    if (flushing_)
       return;
    const StreamCounters &c = model_->counters;
+   total_.command_buffers += c.command_buffers;
+   total_.alone += c.alone;
    total_.submissions += c.submissions;
    total_.words += c.words;
    total_.packets += c.packets;
@@ -823,12 +825,16 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("NVK has recorded all of %" PRIu64 " draws", native.able);
    if (!check->failed() && native.batch && native.draws >= 1000 && !t.packed_draws)
       check->error("no draw is a packed one, of %" PRIu64 " which are recorded without NVK", native.draws);
+   /* The queries which are always open begin again in each of them, for which there still is NVK. */
+   if (!check->failed() && (native.memory ? !queries && native.draws >= 1000 && !t.alone : t.alone != 0))
+      check->error("%" PRIu64 " of %" PRIu64 " command buffers have nothing from NVK", t.alone, t.command_buffers);
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
           t.words, t.cbuf_binds, t.validated_bytes);
    printf("draws recorded without NVK %" PRIu64 "; draws of one word %" PRIu64 " in %" PRIu64 " packets, others without a macro %" PRIu64
           "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
+   printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
           compiled[1].load());
    check->report();

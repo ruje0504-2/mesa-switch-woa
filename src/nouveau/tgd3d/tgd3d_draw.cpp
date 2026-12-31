@@ -122,11 +122,15 @@ HRESULT device_layouts_create(Device *dev)
       dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
    dev->native.enabled = dev->directSrvs && dev->vk.Native.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS;
    dev->native.batch = dev->vk.NativeBatch;
+   /* Without memory for the commands they go into that of NVK. */
+   if (dev->native.enabled && dev->vk.NativeCommands)
+      dev->commands.create();
    return S_OK;
 }
 
 void device_layouts_destroy(Device *dev)
 {
+   dev->commands.destroy();
    if (dev->defaultSampler)
       dev->vk.DestroySampler(dev->vkdev, dev->defaultSampler, nullptr);
    if (dev->pipelineLayout)
@@ -689,11 +693,9 @@ HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res,
 
    StageBindings &stage = dev->stage[s];
    if (!(res->cbSlots[s] & bit)) return S_OK; /* It has yet to be bound. */
-   if (!stage.shader || !(stage.shader->cbMask & bit) || !dev->cmd || !dev->vk.Binding.owner) {
-      constants_changed(dev, s, bit);
-      return S_OK;
-   }
-   if (dev->native.enabled && !dev->native.next) { /* Who records the next pass is not known yet. */
+   /* Between passes it is not known who records the next one. */
+   const bool open = dev->native.enabled ? dev->native.next != nullptr : dev->cmd && dev->vk.Binding.owner;
+   if (!open || !stage.shader || !(stage.shader->cbMask & bit)) {
       constants_changed(dev, s, bit);
       return S_OK;
    }
@@ -967,10 +969,12 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
          info.pStencilAttachment = &stencil;
       }
    }
-   VkCommandBuffer cmd = cmd_draw(dev);
-   if (!cmd)
+   if (!cmd_mark(dev))
       return false;
    if (!native_fits(dev) || !native_begin(dev, info, dev->dsv ? dev->dsv->info.format : VK_FORMAT_UNDEFINED)) {
+      const VkCommandBuffer cmd = cmd_nvk(dev);
+      if (!cmd)
+         return false;
       native_leave(dev);
       dev->vk.CmdBeginRendering(cmd, &info);
    }
@@ -1580,7 +1584,7 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    // The buffer barrier, stream output or a UAV can close the old pass
    // after prepare_reads(). Record the read in the pass that gets the draw.
    dev->depthSampled |= samplesDepth;
-   return cmd_draw(dev) != VK_NULL_HANDLE;
+   return cmd_mark(dev);
 }
 
 static void update_queries(Device *dev)
@@ -1606,14 +1610,14 @@ static bool reads_targets(const Device *dev)
    return false;
 }
 
-static VkCommandBuffer prepare_draw_once(Device *dev, bool indexed)
+static bool prepare_draw_once(Device *dev, bool indexed)
 {
    if (FAILED(dev->lost) || (indexed && (!dev->indexBuffer || !dev->indexBuffer->slice)))
-      return VK_NULL_HANDLE;
+      return false;
    DrawOutput output;
    if (!dev->passReady || (dev->dirty & DIRTY_VALIDITY)) {
       if (!draw_valid(dev, &output))
-         return VK_NULL_HANDLE;
+         return false;
       if (output)
          dev->passReady = false;
    }
@@ -1628,21 +1632,21 @@ static VkCommandBuffer prepare_draw_once(Device *dev, bool indexed)
    if (dev->passReady && (dev->dirty & (DIRTY_SHADERS | DIRTY_TEXTURES | DIRTY_TEXEL_BUFFERS)))
       prepare_new_reads(dev);
    if (!dev->passReady && !enter_pass(dev, output))
-      return VK_NULL_HANDLE;
-   const VkCommandBuffer cmd = dev->cmd;
+      return false;
+   const VkCommandBuffer cmd = dev->cmd; /* NVK's, for a pass of NVK's */
    constexpr uint32_t shaderState = DIRTY_SHADERS | DIRTY_RASTERIZER | DIRTY_BLEND | DIRTY_VERTEX_INPUT | DIRTY_STATIC;
    if ((dev->dirty & shaderState) && !bind_shaders(dev, cmd))
-      return VK_NULL_HANDLE;
+      return false;
    constexpr uint32_t bindings = DIRTY_SLOTS | DIRTY_GRAPHICS_UAVS | DIRTY_INDEX_BUFFER | DIRTY_QUERIES |
                                  (DIRTY_SHADERS & ~dirty_shader(STAGE_GS));
    if (dev->dirty & ~bindings)
       emit_state(dev, cmd);
    if ((dev->dirty & DIRTY_CONSTANTS) && !bind_constant_buffers(dev, cmd))
-      return VK_NULL_HANDLE;
+      return false;
    if (!bind_textures(dev, cmd))
-      return VK_NULL_HANDLE;
+      return false;
    if (output.uavs && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
-      return VK_NULL_HANDLE;
+      return false;
    if (indexed && (dev->dirty & DIRTY_INDEX_BUFFER)) {
       bind_index_buffer(dev);
       dev->dirty &= ~DIRTY_INDEX_BUFFER;
@@ -1659,20 +1663,20 @@ static VkCommandBuffer prepare_draw_once(Device *dev, bool indexed)
    }
    if (dev->dirty & DIRTY_QUERIES)
       update_queries(dev);
-   if (FAILED(dev->lost)) return VK_NULL_HANDLE;
+   if (FAILED(dev->lost)) return false;
    dev->dirty &= DIRTY_INDEX_BUFFER;
    if (!dev->passReady)
       dev->passReady = !output && !reads_targets(dev);
-   return cmd;
+   return true;
 }
 
-/* Returns the command buffer positioned inside a render pass with all bound
- * state applied, or null when Direct3D defines the draw as a no-op. */
-static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+/* Opens a render pass with all bound state applied. It is one from here, or
+ * one of NVK's in Device::cmd. False when Direct3D defines the draw as a no-op. */
+static bool prepare_draw(Device *dev, bool indexed)
 {
-   const VkCommandBuffer cmd = prepare_draw_once(dev, indexed);
+   const bool ready = prepare_draw_once(dev, indexed);
    if (!dev->native.again)
-      return cmd;
+      return ready;
    /* Now it is known that NVK has to record the pass. */
    dev->native.again = false;
    return prepare_draw_once(dev, indexed);
@@ -1703,7 +1707,7 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
 {
    if ((dirty & ~(DIRTY_SLOTS | DIRTY_INPUT_BUFFERS | DIRTY_QUERIES | DIRTY_CLIP_RECTS)) ||
        !dev->directSrvs ||
-       ((dirty & DIRTY_CLIP_RECTS) && (!dev->gmWriter.cursor || !dev->viewportCount ||
+       ((dirty & DIRTY_CLIP_RECTS) && ((!dev->native.next && !dev->gmWriter.cursor) || !dev->viewportCount ||
                                        dev->stage[STAGE_GS].shader || dev->dsv)) ||
        ((dirty & DIRTY_INDEX_BUFFER) && (!dev->indexBuffer || !dev->indexBuffer->slice)) ||
        ((dirty & DIRTY_TEXTURES) && !bind_changed_textures(dev)))
@@ -1764,10 +1768,9 @@ template<typename DrawCommand>
       return;
    }
    RemovalOnlyErrorScope errors(dev);
-   VkCommandBuffer cmd = prepare_draw(dev, indexed);
-   if (!cmd) return;
+   if (!prepare_draw(dev, indexed)) return;
    ++dev->stats.draws;
-   capture_draw(dev, cmd, draw);
+   capture_draw(dev, dev->cmd, draw);
 }
 
 /* Flush through the NVK recorder only if shader, descriptor or dynamic
@@ -1844,13 +1847,12 @@ changed_draw(Device *dev, UINT count, UINT instances, UINT start,
       return;
    }
    RemovalOnlyErrorScope errors(dev);
-   const VkCommandBuffer cmd = prepare_draw(dev, indexed);
-   if (!cmd) return;
+   if (!prepare_draw(dev, indexed)) return;
    ++dev->stats.draws;
    if (dev->native.next)
       native_draw<indexed>(dev, count, instances, start, base, firstInstance);
    else if (!dev->passReady || !macro_draw<indexed>(dev, count, instances, start, base, firstInstance))
-      capture_draw(dev, cmd, ordinary);
+      capture_draw(dev, dev->cmd, ordinary);
 }
 
 template<bool indexed>

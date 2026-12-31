@@ -393,8 +393,9 @@ struct nvk_tgd3d_gm20b_draw_query {
 #define VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA_cast struct nvk_tgd3d_gm20b_draw_query
 
 /* Render passes which the frontend records itself, state and all, in the words
- * of GM20B.  NVK provides room in its command buffer, by way of the writer
- * above, and tells what it knows about its own objects.
+ * of GM20B.  They go right into NVK's command buffer, by way of the writer
+ * above, or into memory of the frontend which the command buffer takes over
+ * later.  NVK also tells what it knows about its own objects.
  *
  * The state of the 3D engine belongs to whoever has used it last.  take() makes
  * it the frontend's, and says whether it was already.  If not, nothing is known
@@ -406,7 +407,7 @@ struct nvk_tgd3d_gm20b_draw_query {
  *
  * What the pointers below lead to lives as long as the object asked about.
  */
-#define NVK_TGD3D_NATIVE_VERSION 2u
+#define NVK_TGD3D_NATIVE_VERSION 3u
 /* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
  * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
  * The number of layers is missing in both. */
@@ -454,6 +455,16 @@ struct nvk_tgd3d_native_api {
    /* Room for up to 512 words of the 3D engine at the writer's cursor.  There
     * always is some, even if the command buffer has run out of memory. */
    void (VKAPI_PTR *reserve)(VkCommandBuffer command, uint32_t words);
+   /* Continues with up to NVK_TGD3D_NATIVE_PIECE words which are somewhere else.
+    * They are whole packets of the 3D engine, or for the host, and nobody may
+    * change them before the command buffer has been submitted, once. */
+   void (VKAPI_PTR *append)(VkCommandBuffer command, uint32_t *words, uint32_t count, uint32_t flags);
+#define NVK_TGD3D_NATIVE_PIECE 16384u
+   /* The submission may write into the 32 bytes in front of the words. */
+#define NVK_TGD3D_NATIVE_HEADER 1u
+   /* They are a beginning of their own.  The command buffer drops everything it
+    * has so far, and gets nothing from NVK after this either. */
+#define NVK_TGD3D_NATIVE_ALONE 2u
 };
 struct nvk_tgd3d_native_query {
    VkStructureType sType;
