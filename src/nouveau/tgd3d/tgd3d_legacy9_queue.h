@@ -454,16 +454,20 @@ private:
    __attribute__((noinline)) static HRESULT set_other_declaration(QueuedDevice *q, HANDLE declaration)
    {
       Caller caller(q);
-      // What a declaration says never changes.
       DeclaredStreams found;
-      const bool known = caller.application() && declared_streams(q->device, declaration, &found);
-      if (known) q->known_declaration(declaration) = {declaration, found};
-      if (caller.first() && known && VertexDeclaration::record(q, declaration)) {
+      if (caller.first() && declared_streams(q->device, declaration, &found) &&
+          VertexDeclaration::record(q, declaration)) {
+         q->known_declaration(declaration) = {declaration, found};
          q->declared = found;
          return S_OK;
       }
       caller.finish();
-      if (known) q->declared = found;
+      // A runtime callback can delete or re-create a declaration while
+      // returning the turn. Only cache what the driver is about to bind.
+      if (caller.application() && declared_streams(q->device, declaration, &found)) {
+         q->known_declaration(declaration) = {declaration, found};
+         q->declared = found;
+      }
       caller.keep_track();
       return q->direct.pfnSetVertexShaderDecl(q->device, declaration);
    }
@@ -772,6 +776,9 @@ private:
    bool can_wait(const D3DDDIARG_BLT &args)
    {
       const Surface *src = find(args.hSrcResource), *dst = find(args.hDstResource);
+      // A buffer cannot be copied by Blt. Its pending lock belongs to
+      // the worker until finish(), so do not run check_copy on it here.
+      if (!src || !dst || src->isBuffer() || dst->isBuffer()) return false;
       return SUCCEEDED(check_blt(dst, src, &args)) && !src->system && !src->external && !dst->system && !dst->external;
    }
    template<auto member> struct Copy;

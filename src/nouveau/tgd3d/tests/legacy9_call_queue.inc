@@ -1162,6 +1162,35 @@ void queued_bindings(bool granted, bool closed, uint32_t seed)
    CHECK(f.draws == drawn && drawn > 500 && failed > 500 && here > 500 && (closed || waited > 300));
 }
 
+// The runtime can retire the next declaration in the callback that
+// returns the turn. A failed bind must keep the previous stream selection.
+void queued_decl_at_return(bool granted)
+{
+   QueueFixture f(granted);
+   const HANDLE other = f.declare(1);
+   const auto corners = QueueFixture::corners(5);
+   auto *external = f.buffer(QueueFixture::triangle, false, 0, false, corners.data());
+   CHECK(f.set_stream(external) == S_OK);
+   f.finish();
+   f.hold();
+   f.queue->calls.open(false);
+   unsigned visits = 0;
+   f.returning = [&] {
+      ++visits;
+      CHECK(f.front.pfnDeleteVertexShaderDecl(f.handle, other) == S_OK);
+   };
+   CHECK(f.front.pfnSetVertexShaderDecl(f.handle, other) == E_INVALIDARG);
+   f.returning = nullptr;
+   CHECK(visits == 1 && f.queue->calls.idle());
+   f.queue->calls.open(true);
+   // Stream zero belongs to the caller. The earlier declaration still
+   // refers to it, so this draw must finish on the calling thread.
+   f.hold();
+   f.show(0, 5);
+   CHECK(!f.held.load() && f.draws == 1);
+   f.finish();
+}
+
 // What the driver refuses leaves the former binding, as it knows at once.
 void queued_refusals(bool granted)
 {
@@ -1668,6 +1697,12 @@ void queued_surfaces(bool granted)
       copy(false, other, second, whole, whole);
       copy(false, first, other, whole, whole);
    }
+   // Buffer locks can be in flight. Both directions must go directly
+   // to the driver, which gives the caller the result before returning.
+   f.lock(buffer, 0, triangle, QueueFixture::Promise);
+   copy(false, buffer, second, whole, whole);
+   copy(false, first, buffer, whole, whole);
+   f.unlock(buffer);
    copy(false, first, second, whole, part);
    copy(false, first, second, beyond, beyond);
    copy(false, first, second, whole, whole, 2);
@@ -2373,6 +2408,7 @@ void queued_device_contracts()
       queued_nested(granted);
       queued_between(granted);
       queued_late_changes(granted);
+      queued_decl_at_return(granted);
       queued_refusals(granted);
       queued_without_worker(granted);
       queued_creation(granted);
