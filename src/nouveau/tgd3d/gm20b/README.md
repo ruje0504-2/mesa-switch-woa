@@ -1,9 +1,9 @@
 # Experimental ARM64 compiler for GM20B
 
 The tgd3d device may use a separate ARM64 compiler on Windows on Arm.
-The system compositor requests this when tgd3d and NVK match. Applications
-opt in per process. The ordinary translation path remains available. The
-default build does not install the compiler helper.
+Every process requests this when tgd3d and NVK match, whatever its name.
+The ordinary translation path remains for everything the helper does not
+do. The default build does not install the compiler helper.
 
 The shader input is the DDI token stream for a small subset of SM 4.0,
 4.1 and 5.0 vertex and pixel shaders. The frontend lowers directly to
@@ -48,12 +48,14 @@ The helper is always ARM64. Each optional `--client` just adds a CPU test
 program. Supported clients are `i686`, `x86_64`, `arm64ec` and `aarch64`.
 Run `test-gm20b-i686.exe` next to `tg-compiler-arm64.exe` on Windows on Arm.
 This checks IPC, the unsupported-shader case, repeated hits and shutdown
-without a graphics device or a service.
+without a graphics device or a service. `test-gm20b-late-i686.exe` stands
+in for the helper itself, so run it in a directory of its own, on any
+Windows. It checks slow, missing, hanging and terminated helpers.
 
 For driver tests use the built helper beside the matched UMD, in a
-trusted driver directory. Set `TGD3D_GM20B_UAM=1` only in the test
-process environment before device creation. Set it to 0 for a baseline.
-The system compositor can also use the compiler when the setting is absent.
+trusted driver directory. Set `TGD3D_GM20B_UAM=0` in the environment of a
+test process before device creation for a baseline. Without the setting,
+or with 1, the compiler is used.
 The working directory and executable search path do not select the helper.
 If the device cannot negotiate direct constant-buffer bindings, or if
 spawning the helper is unavailable, use the normal path.
@@ -69,7 +71,9 @@ spawning the helper is unavailable, use the normal path.
   lets the worker exit if the parent disappears. A transport failure
   disables further requests for this lifetime. The client waits up to
   400 ms for the worker handshake and 80 ms for a compilation reply.
-  The last device signals
+  If that is not enough the regular path compiles this shader, and also
+  the ones after it, without another wait, until the worker has caught up.
+  After ten seconds it is given up. The last device signals
   shutdown without blocking in teardown.
 * Up to 256 tokens, 16 registers per side, 16 temporaries, 48 instructions
   before lowering, 32 immediate vectors including generated bounds.

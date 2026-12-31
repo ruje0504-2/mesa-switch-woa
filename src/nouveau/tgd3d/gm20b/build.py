@@ -221,10 +221,11 @@ def build(a, tmp):
     shutil.copy2(exe, a.out / exe.name)
     if a.client:
         for arch in a.client:
-            exe = a.out / ("test-gm20b-" + arch + ".exe")
-            subprocess.run([a.bin / (arch + "-w64-mingw32-clang++"), "-std=c++17", "-O2",
-                            "-D_WIN32_WINNT=0x0a00", "-Wall", "-Wextra", "-Werror",
-                            HERE / "test_client.cpp", *link, "-o", exe], check=True)
+            for test, name in (("test_client", "test-gm20b-"), ("test_late", "test-gm20b-late-")):
+                exe = a.out / (name + arch + ".exe")
+                subprocess.run([a.bin / (arch + "-w64-mingw32-clang++"), "-std=c++17", "-O2",
+                                "-D_WIN32_WINNT=0x0a00", "-Wall", "-Wextra", "-Werror",
+                                HERE / (test + ".cpp"), *link, "-o", exe], check=True)
 
 
 def main():

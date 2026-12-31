@@ -16,12 +16,13 @@ int main()
    uint64_t ticks = 0;
    auto compile = [&](const uint32_t *words, uint32_t n, bool, tgd3d_gm20b_program *p) {
       ++requests;
-      bool miss = false;
-      if (tg_request(&worker, words, n, p, &ticks, &miss))
-         return GmResult::Compiled;
-      return miss ? GmResult::Unsupported : GmResult::Failed;
+      switch (tg_request(&worker, words, n, p, &ticks)) {
+      case TG_ANSWER_PROGRAM: return GmResult::Compiled;
+      case TG_ANSWER_UNSUPPORTED: return GmResult::Unsupported;
+      default: return GmResult::Failed;
+      }
    };
-   if (!tg_open(&worker)) {
+   if (tg_open(&worker) != TG_ANSWER_PROGRAM) {
       tg_close(&worker, true);
       std::fprintf(stderr, "Could not start ARM64 compiler\n");
       return 1;
