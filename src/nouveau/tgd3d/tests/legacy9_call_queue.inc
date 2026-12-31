@@ -846,10 +846,12 @@ void queued_nested(bool granted)
       f.hold();
       f.then([&] { CHECK(f.queue->calls.on_worker() == worker && f.set_stream(external) == S_OK); });
       if (worker) f.let_go();
-      f.finish();
+      else f.finish();
       CHECK(!f.queue->calls.open());
+      // Return straight from the callback to the next draw. There can
+      // still be room in the ring, but the stream is now external.
       f.show(0, 5);
-      CHECK(f.draws == draws + 4);
+      CHECK(f.draws == draws + 4 && f.queue->calls.idle());
       CHECK(f.set_stream(buffers[0]) == S_OK);
       f.show(0, 1);
       CHECK(f.draws == draws + 5 && f.queue->calls.idle());
@@ -1526,7 +1528,7 @@ void queued_arguments(bool granted, uint32_t seed)
    for (UINT kind = 0; kind < kinds; ++kind)
       for (UINT count : {0u, 1u, 3u, 4u, 63u, 64u, 65u, 256u, 257u}) {
          fill(&all, sizeof(all));
-         send(kind, count, kind < 13 || count <= 256);
+         send(kind, count, kind != 8 && kind != 9 && (kind < 13 || count <= 256));
       }
    same();
    for (UINT i = 0; i < 6000; ++i) {
@@ -1678,9 +1680,9 @@ void queued_surfaces(bool granted)
       const D3DDDIARG_CLEAR clear{};
       Function<&F::pfnClear>::send(f, waits, &clear, 0u, nullptr);
       const D3DDDIARG_SETRENDERTARGET target{1, second, 0};
-      Function<&F::pfnSetRenderTarget>::send(f, waits, &target);
+      Function<&F::pfnSetRenderTarget>::send(f, false, &target);
       const D3DDDIARG_SETDEPTHSTENCIL depth{nullptr};
-      Function<&F::pfnSetDepthStencil>::send(f, waits, &depth);
+      Function<&F::pfnSetDepthStencil>::send(f, false, &depth);
       f.hold();
       f.show(0, 1);
       CHECK(f.held.load() == waits && f.set_memory(outside.data()) == S_OK);
@@ -1739,7 +1741,17 @@ void queued_surfaces(bool granted)
          const auto &next = calls[k];
          f.hold();
          f.then([] { fails = true; });
-         CHECK(calls[i]() == S_OK && next() == S_OK && f.held.load());
+         if (i < silent) {
+            // A failed bind has to reach the runtime before it can draw or
+            // clear what it thinks is the new surface. Do not report it twice.
+            CHECK(calls[i]() == E_OUTOFMEMORY && !f.held.load() && !fails);
+            CHECK(f.queue->calls.idle() && next() == S_OK);
+            f.finish();
+            CHECK(calls[silent]() == S_OK);
+            f.finish();
+            continue;
+         }
+         CHECK(calls[i]() == S_OK && next() == S_OK && f.held.load() == (k >= silent));
          f.finish();
          CHECK(!fails && next() == (k < silent ? S_OK : E_OUTOFMEMORY) && next() == S_OK);
          CHECK(calls[silent]() == (k < silent ? E_OUTOFMEMORY : S_OK) && calls[silent]() == S_OK);

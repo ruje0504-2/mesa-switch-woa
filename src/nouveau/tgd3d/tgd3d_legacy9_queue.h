@@ -30,8 +30,8 @@ HRESULT check_fill(const Surface *res, const D3DDDIARG_COLORFILL *args);
  *
  * No draw waits in the queue which reads a buffer that is locked at that time.
  *
- * Of the calls in the queue which draw, clear, copy, or bind a target the
- * runtime learns the first failure from the next draw, clear or copy. All
+ * A render or depth target bind reports its own result synchronously.
+ * The next draw, clear or copy reports the first queued failure. All
  * others there succeed as far as it hears: a value which the driver refuses
  * changes nothing, as without a queue, and is only in the driver's trace.
  *
@@ -613,7 +613,7 @@ private:
       __attribute__((noinline)) static HRESULT other(QueuedDevice *q, const Args *args, Rest... rest)
       {
          Caller caller(q);
-         if (caller.first() && args) {
+         if (caller.first() && args && q->calls.open()) {
             if (fromMemory || !q->can_wait(indexed)) {
                if (q->record_memory_draw(*args, rest...)) return q->result();
             } else if (void *const copy = q->calls.record(make, sizeof(Args))) {
@@ -795,25 +795,6 @@ private:
          return q->result((q->direct.*member)(q->device, args));
       }
    };
-   /* Whether a target may be bound depends on a lock, too. If the driver fails
-    * to do so all draws go on into the former one. */
-   template<auto member> struct Target;
-   template<typename Args, HRESULT (APIENTRY *Functions::*member)(HANDLE, const Args *)> struct Target<member> {
-      static HRESULT APIENTRY call(HANDLE h, const Args *args)
-      {
-         auto *q = static_cast<QueuedDevice *>(h);
-         Caller caller(q);
-         if (caller.first() && args && !q->lockedSurfaces) {
-            if (void *const copy = q->calls.record(Copy<member>::make, sizeof(Args))) {
-               std::memcpy(copy, args, sizeof(Args));
-               return S_OK;
-            }
-         }
-         caller.finish();
-         return (q->direct.*member)(q->device, args);
-      }
-   };
-
    /* The application knows of so many locks now. */
    void count_locks(Surface *res, UINT locks, bool waiting)
    {
@@ -1099,7 +1080,9 @@ inline bool QueuedDevice::install(Functions *table)
    TGD3D_QUEUED(pfnDestroyResource, destroy_resource);
    TGD3D_QUEUED(pfnLock, lock);
    TGD3D_QUEUED(pfnUnlock, unlock);
-   TGD3D_QUEUED_AS(Target, pfnSetRenderTarget);
+   // Target views may be created lazily. Report a failed change before
+   // the runtime can draw or clear into the previously bound surface.
+   TGD3D_QUEUED_AS(Now, pfnSetRenderTarget);
    TGD3D_QUEUED_AS(Copy, pfnBlt);
    TGD3D_QUEUED(pfnClear, clear);
    TGD3D_QUEUED_AS(Copy, pfnColorFill);
@@ -1126,7 +1109,7 @@ inline bool QueuedDevice::install(Functions *table)
    TGD3D_QUEUED_AS(State, pfnSetZRange);
    TGD3D_QUEUED_AS(State, pfnSetRenderState);
    TGD3D_QUEUED_AS(State, pfnSetClipPlane);
-   TGD3D_QUEUED_AS(Target, pfnSetDepthStencil);
+   TGD3D_QUEUED_AS(Now, pfnSetDepthStencil);
    TGD3D_QUEUED(pfnSetTexture, set_texture);
    TGD3D_QUEUED_AS(State, pfnSetTextureStageState);
    TGD3D_QUEUED(pfnSetIndices, set_indices);

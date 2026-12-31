@@ -638,11 +638,10 @@ void without_worker()
       if (worker) o.wait_for_worker();
       else o.finish();
       CHECK(!o.calls.open());
-      uint32_t written = 0;
-      while (o.record(100)) CHECK(++written < 1000);
-      CHECK(!o.calls.open() && !o.calls.record(Owner::call, 0));
+      CHECK(!o.calls.record_quickly(Owner::call, 0));
+      CHECK(!o.record(100) && !o.calls.open() && !o.calls.record(Owner::call, 0));
       for (uint32_t i = 0; i < 100; ++i) o.make(i);
-      CHECK(o.byWorker >= worker && o.made == 101 + written);
+      CHECK(o.byWorker >= worker && o.made == 101);
    }
 #ifdef __linux__
    {

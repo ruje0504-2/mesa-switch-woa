@@ -93,7 +93,10 @@ public:
    void *record_quickly(Make make, uint32_t bytes)
    {
       const uint32_t whole = whole_record(bytes);
-      if (__builtin_expect(whole > m_room || bytes > MOST_ARGUMENTS, false))
+      // A runtime callback can invalidate the tracked bindings while
+      // there is still space in the current batch. Do not reuse it then.
+      if (__builtin_expect(whole > m_room || bytes > MOST_ARGUMENTS ||
+                           m_given_up.load(std::memory_order_relaxed), false))
          return nullptr;
       Record *const at = reinterpret_cast<Record *>(m_next);
       m_next += whole;
@@ -150,7 +153,8 @@ public:
       room(position(), 0);
    }
 
-   /* From either thread: soon no call is written down any more. */
+   /* From either thread. Stop accepting new records, including the
+    * unused part of the current batch. Already written records drain. */
    void give_up() { m_given_up.store(true, std::memory_order_relaxed); }
 
    /* Is it the worker who asks? It may, from the inside of a call. */
