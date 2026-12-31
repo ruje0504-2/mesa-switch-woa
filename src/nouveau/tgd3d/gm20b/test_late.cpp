@@ -9,6 +9,7 @@
  * expected in time have none to spare otherwise. */
 #define TG_WAIT_GREETING 1500u
 #define TG_WAIT_ANSWER 300u
+#define TG_WAIT_END 4000u
 #include "client.h"
 #include "serve.h"
 #include <cstdio>
@@ -131,12 +132,26 @@ static void answers()
 
    check(open(&w, "0", "1000") == TG_ANSWER_PROGRAM, "one with a limit");
    ask(&w, ANSWER, TG_ANSWER_PROGRAM, "answers");
-   Sleep(1500);
+   Sleep(TG_WAIT_END + 500);
    ask(&w, ANSWER, TG_ANSWER_PROGRAM, "however long nobody asks");
    ask(&w, HANG, TG_ANSWER_LATE, "but if there is no end to an answer");
    check(WaitForSingleObject(w.process, 5000) == WAIT_OBJECT_0, "it leaves by itself");
    ask(&w, ANSWER, TG_ANSWER_LOST, "and nobody asks it again", KNOWN);
    close(&w, "and it is closed");
+
+   /* Without such a limit, or if it hangs before that, the next question ends
+    * it after a while. The device goes on, with the other translator. */
+   check(open(&w, "60000", "60000") == TG_ANSWER_LATE, "one which never begins");
+   ask(&w, ANSWER, TG_ANSWER_LATE, "could still do so", KNOWN);
+   Sleep(TG_WAIT_END);
+   ask(&w, ANSWER, TG_ANSWER_LOST, "but not for ever", KNOWN);
+   close(&w, "and it ends");
+   check(open(&w, "0", "60000") == TG_ANSWER_PROGRAM, "one without a limit");
+   ask(&w, HANG, TG_ANSWER_LATE, "which gets to no end");
+   ask(&w, ANSWER, TG_ANSWER_LATE, "could still do so", KNOWN);
+   Sleep(TG_WAIT_END);
+   ask(&w, ANSWER, TG_ANSWER_LOST, "but not for ever", KNOWN);
+   close(&w, "and it ends");
 
    /* An answer has to belong to the question and the interface, whether
     * somebody waits for it or finds it before the next question. */
@@ -243,7 +258,7 @@ int main(int argc, char **argv)
    const bool have_compiler = copy(directory, L"tg-compiler-arm64.exe", compiler);
    check(have_test && have_compiler, "with a compiler");
    if (have_test && have_compiler) {
-      run(test, L"answers", 11, "late, wrong and lost answers");
+      run(test, L"answers", 13, "late, wrong and lost answers");
       run(test, L"idle", 2, "a game which ends without closing the compiler");
       run(test, L"busy", 2, "a game which ends while the compiler is busy for ever");
    }

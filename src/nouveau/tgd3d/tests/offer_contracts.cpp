@@ -787,7 +787,8 @@ static void residency_status_contract()
    dev.kt.pfnQueryResidencyCb = [](HANDLE d, const D3DDDICB_QUERYRESIDENCY *a) APIENTRY -> HRESULT {
       CHECK(d == h<HANDLE>(0x1000) && !a->hResource && a->NumAllocations == 1);
       if (asked++ == failing) return failure;
-      *a->pResidencyStatus = static_cast<D3DDDI_RESIDENCYSTATUS>(states.at(a->HandleList[0])); return S_OK;
+      static_assert(sizeof(*a->pResidencyStatus) == sizeof(UINT)); // The type itself has no room for unknown ones.
+      memcpy(a->pResidencyStatus, &states.at(a->HandleList[0]), sizeof(UINT)); return S_OK;
    };
    const UINT kinds[] = {D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY, D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY,
                          D3DDDI_RESIDENCYSTATUS_NOTRESIDENT};
@@ -802,7 +803,7 @@ static void residency_status_contract()
       for (UINT mix = 0; mix < 27; ++mix) {
          const UINT kind[] = {mix % 3, mix / 3 % 3, mix / 9};
          for (UINT i = 0; i < 3; ++i) states[allocation[i]] = kinds[kind[i]];
-         std::fill_n(status, 4, DXGI_DDI_RESIDENCY(77)); asked = 0;
+         std::fill_n(status, 4, DXGI_DDI_RESIDENCY(0)); asked = 0;
          CHECK(ask(&query) == results[std::max({kind[0], kind[1], kind[2]})] && asked == 3);
          CHECK(status[0] == reported[kind[0]] && status[1] == DXGI_DDI_RESIDENCY_FULLY_RESIDENT &&
                status[2] == reported[kind[1]] && status[3] == reported[kind[2]]);
@@ -813,7 +814,8 @@ static void residency_status_contract()
          for (HRESULT hr : {E_OUTOFMEMORY, D3DDDIERR_DEVICEREMOVED}) {
             failure = hr; asked = 0; CHECK(ask(&query) == hr && asked == failing + 1 && SUCCEEDED(dev.lost));
          }
-      failing = UINT_MAX; states[allocation[2]] = 99; CHECK(ask(&query) == E_FAIL);
+      failing = UINT_MAX;
+      for (UINT unknown : {0u, 4u, 99u, UINT_MAX}) { states[allocation[2]] = unknown; CHECK(ask(&query) == E_FAIL); }
       states[allocation[2]] = kinds[0];
       asked = 0; query.pResources = list + 1; query.Resources = 1; // Nobody has to be asked about this one,
       CHECK(ask(&query) == S_OK && !asked && status[0] == DXGI_DDI_RESIDENCY_FULLY_RESIDENT);

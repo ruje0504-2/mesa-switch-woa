@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -2102,7 +2103,8 @@ static void lost_rotation_contract()
       if (FAILED(c.before)) CHECK(hr == c.before && !setErrorCalls && dev.pendingClears.size() == 1 && dev.rendering == rendering);
       else CHECK(setErrorCalls == unsigned(lost) && (!lost || lastError == D3DDDIERR_DEVICEREMOVED));
       CHECK(cleared == unsigned(moved) && !submissions && !cpuWaits);
-      CHECK(((dev.dirty & DIRTY_GRAPHICS_UAVS) != 0) == moved || dev.cmd); // A new recording needs all.
+      // Only a recording which had begun before shows what the call itself makes dirty: a new one needs all.
+      if (FAILED(c.before) || (rendering && !c.commands)) CHECK(((dev.dirty & DIRTY_GRAPHICS_UAVS) != 0) == moved);
       const uint32_t order[] = {moved ? (0 + 1) % c.count : 0u, moved ? (1 + 1) % c.count : 1u, moved && c.count == 3 ? 0u : 2u};
       for (unsigned i = 0; i < 3; ++i)
          CHECK(buffers[i].storage.image == handle<VkImage>(700 + order[i]) && buffers[i].hRT.handle == runtime(i) &&
@@ -3828,32 +3830,30 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
    return VK_SUCCESS;
 }
 
-/* A variable of the environment, which is as it was in the end. */
+/* What a variable of the environment contains, if there is one. */
+using Variable = std::optional<std::wstring>;
+static Variable variable(const wchar_t *name)
+{
+   std::wstring value;
+   for (;;) {
+      SetLastError(ERROR_SUCCESS);
+      const DWORD length = GetEnvironmentVariableW(name, value.data(), DWORD(value.size()) + 1);
+      if (!length && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return {};
+      const bool complete = length <= value.size();
+      value.resize(length); // If it is not, this is what it takes.
+      if (complete) return value;
+   }
+}
+
+/* A variable which is as it was in the end. */
 class Setting {
    const wchar_t *const name;
-   wchar_t before[256] = {};
-   bool present; // With nothing in it, too.
-
-   DWORD get(wchar_t (&value)[256], bool &there) const
-   {
-      SetLastError(ERROR_SUCCESS);
-      const DWORD length = GetEnvironmentVariableW(name, value, 256);
-      CHECK(length < 256);
-      there = length || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
-      return length;
-   }
+   const Variable before;
 public:
-   explicit Setting(const wchar_t *n) : name(n) { get(before, present); }
-   ~Setting() { set(present ? before : nullptr); }
+   explicit Setting(const wchar_t *n) : name(n), before(variable(n)) {}
+   ~Setting() { set(before ? before->c_str() : nullptr); }
    Setting(const Setting &) = delete;
    void set(const wchar_t *value) const { CHECK(SetEnvironmentVariableW(name, value) || !value); }
-   bool is(const wchar_t *value) const
-   {
-      wchar_t now[256] = {};
-      bool there;
-      get(now, there);
-      return value ? there && !wcscmp(now, value) : !there;
-   }
 };
 
 static void switches()
@@ -3875,11 +3875,11 @@ static void switches()
       CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
    };
    auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *b) { draw.set(d); shader.set(s); bindings.set(b); };
-   static constexpr const wchar_t *off[] = {L"0", L"2", L"yes"};
+   static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
-      for (int without = 0; without < 1 + 2 * 3; without++) { // Nothing, or one of the two in each way.
+      for (int without = 0; without < 1 + 2 * 4; without++) { // Nothing, or one of the two in each way.
          const wchar_t *value[2] = {on, on};
-         if (without) value[(without - 1) / 3] = off[(without - 1) % 3];
+         if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
          set(value[0], value[1], nullptr);
          for (int match = 0; match < 2; match++) {
             granted = match != 0;
@@ -3906,12 +3906,20 @@ static void switches()
 /* The same whatever was set for this run, and that is still there after it. */
 static void contract()
 {
-   const Setting settings[] = {Setting(L"TGD3D_GM20B_DRAW"), Setting(L"TGD3D_GM20B_UAM"), Setting(L"TGD3D_DIRECT_BINDINGS")};
-   for (const wchar_t *preset : {static_cast<const wchar_t *>(nullptr), L"", L"0", L"1", L"something else"}) {
-      for (auto &s : settings) s.set(preset);
-      switches();
-      for (auto &s : settings) CHECK(s.is(preset));
+   static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_DIRECT_BINDINGS"};
+   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2])};
+   {
+      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2])};
+      const std::wstring much(1000, L'1');
+      const wchar_t *const presets[] = {nullptr, L"", L"0", L"1", L"something else", much.c_str()};
+      for (int first = 0; first < 6; first++) for (int step = 0; step < 3; step++) { // All alike or all different.
+         const auto preset = [&](int i) { return presets[(first + i * step) % 6]; };
+         for (int i = 0; i < 3; i++) settings[i].set(preset(i));
+         switches();
+         for (int i = 0; i < 3; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
+      }
    }
+   for (int i = 0; i < 3; i++) CHECK(variable(names[i]) == outside[i]);
    std::puts("PASS: direct draws and native shaders are asked for unless one is switched off; bindings, other drivers, refusals and presets (CPU control)");
 }
 }
