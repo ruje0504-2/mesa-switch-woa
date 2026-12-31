@@ -1144,7 +1144,7 @@ static bool graphics_draw_packet(uint32_t first, uint32_t last);
 /* The one in charge if it has to do with a complete packet from here on */
 enum method_kind {
     ANY_KIND, MACRO_CALL, CB0_LOAD, PROGRAM, PROGRAM_CONTROL, SHADOW_CONTROL,
-    COLOR_TARGET, DEPTH_TARGET, DEPTH_SELECT, REPORT,
+    COLOR_TARGET, DEPTH_TARGET, DEPTH_SELECT, REPORT, RAW_DRAW,
     METHOD_KIND = 0x3f,
 };
 #define MOST_METHODS 32u /* in a packet which is decided about first */
@@ -1177,12 +1177,13 @@ static const uint8_t looked_at[0x4000 / 4 + MOST_METHODS + 8] = {
     SPAN(NVB197_SET_SHADER_LOCAL_MEMORY_A, NVB197_SET_SHADER_LOCAL_MEMORY_E) = INSPECTED,
     COLOR_TARGET_SETUP(0), COLOR_TARGET_SETUP(1), COLOR_TARGET_SETUP(2), COLOR_TARGET_SETUP(3),
     COLOR_TARGET_SETUP(4), COLOR_TARGET_SETUP(5), COLOR_TARGET_SETUP(6), COLOR_TARGET_SETUP(7),
-    ONE(NVB197_DRAW_VERTEX_ARRAY) = INSPECTED | MAPPED,
+    ONE(NVB197_SET_VERTEX_ARRAY_START) = RAW_DRAW, /* with the draw behind it */
+    ONE(NVB197_DRAW_VERTEX_ARRAY) = INSPECTED | MAPPED | RAW_DRAW,
     SPAN(NVB197_SET_VERTEX_STREAM_SUBSTITUTE_A, NVB197_SET_VERTEX_STREAM_SUBSTITUTE_B) = INSPECTED,
     ONE(NVB197_SET_ZT_A) = INSPECTED | DEPTH_TARGET,
     SPAN(NVB197_SET_ZT_B, NVB197_SET_ZT_ARRAY_PITCH) = INSPECTED,
-    ONE(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST) = INSPECTED | MAPPED,
-    ONE(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_SUBSEQUENT) = INSPECTED | MAPPED,
+    ONE(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST) = INSPECTED | MAPPED | RAW_DRAW,
+    ONE(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_SUBSEQUENT) = INSPECTED | MAPPED | RAW_DRAW,
     SPAN(NVB197_SET_ZT_SIZE_A, NVB197_SET_ZT_SIZE_C) = INSPECTED,
     ONE(NVB197_DRAW_AUTO) = INSPECTED | MAPPED,
     ONE(NVB197_DRAW_INLINE_INDEX4X8) = INSPECTED | MAPPED,
@@ -1194,7 +1195,8 @@ static const uint8_t looked_at[0x4000 / 4 + MOST_METHODS + 8] = {
     SPAN(NVB197_SET_PROGRAM_REGION_A, NVB197_SET_PROGRAM_REGION_B) = INSPECTED | MAPPED,
     ONE(NVB197_SET_ZT_LAYER) = INSPECTED,
     SPAN(NVB197_SET_INDEX_BUFFER_A, NVB197_SET_INDEX_BUFFER_E) = INSPECTED,
-    SPAN(NVB197_DRAW_INDEX_BUFFER, NVB197_DRAW_INDEX_BUFFER8_BEGIN_END_INSTANCE_SUBSEQUENT) = INSPECTED | MAPPED,
+    ONE(NVB197_SET_INDEX_BUFFER_F) = RAW_DRAW, /* with the draw behind it */
+    SPAN(NVB197_DRAW_INDEX_BUFFER, NVB197_DRAW_INDEX_BUFFER8_BEGIN_END_INSTANCE_SUBSEQUENT) = INSPECTED | MAPPED | RAW_DRAW,
     ONE(NVB197_SET_REPORT_SEMAPHORE_A) = INSPECTED | REPORT,
     SPAN(NVB197_SET_REPORT_SEMAPHORE_B, NVB197_SET_REPORT_SEMAPHORE_D) = INSPECTED,
     VERTEX_STREAM(0), VERTEX_STREAM(1), VERTEX_STREAM(2), VERTEX_STREAM(3),
@@ -1230,9 +1232,30 @@ static const uint8_t looked_at[0x4000 / 4 + MOST_METHODS + 8] = {
      NVVAL(NVB06F, DMA_ONEINCR, ADDRESS, NVB197_CALL_MME_MACRO(slot) >> 2))
 #define DRAW_HEADER         MACRO_HEADER(NVK_MME_DRAW, 5)
 #define DRAW_INDEXED_HEADER MACRO_HEADER(NVK_MME_DRAW_INDEXED, 6)
+#define ONE_WORD_DRAW_HEADER(method) \
+    (NVDEF(NVB06F, DMA_NONINCR, OPCODE, VALUE) | NVVAL(NVB06F, DMA_NONINCR, COUNT, 1) | \
+     NVVAL(NVB06F, DMA_NONINCR, ADDRESS, NVB197_##method##_BEGIN_END_INSTANCE_FIRST >> 2))
 #define CBUF_SELECTOR_HEADER \
     (NVDEF(NVB06F, DMA_INCR, OPCODE, VALUE) | NVVAL(NVB06F, DMA_INCR, COUNT, 3) | \
      NVVAL(NVB06F, DMA_INCR, ADDRESS, NVB197_SET_CONSTANT_BUFFER_SELECTOR_A >> 2))
+
+/* Which of these it is. The opcode alone rules them out for most others. */
+enum usual_header { OTHER_HEADER, MACRO_DRAW, ONE_WORD_DRAW, CBUF_BINDING };
+static inline enum usual_header usual_header(uint32_t header)
+{
+    switch (NVVAL_GET(header, NVB06F, DMA_INCR, OPCODE)) {
+    case NVB06F_DMA_INCR_OPCODE_VALUE:
+        return header == CBUF_SELECTOR_HEADER ? CBUF_BINDING : OTHER_HEADER;
+    case NVB06F_DMA_ONEINCR_OPCODE_VALUE:
+        return header == DRAW_HEADER || header == DRAW_INDEXED_HEADER ? MACRO_DRAW : OTHER_HEADER;
+    case NVB06F_DMA_NONINCR_OPCODE_VALUE:
+        return header == ONE_WORD_DRAW_HEADER(DRAW_VERTEX_ARRAY) ||
+               header == ONE_WORD_DRAW_HEADER(DRAW_INDEX_BUFFER16) ||
+               header == ONE_WORD_DRAW_HEADER(DRAW_INDEX_BUFFER32) ? ONE_WORD_DRAW : OTHER_HEADER;
+    default:
+        return OTHER_HEADER;
+    }
+}
 
 static inline size_t packet_words(uint32_t header)
 {
@@ -1325,6 +1348,16 @@ static inline bool single_value(const struct usual_packet *packet, const uint32_
            (packet->op == NVB06F_DMA_INCR_OPCODE_VALUE && packet->count == 1);
 }
 
+/* Does a packet which begins with a draw, or with where one starts, have no
+ * other methods? It may contain many draws of one word each. Only a start with
+ * nothing behind it is no draw, but nobody looks at that packet.
+ */
+static inline bool only_draws(const struct usual_packet *packet)
+{
+    return packet->methods == 1 ||
+           (packet->methods == 2 && (looked_at[packet->method / 4 + 1] & METHOD_KIND) == RAW_DRAW);
+}
+
 /* How many words inspect() can accept at once, or zero. */
 static inline size_t inspect_usual(const uint32_t *words, size_t remaining,
                                    const struct tg_gpu_checked_ranges *ranges, bool zero_addr_ready,
@@ -1337,14 +1370,18 @@ static inline size_t inspect_usual(const uint32_t *words, size_t remaining,
     uint64_t address;
     uint32_t value;
     bool passed;
-    switch (header) {
-    case DRAW_HEADER:
-    case DRAW_INDEXED_HEADER:
+    switch (usual_header(header)) {
+    case MACRO_DRAW:
         if (packet_words(header) > remaining)
             return 0;
         draw_call(stream, host_wfi);
         return packet_words(header);
-    case CBUF_SELECTOR_HEADER:
+    case ONE_WORD_DRAW:
+        if (packet_words(header) > remaining)
+            return 0;
+        *host_wfi = false;
+        return packet_words(header);
+    case CBUF_BINDING:
         if (!usual_cbuf_binding(args, remaining, ranges, &address))
             return 0;
         select_cb0_call(stream, cb0_setup_end);
@@ -1383,6 +1420,11 @@ static inline size_t inspect_usual(const uint32_t *words, size_t remaining,
         return single_value(&packet, args, &value) && !value ? packet.words : 0;
     case REPORT:
         if (!incrementing || packet.count != 4 || !engine_report(TG_GPU_PROGRAM_3D, args, va, &stream->va_end))
+            return 0;
+        *host_wfi = false;
+        return packet.words;
+    case RAW_DRAW:
+        if (!only_draws(&packet))
             return 0;
         *host_wfi = false;
         return packet.words;
@@ -1874,9 +1916,19 @@ static bool check_graphics_programs(struct tg_gpu_program_state *state,
 }
 
 #ifndef TG_GPU_COMPLETE_CHECKS
-/* The same for check_packet_range(). False if something is not mapped. The
- * enabled programs are looked up for a draw only if they are among the new ones.
- */
+/* For a draw, the enabled programs which are among the new ones */
+static inline bool look_up_new_programs(const struct tg_gpu_program_state *state, uint32_t *new_programs,
+                                        const struct tg_gpu_checked_ranges *ranges)
+{
+    if (!(state->graphics_enabled & *new_programs))
+        return true;
+    if (!check_enabled_graphics_programs(state, *new_programs, ranges))
+        return false;
+    *new_programs &= ~state->graphics_enabled;
+    return true;
+}
+
+/* The same for check_packet_range(). False if something is not mapped. */
 static inline bool check_usual(const uint32_t *words, size_t remaining, struct tg_gpu_program_state *state,
                                const struct tg_gpu_checked_ranges *ranges, uint32_t *new_programs, size_t *accepted)
 {
@@ -1887,19 +1939,14 @@ static inline bool check_usual(const uint32_t *words, size_t remaining, struct t
     uint32_t value;
     bool passed;
     *accepted = 0;
-    switch (header) {
-    case DRAW_HEADER:
-    case DRAW_INDEXED_HEADER:
+    switch (usual_header(header)) {
+    case MACRO_DRAW:
+    case ONE_WORD_DRAW:
         if (packet_words(header) > remaining)
             return true;
-        if (state->graphics_enabled & *new_programs) {
-            if (!check_enabled_graphics_programs(state, *new_programs, ranges))
-                return false;
-            *new_programs &= ~state->graphics_enabled;
-        }
         *accepted = packet_words(header);
-        return true;
-    case CBUF_SELECTOR_HEADER:
+        return look_up_new_programs(state, new_programs, ranges);
+    case CBUF_BINDING:
         if (!usual_cbuf_binding(args, remaining, ranges, &address))
             return true;
         *accepted = USUAL_BINDING_WORDS;
@@ -1912,6 +1959,12 @@ static inline bool check_usual(const uint32_t *words, size_t remaining, struct t
     if (passed) {
         *accepted = packet.words;
         return true;
+    }
+    if (packet.kind == RAW_DRAW) {
+        if (!only_draws(&packet))
+            return true;
+        *accepted = packet.words;
+        return look_up_new_programs(state, new_programs, ranges);
     }
     if (!single_value(&packet, args, &value))
         return true;
