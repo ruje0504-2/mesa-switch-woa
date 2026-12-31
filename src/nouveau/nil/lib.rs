@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 extern crate nil_rs_bindings;
+extern crate nv_heap; // NAK's allocator, which has to be that of all of a binary.
 extern crate nvidia_headers;
 
 mod copy;

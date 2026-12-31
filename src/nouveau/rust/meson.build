@@ -30,3 +30,19 @@ _libbitview_rs = static_library(
 idep_bitview_rs = declare_dependency(
   link_with : _libbitview_rs,
 )
+
+_libnv_heap_rs = static_library(
+  'nv_heap',
+  files('heap/lib.rs'),
+  gnu_symbol_visibility : 'hidden',
+  rust_abi : 'rust',
+  rust_args : nouveau_rust_args,
+)
+
+idep_nv_heap_rs = declare_dependency(
+  link_with : _libnv_heap_rs,
+)
+
+if with_tests and get_option('b_sanitize') == 'none'
+  rust.test('nv_heap', _libnv_heap_rs, suite : ['nouveau'])
+endif

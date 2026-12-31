@@ -106,6 +106,7 @@ _libnak_rs = static_library(
     dep_rustc_hash,
     idep_bitview_rs,
     idep_compiler_rs,
+    idep_nv_heap_rs,
     idep_nvidia_headers_rs,
   ],
   link_with : [
