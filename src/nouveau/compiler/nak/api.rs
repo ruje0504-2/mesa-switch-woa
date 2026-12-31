@@ -216,6 +216,7 @@ pub extern "C" fn nak_compiler_create(
 #[no_mangle]
 pub extern "C" fn nak_compiler_destroy(nak: *mut nak_compiler) {
     unsafe { drop(Box::from_raw(nak)) };
+    nv_heap::trim();
 }
 
 #[no_mangle]
@@ -511,6 +512,9 @@ fn nak_compile_shader_internal(
         Some(unsafe { &*fs_key })
     };
 
+    // Whatever is allocated from here on is gone in the end, except the binary.
+    let scope = nv_heap::Scope::enter();
+
     let sm = ShaderModelInfo::new(nak.sm, nak.warps_per_sm);
     let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
 
@@ -551,7 +555,9 @@ fn nak_compile_shader_internal(
     }
 
     let code = sm.encode_shader(&s);
-    let bin = Box::new(ShaderBin::new(&sm, &s.info, fs_key, code, &asm));
+    let bin = scope.outside(|| {
+        Box::new(ShaderBin::new(&sm, &s.info, fs_key, code.clone(), &asm))
+    });
     Box::into_raw(bin) as *mut nak_shader_bin
 }
 
