@@ -122,8 +122,9 @@ protected:
       bool read;      /* does the compiled shader look at it? */
    };
    SlotWord slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader, unsigned stage, Slot kind, unsigned slot);
-   /* After slot_word() for all slots: does the shader read any other handle? */
-   void slots_done(const nvk_probe_shader &shader, const char *name);
+   /* After slot_word() for all slots, of which there may be none: does the
+    * shader read any other handle, and is that known at all? */
+   void slots_done(const tgd3d::Device *dev, const nvk_probe_shader &shader, const char *name);
    const uint32_t *texture_header(uint32_t index, const char *what);
    const uint32_t *sampler_header(uint32_t index);
    /* Writes down changed state which a draw or clear looks at. `what` has the
@@ -156,6 +157,9 @@ protected:
    std::atomic<uint64_t> executed_{0}; /* draws the GPU has run */
    std::atomic<unsigned> draws_{0};  /* draws the application has issued */
    struct { uint64_t late, transfers, uploads, handles, descriptors, waits; } gpu_ = {};
+   /* Shaders of draws with direct bindings, and those which have no handle: of
+    * NAK and of UAM */
+   struct { uint64_t all, bare; } shaders_[2] = {};
 
 private:
    /* A part of one level and layer of an image. */

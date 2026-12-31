@@ -45,6 +45,16 @@ std::vector<RootRead> root_reads_of_listing(const char *text);
 std::vector<RootRead> root_reads_of_code(const uint64_t *code, uint32_t bytes);
 std::string root_reads_differ(std::vector<RootRead> listing, std::vector<RootRead> code);
 
+/* What is wrong with a shader which finds its textures and samplers through
+ * words of the root table between `begin` and `end`, or empty. It may read
+ * those at `handles` only. If it has none it has to be looked at all the same:
+ * there must be its code, and unless it is `foreign`, the work of another
+ * compiler, a listing which says the same. Null means that there is none. */
+std::string root_handles_wrong(const std::vector<RootRead> *listing, const std::vector<RootRead> *code, bool foreign,
+                               uint32_t begin, uint32_t end, const std::vector<uint32_t> &handles);
+std::string stream_handles_wrong(const nvk_probe_shader &shader, bool foreign, uint32_t begin, uint32_t end,
+                                 const std::vector<uint32_t> &handles);
+
 class StreamBindings {
 public:
    explicit StreamBindings(const StreamModel &model) : model_(model) {}

@@ -442,7 +442,7 @@ Check::check_stage(const ExpectStage &e, unsigned s)
       if (same(address, t.range, what, t.slot))
          read_linear(address, t.range.bytes, what);
    }
-   slots_done(e.shader, e.name.c_str());
+   slots_done(dev, e.shader, e.name.c_str());
 }
 
 void

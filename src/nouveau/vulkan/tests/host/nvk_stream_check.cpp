@@ -2195,10 +2195,70 @@ root_read_examples()
    return true;
 }
 
+/* A shader without any texture or sampler is no reason to look away. */
+static bool
+handle_examples()
+{
+   using Reads = std::vector<RootRead>;
+   const uint32_t begin = nvk_probe_root_dynamic_buffer(0, 0), end = nvk_probe_root_part_end(begin);
+   const uint32_t a = begin + 16, vertex = nvk_probe_root_base_vertex();
+   const Reads none, other{{vertex, 4}, {begin - 4, 4}, {end, 4}}, one{{a, 4}}, byte{{a + 3, 1}}, two{{a, 4}, {a + 4, 4}}, pair{{a, 8}},
+               all{{begin, end - begin}}, last{{end - 4, 4}}, across{{begin - 4, 8}};
+   std::vector<uint32_t> every;
+   for (uint32_t at = begin; at < end; at += 4)
+      every.push_back(at);
+   /* `foreign` ones have no listing: there the second one is what is read. */
+   const struct { const char *what; const Reads *listing, *code; bool foreign; std::vector<uint32_t> handles; bool right; } examples[] = {
+      {"no slot, no read", &none, &none, false, {}, true},
+      {"no slot, no read, foreign", nullptr, &none, true, {}, true},
+      {"no slot, reads of other parts", &other, &other, false, {}, true},
+      {"no slot, reads of other parts, foreign", nullptr, &other, true, {}, true},
+      {"no slot, no listing", nullptr, &none, false, {}, false},
+      {"no slot, no code", &none, nullptr, false, {}, false},
+      {"no slot, neither", nullptr, nullptr, false, {}, false},
+      {"no slot, no code, foreign", nullptr, nullptr, true, {}, false},
+      {"no slot, a handle", &one, &one, false, {}, false},
+      {"no slot, a handle, foreign", nullptr, &one, true, {}, false},
+      {"no slot, a part of a handle", &byte, &byte, false, {}, false},
+      {"no slot, a part of a handle, foreign", nullptr, &byte, true, {}, false},
+      {"no slot, the last handle, foreign", nullptr, &last, true, {}, false},
+      {"no slot, the first handle and the word before, foreign", nullptr, &across, true, {}, false},
+      {"no slot, a handle which only the code has", &none, &one, false, {}, false},
+      {"no slot, a handle which only the listing has", &one, &none, false, {}, false},
+      {"its slot", &one, &one, false, {a}, true},
+      {"its slot, foreign", nullptr, &one, true, {a}, true},
+      {"a part of its slot", &byte, &byte, false, {a}, true},
+      {"a slot which is not read", &none, &none, false, {a}, true},
+      {"both slots at once, foreign", nullptr, &pair, true, {a, a + 4}, true},
+      {"any slot, foreign", nullptr, &all, true, every, true},
+      {"another slot", &one, &one, false, {a + 4}, false},
+      {"another slot, foreign", nullptr, &one, true, {a - 4}, false},
+      {"a slot and the next one", &two, &two, false, {a}, false},
+      {"a slot and the next one, foreign", nullptr, &two, true, {a}, false},
+      {"a slot and the next one at once, foreign", nullptr, &pair, true, {a}, false},
+      {"a slot, read twice at once by the code", &two, &pair, false, {a, a + 4}, false},
+   };
+   for (const auto &e : examples) {
+      if (root_handles_wrong(e.listing, e.code, e.foreign, begin, end, e.handles).empty() != e.right) {
+         printf("FAIL: handles, %s\n", e.what);
+         return false;
+      }
+   }
+   /* Without direct bindings the same words are for dynamic buffers. */
+   if (!root_handles_wrong(&one, &one, false, begin, begin, {}).empty() ||
+       !root_handles_wrong(nullptr, &one, true, begin, begin, {}).empty() ||
+       root_handles_wrong(&none, &one, false, begin, begin, {}).empty() ||
+       root_handles_wrong(nullptr, nullptr, true, begin, begin, {}).empty()) {
+      printf("FAIL: handles where there are none\n");
+      return false;
+   }
+   return true;
+}
+
 static int
 run_checks(int argc, char **argv)
 {
-   if (!root_read_examples())
+   if (!root_read_examples() || !handle_examples())
       return 1;
    if (argc < 4 || argc > 7) {
       fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n"
