@@ -1001,10 +1001,15 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->vk.GmShader.upload && dev->stats.draws)
             trace(TGD3D_TRACE_GM20B_USE, result == VK_SUCCESS ? S_OK : E_FAIL,
                   value, dev->stats.gm20bUsage());
+         if (dev->stats.gm20bPrepared || (dev->vk.GmShader.upload && dev->stats.draws)) {
+            const uint32_t flags = dev->gm20bCompileFlags.load(std::memory_order_relaxed);
+            trace(TGD3D_TRACE_GM20B_STATE, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(flags) << 32) | dev->stats.gm20bPrepared);
+         }
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
-      dev->stats.gm20bDraws = dev->stats.gm20bFallbacks = 0;
+      dev->stats.gm20bDraws = dev->stats.gm20bFallbacks = dev->stats.gm20bPrepared = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

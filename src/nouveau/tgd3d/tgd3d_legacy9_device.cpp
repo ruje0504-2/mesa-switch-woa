@@ -1403,6 +1403,7 @@ HRESULT tgd3d::legacy9_create_device(Adapter *adapter, D3DDDIARG_CREATEDEVICE *a
    resource_fill_table(&legacy->graphics, CommonDdi::Locked);
    state_fill_table(&legacy->graphics, CommonDdi::Locked);
    draw_fill_table(&legacy->graphics, CommonDdi::Locked);
+   select_gm_draws(dev, &legacy->graphics, CommonDdi::Locked);
    shader_fill_table(&legacy->graphics, CommonDdi::Locked);
    query_fill_table(&legacy->graphics, CommonDdi::Locked);
    legacy->replaceConstants = constants_replace;

@@ -548,7 +548,14 @@ static bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
       }
       for (unsigned r = 0; r < 16; ++r) {
          const unsigned expected = !side && p.vertex_id == r + 1 ? 1 : masks[r];
-         if (seen[r] != expected)
+         /* DDI supplies signature components, whereas DXBC dcl_input
+          * can omit lanes not read by the instructions. For instance a
+          * float4 SV_Position often only consumes xy. Require the full
+          * read set within that same semantic and register. Never relax
+          * outputs, missing inputs, vertex IDs or undeclared registers. */
+         if (seen[r] == expected)
+            continue;
+         if (side || vs || !expected || (seen[r] & expected) != expected)
             return false;
       }
    }
@@ -651,7 +658,12 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
       const bool vs = shader->stage == STAGE_VS;
       tgd3d_gm20b_program p = {};
       GmResult code = gm_get_program(dev, sourceTokens.data(), sourceTokens.size(), vs, p);
-      if ((code == GmResult::Compiled || code == GmResult::Cached) && gm_signature(*shader, p)) {
+      const bool compiled = code == GmResult::Compiled || code == GmResult::Cached;
+      const bool signature = compiled && gm_signature(*shader, p);
+      auto record = [&](uint32_t bits) {
+         dev->gm20bCompileFlags.fetch_or(bits << (vs ? 0 : 8), std::memory_order_relaxed);
+      };
+      if (signature) {
          DeferredReserveScope reserve(dev, 1);
          if (!reserve.ok()) {
             shader->error = E_OUTOFMEMORY;
@@ -674,6 +686,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
             shader->srvs_known();
             shader->reflected = true;
             shader->gm20bBase = handle;
+            record(16);
             trace(TGD3D_TRACE_GM20B_SHADER, S_OK, frontend,
                   (uint64_t(code == GmResult::Cached) << 32) | p.code_bytes);
             trace(TGD3D_TRACE_SHADER_PHASE, S_OK, frontend, identity);
@@ -686,6 +699,7 @@ VkShaderEXT compile(Shader *shader, uint64_t key, const StreamOutput *capture, S
             return VK_NULL_HANDLE;
          }
       }
+      record(signature ? 8 : compiled ? 4 : code == GmResult::Unsupported ? 2 : 1);
       /* A miss leaves reflection and the existing shader cache untouched. */
       trace(TGD3D_TRACE_GM20B_SHADER, S_FALSE, frontend, uint32_t(code));
    }

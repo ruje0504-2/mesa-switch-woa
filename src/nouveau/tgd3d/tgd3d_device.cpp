@@ -471,11 +471,13 @@ HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVI
 
    if (ddi11) {
       device_fill_table11(args->p11_1DeviceFuncs);
+      select_gm_draws(dev, args->p11_1DeviceFuncs);
       dxgi_fill_presentation12(args->DXGIBaseDDI.pDXGIDDIBaseFunctions3,
                               IS_DXGI_MULTIPLANE_OVERLAY_FUNCTIONS(args->Interface, args->Version));
       *args->ppfnRetrieveSubObject = RetrieveSubObject;
    } else if (modern) {
       device_fill_table20(args->pWDDM2_0DeviceFuncs);
+      select_gm_draws(dev, args->pWDDM2_0DeviceFuncs);
       dxgi_fill_presentation14(args->DXGIBaseDDI.pDXGIDDIBaseFunctions5);
       if (args->ppfnRetrieveSubObject) *args->ppfnRetrieveSubObject = RetrieveSubObject;
    } else {
@@ -484,6 +486,7 @@ HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVI
       state_fill_table(table);
       shader_fill_table(table);
       draw_fill_table(table);
+      select_gm_draws(dev, table);
       query_fill_table(table);
       device_fill_table(table);
       /* The Windows 7 revisions pass DXGI1.1, adding shared-surface resolve. */

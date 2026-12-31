@@ -67,6 +67,7 @@ static void resource_fill_table(void*){}
 static void state_fill_table(void*){}
 static void shader_fill_table(void*){}
 static void draw_fill_table(void*){}
+static void select_gm_draws(Device*,void*){}
 static void query_fill_table(void*){}
 static void dxgi_fill_presentation12(void*,bool){}
 static void dxgi_fill_presentation14(void*){}

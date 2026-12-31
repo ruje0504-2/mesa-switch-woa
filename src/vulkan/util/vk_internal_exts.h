@@ -360,7 +360,7 @@ struct nvk_tgd3d_binding_query {
  * never holds a pointer to a packet over an intervening call. The writer
  * and limit fields themselves stay in the command object across splits.
  * One DDI lock protects both the state changes and command emission. */
-#define NVK_TGD3D_GM20B_DRAW_VERSION 2u
+#define NVK_TGD3D_GM20B_DRAW_VERSION 3u
 #define NVK_TGD3D_GM20B_DYNAMIC_WORDS 3u
 struct nvk_tgd3d_gm20b_writer {
    uint32_t **cursor;
@@ -374,11 +374,15 @@ struct nvk_tgd3d_gm20b_writer {
 };
 typedef void (VKAPI_PTR *PFN_nvk_tgd3d_gm20b_bind_writer)(
    VkDevice owner, VkCommandBuffer command, struct nvk_tgd3d_gm20b_writer *writer);
+/* Flush pending graphics state without emitting or reserving a draw.
+ * All push memory positions must be reloaded after this call. */
+typedef void (VKAPI_PTR *PFN_nvk_tgd3d_gm20b_prepare)(VkCommandBuffer command);
 struct nvk_tgd3d_gm20b_draw_api {
    uint32_t version, size;
    VkDevice owner;
    uint32_t draw, draw_indexed;
    PFN_nvk_tgd3d_gm20b_bind_writer bind;
+   PFN_nvk_tgd3d_gm20b_prepare prepare;
 };
 struct nvk_tgd3d_gm20b_draw_query {
    VkStructureType sType;

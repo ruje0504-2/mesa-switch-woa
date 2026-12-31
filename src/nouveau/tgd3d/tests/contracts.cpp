@@ -3413,6 +3413,12 @@ static void gm20b_draw_contract()
    api.draw = 0xa0050e16u;
    api.draw_indexed = 0xa0060e18u;
    api.bind = [](VkDevice, VkCommandBuffer, nvk_tgd3d_gm20b_writer *) VKAPI_CALL {};
+   const auto savedDraw = table.pfnDraw;
+   select_gm_draws(&dev, &table);
+   CHECK(table.pfnDraw == savedDraw); // incomplete private interface
+   api.prepare = [](VkCommandBuffer) VKAPI_CALL {};
+   select_gm_draws(&dev, &table);
+   CHECK(table.pfnDraw != savedDraw);
    uint32_t dynamic[NVK_TGD3D_GM20B_DYNAMIC_WORDS] = {};
    VkShaderStageFlags shaders = 0;
    uint32_t descriptors = 0;
@@ -3471,6 +3477,30 @@ static void gm20b_draw_contract()
    table.pfnDraw(h, 0, 0);
    table.pfnDrawIndexedInstanced(h, 3, 0, 1, 0, 0);
    CHECK(indexed == 2 && dev.stats.gm20bFallbacks == before && dev.stats.gm20bDraws == 4);
+
+   // A descriptor update can end the push segment. Write only into the new one.
+   static uint32_t next[8], flushed;
+   static uint32_t **pc, **pb, **pl, **ph, *mask;
+   pc = &cursor; pb = &bound; pl = &limit; ph = &last; mask = &descriptors;
+   flushed = 0;
+   memset(next, 0xff, sizeof(next));
+   api.prepare = [](VkCommandBuffer) VKAPI_CALL {
+      ++flushed;
+      *pc = *pl = next + 1;
+      *pb = next + 7;
+      *ph = next;
+      *mask = 0;
+   };
+   dev.gmWriter = {&cursor, &bound, dynamic, &shaders, &descriptors, &result, &limit, &last};
+   descriptors = 1;
+   table.pfnDraw(h, 9, 23);
+   CHECK(!descriptors && flushed == 1 && next[0] == UINT_MAX && next[7] == UINT_MAX);
+   CHECK(cursor == next + 7 && limit == cursor && !last && b[1] == api.draw_indexed);
+   CHECK(next[1] == api.draw && next[3] == 9 && next[5] == 23);
+   CHECK(dev.stats.gm20bPrepared == 1 && dev.stats.gm20bDraws == 5);
+   dev.gmWriter = {};
+   pc = pb = pl = ph = nullptr;
+   mask = nullptr;
    const unsigned draws = dev.stats.draws;
    dev.lost = DXGI_ERROR_DEVICE_REMOVED;
    table.pfnDraw(h, 3, 1);

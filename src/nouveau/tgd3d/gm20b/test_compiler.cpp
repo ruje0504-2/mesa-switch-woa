@@ -64,6 +64,21 @@ int main()
       miss(other, other[1], false);
    }
 
+   // Reject unsupported flags, extensions, masks and undeclared in-range
+   // handles without leaving partial output in the caller's program.
+   auto reject_sample = [&](unsigned word, uint32_t value) {
+      memcpy(other, tex_ps, sizeof(other));
+      other[word] = value;
+      miss(other, other[1], false);
+   };
+   reject_sample(16, tex_ps[16] | (1u << 13)); // sample_sat
+   reject_sample(17, 0x80000201u);              // sample offset
+   reject_sample(19, 0x00102032u);              // partial result
+   reject_sample(24, 1);                        // t1, only t0 declared
+   reject_sample(26, 1);                        // s1, only s0 declared
+   reject_sample(24, 16);                       // outside the direct image table
+   reject_sample(26, 16);                       // outside the sampler table
+
    // SM4, window-space xy and an unextended sample.
    static const uint32_t screen[] = {
       0x00000040u, 26, 0x0300005au, 0x00106000u, 0,

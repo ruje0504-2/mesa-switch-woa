@@ -891,7 +891,7 @@ struct SampleState {
 };
 
 struct FrameStats {
-   uint32_t gm20bDraws = 0, gm20bFallbacks = 0;
+   uint32_t gm20bDraws = 0, gm20bFallbacks = 0, gm20bPrepared = 0;
    /* Count the draws in each span of identical bindings at its end. No
     * extra work on the stable Draw/DrawIndexed path. */
    uint32_t gm20bStart = 0;
@@ -963,6 +963,8 @@ struct Device : DeviceSlot {
    /* Each table belongs to this VkDevice lifetime. Only referenced programs
     * are indexed; zero-reference objects wait on the ordinary retire fence. */
    std::shared_ptr<struct GmCompiler> gmCompiler;
+   /* Compilation may run on a worker. Only record categories, not code. */
+   std::atomic<uint32_t> gm20bCompileFlags{0};
    SRWLOCK shaderProgramsLock = SRWLOCK_INIT;
    std::unordered_multimap<uint64_t, ShaderProgram *> shaderPrograms;
    ShaderProgram *retiredShaderPrograms = nullptr;
@@ -1395,6 +1397,21 @@ void destroy_shader_programs(Device *dev); /* only after the existing idle proof
 
 /* tgd3d_draw.cpp */
 void draw_fill_table(D3D10DDI_DEVICEFUNCS *table, CommonDdi mode = CommonDdi::Runtime);
+bool gm_draw_entries(const Device *dev, D3D10DDI_DEVICEFUNCS *table, CommonDdi mode);
+
+/* The common tables in ddi11 are cached across devices. Only modify the
+ * final per-device copy, after negotiation and under the same DDI lock. */
+template<class Table>
+inline void select_gm_draws(const Device *dev, Table *out, CommonDdi mode = CommonDdi::Runtime)
+{
+   D3D10DDI_DEVICEFUNCS gm = {};
+   if (gm_draw_entries(dev, &gm, mode)) {
+      out->pfnDraw = gm.pfnDraw;
+      out->pfnDrawIndexed = gm.pfnDrawIndexed;
+      out->pfnDrawInstanced = gm.pfnDrawInstanced;
+      out->pfnDrawIndexedInstanced = gm.pfnDrawIndexedInstanced;
+   }
+}
 HRESULT constants_replace(Device *dev, uint32_t stage, uint32_t slot, Resource *res, const void *data, uint32_t bytes);
 void texture_replace(Device *dev, uint32_t stage, uint32_t slot, View *view, uint32_t samplerSlot, Sampler *sampler);
 void APIENTRY DrawIndirect11(D3D10DDI_HDEVICE device, D3D10DDI_HRESOURCE args, UINT offset);

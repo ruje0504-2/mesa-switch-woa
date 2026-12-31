@@ -5031,6 +5031,17 @@ nvk_tgd3d_bind_gm20b_writer(VkDevice owner, VkCommandBuffer command,
    };
 }
 
+/* Same dirty-state handling as CmdDraw. The writer is bound to this
+ * command buffer and its device for one recording only. */
+static void VKAPI_CALL
+nvk_tgd3d_prepare_gm20b(VkCommandBuffer command)
+{
+   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
+   if (cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_RECORDING &&
+       !vk_command_buffer_has_error(&cmd->vk))
+      nvk_cmd_flush_gfx_state(cmd);
+}
+
 void
 nvk_tgd3d_negotiate_gm20b_draw(struct nvk_device *dev,
                                const struct nvk_tgd3d_gm20b_draw_query *query)
@@ -5047,6 +5058,7 @@ nvk_tgd3d_negotiate_gm20b_draw(struct nvk_device *dev,
    query->api->draw = gm20b_draw_header(false);
    query->api->draw_indexed = gm20b_draw_header(true);
    query->api->bind = nvk_tgd3d_bind_gm20b_writer;
+   query->api->prepare = nvk_tgd3d_prepare_gm20b;
 }
 #endif
 

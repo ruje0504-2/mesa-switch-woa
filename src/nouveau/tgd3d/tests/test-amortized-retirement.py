@@ -457,6 +457,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_STATE 60
 #define TGD3D_TRACE_GM20B_USE 59
 #define TGD3D_TIMING_SUBMIT 3
 #define TGD3D_TIMING_PRESENT 4
@@ -614,6 +615,7 @@ enum { DIRTY_GRAPHICS_UAVS = 1, DIRTY_TEXTURES = 2, DIRTY_TEXEL_BUFFERS = 4, DIR
 ''' + h_deferred_slice + "\n" + h_mutex_slice + r'''
 void ddi_lock_poll(unsigned) { std::this_thread::yield(); }
 struct Device : DeviceSlot {
+   std::atomic<uint32_t> gm20bCompileFlags{0};
    Device();
    Device(const Device &) = delete;
    Device &operator=(const Device &) = delete;
@@ -689,7 +691,7 @@ struct Device : DeviceSlot {
    uint32_t dirtyUavs = 0;
    struct {
       uint32_t draws = 0, renderPasses = 0, submits = 0;
-      uint32_t gm20bDraws = 0, gm20bFallbacks = 0;
+      uint32_t gm20bDraws = 0, gm20bFallbacks = 0, gm20bPrepared = 0;
       uint32_t gm20bStart = 0;
       uint64_t gm20bTotals = 0, gm20bMask = 0;
       uint64_t gm20bUsage() const { return 0; }

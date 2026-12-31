@@ -1641,7 +1641,7 @@ template<typename DrawCommand, typename FastDraw = std::nullptr_t>
       if (!dirty || bind_changed_slots(dev, dirty)) {
          ++dev->stats.draws;
          if constexpr (!std::is_same_v<FastDraw, std::nullptr_t>) {
-            if (fast(dirty)) return;
+            if (fast()) return;
          }
          draw(dev->cmd);
          return;
@@ -1654,6 +1654,9 @@ template<typename DrawCommand, typename FastDraw = std::nullptr_t>
    Shader *gs = dev->stage[STAGE_GS].shader;
    Resource *target = dev->soTargets[0];
    if (!gs || !gs->so || !gs->so->stride || !target) {
+      if constexpr (!std::is_same_v<FastDraw, std::nullptr_t>) {
+         if (dev->passReady && fast()) return;
+      }
       draw(cmd);
       return;
    }
@@ -1668,10 +1671,17 @@ template<typename DrawCommand, typename FastDraw = std::nullptr_t>
    buffer_written(dev);
 }
 
-/* Stable render pass, no feedback, complete bindings. Any split, error or
- * dirty NVK state needs the regular path. A slot write generally makes
- * descriptors dirty, so let CmdDraw handle it without probing the writer.
- * No pointer into the actual push allocation survives this call. */
+/* Flush through the NVK recorder only if shader, descriptor or dynamic
+ * state changed. State emission can roll the push buffer. Never retain
+ * the previous allocation's cursor, bounds or header across it. */
+static inline uint32_t pending_state(const nvk_tgd3d_gm20b_writer &w)
+{
+   uint32_t bits = *w.shaders | *w.descriptors;
+   for (unsigned i = 0; i < NVK_TGD3D_GM20B_DYNAMIC_WORDS; ++i)
+      bits |= w.dynamic[i];
+   return bits;
+}
+
 template<bool indexed>
 [[gnu::always_inline]] static inline void
 direct_draw(Device *dev, UINT count, UINT instances, UINT start,
@@ -1679,22 +1689,23 @@ direct_draw(Device *dev, UINT count, UINT instances, UINT start,
 {
    const auto &api = dev->vk.Gm20bDraw;
    auto ordinary = [&](VkCommandBuffer cmd) {
-      if (api.bind && count && instances)
+      if (count && instances)
          ++dev->stats.gm20bFallbacks;
       if constexpr (indexed)
          dev->vk.CmdDrawIndexed(cmd, count, instances, start, base, firstInstance);
       else
          dev->vk.CmdDraw(cmd, count, instances, start, firstInstance);
    };
-   record_draw(dev, indexed, ordinary, [&](uint32_t dirty) {
+   record_draw(dev, indexed, ordinary, [&]() {
       const auto &w = dev->gmWriter;
-      if (!w.cursor || !count || !instances || (dirty & DIRTY_SLOTS))
+      if (!w.cursor || !count || !instances || *w.result != VK_SUCCESS)
          return false;
-      uint32_t pending = *w.shaders | *w.descriptors;
-      for (unsigned i = 0; i < NVK_TGD3D_GM20B_DYNAMIC_WORDS; ++i)
-         pending |= w.dynamic[i];
-      if (pending || *w.result != VK_SUCCESS)
-         return false;
+      const bool prepare = pending_state(w) != 0;
+      if (prepare) {
+         api.prepare(dev->cmd);
+         if (*w.result != VK_SUCCESS || pending_state(w))
+            return false;
+      }
 
       constexpr int words = indexed ? 7 : 6;
       uint32_t *dst = *w.cursor;
@@ -1717,6 +1728,7 @@ direct_draw(Device *dev, UINT count, UINT instances, UINT start,
       *w.cursor = dst + words;
       *w.last = nullptr;
       ++dev->stats.gm20bDraws;
+      dev->stats.gm20bPrepared += prepare;
       return true;
    });
 }
@@ -1724,27 +1736,65 @@ direct_draw(Device *dev, UINT count, UINT instances, UINT start,
 static void APIENTRY Draw(D3D10DDI_HDEVICE hDevice, UINT count, UINT start)
 {
    Device *dev = D(hDevice);
-   direct_draw<false>(dev, count, 1, start, 0, 0);
+   record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, 1, start, 0); });
 }
 
 static void APIENTRY DrawIndexed(D3D10DDI_HDEVICE hDevice, UINT count, UINT start, INT base)
 {
    Device *dev = D(hDevice);
-   direct_draw<true>(dev, count, 1, start, base, 0);
+   record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, 1, start, base, 0); });
 }
 
 static void APIENTRY DrawInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT instances, UINT start,
                                    UINT start_instance)
 {
    Device *dev = D(hDevice);
-   direct_draw<false>(dev, count, instances, start, 0, start_instance);
+   record_draw(dev, false, [&](VkCommandBuffer cmd) { dev->vk.CmdDraw(cmd, count, instances, start, start_instance); });
 }
 
 static void APIENTRY DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT instances,
                                           UINT start, INT base, UINT start_instance)
 {
    Device *dev = D(hDevice);
+   record_draw(dev, true, [&](VkCommandBuffer cmd) { dev->vk.CmdDrawIndexed(cmd, count, instances, start, base, start_instance); });
+}
+
+static void APIENTRY GmDraw(D3D10DDI_HDEVICE hDevice, UINT count, UINT start)
+{
+   Device *dev = D(hDevice);
+   direct_draw<false>(dev, count, 1, start, 0, 0);
+}
+
+static void APIENTRY GmDrawIndexed(D3D10DDI_HDEVICE hDevice, UINT count, UINT start, INT base)
+{
+   Device *dev = D(hDevice);
+   direct_draw<true>(dev, count, 1, start, base, 0);
+}
+
+static void APIENTRY GmDrawInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT instances, UINT start,
+                                   UINT start_instance)
+{
+   Device *dev = D(hDevice);
+   direct_draw<false>(dev, count, instances, start, 0, start_instance);
+}
+
+static void APIENTRY GmDrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT count, UINT instances,
+                                          UINT start, INT base, UINT start_instance)
+{
+   Device *dev = D(hDevice);
    direct_draw<true>(dev, count, instances, start, base, start_instance);
+}
+
+bool gm_draw_entries(const Device *dev, D3D10DDI_DEVICEFUNCS *t, CommonDdi mode)
+{
+   const auto &api = dev->vk.Gm20bDraw;
+   if (!api.bind || !api.prepare || api.owner != dev->vkdev)
+      return false;
+   TGD3D_COMMON_ENTRY(t, pfnDraw, GmDraw, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDrawIndexed, GmDrawIndexed, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDrawInstanced, GmDrawInstanced, mode);
+   TGD3D_COMMON_ENTRY(t, pfnDrawIndexedInstanced, GmDrawIndexedInstanced, mode);
+   return true;
 }
 
 static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed)

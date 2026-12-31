@@ -690,7 +690,7 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       api->Binding = binding_api;
    if (gm20b.version == NVK_TGD3D_GM20B_DRAW_VERSION && gm20b.size == sizeof(gm20b) &&
        gm20b.owner == *device && gm20b.draw && gm20b.draw_indexed &&
-       gm20b.draw != gm20b.draw_indexed && gm20b.bind)
+       gm20b.draw != gm20b.draw_indexed && gm20b.bind && gm20b.prepare)
       api->Gm20bDraw = gm20b;
    if (shader_api.version == NVK_TGD3D_GM20B_SHADER_VERSION &&
        shader_api.size == sizeof(shader_api) &&
