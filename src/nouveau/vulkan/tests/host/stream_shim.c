@@ -205,6 +205,14 @@ stream_ioctl_nvif(int fd, unsigned long request, void *arg)
    return ret;
 }
 
+/* The kernel's side on Windows cannot tell what ZCULL needs, and NVK then does
+ * without. This is the same if the environment asks for it. */
+static int
+stream_ioctl_get_zcull_info(int fd, unsigned long request, void *arg)
+{
+   return getenv("NVK_STREAM_WITHOUT_ZCULL") ? -EINVAL : nouveau_ioctl_get_zcull_info(fd, request, arg);
+}
+
 static int
 stream_ioctl_get_param(int fd, unsigned long request, void *arg)
 {
@@ -224,6 +232,7 @@ drm_shim_driver_init(void)
    driver_ioctls[DRM_NOUVEAU_EXEC] = stream_ioctl_exec;
    driver_ioctls[DRM_NOUVEAU_NVIF] = stream_ioctl_nvif;
    driver_ioctls[DRM_NOUVEAU_GETPARAM] = stream_ioctl_get_param;
+   driver_ioctls[DRM_NOUVEAU_GET_ZCULL_INFO] = stream_ioctl_get_zcull_info;
    if (!os_get_option("NOUVEAU_CHIPSET"))
       device_info.chip_id = 0x12b;
 }

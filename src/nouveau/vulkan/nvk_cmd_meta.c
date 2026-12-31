@@ -138,6 +138,8 @@ nvk_meta_begin_gfx(struct nvk_cmd_buffer *cmd,
 {
    struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
+   nvk_cmd_take_graphics(cmd);
+
    struct nv_push *p = nvk_cmd_buffer_push(cmd, 10);
    P_IMMD(p, NV9097, SET_MME_SHADOW_RAM_CONTROL, MODE_METHOD_PASSTHROUGH);
    P_IMMD(p, NV9097, SET_RENDER_ENABLE_OVERRIDE, MODE_ALWAYS_RENDER);

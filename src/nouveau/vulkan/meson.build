@@ -99,6 +99,7 @@ elif with_platform_windows
   nvk_files += files(
     'nvk_tgd3d_binding.c',
     'nvk_tgd3d_binding.h',
+    'nvk_tgd3d_native.c',
     'nvk_tgd3d_state.c',
     'nvkmd/windows/nvkmd_windows.c',
     'nvkmd/windows/nvkmd_windows_queue.c',
@@ -115,7 +116,8 @@ else
   )
   if with_tests and with_tools.contains('drm-shim')
     # tests/host drives the interface of the tgd3d frontend as well
-    nvk_files += files('nvk_tgd3d_binding.c', 'nvk_tgd3d_state.c')
+    nvk_files += files('nvk_tgd3d_binding.c', 'nvk_tgd3d_native.c',
+                       'nvk_tgd3d_state.c')
   endif
 endif
 

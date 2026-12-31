@@ -10,8 +10,9 @@ The shader input is the DDI token stream for a small subset of SM 4.0,
 TGSI and invokes the GM107 code generator in the pinned devkitPro UAM
 source distribution. Accepted programs skip container reconstruction,
 SPIR-V generation and NAK compilation. They still use NVK for the shader
-heap, graphics state, resource tracking, submission and destruction.
-This is not a replacement for the entire Vulkan backend.
+heap, submission and destruction. This is not a replacement for the entire
+Vulkan backend. The render passes which tgd3d records itself are another
+part, see the end of this file. Each works without the other one.
 
 ## Build and run
 
@@ -162,3 +163,40 @@ The host-only backend links the compiler for this exercise. It tests
 the DDI, actual NVK import, alternating native and fallback draws,
 resource retirement and cache ownership. It does not measure Windows
 IPC, the physical GPU, display timing or game performance.
+
+## Render passes
+
+`tgd3d_native.cpp` records render passes for all versions of Direct3D as
+Maxwell methods, whoever has compiled the shaders. `native_state.h` holds
+what the hardware has, `packets.h` how values are encoded, and `native.h`
+what `tgd3d_draw.cpp` calls. NVK offers the interface in
+`vk_internal_exts.h` only for this chip and a matching binding interface.
+Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
+to have all passes from NVK.
+
+* The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
+  NVK has recorded graphics since. NVK in turn forgets its own copy of the
+  state before the first pass or internal draw behind one from here. Compute
+  shaders, the copy engine, barriers and queries leave this state alone.
+* Slot n of Direct3D's constant buffers is hardware buffer n + 2 in every
+  shader, whether from NAK or UAM. A buffer which is bound once stays there
+  when shaders change.
+* At most 512 words are written at a time, into room which NVK reserves. The
+  cursor goes back to NVK for everything it records in between, also for
+  queries in an open pass. If anybody else has moved it meanwhile the device
+  is lost, and the commands are not submitted.
+* The KMD only accepts packets in certain forms. Keep the comments about these
+  in mind when changing the order of methods.
+* Unordered access, captured vertices, textures in slots without a handle,
+  indirect draws, several samples, forced sample counts and linear targets
+  stay with NVK. They begin a pass of their own, even if the targets are the
+  same.
+* With submission timing enabled, event 61 reports the submit sequence with
+  the draws and the passes recorded here in the high and low 32 bits. Event
+  30 has the number of all draws and passes.
+
+`../tests/native_contracts.cpp` checks this part alone. `stream_check` and
+`stream_check9` in `../tests/host` run random calls with the real NVK, decode
+the methods and compare the state at every draw with that of NVK's own passes
+(`TGD3D_GM20B_STATE=0`). The KMD's checks see all commands. No shader runs
+there. Nothing of this has been on the device yet.

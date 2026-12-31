@@ -57,6 +57,13 @@ struct Level {
    std::vector<uint32_t> texels;
 };
 
+/* Did the driver record the last draw without NVK? Older ones cannot. */
+template<typename Device> auto native_pass(const Device *dev, int) -> decltype(dev->native.next != nullptr)
+{
+   return dev->native.next != nullptr;
+}
+template<typename Device> bool native_pass(const Device *, long) { return false; }
+
 class StreamCheck {
 public:
    virtual ~StreamCheck();
@@ -116,9 +123,9 @@ protected:
    void slots_done(const nvk_probe_shader &shader, const char *name);
    const uint32_t *texture_header(uint32_t index, const char *what);
    const uint32_t *sampler_header(uint32_t index);
-   /* Writes down changed state. After a draw, `streams` has the vertex streams
-    * which it read. */
-   void state_seen(const StreamDraw *draw, uint32_t streams = 0);
+   /* Writes down changed state which a draw or clear looks at. `what` has the
+    * vertex streams which the draw read, or the surfaces of the clear. */
+   void state_seen(const StreamDraw *draw, uint32_t what);
    uint32_t reg(uint32_t m) const { return model_->reg3d(m); }
 
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }

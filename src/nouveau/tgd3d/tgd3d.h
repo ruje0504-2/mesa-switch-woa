@@ -16,6 +16,7 @@
 #include <d3d10umddi.h>
 
 #include "tgd3d_vk.h"
+#include "gm20b/native_state.h"
 #include "tgd3d_trace.h"
 #include "tgd3d_frame_pacing.h"
 #include "nouveau/vulkan/nvkmd/windows/adapter_abi.h"
@@ -533,6 +534,8 @@ struct Shader {
    std::shared_ptr<const StreamOutput> so;
    bool soPassthrough = false;
    VkShaderEXT gm20bBase = VK_NULL_HANDLE; /* Imported base program, owned by variants. */
+   /* Whether draws with it can be in the passes of gm20b/native.h. */
+   enum class Native : uint8_t { Unknown, Fits, Unfit } native = Native::Unknown;
    uint64_t tessIoMask = 0;             /* low: per-control-point registers, high: per-patch registers */
    UINT inputControlPoints = 0;
    UINT tessDomain = 0;
@@ -909,6 +912,7 @@ struct FrameStats {
       gm20bMask = (uint64_t(vertex) << 32) | uint64_t(pixel);
    }
    uint32_t draws = 0, renderPasses = 0;
+   uint32_t nativeDraws = 0, nativePasses = 0; /* of these, without NVK; counted when a pass ends */
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -978,6 +982,7 @@ struct Device : DeviceSlot {
    VkCommandPool cmdPool = VK_NULL_HANDLE;
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    nvk_tgd3d_gm20b_writer gmWriter = {};
+   NativeState native;
    bool cmdHasWork = false;
    bool barrierDedup = true;
    bool workSinceBarrier = true; // Preserve the first dependency in each recording.
@@ -1104,6 +1109,8 @@ struct Device : DeviceSlot {
     * behind it write and read, see copy_begin(). */
    uint32_t copiesSinceBarrier = 0;
    CopyRange copiesTo[12], copiesFrom[12];
+
+   NativeHardware hardware{};
 
    /* Sequence the command buffer being recorded will signal. */
    uint64_t recordingSeq() const { return submitted + 1; }
@@ -1262,6 +1269,7 @@ VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to
 bool prepare_image_writes(Device *dev, const ImageStorage *const *images, UINT count);
 VkCommandBuffer cmd_draw(Device *dev);        /* mark subsequent recording without inserting another barrier */
 void end_rendering(Device *dev);
+void bindings_reset(Device *dev); /* the command buffer has none of the state for draws */
 HRESULT flush(Device *dev, bool waitForSpace);
 HRESULT flush_present(Device *dev, uint64_t *submitEnd = nullptr);
 void trace_frame(Device *dev, HRESULT result);

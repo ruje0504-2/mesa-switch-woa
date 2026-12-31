@@ -185,6 +185,19 @@ nvk_descriptor_check = executable(
   build_by_default : not with_platform_windows,
 )
 
+nvk_native_check = executable(
+  'nvk-native-check',
+  ['native_check.c', 'nvk_host.c', with_platform_windows ? files('kmt_model.c') : []],
+  include_directories : [inc_include, inc_src, include_directories('../..')],
+  dependencies : [
+    declare_dependency(dependencies : nvk_deps).partial_dependency(compile_args : true, includes : true),
+    dep_dl,
+  ],
+  link_whole : libnvk,
+  link_args : [with_platform_windows ? '-Wl,--wrap=tg_gpu_kmt_scan_system' : [], ld_args_gc_sections],
+  build_by_default : not with_platform_windows,
+)
+
 # From vkQueuePresentKHR() to a window, with the functions of the system which
 # it replaces defined in the program (32-bit ones have decorated names)
 if with_platform_windows and host_machine.cpu_family() != 'x86'

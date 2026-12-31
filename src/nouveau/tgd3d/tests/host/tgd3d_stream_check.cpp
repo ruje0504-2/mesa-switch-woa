@@ -212,7 +212,7 @@ private:
 
    struct {
       uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
-         readbacks, offers, dropped, sampled_depths, copies, rows;
+         readbacks, offers, dropped, sampled_depths, copies, rows, native;
    } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
 
@@ -308,7 +308,7 @@ Check::clear_seen(uint32_t v)
       write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(rt)), "a clear");
    }
    seen.clears++;
-   state_seen(nullptr);
+   state_seen(nullptr, v);
 }
 
 void
@@ -1743,6 +1743,7 @@ void
 Check::expect(ExpectDraw &e, bool indexed)
 {
    uint64_t keys[STAGES] = {};
+   seen.native += native_pass(device_->state(), 0);
    if (now_.layout && now_.stage[STAGE_VS].shader) {
       for (const auto &element : now_.layout->elements) {
          const uint32_t type = element.Format == DXGI_FORMAT_R8G8B8A8_UINT ? 1 : element.Format == DXGI_FORMAT_R16G16_SINT ? 2 : 0;
@@ -2073,7 +2074,8 @@ Check::report() const
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
           ", events %" PRIu64 ", query results %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
-   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 "\n", s.copies, s.rows);
+   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 ", draws recorded without NVK %" PRIu64 "\n",
+          s.copies, s.rows, s.native);
    printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
 }
 

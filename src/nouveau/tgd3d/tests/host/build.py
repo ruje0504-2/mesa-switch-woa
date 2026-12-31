@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 CORE = """blit clear cmd compute ddi11 device draw entry format legacy9 legacy9_device
-legacy9_draw legacy9_shader legacy9_shader_ddi legacy9_texture offer query
+legacy9_draw legacy9_shader legacy9_shader_ddi legacy9_texture native offer query
 resource shader shader_cache state trace upload vk""".split()
 # Not built: video. host_absent.cpp answers for it.
 
@@ -30,7 +30,7 @@ CONTRACTS = {
     'host': ['windows', 'absent'],
     'driver': 'runtime runtime_queue dxgi'.split(),
     'tests': """runtime_contracts runtime_queue_contracts resource_contracts program_contracts shader_cache_contracts
-call_queue_contracts ddi11_contracts overlap_contracts offer_contracts device_contracts legacy9_shader_contracts
+call_queue_contracts ddi11_contracts native_contracts overlap_contracts offer_contracts device_contracts legacy9_shader_contracts
 legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts""".split(),
 }
 
@@ -92,7 +92,8 @@ def main():
         jobs.append([args.cxx, *flags, *defines, *includes, *extra, '-c', str(src), '-o', str(obj)])
         return obj
 
-    core = [compile_one(tgd3d / f'tgd3d_{n}.cpp') for n in CORE]
+    # An older tree does not have all of them.
+    core = [compile_one(f) for f in (tgd3d / f'tgd3d_{n}.cpp' for n in CORE) if f.exists()]
     host = {}
     programs = {}
     for n in args.programs:

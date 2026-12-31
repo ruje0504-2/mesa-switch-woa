@@ -457,6 +457,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_NATIVE 61
 #define TGD3D_TRACE_GM20B_STATE 60
 #define TGD3D_TRACE_GM20B_USE 59
 #define TGD3D_TIMING_SUBMIT 3
@@ -693,11 +694,13 @@ struct Device : DeviceSlot {
       uint32_t draws = 0, renderPasses = 0, submits = 0;
       uint32_t gm20bDraws = 0, gm20bFallbacks = 0, gm20bPrepared = 0;
       uint32_t gm20bStart = 0;
+      uint32_t nativeDraws = 0, nativePasses = 0;
       uint64_t gm20bTotals = 0, gm20bMask = 0;
       uint64_t gm20bUsage() const { return 0; }
       uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0, backpressureNs = 0;
    } stats;
    struct {} gmWriter;
+   struct { bool enabled = false; } native;
    bool allowTeardown = true;
    bool forceGateFail = false;
 
@@ -707,7 +710,12 @@ struct Device : DeviceSlot {
    uint64_t completed();
 };
 
-static inline void trace(int, HRESULT = 0, uint64_t = 0, uint64_t = 0) {}
+static uint64_t nativeEvents[8];
+static unsigned nativeEventCount;
+static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
+   if (kind == TGD3D_TRACE_GM20B_NATIVE)
+      nativeEvents[nativeEventCount++ % 8] = arg1;
+}
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
 static bool timingEnabled;
@@ -1208,6 +1216,8 @@ int main() {
             slice_release(&dev, slice, 0);
             dev.cmd = 0x10; dev.cmdHasWork = true;
             dev.stats.draws = 3; dev.stats.renderPasses = 2;
+            dev.native.enabled = true;
+            dev.stats.nativeDraws = 5 + i; dev.stats.nativePasses = 1 + i;
             if (!i) CHECK(flush(&dev, false) == S_OK);
          }
          CHECK(Present(&present) == S_OK);
@@ -1219,6 +1229,12 @@ int main() {
             CHECK(frameValues[3] == 2 && frameValues[4] == 0);
          }
          CHECK(!dev.frame.submits && !dev.frame.sliceReuse);
+         /* Every submission reports its own native draws and passes once. */
+         CHECK(nativeEventCount == (enabled ? 2u : 0u));
+         CHECK(!enabled || (nativeEvents[0] == ((5ull << 32) | 1) &&
+                            nativeEvents[1] == ((6ull << 32) | 2)));
+         CHECK(!dev.stats.nativeDraws && !dev.stats.nativePasses);
+         nativeEventCount = 0;
       }
       timingEnabled = false;
       CHECK(dev.chunks.size() == 1 && dev.idleDedicatedBytes);

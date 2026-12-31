@@ -96,6 +96,8 @@ public:
    /* Whether a draw can depend on a method, going by the methods which switch
     * its part of the hardware on or off. */
    bool matters(uint32_t method, bool indexed) const;
+   /* The same for a clear; `surfaces` is what NVB197_CLEAR_SURFACE gets. */
+   bool matters_to_clear(uint32_t method, uint32_t surfaces) const;
    uint64_t address3d(uint32_t method_hi) const
    {
       return (uint64_t)reg3d(method_hi) << 32 | reg3d(method_hi + 4);

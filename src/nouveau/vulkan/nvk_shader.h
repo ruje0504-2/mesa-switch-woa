@@ -214,6 +214,11 @@ struct nvk_shader {
     */
    uint64_t setup_id;
    uint64_t vtgm_setup_id;
+
+#if NVK_WDDM_STREAM
+   /* What the tgd3d frontend needs to bind it, without `words` if it cannot */
+   struct nvk_tgd3d_native_shader tgd3d_native;
+#endif
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_shader, vk.base, VkShaderEXT,

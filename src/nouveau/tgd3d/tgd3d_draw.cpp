@@ -4,6 +4,7 @@
  * no pipeline objects to build, look up or compile at draw time.
  */
 #include "tgd3d.h"
+#include "gm20b/native.h"
 #include "gm20b/tgd3d_gm20b_shader.h"
 #include "vulkan/util/vk_internal_exts.h"
 
@@ -119,6 +120,7 @@ HRESULT device_layouts_create(Device *dev)
       return E_OUTOFMEMORY;
    if (dev->directSrvs)
       dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
+   dev->native.enabled = dev->directSrvs && dev->vk.Native.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS;
    return S_OK;
 }
 
@@ -282,35 +284,6 @@ static inline void prepare_new_reads(Device *dev)
       dev->depthSampled |= sampled;
 }
 
-/* Brings Device::handles and its copy in the command buffer up to date. Only
- * what differs gets written, in ascending order and in few packets. */
-class HandleWriter {
-public:
-   HandleWriter(Device *device, VkCommandBuffer command) : dev(device), cmd(command) { }
-   ~HandleWriter() { flush(); }
-   void set(uint32_t n, uint32_t handle)
-   {
-      if (dev->handles[n] == handle)
-         return;
-      dev->handles[n] = handle;
-      if (n > end + 2) { /* as long as the start of another packet */
-         flush();
-         first = n;
-      }
-      end = n + 1;
-   }
-
-private:
-   void flush()
-   {
-      if (first < end)
-         dev->vk.Binding.set_handles(cmd, first, end - first, dev->handles + first);
-   }
-   Device *dev;
-   VkCommandBuffer cmd;
-   uint32_t first = 0, end = 0;
-};
-
 /* The SRV slots beyond the reach of handles, in an ordinary set. */
 static bool bind_indirect_srvs(Device *dev, VkCommandBuffer cmd)
 {
@@ -436,7 +409,10 @@ void texture_replace(Device *dev, uint32_t s, uint32_t slot, View *view, uint32_
       if (dev->handles[n] == handle)
          return;
       dev->handles[n] = handle;
-      dev->vk.Binding.set_handles(dev->cmd, n, 1, &handle);
+      if (dev->native.next)
+         native_handles(dev, n, 1, &handle);
+      else
+         dev->vk.Binding.set_handles(dev->cmd, n, 1, &handle);
    };
    if (stage.srv[slot] != view || (stage.srvDirty[word] & bit)) {
       stage.srv[slot] = view;
@@ -614,7 +590,7 @@ static inline bool bind_textures(Device *dev, VkCommandBuffer cmd)
  * which reads a slot is the only one that has to set it and to extend the
  * lifetime of the buffer. */
 [[gnu::noinline]]
-static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
+static void set_constant_buffers_nvk(Device *dev, VkCommandBuffer cmd)
 {
    nvk_tgd3d_constant_buffer buffers[GRAPHICS_STAGE_COUNT * D3D_CB_SLOTS];
    uint32_t count = 0;
@@ -648,6 +624,14 @@ static void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
    }
    if (count)
       dev->vk.Binding.set_constant_buffers(cmd, SET_CB, count, buffers);
+}
+
+static inline void set_constant_buffers_direct(Device *dev, VkCommandBuffer cmd)
+{
+   if (dev->native.next)
+      native_constant_buffers(dev);
+   else
+      set_constant_buffers_nvk(dev, cmd);
 }
 
 /* Registers have 16 bytes. The call of memcpy() alone takes as long as copying
@@ -708,8 +692,18 @@ HRESULT constants_replace(Device *dev, uint32_t s, uint32_t slot, Resource *res,
       constants_changed(dev, s, bit);
       return S_OK;
    }
+   if (dev->native.enabled && !dev->native.next) { /* Who records the next pass is not known yet. */
+      constants_changed(dev, s, bit);
+      return S_OK;
+   }
    stage.cbDirty &= ~bit;
    buffer_use(dev, res);
+   if (dev->native.next) {
+      uint32_t *p = native_room(dev, NATIVE_CONSTANT_BUFFER_WORDS);
+      dev->native.next = native_constant_buffer(dev->hardware, p, native_group[s], native_slot(slot),
+                                                res->slice.address(), room);
+      return S_OK;
+   }
    const nvk_tgd3d_constant_buffer buffer = {res->slice.address(), room, s * dev->caps->cbSlots + slot};
    dev->vk.Binding.set_constant_buffers(dev->cmd, SET_CB, 1, &buffer);
    return S_OK;
@@ -975,7 +969,10 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
    VkCommandBuffer cmd = cmd_draw(dev);
    if (!cmd)
       return false;
-   dev->vk.CmdBeginRendering(cmd, &info);
+   if (!native_fits(dev) || !native_begin(dev, info, dev->dsv ? dev->dsv->info.format : VK_FORMAT_UNDEFINED)) {
+      native_leave(dev);
+      dev->vk.CmdBeginRendering(cmd, &info);
+   }
    dev->rendering = true;
    ++dev->stats.renderPasses;
    if (dev->renderWidth != width || dev->renderHeight != height || dev->boundColorCount != colors)
@@ -998,6 +995,10 @@ static UINT patch_points(D3D10_DDI_PRIMITIVE_TOPOLOGY topology)
  * the stride, so another one needs no new input layout. */
 static inline void bind_vertex_buffers(Device *dev)
 {
+   if (dev->native.next) {
+      native_vertex_buffers(dev);
+      return;
+   }
    VertexBufferBindings &bound = dev->emittedVB;
    uint32_t changed = 0;
    for (uint32_t mask = dev->vertexSlots; mask; mask &= mask - 1) {
@@ -1031,6 +1032,10 @@ static inline void bind_vertex_buffers(Device *dev)
 
 static inline void bind_index_buffer(Device *dev)
 {
+   if (dev->native.next) {
+      native_index_buffer(dev);
+      return;
+   }
    Resource *res = dev->indexBuffer;
    const VkBuffer buffer = res->slice.buffer();
    const VkDeviceSize offset = res->slice.offset + dev->indexOffset;
@@ -1064,7 +1069,10 @@ static void emit_clip_rects(Device *dev, VkCommandBuffer cmd, uint32_t dirty)
          viewports[i] = {(float)v.TopLeftX, (float)v.TopLeftY + (float)v.Height, (float)v.Width,
                          -(float)v.Height, v.MinDepth, v.MaxDepth};
       }
-      vk.CmdSetViewportWithCount(cmd, viewport_count, viewports);
+      if (dev->native.next)
+         native_viewports(dev, viewport_count, viewports);
+      else
+         vk.CmdSetViewportWithCount(cmd, viewport_count, viewports);
    }
    if (dirty & DIRTY_SCISSORS) {
       VkRect2D rects[16];
@@ -1088,7 +1096,10 @@ static void emit_clip_rects(Device *dev, VkCommandBuffer cmd, uint32_t dirty)
          if (right <= left || bottom <= top)
             rects[i].offset = {0, 0};
       }
-      vk.CmdSetScissorWithCount(cmd, viewport_count, rects);
+      if (dev->native.next)
+         native_scissors(dev, viewport_count, rects);
+      else
+         vk.CmdSetScissorWithCount(cmd, viewport_count, rects);
    }
 }
 
@@ -1097,8 +1108,11 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    const VulkanCaps &caps = *dev->caps;
    const uint32_t dirty = dev->dirty;
    const auto &vk = dev->vk;
+   const bool native = dev->native.next != nullptr;
 
-   if (dirty & DIRTY_STATIC) {
+   if (native && (dirty & DIRTY_STATIC)) {
+      native_static(dev);
+   } else if (dirty & DIRTY_STATIC) {
       if (caps.tessellationShader)
          vk.CmdSetTessellationDomainOriginEXT(cmd, VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT);
       if (caps.transformFeedback) vk.CmdSetRasterizationStreamEXT(cmd, 0);
@@ -1108,7 +1122,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       vk.CmdSetAlphaToOneEnableEXT(cmd, VK_FALSE);
    }
 
-   if (dirty & (DIRTY_STATIC | dirty_shader(STAGE_GS) | DIRTY_VIEWPORTS)) {
+   if (!native && (dirty & (DIRTY_STATIC | dirty_shader(STAGE_GS) | DIRTY_VIEWPORTS))) {
       const Shader *gs = dev->stage[STAGE_GS].shader;
       vk.CmdSetRasterizerDiscardEnable(cmd, gs && gs->so && (gs->so->discardRaster || (gs->so->stride && !dev->viewportCount)));
    }
@@ -1122,7 +1136,9 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          (state.samples > VK_SAMPLE_COUNT_1_BIT && dev->rasterizer && dev->rasterizer->legacyCenterSamples);
       // D3D11 ignores the output-merger sample mask for UAV-only rasterization.
       state.mask = targets ? dev->sampleMask : ~0u;
-      if ((dirty & DIRTY_STATIC) || !(state == dev->emittedSamples)) {
+      if (native) {
+         native_sample_mask(dev, state.mask);
+      } else if ((dirty & DIRTY_STATIC) || !(state == dev->emittedSamples)) {
          vk.CmdSetRasterizationSamplesEXT(cmd, state.samples);
          if (caps.sampleLocations) {
             vk.CmdSetSampleLocationsEnableEXT(cmd, state.centered);
@@ -1143,6 +1159,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
    }
    if (dirty & DIRTY_TOPOLOGY) {
       VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      const uint32_t points = patch_points(dev->topology);
       bool strip = false;
       switch (dev->topology) {
       case D3D10_DDI_PRIMITIVE_TOPOLOGY_POINTLIST: topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
@@ -1163,20 +1180,28 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       case D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
          topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY; strip = true; break;
       default:
-         if (UINT points = patch_points(dev->topology)) {
+         if (points)
             topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
-            vk.CmdSetPatchControlPointsEXT(cmd, points);
-         }
          break;
       }
-      vk.CmdSetPrimitiveTopology(cmd, topology);
-      vk.CmdSetPrimitiveRestartEnable(cmd, strip);   /* strip-cut index, always on in D3D10 */
+      if (native) {
+         native_topology(dev, topology, strip, points);
+      } else {
+         if (points)
+            vk.CmdSetPatchControlPointsEXT(cmd, points);
+         vk.CmdSetPrimitiveTopology(cmd, topology);
+         vk.CmdSetPrimitiveRestartEnable(cmd, strip);   /* strip-cut index, always on in D3D10 */
+      }
    }
    if (caps.bresenhamLines && (dirty & (DIRTY_TOPOLOGY | DIRTY_RASTERIZER))) {
       const bool legacy = dev->topology == legacy_line_list || dev->topology == legacy_line_strip;
       const bool smooth = legacy && dev->rasterizer && dev->rasterizer->legacySmoothLine;
-      vk.CmdSetLineRasterizationModeEXT(cmd, smooth ? VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT :
-         legacy ? VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT : VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT);
+      const auto mode = smooth ? VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT :
+         legacy ? VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT : VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+      if (native)
+         native_lines(dev, mode);
+      else
+         vk.CmdSetLineRasterizationModeEXT(cmd, mode);
    }
 
    if (dirty & DIRTY_RASTERIZER) {
@@ -1206,9 +1231,12 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          }
       }
       const auto &state = *packet;
-      const bool packed = vk.SetRasterState &&
+      const bool exactBias = dev->rasterizer && dev->rasterizer->exactUnormBias;
+      if (native)
+         native_raster(dev, state, exactBias);
+      const bool packed = !native && vk.SetRasterState &&
          vk.SetRasterState(dev->vkdev, cmd, sizeof(state), &state);
-      if (!packed) {
+      if (!native && !packed) {
          vk.CmdSetCullMode(cmd, state.cull_mode);
          vk.CmdSetFrontFace(cmd, VkFrontFace(state.front_face));
          vk.CmdSetPolygonModeEXT(cmd, VkPolygonMode(state.polygon_mode));
@@ -1217,8 +1245,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          vk.CmdSetDepthClampEnableEXT(cmd, state.depth_clamp_enable);
          vk.CmdSetDepthClipEnableEXT(cmd, state.depth_clip_enable);
       }
-      const bool exactBias = dev->rasterizer && dev->rasterizer->exactUnormBias;
-      if (exactBias) {
+      if (!native && exactBias) {
          // Keep the existing packet ABI and fast emission of the other states.
          // Both packet and ordinary vkCmdSetDepthBias reset representation, so
          // changing back to D3D10/11 (or zero bias) cannot inherit this override.
@@ -1229,16 +1256,18 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
             state.depth_bias, state.depth_bias_clamp, state.slope_bias};
          vk.CmdSetDepthBias2EXT(cmd, &bias);
       }
-      trace(TGD3D_TRACE_PACKED_STATE, S_OK, NVK_TGD3D_STATE_RASTER_BIT, (packed ? 1 : 7) + exactBias);
+      trace(TGD3D_TRACE_PACKED_STATE, S_OK, NVK_TGD3D_STATE_RASTER_BIT, native ? 0 : (packed ? 1 : 7) + exactBias);
    }
 
    if (dirty & DIRTY_DEPTH_STENCIL) {
       nvk_tgd3d_depth_stencil_state local;
       const auto &state = depth_stencil_state(dev, local);
       bool packed = false;
-      if (vk.SetDepthStencilState)
+      if (native)
+         native_depth_stencil(dev, state);
+      else if (vk.SetDepthStencilState)
          packed = vk.SetDepthStencilState(dev->vkdev, cmd, sizeof(state), &state);
-      if (!packed) {
+      if (!native && !packed) {
          vk.CmdSetDepthTestEnable(cmd, state.depth_test);
          vk.CmdSetDepthWriteEnable(cmd, state.depth_write);
          vk.CmdSetDepthCompareOp(cmd, (VkCompareOp)state.depth_compare);
@@ -1251,7 +1280,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          vk.CmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, state.write_mask);
          vk.CmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, state.reference);
       }
-      trace(TGD3D_TRACE_PACKED_STATE, S_OK, NVK_TGD3D_STATE_DEPTH_STENCIL_BIT, packed ? 1 : 9);
+      trace(TGD3D_TRACE_PACKED_STATE, S_OK, NVK_TGD3D_STATE_DEPTH_STENCIL_BIT, native ? 0 : packed ? 1 : 9);
    }
 
    if (dirty & DIRTY_BLEND) {
@@ -1275,7 +1304,10 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
       }
       const bool coverage = count && state && state->desc.AlphaToCoverageEnable;
       bool packed = false;
-      if (count == 1 && vk.SetSingleBlendState) {
+      if (native) {
+         native_blend(dev, {logic, coverage, logic ? state->logicOp : VK_LOGIC_OP_COPY, count, enables, equations,
+                            masks, dev->blendFactor});
+      } else if (count == 1 && vk.SetSingleBlendState) {
          const auto &eq = equations[0];
          nvk_tgd3d_single_blend_state packet = {
             NVK_TGD3D_STATE_VERSION, sizeof(packet), NVK_TGD3D_STATE_SINGLE_BLEND_BIT,
@@ -1288,7 +1320,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          memcpy(packet.constants, dev->blendFactor, sizeof(packet.constants));
          packed = vk.SetSingleBlendState(dev->vkdev, cmd, sizeof(packet), &packet);
       }
-      if (!packed) {
+      if (!native && !packed) {
          vk.CmdSetLogicOpEnableEXT(cmd, logic);
          if (logic)
             vk.CmdSetLogicOpEXT(cmd, state->logicOp);
@@ -1301,7 +1333,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          vk.CmdSetAlphaToCoverageEnableEXT(cmd, coverage);
       }
       trace(TGD3D_TRACE_PACKED_STATE, S_OK, NVK_TGD3D_STATE_SINGLE_BLEND_BIT,
-            packed ? 1 : 3 + (logic ? 1 : 0) + (count ? 3 : 0));
+            native ? 0 : packed ? 1 : 3 + (logic ? 1 : 0) + (count ? 3 : 0));
    }
 
    if (dirty & DIRTY_CLIP_RECTS)
@@ -1339,11 +1371,33 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
             b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
          }
       }
-      vk.CmdSetVertexInputEXT(cmd, binding_count, bindings, attribute_count, attributes);
+      if (native)
+         native_vertex_input(dev, binding_count, bindings, attribute_count, attributes);
+      else
+         vk.CmdSetVertexInputEXT(cmd, binding_count, bindings, attribute_count, attributes);
       dev->vertexSlots = seen_bindings;
    }
    if (dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS))
       bind_vertex_buffers(dev);
+}
+
+/* Those of dev->stage[].bound which are in `mask`. */
+static bool bind_shader_objects(Device *dev, VkCommandBuffer cmd, uint32_t mask)
+{
+   if (!mask)
+      return true;
+   if (dev->native.next)
+      return native_shaders(dev, mask);
+   VkShaderStageFlagBits stages[GRAPHICS_STAGE_COUNT];
+   VkShaderEXT shaders[GRAPHICS_STAGE_COUNT];
+   uint32_t count = 0;
+   for (; mask; mask &= mask - 1) {
+      const uint32_t s = __builtin_ctz(mask);
+      stages[count] = VkShaderStageFlagBits(graphics_stage_flag(s));
+      shaders[count++] = dev->stage[s].bound;
+   }
+   dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+   return true;
 }
 
 static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
@@ -1399,20 +1453,12 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
       const VkShaderEXT p = !(changed & PS) ? pixel : ps ? first_shader_variant(ps, ps_key) : VK_NULL_HANDLE;
       if (!v || (ps && !p))
          return false;
-      VkShaderStageFlagBits stages[2];
-      VkShaderEXT shaders[2];
-      uint32_t count = 0;
-      if (vertex != v) {
-         stages[count] = VK_SHADER_STAGE_VERTEX_BIT;
-         shaders[count++] = vertex = v;
-      }
-      if (pixel != p) {
-         stages[count] = VK_SHADER_STAGE_FRAGMENT_BIT;
-         shaders[count++] = pixel = p;
-      }
-      if (count)
-         dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
-      note_shaders(vertex, pixel);
+      const uint32_t others = (vertex != v ? VS : 0) | (pixel != p ? PS : 0);
+      vertex = v;
+      pixel = p;
+      if (!bind_shader_objects(dev, cmd, others))
+         return false;
+      note_shaders(v, p);
       dev->vsKey = vs_key;
       dev->psKey = ps_key;
       return true;
@@ -1429,20 +1475,17 @@ static bool bind_shaders(Device *dev, VkCommandBuffer cmd)
    if (!handles[STAGE_VS] || (gs && !passthrough && !handles[STAGE_GS]) || (ps && !handles[STAGE_PS]) ||
        (hs && (!handles[STAGE_HS] || !handles[STAGE_DS])))
       return false;
-   VkShaderStageFlagBits stages[GRAPHICS_STAGE_COUNT];
-   VkShaderEXT shaders[GRAPHICS_STAGE_COUNT];
-   uint32_t count = 0;
+   uint32_t others = 0;
    for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; s++) {
       if (!dev->caps->graphicsStageSupported(s))
          continue;
       if (dev->stage[s].bound == handles[s] && !(dev->dirty & DIRTY_STATIC))
          continue;
-      stages[count] = (VkShaderStageFlagBits)graphics_stage_flag(s);
-      shaders[count++] = handles[s];
+      others |= 1u << s;
       dev->stage[s].bound = handles[s];
    }
-   if (count)
-      dev->vk.CmdBindShadersEXT(cmd, count, stages, shaders);
+   if (!bind_shader_objects(dev, cmd, others))
+      return false;
    note_shaders(handles[STAGE_VS], handles[STAGE_PS]);
    dev->vsKey = vs_key;
    dev->psKey = ps_key;
@@ -1539,6 +1582,12 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    return cmd_draw(dev) != VK_NULL_HANDLE;
 }
 
+static void update_queries(Device *dev)
+{
+   NativeGap gap(dev);
+   queries_update(dev);
+}
+
 /* Does a shader read an image which the open pass writes? Every draw then
  * has to wait for the one before. */
 static bool reads_targets(const Device *dev)
@@ -1556,9 +1605,7 @@ static bool reads_targets(const Device *dev)
    return false;
 }
 
-/* Returns the command buffer positioned inside a render pass with all bound
- * state applied, or null when Direct3D defines the draw as a no-op. */
-static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+static VkCommandBuffer prepare_draw_once(Device *dev, bool indexed)
 {
    if (FAILED(dev->lost) || (indexed && (!dev->indexBuffer || !dev->indexBuffer->slice)))
       return VK_NULL_HANDLE;
@@ -1569,6 +1616,9 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       if (output)
          dev->passReady = false;
    }
+   /* Another number of samples has ended the pass already. */
+   if (dev->native.next && (dev->dirty & DIRTY_SHADERS) && !native_fits(dev))
+      end_rendering(dev);
    /* Only a draw which reads one aspect and writes the other leaves both set. */
    if (dev->rendering && (dev->depthWritten ? dev->depthSampled : (dev->dirty & DIRTY_DEPTH_STENCIL) != 0) &&
        writes_depth(dev))
@@ -1607,12 +1657,24 @@ static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
       }
    }
    if (dev->dirty & DIRTY_QUERIES)
-      queries_update(dev);
+      update_queries(dev);
    if (FAILED(dev->lost)) return VK_NULL_HANDLE;
    dev->dirty &= DIRTY_INDEX_BUFFER;
    if (!dev->passReady)
       dev->passReady = !output && !reads_targets(dev);
    return cmd;
+}
+
+/* Returns the command buffer positioned inside a render pass with all bound
+ * state applied, or null when Direct3D defines the draw as a no-op. */
+static VkCommandBuffer prepare_draw(Device *dev, bool indexed)
+{
+   const VkCommandBuffer cmd = prepare_draw_once(dev, indexed);
+   if (!dev->native.again)
+      return cmd;
+   /* Now it is known that NVK has to record the pass. */
+   dev->native.again = false;
+   return prepare_draw_once(dev, indexed);
 }
 
 static bool bind_changed_textures(Device *dev)
@@ -1654,7 +1716,7 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
    if (dirty & DIRTY_CONSTANTS)
       set_constant_buffers_direct(dev, dev->cmd);
    if (dirty & DIRTY_QUERIES) {
-      queries_update(dev);
+      update_queries(dev);
       if (FAILED(dev->lost)) return false;
    }
    dev->dirty &= ~dirty;
@@ -1686,7 +1748,7 @@ template<typename DrawCommand, typename FastDraw = std::nullptr_t>
    Resource *target = dev->soTargets[0];
    if (!gs || !gs->so || !gs->so->stride || !target) {
       if constexpr (!std::is_same_v<FastDraw, std::nullptr_t>) {
-         if (dev->passReady && fast()) return;
+         if ((dev->passReady || dev->native.next) && fast()) return;
       }
       draw(cmd);
       return;
@@ -1728,6 +1790,11 @@ direct_draw(Device *dev, UINT count, UINT instances, UINT start,
          dev->vk.CmdDraw(cmd, count, instances, start, firstInstance);
    };
    record_draw(dev, indexed, ordinary, [&]() {
+      if (dev->native.next) {
+         native_draw<indexed>(dev, count, instances, start, base, firstInstance);
+         ++dev->stats.gm20bDraws;
+         return true;
+      }
       const auto &w = dev->gmWriter;
       if (!w.cursor || !count || !instances || *w.result != VK_SUCCESS)
          return false;
@@ -1828,6 +1895,20 @@ bool gm_draw_entries(const Device *dev, D3D10DDI_DEVICEFUNCS *t, CommonDdi mode)
    return true;
 }
 
+/* For draws which only NVK records so far, in a pass of its own. */
+struct NativeRefusal {
+   Device *dev;
+   explicit NativeRefusal(Device *device) : dev(device)
+   {
+      if (dev->native.next)
+         end_rendering(dev);
+      dev->native.refused = true;
+   }
+   ~NativeRefusal() { dev->native.refused = false; }
+   NativeRefusal(const NativeRefusal &) = delete;
+   NativeRefusal &operator=(const NativeRefusal &) = delete;
+};
+
 static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed)
 {
    RemovalOnlyErrorScope errors(dev);
@@ -1846,6 +1927,7 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
       TG_ERROR(dev, DXGI_ERROR_UNSUPPORTED);
       return;
    }
+   NativeRefusal refusal(dev);
    /* The argument buffer stays on the GPU. prepare_draw orders preceding
     * buffer writes before indirect reads; retirement follows the same real
     * completion sequence as vertex/index buffers, including after renaming. */
@@ -1878,6 +1960,7 @@ static void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice)
    const VertexBinding &vb = dev->vb[0];
    Resource *source = vb.buffer;
    if (!source || !source->soCounter || !source->soVertexStride) return;
+   NativeRefusal refusal(dev);
    record_draw(dev, false, [&](VkCommandBuffer cmd) {
       source->soCounterLastUse = dev->recordingSeq();
       buffer_use(dev, source);
@@ -1917,6 +2000,20 @@ static void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, cons
       }
       if (bound && view->width == dev->renderWidth && view->height == dev->renderHeight &&
           (view != dev->dsv || depth_written(dev))) {
+         if (dev->native.next) {
+            NativeClear clear;
+            clear.area = {dev->renderWidth, dev->renderHeight};
+            clear.layers = view->layers;
+            clear.value = value.depthStencil;
+            clear.depth = aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
+            clear.stencil = aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+               clear.colors = 1u << attachment.colorAttachment;
+               clear.color[attachment.colorAttachment] = &value.color;
+            }
+            native_clear(dev, clear);
+            return;
+         }
          const VkClearRect rect = {{{0, 0}, {dev->renderWidth, dev->renderHeight}}, 0, view->layers};
          dev->vk.CmdClearAttachments(dev->cmd, 1, &attachment, 1, &rect);
          return;
