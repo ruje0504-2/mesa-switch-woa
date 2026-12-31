@@ -510,24 +510,16 @@ StreamCheck::slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader,
 }
 
 void
-StreamCheck::slots_done(const nvk_probe_shader &shader, const char *name)
+StreamCheck::slots_done(const tgd3d::Device *dev, const nvk_probe_shader &shader, const char *name)
 {
-   const uint32_t begin = nvk_probe_root_dynamic_buffer(0, 0), end = begin + 4 * 256;
-   if (!handles_.empty()) {
-      root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
-         for (uint32_t at = std::max(offset & ~3u, begin); at < std::min(offset + bytes, end); at += 4) {
-            if (std::find(handles_.begin(), handles_.end(), at) == handles_.end())
-               error("%s reads handle %u, which belongs to none of its slots", name, (at - begin) / 4);
-         }
-      });
-      /* What the code of UAM's shaders says can be trusted if it is right for
-       * those which have a listing as well. */
-      if (!from_uam(shader)) {
-         const std::string wrong = stream_root_reads_differ(shader);
-         if (!wrong.empty())
-            error("%s: %s", name, wrong.c_str());
-      }
-   }
+   /* Without direct bindings the place of the handles is for dynamic buffers. */
+   const bool direct = DirectSrvs<tgd3d::Device>::of(dev), uam = from_uam(shader);
+   const uint32_t begin = nvk_probe_root_dynamic_buffer(0, 0), end = begin + (direct ? 4 * 256 : 0);
+   const std::string wrong = stream_handles_wrong(shader, uam, begin, end, handles_);
+   if (!wrong.empty())
+      error("%s: %s", name, wrong.c_str());
+   shaders_[uam].all += direct;
+   shaders_[uam].bare += direct && handles_.empty();
    handles_.clear();
 }
 
@@ -818,12 +810,17 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->run(adapter, unsigned(seed), operations);
 
    const StreamCounters &t = check->total_;
+   for (const auto &s : check->shaders_)
+      if (!check->failed() && s.all >= 1000 && !s.bare)
+         check->error("all of %" PRIu64 " shaders have a texture or a sampler", s.all);
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
           t.words, t.cbuf_binds, t.validated_bytes);
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
           compiled[1].load());
    check->report();
+   printf("shaders of draws with direct bindings %" PRIu64 ", without a handle %" PRIu64 "; of UAM %" PRIu64 ", without a handle %" PRIu64
+          "\n", check->shaders_[0].all, check->shaders_[0].bare, check->shaders_[1].all, check->shaders_[1].bare);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",
           check->fault_points_[StreamFault::BIND], check->fault_points_[StreamFault::CONSTANT],
           check->fault_points_[StreamFault::STATE]);

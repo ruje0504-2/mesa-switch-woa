@@ -509,7 +509,7 @@ Check9::check_stage(const ExpectStage &e, unsigned s)
             return;
       }
    }
-   slots_done(e.shader, stage_name[s]);
+   slots_done(dev, e.shader, stage_name[s]);
 }
 
 void

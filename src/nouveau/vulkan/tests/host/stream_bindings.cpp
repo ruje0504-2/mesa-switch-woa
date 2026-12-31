@@ -137,14 +137,36 @@ stream_code_root_reads(const nvk_probe_shader &shader,
 }
 
 std::string
-stream_root_reads_differ(const nvk_probe_shader &shader)
+root_handles_wrong(const std::vector<RootRead> *listing, const std::vector<RootRead> *code, bool foreign, uint32_t begin,
+                   uint32_t end, const std::vector<uint32_t> &handles)
+{
+   if (!code || (!listing && !foreign))
+      return code ? "there is no listing" : "there is no code";
+   for (const RootRead &r : foreign ? *code : *listing) {
+      for (uint32_t at = std::max(r.offset & ~3u, begin); at < std::min(r.offset + r.bytes, end); at += 4) {
+         if (std::find(handles.begin(), handles.end(), at) == handles.end())
+            return "it reads handle " + std::to_string((at - begin) / 4) + ", which belongs to none of its slots";
+      }
+   }
+   /* What the code of another compiler says can be trusted if it is right for
+    * those which have a listing. */
+   return foreign ? "" : root_reads_differ(*listing, *code);
+}
+
+std::string
+stream_handles_wrong(const nvk_probe_shader &shader, bool foreign, uint32_t begin, uint32_t end,
+                     const std::vector<uint32_t> &handles)
 {
    std::vector<RootRead> listing, code;
-   if (!stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { listing.push_back({offset, bytes}); }))
-      return "there is no listing";
-   if (!stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { code.push_back({offset, bytes}); }))
-      return "there is no code";
-   return root_reads_differ(listing, code);
+   const bool listed = stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { listing.push_back({offset, bytes}); });
+   const bool coded = stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { code.push_back({offset, bytes}); });
+   return root_handles_wrong(listed ? &listing : nullptr, coded ? &code : nullptr, foreign, begin, end, handles);
+}
+
+std::string
+stream_root_reads_differ(const nvk_probe_shader &shader)
+{
+   return stream_handles_wrong(shader, false, 0, 0, {});
 }
 
 void
