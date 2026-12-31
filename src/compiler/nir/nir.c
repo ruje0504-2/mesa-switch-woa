@@ -32,12 +32,12 @@
 #include "util/half_float.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/u_printf.h"
 #include "util/u_qsort.h"
 #include "nir_builder.h"
 #include "nir_control_flow_private.h"
-#include "nir_worklist.h"
 
 #ifndef NDEBUG
 uint32_t nir_debug = 0;
@@ -1443,11 +1443,15 @@ nir_instr_free_and_dce_is_live(nir_instr *instr)
 static bool
 nir_instr_dce_add_dead_srcs_cb(nir_src *src, void *state)
 {
-   nir_instr_worklist *wl = state;
+   struct util_dynarray *dead = state;
 
    list_del(&src->use_link);
-   if (!nir_instr_free_and_dce_is_live(nir_def_instr(src->ssa)))
-      nir_instr_worklist_push_tail(wl, nir_def_instr(src->ssa));
+   if (!nir_instr_free_and_dce_is_live(nir_def_instr(src->ssa))) {
+      /* Without memory it stays in the shader, where nothing uses it. */
+      nir_instr **entry = util_dynarray_grow(dead, nir_instr *, 1);
+      if (entry)
+         *entry = nir_def_instr(src->ssa);
+   }
 
    /* Stop nir_instr_remove from trying to delete the link again. */
    src->ssa = NULL;
@@ -1456,9 +1460,9 @@ nir_instr_dce_add_dead_srcs_cb(nir_src *src, void *state)
 }
 
 static void
-nir_instr_dce_add_dead_ssa_srcs(nir_instr_worklist *wl, nir_instr *instr)
+nir_instr_dce_add_dead_ssa_srcs(struct util_dynarray *dead, nir_instr *instr)
 {
-   nir_foreach_src(instr, nir_instr_dce_add_dead_srcs_cb, wl);
+   nir_foreach_src(instr, nir_instr_dce_add_dead_srcs_cb, dead);
 }
 
 /**
@@ -1468,18 +1472,20 @@ nir_instr_dce_add_dead_ssa_srcs(nir_instr_worklist *wl, nir_instr *instr)
 nir_cursor
 nir_instr_free_and_dce(nir_instr *instr)
 {
-   nir_instr_worklist worklist;
-   nir_instr_worklist_init(&worklist);
+   /* Dead instructions in the order in which they are found.  There are hardly
+    * ever more than a few of them, and this happens for every instruction which
+    * a pass lowers: allocating memory each time would be much of the work.
+    */
+   nir_instr *few[16];
+   struct util_dynarray dead;
+   util_dynarray_init_from_stack(&dead, few, sizeof(few));
 
-   nir_instr_dce_add_dead_ssa_srcs(&worklist, instr);
+   nir_instr_dce_add_dead_ssa_srcs(&dead, instr);
    nir_cursor c = nir_instr_remove(instr);
 
-   struct exec_list to_free;
-   exec_list_make_empty(&to_free);
-
-   nir_instr *dce_instr;
-   while ((dce_instr = nir_instr_worklist_pop_head(&worklist))) {
-      nir_instr_dce_add_dead_ssa_srcs(&worklist, dce_instr);
+   for (unsigned i = 0; i < util_dynarray_num_elements(&dead, nir_instr *); i++) {
+      nir_instr *dce_instr = *util_dynarray_element(&dead, nir_instr *, i);
+      nir_instr_dce_add_dead_ssa_srcs(&dead, dce_instr);
 
       /* If we're removing the instr where our cursor is, then we have to
        * point the cursor elsewhere.
@@ -1490,12 +1496,11 @@ nir_instr_free_and_dce(nir_instr *instr)
          c = nir_instr_remove(dce_instr);
       else
          nir_instr_remove(dce_instr);
-      exec_list_push_tail(&to_free, &dce_instr->node);
    }
 
-   nir_instr_free_list(&to_free);
-
-   nir_instr_worklist_fini(&worklist);
+   util_dynarray_foreach(&dead, nir_instr *, dce_instr)
+      nir_instr_free(*dce_instr);
+   util_dynarray_fini(&dead);
 
    return c;
 }
