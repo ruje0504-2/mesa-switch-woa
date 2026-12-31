@@ -600,7 +600,8 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    nvk_tgd3d_gm20b_shader_query shader_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA};
    /* Every process asks for both paths, and NVK grants them for the chips
     * whose commands and shaders they consist of. Each can be left out for
-    * comparisons: any value but 1 does that. */
+    * comparisons: any value but 1 does that. A variable with nothing in it
+    * is like none. */
    auto request_gm20b = [](const wchar_t *name) {
       wchar_t setting[2] = {};
       const DWORD length = GetEnvironmentVariableW(name, setting, 2);

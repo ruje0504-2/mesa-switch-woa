@@ -3753,16 +3753,37 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
    return VK_SUCCESS;
 }
 
-static void contract()
-{
-   static constexpr const wchar_t *names[2] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM"};
-   wchar_t saved[2][16] = {};
-   bool present[2];
-   for (int i = 0; i < 2; i++) {
-      const DWORD length = GetEnvironmentVariableW(names[i], saved[i], 16);
-      CHECK(length < 16);
-      present[i] = length != 0;
+/* A variable of the environment, which is as it was in the end. */
+class Setting {
+   const wchar_t *const name;
+   wchar_t before[256] = {};
+   bool present; // With nothing in it, too.
+
+   DWORD get(wchar_t (&value)[256], bool &there) const
+   {
+      SetLastError(ERROR_SUCCESS);
+      const DWORD length = GetEnvironmentVariableW(name, value, 256);
+      CHECK(length < 256);
+      there = length || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+      return length;
    }
+public:
+   explicit Setting(const wchar_t *n) : name(n) { get(before, present); }
+   ~Setting() { set(present ? before : nullptr); }
+   Setting(const Setting &) = delete;
+   void set(const wchar_t *value) const { CHECK(SetEnvironmentVariableW(name, value) || !value); }
+   bool is(const wchar_t *value) const
+   {
+      wchar_t now[256] = {};
+      bool there;
+      get(now, there);
+      return value ? there && !wcscmp(now, value) : !there;
+   }
+};
+
+static void switches()
+{
+   const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), bindings(L"TGD3D_DIRECT_BINDINGS");
    VulkanAdapter adapter;
    adapter.nvk = true;
    adapter.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
@@ -3778,16 +3799,13 @@ static void contract()
       VkQueue queue;
       CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
    };
-   auto set = [&](const wchar_t *draw, const wchar_t *shader) {
-      CHECK(SetEnvironmentVariableW(names[0], draw) || !draw);
-      CHECK(SetEnvironmentVariableW(names[1], shader) || !shader);
-   };
+   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *b) { draw.set(d); shader.set(s); bindings.set(b); };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes"};
-   for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"1"}) {
+   for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
       for (int without = 0; without < 1 + 2 * 3; without++) { // Nothing, or one of the two in each way.
          const wchar_t *value[2] = {on, on};
          if (without) value[(without - 1) / 3] = off[(without - 1) % 3];
-         set(value[0], value[1]);
+         set(value[0], value[1], nullptr);
          for (int match = 0; match < 2; match++) {
             granted = match != 0;
             VkDeviceApi api;
@@ -3798,18 +3816,28 @@ static void contract()
          }
       }
    }
-   set(nullptr, nullptr);
    granted = true;
-   CHECK(SetEnvironmentVariableW(L"TGD3D_DIRECT_BINDINGS", L"0")); // No buffers for the shaders.
+   set(nullptr, nullptr, L"0"); // No buffers for the shaders.
    VkDeviceApi unbound;
    open(unbound);
    CHECK(asked[0] && asked[1] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload);
-   CHECK(SetEnvironmentVariableW(L"TGD3D_DIRECT_BINDINGS", nullptr));
+   set(nullptr, nullptr, nullptr);
    adapter.nvk = false; // Another driver is not asked.
    VkDeviceApi other;
    open(other);
    CHECK(!asked[0] && !asked[1] && !other.Gm20bDraw.bind && !other.GmShader.upload);
-   set(present[0] ? saved[0] : nullptr, present[1] ? saved[1] : nullptr);
+}
+
+/* The same whatever was set for this run, and that is still there after it. */
+static void contract()
+{
+   const Setting settings[] = {Setting(L"TGD3D_GM20B_DRAW"), Setting(L"TGD3D_GM20B_UAM"), Setting(L"TGD3D_DIRECT_BINDINGS")};
+   for (const wchar_t *preset : {static_cast<const wchar_t *>(nullptr), L"", L"0", L"1", L"something else"}) {
+      for (auto &s : settings) s.set(preset);
+      switches();
+      for (auto &s : settings) CHECK(s.is(preset));
+   }
+   std::puts("PASS: direct draws and native shaders are asked for unless one is switched off; bindings, other drivers, refusals and presets (CPU control)");
 }
 }
 

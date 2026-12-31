@@ -23,7 +23,7 @@ struct GmCompiler {
 #ifndef TGD3D_GM20B_TEST_BACKEND
    tg_worker worker = {};
    bool unavailable = false;
-   ~GmCompiler() { tg_close(&worker, false); }
+   ~GmCompiler() { tg_close(&worker); }
 #endif
 
    GmResult run(const uint32_t *words, uint32_t count, bool vertex, tgd3d_gm20b_program *out)
@@ -46,9 +46,9 @@ struct GmCompiler {
       case TG_ANSWER_LOST: break;
       }
       /* Process creation denied, helper missing, gone or of another version.
-       * Do not retry on every shader. No wait during device teardown. */
+       * Do not retry on every shader. */
       unavailable = true;
-      tg_close(&worker, false);
+      tg_close(&worker);
       return GmResult::Failed;
 #endif
    }
