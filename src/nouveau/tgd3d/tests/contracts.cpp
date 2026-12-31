@@ -2040,6 +2040,81 @@ static void rotated_views()
    std::puts("PASS: rotated cached/deferred views die before their image and memory");
 }
 
+/* The clears which have to be recorded before buffers change places can lose
+ * the device, and it may have been lost before. Then every buffer keeps its
+ * storage, with its owner at the runtime, and nobody hears of a success. */
+static void lost_rotation_contract()
+{
+   static std::vector<HANDLE> released;
+   static VkResult failure;
+   const auto runtime = [](unsigned i) { return handle<HANDLE>(0x200 + i); };
+   const struct { HRESULT before; VkResult commands, view; UINT count; } cases[] = {
+      {S_OK, VK_SUCCESS, VK_SUCCESS, 3}, {S_OK, VK_SUCCESS, VK_SUCCESS, 1},
+      {DXGI_ERROR_DEVICE_RESET, VK_SUCCESS, VK_SUCCESS, 3}, {D3DDDIERR_DEVICEREMOVED, VK_SUCCESS, VK_SUCCESS, 1},
+      {DXGI_ERROR_DEVICE_REMOVED, VK_SUCCESS, VK_SUCCESS, 0}, {S_OK, VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, 3},
+      {S_OK, VK_SUCCESS, VK_ERROR_OUT_OF_HOST_MEMORY, 3}, {S_OK, VK_SUCCESS, VK_ERROR_OUT_OF_DEVICE_MEMORY, 2},
+      {S_OK, VK_SUCCESS, VK_ERROR_UNKNOWN, 3}, {S_OK, VK_SUCCESS, VK_ERROR_DEVICE_LOST, 3},
+   };
+   for (const auto &c : cases) for (const bool rendering : {false, true}) {
+      reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+      dev.nvk = true; dev.interfaceVersion = D3D11_1_DDI_INTERFACE_VERSION; dev.pagingQueue = 0x40; dev.pagingFence = 0x41;
+      dev.kt.pfnAllocateCb = [](HANDLE, D3DDDICB_ALLOCATE *a) APIENTRY -> HRESULT {
+         a->pAllocationInfo2->hAllocation = 0x60 + UINT(uintptr_t(a->hResource)); return S_OK;
+      };
+      dev.kt.pfnMakeResidentCb = [](HANDLE, D3DDDI_MAKERESIDENT *a) APIENTRY -> HRESULT { a->PagingFenceValue = 0; return S_OK; };
+      dev.kt.pfnDeallocateCb = [](HANDLE, const D3DDDICB_DEALLOCATE *a) APIENTRY -> HRESULT { released.push_back(a->hResource); return S_OK; };
+      const D3D10DDI_MIPINFO mip = {64, 32, 1, 64, 32, 1};
+      D3D10DDIARG_CREATERESOURCE desc = {};
+      desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; desc.Usage = D3D10_DDI_USAGE_DEFAULT;
+      desc.BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT; desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+      Resource buffers[3]; View views[3]; DXGI_DDI_HRESOURCE resources[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         Resource &r = buffers[i]; r.dev = &dev; r.kind = ResKind::Image; r.hRT.handle = runtime(i); r.width = 64; r.height = 32;
+         CHECK(runtime_shared_create(&dev, &desc, r.hRT, &r.storage.runtime, &r.pitch) == S_OK);
+         r.storage.image = handle<VkImage>(700 + i); r.storage.layoutReady = true;
+         View &v = views[i]; v.dev = &dev; v.res = &r; v.type = ViewType::RTV; v.width = 64; v.height = 32; v.layers = 1;
+         resources[i] = (DXGI_DDI_HRESOURCE)&r;
+      }
+      failure = c.commands;
+      dev.vk.AllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo *, VkCommandBuffer *out) VKAPI_CALL {
+         *out = failure ? VK_NULL_HANDLE : handle<VkCommandBuffer>(0x100); return failure;
+      };
+      if (rendering && !failure) { // A pass is open, in a recording which has begun.
+         CHECK(cmd_begin(&dev)); dev.rendering = true;
+      }
+      static VkResult view; view = c.view;
+      dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *, VkImageView *out) VKAPI_CALL {
+         *out = view ? VK_NULL_HANDLE : (VkImageView)info->image; return view;
+      };
+      static unsigned cleared; cleared = 0;
+      dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
+         CHECK(info->pColorAttachments->imageView == handle<VkImageView>(701)); ++cleared; // Where it was when it was cleared.
+      };
+      dev.pendingClears.push_back({&views[1], {}, VK_IMAGE_ASPECT_COLOR_BIT});
+      dev.lost = c.before; dev.dirty = 0;
+      DXGI1_1_DDI_BASE_FUNCTIONS table = {}; dxgi_fill_table(&table, true);
+      DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES rotate = {};
+      rotate.hDevice = (DXGI_DDI_HDEVICE)&dev; rotate.Resources = c.count; rotate.pResources = resources;
+      const bool lost = FAILED(c.before) || c.commands || c.view, moved = !lost && c.count > 1;
+      const HRESULT hr = table.pfnRotateResourceIdentities(&rotate);
+      CHECK(lost ? hr == dev.lost && FAILED(hr) : hr == S_OK && SUCCEEDED(dev.lost));
+      if (FAILED(c.before)) CHECK(hr == c.before && !setErrorCalls && dev.pendingClears.size() == 1 && dev.rendering == rendering);
+      else CHECK(setErrorCalls == unsigned(lost) && (!lost || lastError == D3DDDIERR_DEVICEREMOVED));
+      CHECK(cleared == unsigned(moved) && !submissions && !cpuWaits);
+      CHECK(((dev.dirty & DIRTY_GRAPHICS_UAVS) != 0) == moved || dev.cmd); // A new recording needs all.
+      const uint32_t order[] = {moved ? (0 + 1) % c.count : 0u, moved ? (1 + 1) % c.count : 1u, moved && c.count == 3 ? 0u : 2u};
+      for (unsigned i = 0; i < 3; ++i)
+         CHECK(buffers[i].storage.image == handle<VkImage>(700 + order[i]) && buffers[i].hRT.handle == runtime(i) &&
+               runtime_allocation(buffers[i].storage.runtime) == 0x260 + order[i]);
+      released.clear(); // Through the buffer which has it now.
+      for (Resource &r : buffers) { CHECK(runtime_destroy(r.storage.runtime) == S_OK); r.storage.runtime = nullptr; }
+      CHECK(released == std::vector<HANDLE>({runtime(0), runtime(1), runtime(2)}));
+      dev.rendering = false; dev.pendingClears.clear();
+   }
+   std::puts("PASS: buffers of a chain change places after what was recorded for them, or not at all if the device is lost before or by that (CPU control)");
+}
+
 /* Textures and views come and go while a game draws. In whatever order that
  * happens, a Vulkan view has to outlive the commands which use it and to go
  * before its image. The end of something must not disturb the open render pass
@@ -6888,7 +6963,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
-   rotated_views(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
+   rotated_views(); lost_rotation_contract(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();
    independent_blend_contract();

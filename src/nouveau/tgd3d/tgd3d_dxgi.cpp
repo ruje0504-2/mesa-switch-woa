@@ -8,6 +8,7 @@
  * and the scheduled panel flip latches it at vertical blank.
  */
 #include "tgd3d.h"
+#include <d3d9.h> /* S_NOT_RESIDENT, S_RESIDENT_IN_SHARED_MEMORY */
 
 namespace tgd3d {
 
@@ -545,6 +546,8 @@ static HRESULT APIENTRY QueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDEN
    if (!args || !args->hDevice || (args->Resources && (!args->pResources || !args->pStatus)))
       return E_INVALIDARG;
    Device *dev = DD(args->hDevice);
+   if (FAILED(dev->lost)) return dev->lost;
+   HRESULT result = S_OK; /* Of the worst one. */
    for (SIZE_T i = 0; i < args->Resources; i++) {
       Resource *res = DR(args->pResources[i]);
       if (!res || res->dev != dev)
@@ -566,23 +569,34 @@ static HRESULT APIENTRY QueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDEN
       HRESULT hr = dev->kt.pfnQueryResidencyCb(dev->hRTDevice.handle, &query);
       if (FAILED(hr))
          return hr;
-      args->pStatus[i] = status == D3DDDI_RESIDENCYSTATUS_NOTRESIDENT ?
-         DXGI_DDI_RESIDENCY_EVICTED_TO_DISK : status == D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY ?
-         DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY : DXGI_DDI_RESIDENCY_FULLY_RESIDENT;
+      switch (status) {
+      case D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY: break;
+      case D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY:
+         args->pStatus[i] = DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY;
+         if (result == S_OK) result = S_RESIDENT_IN_SHARED_MEMORY;
+         break;
+      case D3DDDI_RESIDENCYSTATUS_NOTRESIDENT:
+         args->pStatus[i] = DXGI_DDI_RESIDENCY_EVICTED_TO_DISK;
+         result = S_NOT_RESIDENT;
+         break;
+      default: return E_FAIL;
+      }
    }
-   return S_OK;
+   return result;
 }
 
 /* Moves storage between the logical buffers of a flip chain. Pure
- * bookkeeping: no pixels move and nothing waits for the GPU. */
+ * bookkeeping: no pixels move and nothing waits for the GPU. Without success
+ * they all stay as they are. */
 static HRESULT APIENTRY RotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *args)
 {
    if (!args || !args->hDevice || (args->Resources && !args->pResources))
       return E_INVALIDARG;
    const UINT count = args->Resources;
+   Device *dev = DD(args->hDevice);
+   if (FAILED(dev->lost)) return dev->lost;
    if (count <= 1)
       return S_OK;
-   Device *dev = DD(args->hDevice);
    HRESULT hr = S_OK;
    Resource *first = DR(args->pResources[0]);
    for (UINT i = 0; i < count && SUCCEEDED(hr); i++) {
@@ -602,9 +616,13 @@ static HRESULT APIENTRY RotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_ID
    }
    if (SUCCEEDED(hr)) {
       /* Recorded clears and the open render pass name views, and a view
-       * follows its resource to the new storage. */
+       * follows its resource to the new storage. Whatever goes wrong there
+       * loses the device. */
       flush_pending_clears(dev, nullptr);
       end_rendering(dev);
+      hr = dev->lost;
+   }
+   if (SUCCEEDED(hr)) {
       const ImageStorage head = first->storage;
       for (UINT i = 0; i + 1 < count; i++)
          DR(args->pResources[i])->storage = DR(args->pResources[i + 1])->storage;
