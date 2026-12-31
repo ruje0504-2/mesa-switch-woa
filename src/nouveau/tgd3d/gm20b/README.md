@@ -75,13 +75,16 @@ spawning the helper is unavailable, use the normal path.
   for this lifetime. The client waits up to 400 ms for the worker handshake
   and 80 ms for a compilation reply. If that is not enough the regular path
   compiles this shader, and also the ones after it, without another wait,
-  until the worker has caught up.
+  until the worker has caught up. If ten seconds go by without a handshake
+  or a reply, the next request ends the worker and disables further ones.
 * The worker is created in a job of its own, which ends it as soon as the
   last device is destroyed or the client process is gone, even in the middle
   of a compilation. Teardown does not wait for that. A compilation which
   takes more than ten seconds ends the worker from inside, whether or not
-  there is another request, and the next request finds that out. Without a
-  job there is no worker, and the regular path compiles all shaders.
+  there is another request, and the next request finds that out. A worker
+  which hangs earlier, while the system starts it, remains until the next
+  request or the end of the last device. Without a job there is no worker,
+  and the regular path compiles all shaders.
 * Up to 256 tokens, 16 registers per side, 16 temporaries, 48 instructions
   before lowering, 32 immediate vectors including generated bounds.
   D3D b0 through b13 map to Maxwell c2 through c15. VS declarations

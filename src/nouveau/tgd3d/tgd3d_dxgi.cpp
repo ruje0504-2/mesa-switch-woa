@@ -569,7 +569,11 @@ static HRESULT APIENTRY QueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDEN
       HRESULT hr = dev->kt.pfnQueryResidencyCb(dev->hRTDevice.handle, &query);
       if (FAILED(hr))
          return hr;
-      switch (status) {
+      /* A value which the DDI does not define is more than the type can have. */
+      UINT state;
+      static_assert(sizeof(state) == sizeof(status));
+      memcpy(&state, &status, sizeof(state));
+      switch (state) {
       case D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY: break;
       case D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY:
          args->pStatus[i] = DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY;

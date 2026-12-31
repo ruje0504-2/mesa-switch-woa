@@ -12,6 +12,7 @@ struct tg_worker {
    /* The worker owes the answer to it, or its greeting. Until that has come
     * the mailbox is not touched and nobody waits another time. */
    bool owes;
+   ULONGLONG since; /* In 100 ns, without the time in which the machine slept. */
 };
 
 enum tg_answer {
@@ -24,20 +25,32 @@ enum tg_answer {
 /* A game may start the worker while it loads its levels from the same disk,
  * and the disk may have to bring back its memory at any time. No thread waits
  * longer than this for it, but an answer which takes longer is not the last.
- * A worker which does not get to an end leaves by itself, see tg_serve(). */
+ * After TG_WAIT_END it is, for its greeting as for any other. A worker which
+ * is busy with a shader for so long also leaves by itself, see tg_serve(), but
+ * one which hangs before it gets there cannot. All of them in milliseconds. */
 #ifndef TG_WAIT_ANSWER
 #define TG_WAIT_GREETING 400u
 #define TG_WAIT_ANSWER 80u
+#define TG_WAIT_END 10000u
 #endif
+
+static void tg_owes(struct tg_worker *w)
+{
+   w->owes = true;
+   QueryUnbiasedInterruptTime(&w->since);
+}
 
 /* Takes in what the worker owes. Whether that is still wanted or came too late
  * for its question, it has to be the answer to it before there is another. */
 static enum tg_answer tg_await(struct tg_worker *w, DWORD timeout)
 {
    const HANDLE wait[] = { w->pass[2], w->process };
+   ULONGLONG now;
    switch (WaitForMultipleObjects(2, wait, FALSE, timeout)) {
    case WAIT_OBJECT_0: break;
-   case WAIT_TIMEOUT: return TG_ANSWER_LATE;
+   case WAIT_TIMEOUT:
+      QueryUnbiasedInterruptTime(&now);
+      return now - w->since < TG_WAIT_END * 10000ull ? TG_ANSWER_LATE : TG_ANSWER_LOST;
    default: return TG_ANSWER_LOST;
    }
    MemoryBarrier();
@@ -118,7 +131,7 @@ static enum tg_answer tg_open(struct tg_worker *w)
    free(si.lpAttributeList);
    if (!ok) return TG_ANSWER_LOST;
    w->process = pi.hProcess;
-   w->owes = true;
+   tg_owes(w);
    CloseHandle(pi.hThread);
    for (int i = 0; i < 3; ++i)
       SetHandleInformation(w->pass[i], HANDLE_FLAG_INHERIT, 0);
@@ -151,7 +164,7 @@ static enum tg_answer tg_request(struct tg_worker *w, const uint32_t *words, uin
    if (n)
       memcpy(m->tokens, words, n * sizeof(uint32_t));
    MemoryBarrier();
-   w->owes = true;
+   tg_owes(w);
    if (!SetEvent(w->pass[1])) return TG_ANSWER_LOST;
    if ((answer = tg_await(w, TG_WAIT_ANSWER)) != TG_ANSWER_PROGRAM) return answer;
    *backend = m->ticks;

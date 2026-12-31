@@ -52,7 +52,9 @@ int main()
    if (!DuplicateHandle(GetCurrentProcess(), worker.process, GetCurrentProcess(), &process, SYNCHRONIZE, FALSE, 0))
       return 2;
    tg_close(&worker);
-   if (WaitForSingleObject(process, 2500) != WAIT_OBJECT_0) return 2;
+   const bool ended = WaitForSingleObject(process, 2500) == WAIT_OBJECT_0;
+   CloseHandle(process);
+   if (!ended) return 2;
    if (!valid) return 3;
    std::printf("PASS ARM64 compiler requests=%u cache=448 fallback=1\n", requests);
 }
