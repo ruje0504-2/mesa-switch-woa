@@ -4470,10 +4470,19 @@ __declspec(noinline) static void TestPagingDispatch(const DXGKRNL_INTERFACE *dxg
         sizeof(pool_payload.Header)+sizeof(UINT),sizeof(UINT),0};
     pool_submit.DmaBufferSize=sizeof(UINT);
     pool_submit.DmaBufferUmdPrivateDataSize=pool_payload.Header.size;
-    CHECK(ddi.DxgkDdiSubmitCommandVirtual(&e,&pool_submit)==STATUS_SUCCESS && PoolsInUse()==pools+2);
-    CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_INVALID_ADDRESS && !q.Current.Expected &&
-          !e.Active && e.LastCompletedFence==107 && hw.reads+hw.writes==accesses && interrupts==before+6);
-    CHECK(TgGpuResetWorkQueue(&q,NULL,&power,&clock)==STATUS_SUCCESS && PoolsInUse()==pools);
+    /* Its headers reach into the same page: once with them, once without. */
+    struct tg_gpu_texture_pool_range *headers=
+        &((TG_GPU_CONTEXT *)context.hContext)->TexturePool[TG_GPU_PROGRAM_3D][TG_GPU_TEXTURE_HEADERS];
+    const struct tg_gpu_texture_pool_range saved_headers=*headers;
+    for(UINT round=0;round<2;++round) {
+        if(round)memset(headers,0,sizeof(*headers));
+        CHECK(ddi.DxgkDdiSubmitCommandVirtual(&e,&pool_submit)==STATUS_SUCCESS && PoolsInUse()==pools+2);
+        CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_INVALID_ADDRESS && !q.Current.Expected &&
+              !e.Active && e.LastCompletedFence==107 && hw.reads+hw.writes==accesses && interrupts==before+6);
+        CHECK(TgGpuResetWorkQueue(&q,NULL,&power,&clock)==STATUS_SUCCESS && PoolsInUse()==pools);
+        if(!round)CHECK(TgGpuResumeWorkQueue(&q,&power)==STATUS_SUCCESS);
+    }
+    *headers=saved_headers;
     leaf[8]=saved_pte;
     CHECK(TgGpuResumeWorkQueue(&q,&power)==STATUS_SUCCESS);
     /* An I2M packet cannot write an otherwise valid read-only USER page. */
@@ -4950,8 +4959,89 @@ static __declspec(noinline) VOID TestQueuedProgramState(const DXGKRNL_INTERFACE 
     hw.gpu_fence=q.Current.Expected;expected_fence=expected_driver_fence=302;notify_references=0;
     CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_SUCCESS);
     CHECK(e.LastCompletedFence==302 && interrupts==before+3 && !c->References);
+    /* Draws without a macro read the state of preceding submissions, too:
+     * whatever this context has must be mapped when they run. Its headers
+     * move away from the pages of the vertex program first. */
+    static const struct {UINT Count,Words[4];} raw_draws[]={
+        {4,{0x2003055d,0,0xa000,1}},
+        {1,{0x8003035e}},               /* DRAW_VERTEX_ARRAY */
+        {3,{0x2002035d,0,3}},           /* SET_VERTEX_ARRAY_START and the draw. */
+        {2,{0x60010000|(NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST>>2),0x40030000}},
+    };
+    static const UINT needed[]={24 /* CB0 */,10 /* headers */,9 /* samplers */,7,8 /* program */};
+    struct {struct tg_gpu_submit_request Header;UINT Words[4];} raw;
+    struct tg_gpu_clock clock={0};
+    UINT raw_fence=302;
+    CHECK(tg_gpu_pte_4k(0x80014000,true,true,&leaf[10]));
+    /* Textures of the compute shaders do not matter. */
+    c->TexturePool[TG_GPU_PROGRAM_COMPUTE][TG_GPU_TEXTURE_HEADERS]=
+        c->TexturePool[TG_GPU_PROGRAM_COMPUTE][TG_GPU_TEXTURE_SAMPLERS]=
+            (struct tg_gpu_texture_pool_range){0xb000,0xb020};
+    submit.pDmaBufferPrivateData=&raw;
+    for(UINT i=0;i<RTL_NUMBER_OF(raw_draws);++i) {
+        const UINT bytes=raw_draws[i].Count*sizeof(UINT);
+        raw.Header=(struct tg_gpu_submit_request){TG_GPU_SUBMIT_ABI,sizeof(raw.Header)+bytes,bytes,0};
+        RtlCopyMemory(raw.Words,raw_draws[i].Words,bytes);
+        submit.DmaBufferSize=bytes;
+        submit.DmaBufferPrivateDataSize=submit.DmaBufferUmdPrivateDataSize=raw.Header.size;
+        submit.SubmissionFenceId=++raw_fence;
+        for(UINT page=0;i && page<RTL_NUMBER_OF(needed);++page) {
+            const UINT64 saved=leaf[needed[page]];
+            const UINT accesses=hw.reads+hw.writes;
+            leaf[needed[page]]=0;
+            CHECK(TgGpuDdiSubmitCommandVirtual(&e,&submit)==STATUS_SUCCESS && c->References==1);
+            CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_INVALID_ADDRESS && !q.Current.Expected &&
+                  !e.Active && e.LastCompletedFence==raw_fence-1 && hw.reads+hw.writes==accesses);
+            CHECK(TgGpuResetWorkQueue(&q,NULL,&power,&clock)==STATUS_SUCCESS && !c->References);
+            CHECK(TgGpuResumeWorkQueue(&q,&power)==STATUS_SUCCESS);
+            leaf[needed[page]]=saved;
+        }
+        CHECK(TgGpuDdiSubmitCommandVirtual(&e,&submit)==STATUS_SUCCESS && c->References==1);
+        CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_PENDING);
+        hw.gpu_fence=q.Current.Expected;expected_fence=expected_driver_fence=raw_fence;
+        CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_SUCCESS);
+        CHECK(e.LastCompletedFence==raw_fence && !c->References);
+    }
+    CHECK(interrupts==before+3+RTL_NUMBER_OF(raw_draws));
+    /* Constants and textures may be missing altogether, as in the KMD's own
+     * diagnostic draw, but not the program region. */
+    static const struct {UINT Count,Words[7];NTSTATUS Status;} bare_draws[]={
+        {1,{0x8003035e},STATUS_INVALID_PARAMETER},
+        {7,{0x20020582,1,0,0x80110810,0x20010811,0x7fb0,0x8003035e},STATUS_PENDING},
+        {1,{0x8003035e},STATUS_PENDING},
+    };
+    struct {struct tg_gpu_submit_request Header;UINT Words[7];} bare;
+    DXGKARG_CREATECONTEXT create_bare={.EngineAffinity=1,.Flags.VirtualAddressing=1};
+    CHECK(TgGpuDdiCreateContext(device.hDevice,&create_bare)==STATUS_SUCCESS);
+    TG_GPU_CONTEXT *b=create_bare.hContext;root.hContext=b;
+    TgGpuDdiSetRootPageTable(&e,&root);CHECK(b->Root.Valid);
+    leaf[24]=leaf[10]=leaf[9]=0;
+    submit.hContext=notify_context=b;submit.pDmaBufferPrivateData=&bare;
+    for(UINT i=0;i<RTL_NUMBER_OF(bare_draws);++i) {
+        const UINT bytes=bare_draws[i].Count*sizeof(UINT);
+        bare.Header=(struct tg_gpu_submit_request){TG_GPU_SUBMIT_ABI,sizeof(bare.Header)+bytes,bytes,0};
+        RtlCopyMemory(bare.Words,bare_draws[i].Words,bytes);
+        submit.DmaBufferSize=bytes;
+        submit.DmaBufferPrivateDataSize=submit.DmaBufferUmdPrivateDataSize=bare.Header.size;
+        submit.SubmissionFenceId=++raw_fence;
+        CHECK(TgGpuDdiSubmitCommandVirtual(&e,&submit)==STATUS_SUCCESS && b->References==1);
+        CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==bare_draws[i].Status);
+        if(bare_draws[i].Status!=STATUS_PENDING) {
+            --raw_fence;
+            CHECK(!q.Current.Expected && !e.Active && e.LastCompletedFence==raw_fence);
+            CHECK(TgGpuResetWorkQueue(&q,NULL,&power,&clock)==STATUS_SUCCESS && !b->References);
+            CHECK(TgGpuResumeWorkQueue(&q,&power)==STATUS_SUCCESS);
+            continue;
+        }
+        hw.gpu_fence=q.Current.Expected;expected_fence=expected_driver_fence=raw_fence;
+        CHECK(TgGpuServiceWorkQueue(&q,&io,&power)==STATUS_SUCCESS);
+        CHECK(e.LastCompletedFence==raw_fence && !b->References && !b->Cb0End &&
+              !b->TexturePool[TG_GPU_PROGRAM_3D][TG_GPU_TEXTURE_HEADERS].end);
+    }
+    CHECK(interrupts==before+5+RTL_NUMBER_OF(raw_draws));
     notify_engine=NULL;notify_context=NULL;
     CHECK(TgGpuStopWorkQueue(&q)==STATUS_SUCCESS);e.HardwareOwner=NULL;
+    CHECK(TgGpuDdiDestroyContext(b)==STATUS_SUCCESS);
     CHECK(TgGpuDdiDestroyContext(c)==STATUS_SUCCESS && TgGpuDdiDestroyDevice(device.hDevice)==STATUS_SUCCESS);
     CHECK(TgGpuDdiDestroyProcess(&e,process.hKmdProcess)==STATUS_SUCCESS && TgGpuStopContextEngine(&e)==STATUS_SUCCESS);
     for(UINT i=0;i<64;++i)CHECK(!pool_used[i] && !memory_used[i]);
@@ -6378,6 +6468,12 @@ void start(void)
         .requires_program=1u << TG_GPU_PROGRAM_3D,.required_compute_slm_per_tpc=0x10000,
         .requires_texture_pool={[TG_GPU_PROGRAM_3D]={true,true}}};
     const struct tg_gpu_command_info scratch={.required_compute_slm_per_tpc=0x10000};
+    /* CB0, texture headers and samplers one by one: what a draw without a
+     * macro may read, and what one with a macro must have. */
+    static const struct tg_gpu_command_info inherits[]={
+        {.may_use_cb0=true},{.may_use_texture_pool={true,false}},{.may_use_texture_pool={false,true}},
+        {.requires_cb0=true},{.requires_texture_pool={[TG_GPU_PROGRAM_3D]={true,false}}},
+        {.requires_texture_pool={[TG_GPU_PROGRAM_3D]={false,true}}}};
     struct tg_gpu_power power={.owned=true,.ready=true,.stage=TG_GPU_STAGE_READY,
         .pmic_address=0x33,.original_enable=0x40,.original_voltage=50};
     struct tg_gpu_clock clock={0};
@@ -6572,6 +6668,27 @@ void start(void)
     CHECK(TgGpuActivateContextWork(&e,&blocked,&call)==STATUS_INVALID_PARAMETER && !blocked.Expected);
     CHECK(TgGpuCancelCapturedWork(&e,&blocked)==STATUS_SUCCESS && !c->References);
     c->Root.VaLimit=saved_limit;
+    for(i=0;i<TG_GPU_TEXTURE_POOLS;++i) /* Those of compute shaders do not matter. */
+        c->TexturePool[TG_GPU_PROGRAM_COMPUTE][i]=(struct tg_gpu_texture_pool_range){0x10000,saved_limit+1};
+    for(i=0;i<RTL_NUMBER_OF(inherits);++i) {
+        UINT64 *end=i%3?&c->TexturePool[TG_GPU_PROGRAM_3D][i%3-1].end:&c->Cb0End;
+        const UINT64 saved=*end;
+        for(UINT beyond=2;beyond--;) {
+            *end=saved_limit+beyond;
+            CHECK(TgGpuCaptureContextWork(&e,&submit,&inherits[i],&blocked)==STATUS_SUCCESS);
+            const NTSTATUS status=TgGpuActivateContextWork(&e,&blocked,&inherits[i]);
+            if(beyond) {
+                CHECK(status==(i%3?STATUS_INVALID_PARAMETER:STATUS_DEVICE_NOT_READY) &&
+                      !blocked.Expected && !e.Active);
+                CHECK(TgGpuCancelCapturedWork(&e,&blocked)==STATUS_SUCCESS && !c->References);
+            } else {
+                CHECK(status==STATUS_SUCCESS && blocked.Expected);
+                CHECK(NT_SUCCESS(TgGpuRetireContextWork(&e,&blocked,NULL,NULL)) && !c->References);
+            }
+        }
+        *end=saved;
+    }
+    memset(c->TexturePool[TG_GPU_PROGRAM_COMPUTE],0,sizeof(c->TexturePool[TG_GPU_PROGRAM_COMPUTE]));
     CHECK(TgGpuCaptureContextWork(&e,&submit,&call,&blocked)==STATUS_SUCCESS);
     CHECK(TgGpuCancelCapturedWork(&e,&blocked)==STATUS_SUCCESS && !c->References);
     root.Address.SegmentOffset=sizeof(table)-PAGE_SIZE;root.NumEntries=TG_GPU_TABLE_ENTRIES;
@@ -6605,6 +6722,17 @@ void start(void)
     CHECK(TgGpuCaptureContextWork(&e,&submit,&call,&blocked)==STATUS_SUCCESS);
     CHECK(TgGpuActivateContextWork(&e,&blocked,&call)==STATUS_INVALID_PARAMETER && !blocked.Expected);
     CHECK(TgGpuCancelCapturedWork(&e,&blocked)==STATUS_SUCCESS && !c->References);
+    for(i=0;i<RTL_NUMBER_OF(inherits);++i) { /* Nothing of it is there. */
+        CHECK(TgGpuCaptureContextWork(&e,&submit,&inherits[i],&blocked)==STATUS_SUCCESS);
+        const NTSTATUS status=TgGpuActivateContextWork(&e,&blocked,&inherits[i]);
+        if(i<3) {
+            CHECK(status==STATUS_SUCCESS && blocked.Expected);
+            CHECK(NT_SUCCESS(TgGpuRetireContextWork(&e,&blocked,NULL,NULL)) && !c->References);
+        } else {
+            CHECK(status==STATUS_INVALID_PARAMETER && !blocked.Expected && !e.Active);
+            CHECK(TgGpuCancelCapturedWork(&e,&blocked)==STATUS_SUCCESS && !c->References);
+        }
+    }
     /* Cancellation before any hardware attempt performs no MMIO and does not
      * manufacture a completed submission fence either.
      */

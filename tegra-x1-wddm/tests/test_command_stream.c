@@ -610,6 +610,65 @@ static void test_program_regions(void)
     assert(checks.next == 1 && programs.graphics_enabled == (1u << 1));
 }
 
+/* A draw without a macro reads what a preceding submission has set, unless
+ * its own has done that before it. Only the programs have to be there. */
+static void test_raw_draws(void)
+{
+    const struct tg_gpu_command_va va = {1ull << 33, 0, 0};
+    static const struct {
+        uint32_t words[4], count;
+        bool draws;
+    } packets[] = {
+        {{IMMD(0, NVB197_DRAW_VERTEX_ARRAY, 3)}, 1, true},
+        {{INCR(0, NVB197_DRAW_INDEX_BUFFER, 1), 3}, 2, true},
+        {{INCR(0, NVB197_SET_VERTEX_ARRAY_START, 2), 0, 3}, 3, true},
+        {{INCR(0, NVB197_SET_INDEX_BUFFER_F, 2), 0, 3}, 3, true},
+        {{NONINCR(0, NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST, 2), 0x40030000, 0x40030003}, 3, true},
+        {{INCR(0, NVB197_DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST, 1), 0x40030000}, 2, true},
+        {{ONEINCR(0, NVB197_DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_FIRST, 1), 0x40030000}, 2, true},
+        {{IMMD(0, NVB197_DRAW_INDEX_BUFFER8_BEGIN_END_INSTANCE_SUBSEQUENT, 0)}, 1, true},
+        {{INCR(0, NVB197_SET_VERTEX_ARRAY_START, 1), 7}, 2, false},
+        {{INCR(0, NVB197_SET_INDEX_BUFFER_F, 1), 7}, 2, false},
+        {{IMMD(0, NVB197_BEGIN, 4), IMMD(0, NVB197_END, 0)}, 2, false},
+    };
+    const uint32_t program[] = {INCR(0, NVB197_SET_PROGRAM_REGION_A, 2), 0, 0x40000};
+    const uint32_t headers[] = {INCR(0, NVB197_SET_TEX_HEADER_POOL_A, 3), 0, 0x4000, 1};
+    const uint32_t samplers[] = {INCR(0, NVB197_SET_TEX_SAMPLER_POOL_A, 3), 0, 0x6000, 1};
+    const uint32_t cb0[] = {
+        INCR(0, TG_GPU_NVK_MME_CB0_ADDR_HI, 2), 0, 0x10000,
+        ONEINCR(0, NVB197_CALL_MME_MACRO(NVK_MME_SELECT_CB0), 1), 0,
+    };
+    struct tg_gpu_command_info info;
+    for (unsigned i = 0; i < sizeof(packets) / sizeof(packets[0]); i++) {
+        for (unsigned set = 0; set < 16; set++) {
+            for (unsigned order = 0; order < 3; order++) { /* The draw behind, before, or both. */
+                /* CB0 can only be set together with the macros. */
+                uint32_t words[sizeof(tg_gpu_nvk_mme_init) / 4 + 32];
+                size_t n = 0;
+#define PUT(from, bytes) (memcpy(words + n, from, bytes), n += (bytes) / 4)
+                if (set & 8) PUT(tg_gpu_nvk_mme_init, sizeof(tg_gpu_nvk_mme_init));
+                if (order) PUT(packets[i].words, packets[i].count * 4);
+                if (set & 1) PUT(program, sizeof(program));
+                if (set & 2) PUT(headers, sizeof(headers));
+                if (set & 4) PUT(samplers, sizeof(samplers));
+                if (set & 8) PUT(cb0, sizeof(cb0));
+                if (order != 1) PUT(packets[i].words, packets[i].count * 4);
+#undef PUT
+                assert(n <= sizeof(words) / 4);
+                assert(tg_gpu_inspect_command_stream(words, n * 4, &va, &info));
+                const unsigned missing = !packets[i].draws ? 0 : order ? 15 : ~set & 15;
+                assert(info.requires_program == (missing & 1 ? 1u << TG_GPU_PROGRAM_3D : 0));
+                assert(info.may_use_texture_pool[TG_GPU_TEXTURE_HEADERS] == !!(missing & 2) &&
+                       info.may_use_texture_pool[TG_GPU_TEXTURE_SAMPLERS] == !!(missing & 4));
+                assert(info.may_use_cb0 == !!(missing & 8) && !info.requires_cb0 && !info.requires_mme);
+                for (unsigned engine = 0; engine < TG_GPU_PROGRAM_ENGINES; engine++)
+                    for (unsigned pool = 0; pool < TG_GPU_TEXTURE_POOLS; pool++)
+                        assert(!info.requires_texture_pool[engine][pool]);
+            }
+        }
+    }
+}
+
 static void test_shader_local_memory(void)
 {
     const struct tg_gpu_command_va va = {0x100080000, 0x100020000, 0x100030000};
@@ -1094,6 +1153,7 @@ int main(void)
     test_depth_targets();
     test_constant_buffers();
     test_program_regions();
+    test_raw_draws();
     test_shader_local_memory();
     test_captured_qmd();
     test_host_methods();

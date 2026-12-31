@@ -127,7 +127,7 @@ static bool same_info(const struct tg_gpu_command_info *a, const struct tg_gpu_c
     return SAME(va_end) && SAME(reserved_base) && SAME(programs) && SAME(texture_pool) &&
            SAME(requires_texture_pool) && SAME(compute_slm) && SAME(required_compute_slm_per_tpc) &&
            SAME(requires_program) && SAME(uploads_mme) && SAME(requires_mme) && SAME(requires_cb0) &&
-           SAME(has_qmd) && SAME(cb0_end);
+           SAME(may_use_cb0) && SAME(may_use_texture_pool) && SAME(has_qmd) && SAME(cb0_end);
 #undef SAME
 }
 

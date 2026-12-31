@@ -408,14 +408,16 @@ static bool check_command_mappings(TG_GPU_CONTEXT_WORK *w, TG_GPU_COMMAND_SNAPSH
     /* DispatchGate orders paging and retirement. Resolve the next program
      * state from the retired bindings and publish it only at completion.
      */
+    const bool inherits_cb0 = snapshot->Info.requires_cb0 || (snapshot->Info.may_use_cb0 && w->Context->Cb0End);
     if ((snapshot->Info.cb0_end && !check_draw_cb0(w, snapshot->Info.cb0_end)) ||
-        (snapshot->Info.requires_cb0 && !check_draw_cb0(w, w->Context->Cb0End)))
+        (inherits_cb0 && !check_draw_cb0(w, w->Context->Cb0End)))
         return false;
     for (UINT engine = 0; engine < TG_GPU_PROGRAM_ENGINES; ++engine) {
         for (UINT pool = 0; pool < TG_GPU_TEXTURE_POOLS; ++pool) {
             const struct tg_gpu_texture_pool_range *range = &w->Context->TexturePool[engine][pool];
-            if (snapshot->Info.requires_texture_pool[engine][pool] &&
-                !check_mapping(w, range->base, range->end, TG_GPU_PITCH_READ_ONLY))
+            const bool inherits = snapshot->Info.requires_texture_pool[engine][pool] ||
+                (engine == TG_GPU_PROGRAM_3D && snapshot->Info.may_use_texture_pool[pool] && range->end);
+            if (inherits && !check_mapping(w, range->base, range->end, TG_GPU_PITCH_READ_ONLY))
                 return false;
         }
     }

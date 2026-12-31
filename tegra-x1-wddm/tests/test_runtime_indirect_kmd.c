@@ -205,6 +205,8 @@ static bool same_info(const struct tg_gpu_command_info *a, const struct tg_gpu_c
           a->required_compute_slm_per_tpc == b->required_compute_slm_per_tpc &&
           a->requires_program == b->requires_program && a->uploads_mme == b->uploads_mme &&
           a->requires_mme == b->requires_mme && a->requires_cb0 == b->requires_cb0 &&
+          a->may_use_cb0 == b->may_use_cb0 &&
+          !memcmp(a->may_use_texture_pool, b->may_use_texture_pool, sizeof(a->may_use_texture_pool)) &&
           a->has_qmd == b->has_qmd && a->cb0_end == b->cb0_end;
 }
 
