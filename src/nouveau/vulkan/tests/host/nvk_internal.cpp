@@ -67,7 +67,7 @@ InternalPipelines::add(const nvk_watch_pipeline &pipeline)
    const auto shader = [&](VkShaderStageFlagBits stage) {
       InternalShader s = {stage, nvk_probe_bound_shader(cmd, stage), {}};
       if (!stream_root_reads(s.probe, [&](uint32_t offset, uint32_t bytes) {
-             for (uint32_t b = offset; b < offset + bytes; b += 4)
+             for (uint32_t b = offset & ~3u; b < offset + bytes; b += 4)
                 s.root_reads.insert(b);
              if (!nvk_probe_root_read_known(&s.probe, offset, bytes))
                 error = p.name + " reads the root table behind the driver's back";

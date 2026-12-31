@@ -67,6 +67,8 @@ constexpr uint64_t adapter_luid = UINT64_C(0x54e9d000aa55);
 
 /* Shaders compiled by threads of the application and by those of the driver. */
 extern std::atomic<uint64_t> compiled[2];
+/* Did UAM compile this one, rather than the Vulkan driver? */
+bool compiled_by_uam(VkShaderEXT shader);
 
 struct CallCount { const char *name; uint64_t calls; };
 const CallCount *call_counts(unsigned *count);

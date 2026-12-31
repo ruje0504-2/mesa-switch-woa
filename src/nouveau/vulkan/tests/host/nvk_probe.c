@@ -32,6 +32,12 @@ nvk_probe_shader_object(VkShaderEXT handle)
    return probe(shader);
 }
 
+VkShaderEXT
+nvk_probe_shader_handle(const struct nvk_probe_shader *shader)
+{
+   return nvk_shader_to_handle((struct nvk_shader *)shader->shader);
+}
+
 struct nvk_probe_shader
 nvk_probe_bound_shader(VkCommandBuffer handle, VkShaderStageFlagBits stage)
 {

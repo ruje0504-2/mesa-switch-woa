@@ -40,7 +40,6 @@
 #include <cstdarg>
 #include <cstring>
 #include <random>
-#include <set>
 
 extern "C" {
 #include "nvk_scene.h"
@@ -429,23 +428,17 @@ private:
 void
 Check::check_listing(const nvk_probe_shader &shader, const char *name)
 {
-   std::set<uint32_t> listing, code;
-   const auto words = [](std::set<uint32_t> &reads, uint32_t offset, uint32_t bytes) {
-      for (uint32_t at = offset & ~3u; at < offset + bytes; at += 4)
-         reads.insert(at);
-   };
-   const bool listed = nvk_probe_shader_asm(&shader) && stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
+   const bool listed = stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
       if (!nvk_probe_root_read_known(&shader, offset, bytes))
          error("%s reads %u bytes at %x of the root table behind the driver's back", name, bytes, offset);
-      words(listing, offset, bytes);
       checked_root_reads++;
    });
    if (!listed)
       error("%s has no listing", name);
    /* Shaders of other compilers only have their code. */
-   stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { words(code, offset, bytes); });
-   if (listing != code)
-      error("%s: %zu words of the root table read by its listing, %zu by its code", name, listing.size(), code.size());
+   const std::string wrong = stream_root_reads_differ(shader);
+   if (!wrong.empty())
+      error("%s: %s", name, wrong.c_str());
 }
 
 void
@@ -2137,9 +2130,76 @@ Check::run(unsigned seed, unsigned ops, bool use_private)
 
 }
 
+/* What both accounts of a shader say about instructions whose reads are known,
+ * and that no difference between two of them goes unnoticed. */
+static bool
+root_read_examples()
+{
+   const auto ldc = [](uint64_t type, uint64_t offset, uint64_t buffer = 0, uint64_t reg = 0xff) {
+      return UINT64_C(0xef90) << 48 | type << 48 | buffer << 36 | offset << 20 | reg << 8 | 1;
+   };
+   const auto operand = [](uint64_t op, uint64_t offset, uint64_t buffer = 0, uint64_t from = 2) {
+      return op << 48 | buffer << 34 | offset / 4 << 20 | from << 10 | 1;
+   };
+   const uint32_t part = nvk_probe_root_dynamic_buffer(0, 0), rest = nvk_probe_root_part_end(part) - part;
+   char indirect[80];
+   snprintf(indirect, sizeof(indirect), "r1 = ldc.b32 c[0x0][r2+0x%x] // delay=1\n", part);
+   const struct { std::string listing; uint64_t code; std::vector<RootRead> reads; } examples[] = {
+      {"r1 = ldc.u8 c[0x0][+0x3] // delay=1\n", ldc(0, 3), {{3, 1}}},
+      {"r1 = ldc.i8 c[0x0][+0x1d] // delay=1\n", ldc(1, 0x1d), {{0x1d, 1}}},
+      {"r1 = ldc.u16 c[0x0][+0x16] // delay=1\n", ldc(2, 0x16), {{0x16, 2}}},
+      {"@p0 r1 = ldc.i16 c[0x0][+0x2] // delay=1\n", ldc(3, 2), {{2, 2}}},
+      {"r1 = ldc.b32 c[0x0][+0x44] // delay=1\n", ldc(4, 0x44), {{0x44, 4}}},
+      {"r1..3 = ldc.b64 c[0x0][+0x38] // delay=1\n", ldc(5, 0x38), {{0x38, 8}}},
+      {"r1..5 = ldc.b128 c[0x0][+0x40] // delay=1\n", ldc(6, 0x40), {{0x40, 16}}},
+      {"r1 = ldc.il.u8 c[0x0][+0x5] // delay=1\n", ldc(0, 5) | UINT64_C(1) << 44, {{5, 1}}},
+      {indirect, ldc(4, part, 0, 2), {{part, rest}}},
+      {"r1 = ldc.b32 c[0x3][+0x44] // delay=1\n", ldc(4, 0x44, 3), {}},
+      {"r1 = fadd r2 c[0x0][0x24] // delay=1\n", operand(0x4c58, 0x24), {{0x24, 4}}},
+      {"r1 = ffma r2 r3 c[0x0][0x28] // delay=1\n", operand(0x5180, 0x28), {{0x28, 4}}},
+      {"r1 = fadd r2 c[0x2][0x24] // delay=1\n", operand(0x4c58, 0x24, 2), {}},
+      {"r1..3 = dadd.rz r2..4 -c[0x0][0x28] // delay=1\n", operand(0x4c71, 0x28), {{0x28, 8}}},
+      {"r1..3 = dfma r2..4 r4..6 c[0x0][0x30] // delay=1\n", operand(0x5370, 0x30), {{0x30, 8}}},
+      {"p0 = dsetp.lt r2..4 c[0x0][0x30] // delay=1\n", operand(0x4b81, 0x30), {{0x30, 8}}},
+      {"r1 = f2f.f32.f64.re c[0x0][0x30] // delay=1\n", operand(0x4ca8, 0x30, 0, 3), {{0x30, 8}}},
+      {"r1..3 = f2f.f64.f32.re c[0x0][0x34] // delay=1\n", operand(0x4ca8, 0x34), {{0x34, 4}}},
+      {"r1 = i2f.f32.u64.re c[0x0][0x30] // delay=1\n", operand(0x4cb8, 0x30, 0, 3), {{0x30, 8}}},
+      {"r1 = i2f.f32.u8.re c[0x0][0x30] // delay=1\n", operand(0x4cb8, 0x30, 0, 0), {{0x30, 4}}},
+      {"r1 = iadd2 r2 r3 // delay=1\n", UINT64_C(0x5c10) << 48, {}},
+   };
+   std::string text;
+   std::vector<uint64_t> words;
+   std::vector<RootRead> all;
+   for (const auto &e : examples) {
+      const uint64_t code[4] = {ldc(4, 0) /* as a schedule it reads nothing */, e.code};
+      if (root_reads_of_listing(e.listing.c_str()) != e.reads || root_reads_of_code(code, sizeof(code)) != e.reads) {
+         printf("FAIL: wrong reads of %s", e.listing.c_str());
+         return false;
+      }
+      text += e.listing;
+      words.insert(words.end(), code, code + 4);
+      all.insert(all.end(), e.reads.begin(), e.reads.end());
+   }
+   const std::vector<RootRead> listing = root_reads_of_listing(text.c_str()), code = root_reads_of_code(words.data(), words.size() * 8);
+   const std::vector<RootRead> a{{16, 4}}, ab{{16, 4}, {20, 4}}, aa{{16, 4}, {16, 4}}, aab{{16, 4}, {16, 4}, {20, 4}},
+                               abb{{20, 4}, {16, 4}, {20, 4}}, ba{{20, 4}, {16, 4}}, narrow{{16, 1}}, moved{{17, 1}};
+   const struct { const std::vector<RootRead> &one, &other; bool same; } pairs[] = {
+      {listing, code, true}, {all, code, true}, {ab, ba, true}, {{}, {}, true}, {ab, aa, false}, {aab, abb, false}, {ab, aab, false},
+      {ab, a, false}, {a, {}, false}, {a, narrow, false}, {narrow, moved, false}};
+   for (const auto &p : pairs) {
+      if (root_reads_differ(p.one, p.other).empty() != p.same || root_reads_differ(p.other, p.one).empty() != p.same) {
+         printf("FAIL: pair %zu of reads\n", size_t(&p - pairs));
+         return false;
+      }
+   }
+   return true;
+}
+
 static int
 run_checks(int argc, char **argv)
 {
+   if (!root_read_examples())
+      return 1;
    if (argc < 4 || argc > 7) {
       fprintf(stderr, "usage: %s <driver> <spirv-dir> <log> [seeds] [draws] [bind:N|constant:N|state:N]\n"
                       "       %s <driver> <spirv-dir> <log> --transfer-queries\n", argv[0], argv[0]);

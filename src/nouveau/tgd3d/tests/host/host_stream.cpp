@@ -461,6 +461,19 @@ template<typename D> struct DirectSrvs<D, std::void_t<decltype(D::directSrvs)>> 
    static uint32_t of(const D *dev) { return dev->directSrvs; }
 };
 
+static bool
+from_uam(const nvk_probe_shader &shader)
+{
+   return compiled_by_uam(nvk_probe_shader_handle(&shader));
+}
+
+void
+StreamCheck::root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read)
+{
+   if (from_uam(shader) ? !stream_code_root_reads(shader, read) : !stream_root_reads(shader, read))
+      error("a shader has no %s", from_uam(shader) ? "code" : "listing");
+}
+
 /* The numbering is written out once more instead of using the driver's. */
 StreamCheck::SlotWord
 StreamCheck::slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader, unsigned stage, Slot kind, unsigned slot)
@@ -472,9 +485,9 @@ StreamCheck::slot_word(const tgd3d::Device *dev, const nvk_probe_shader &shader,
       const uint32_t handle = stage * (16 + direct) + (kind == Slot::Sampler ? 15 - slot : 16 + slot);
       const uint32_t at = nvk_probe_root_dynamic_buffer(0, 0) + 4 * handle;
       word = bindings_->root_word(shader.group, at);
-      if (!stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { read |= at >= offset && at < offset + bytes; }))
-         error("a shader has no listing");
-      if (read && nvk_probe_shader_asm(&shader) && !nvk_probe_root_read_known(&shader, at, 4))
+      root_reads(shader, [&](uint32_t offset, uint32_t bytes) { read |= offset < at + 4 && at < offset + bytes; });
+      /* tgd3d keeps all handles current for UAM's shaders. */
+      if (read && !from_uam(shader) && !nvk_probe_root_read_known(&shader, at, 4))
          error("a shader reads handle %u behind the driver's back", handle);
       handles_.push_back(at);
       gpu_.handles++;
@@ -501,26 +514,18 @@ StreamCheck::slots_done(const nvk_probe_shader &shader, const char *name)
 {
    const uint32_t begin = nvk_probe_root_dynamic_buffer(0, 0), end = begin + 4 * 256;
    if (!handles_.empty()) {
-      const bool listed = nvk_probe_shader_asm(&shader);
-      std::vector<uint32_t> reads;
-      stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
-         for (uint32_t at = std::max(offset, begin); at < std::min(offset + bytes, end); at += 4) {
+      root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
+         for (uint32_t at = std::max(offset & ~3u, begin); at < std::min(offset + bytes, end); at += 4) {
             if (std::find(handles_.begin(), handles_.end(), at) == handles_.end())
                error("%s reads handle %u, which belongs to none of its slots", name, (at - begin) / 4);
-            if (listed)
-               reads.push_back(at);
          }
       });
-      /* All that there is of UAM's shaders is their code: find the same there. */
-      if (listed) {
-         size_t found = 0;
-         stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
-            for (uint32_t at = std::max(offset, begin); at < std::min(offset + bytes, end); at += 4, found++)
-               if (std::find(reads.begin(), reads.end(), at) == reads.end())
-                  error("the code of %s reads handle %u, its listing does not", name, (at - begin) / 4);
-         });
-         if (found != reads.size())
-            error("%zu reads of handles in the listing of %s, %zu in its code", reads.size(), name, found);
+      /* What the code of UAM's shaders says can be trusted if it is right for
+       * those which have a listing as well. */
+      if (!from_uam(shader)) {
+         const std::string wrong = stream_root_reads_differ(shader);
+         if (!wrong.empty())
+            error("%s: %s", name, wrong.c_str());
       }
    }
    handles_.clear();

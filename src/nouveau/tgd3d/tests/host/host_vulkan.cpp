@@ -11,6 +11,8 @@
 #include <deque>
 #include <dlfcn.h>
 #include <map>
+#include <mutex>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -366,9 +368,15 @@ VkResult VKAPI_PTR create_shaders(VkDevice device, uint32_t count, const VkShade
    }
    return result;
 }
+std::mutex programs_lock;
+std::set<VkShaderEXT> programs; /* UAM's */
 void VKAPI_PTR destroy_shader(VkDevice device, VkShaderEXT shader, const VkAllocationCallbacks *a)
 {
    living[OBJECT_Shader] -= shader != VK_NULL_HANDLE;
+   {
+      std::lock_guard<std::mutex> lock(programs_lock);
+      programs.erase(shader);
+   }
    driver_destroy_shader(device, shader, a);
 }
 #ifdef NVK_TGD3D_GM20B_SHADER_VERSION
@@ -377,7 +385,11 @@ PFN_nvk_tgd3d_gm20b_shader driver_upload_program;
 VkResult VKAPI_PTR upload_program(VkDevice device, const tgd3d_gm20b_program *program, VkShaderEXT *out)
 {
    const VkResult result = driver_upload_program(device, program, out);
-   living[OBJECT_Shader] += result == VK_SUCCESS;
+   if (result == VK_SUCCESS) {
+      living[OBJECT_Shader]++;
+      std::lock_guard<std::mutex> lock(programs_lock);
+      programs.insert(*out);
+   }
    return result;
 }
 void count_programs(const VkDeviceCreateInfo *info)
@@ -573,6 +585,11 @@ void vulkan_configure(const VulkanConfig &value)
 
 void vulkan_latency(unsigned submissions) { config.latency = submissions; }
 std::atomic<uint64_t> compiled[2];
+bool compiled_by_uam(VkShaderEXT shader)
+{
+   std::lock_guard<std::mutex> lock(programs_lock);
+   return programs.count(shader);
+}
 
 PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance i, const char *name)
 {
