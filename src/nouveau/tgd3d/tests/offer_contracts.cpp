@@ -3,9 +3,11 @@
  * and Vulkan substitutes. No real device, GPU or display is accessed.
  */
 #include "tgd3d.h"
+#include <d3d9.h>
 #include "nouveau/vulkan/nvkmd/windows/allocation_abi.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include "vulkan/util/vk_wsi_win32_memory.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -754,6 +756,80 @@ static void process_memory_contract()
    std::puts("PASS: textures for video take no allocation, keep their contents through Offer, Reclaim and Trim, and cannot be used meanwhile (CPU control)");
 }
 
+/* Every resource has its own state, and the result is that of the worst one,
+ * whichever table the runtime has. Memory of the driver itself stays. */
+static void residency_status_contract()
+{
+   Adapter adapter; Device dev; init(&dev, &adapter);
+   D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+   DXGI1_1_DDI_BASE_FUNCTIONS v11 = {}; dxgi_fill_table(&v11, true);
+   DXGI1_2_DDI_BASE_FUNCTIONS v12 = {}; dxgi_fill_presentation12(&v12, false);
+   DXGI1_3_DDI_BASE_FUNCTIONS v13 = {}; dxgi_fill_presentation13(&v13);
+   DXGI1_4_DDI_BASE_FUNCTIONS v14 = {}; dxgi_fill_presentation14(&v14);
+   D3D10DDI_MIPINFO mip = {256, 1, 1, 256, 1, 1};
+   D3D11DDIARG_CREATERESOURCE desc = {};
+   desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER; desc.Usage = D3D10_DDI_USAGE_DYNAMIC;
+   desc.BindFlags = D3D10_DDI_BIND_VERTEX_BUFFER; desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+   alignas(Resource) BYTE bytes[3][sizeof(Resource)];
+   Resource own; own.dev = &dev; own.kind = ResKind::Image;
+   DXGI_DDI_HRESOURCE list[4] = {};
+   static std::map<UINT, UINT> states;
+   static UINT asked, failing; static HRESULT failure;
+   UINT allocation[3];
+   for (UINT i = 0; i < 3; ++i) {
+      auto *res = reinterpret_cast<Resource *>(bytes[i]);
+      table.pfnCreateResource({&dev}, &desc, {res}, {h<HANDLE>(i + 1)});
+      CHECK(!s.errors && resource_runtime(res));
+      allocation[i] = runtime_allocation(resource_runtime(res));
+      list[i + (i > 0)] = (DXGI_DDI_HRESOURCE)res;
+   }
+   list[1] = (DXGI_DDI_HRESOURCE)&own;
+   dev.kt.pfnQueryResidencyCb = [](HANDLE d, const D3DDDICB_QUERYRESIDENCY *a) APIENTRY -> HRESULT {
+      CHECK(d == h<HANDLE>(0x1000) && !a->hResource && a->NumAllocations == 1);
+      if (asked++ == failing) return failure;
+      *a->pResidencyStatus = static_cast<D3DDDI_RESIDENCYSTATUS>(states.at(a->HandleList[0])); return S_OK;
+   };
+   const UINT kinds[] = {D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY, D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY,
+                         D3DDDI_RESIDENCYSTATUS_NOTRESIDENT};
+   const DXGI_DDI_RESIDENCY reported[] = {DXGI_DDI_RESIDENCY_FULLY_RESIDENT, DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY,
+                                          DXGI_DDI_RESIDENCY_EVICTED_TO_DISK};
+   const HRESULT results[] = {S_OK, S_RESIDENT_IN_SHARED_MEMORY, S_NOT_RESIDENT};
+   for (auto ask : {v11.pfnQueryResourceResidency, v12.pfnQueryResourceResidency, v13.pfnQueryResourceResidency,
+                    v14.pfnQueryResourceResidency}) {
+      DXGI_DDI_RESIDENCY status[4];
+      DXGI_DDI_ARG_QUERYRESOURCERESIDENCY query = {(DXGI_DDI_HDEVICE)&dev, list, status, 4};
+      failing = UINT_MAX;
+      for (UINT mix = 0; mix < 27; ++mix) {
+         const UINT kind[] = {mix % 3, mix / 3 % 3, mix / 9};
+         for (UINT i = 0; i < 3; ++i) states[allocation[i]] = kinds[kind[i]];
+         std::fill_n(status, 4, DXGI_DDI_RESIDENCY(77)); asked = 0;
+         CHECK(ask(&query) == results[std::max({kind[0], kind[1], kind[2]})] && asked == 3);
+         CHECK(status[0] == reported[kind[0]] && status[1] == DXGI_DDI_RESIDENCY_FULLY_RESIDENT &&
+               status[2] == reported[kind[1]] && status[3] == reported[kind[2]]);
+      }
+      // The states before a failure do not make up for it, nor does one that nobody knows.
+      for (auto &state : states) state.second = kinds[2];
+      for (failing = 0; failing < 3; ++failing)
+         for (HRESULT hr : {E_OUTOFMEMORY, D3DDDIERR_DEVICEREMOVED}) {
+            failure = hr; asked = 0; CHECK(ask(&query) == hr && asked == failing + 1 && SUCCEEDED(dev.lost));
+         }
+      failing = UINT_MAX; states[allocation[2]] = 99; CHECK(ask(&query) == E_FAIL);
+      states[allocation[2]] = kinds[0];
+      asked = 0; query.pResources = list + 1; query.Resources = 1; // Nobody has to be asked about this one,
+      CHECK(ask(&query) == S_OK && !asked && status[0] == DXGI_DDI_RESIDENCY_FULLY_RESIDENT);
+      query = {(DXGI_DDI_HDEVICE)&dev, nullptr, nullptr, 0}; CHECK(ask(&query) == S_OK && !asked); // or about none.
+      query.Resources = 1; CHECK(ask(&query) == E_INVALIDARG && ask(nullptr) == E_INVALIDARG && !asked);
+      query = {(DXGI_DDI_HDEVICE)&dev, list, status, 4};
+      dev.lost = DXGI_ERROR_DEVICE_RESET; CHECK(ask(&query) == DXGI_ERROR_DEVICE_RESET && !asked); dev.lost = S_OK;
+      own.dev = nullptr; CHECK(ask(&query) == E_INVALIDARG); own.dev = &dev;
+      const auto callback = dev.kt.pfnQueryResidencyCb; dev.kt.pfnQueryResidencyCb = nullptr;
+      CHECK(ask(&query) == DXGI_ERROR_UNSUPPORTED); dev.kt.pfnQueryResidencyCb = callback;
+   }
+   for (auto &b : bytes) table.pfnDestroyResource({&dev}, {b});
+   CHECK(s.allocations.empty() && !s.errors); cmd_destroy(&dev); runtime_device_destroy(&dev);
+   std::puts("PASS: residency of 4 x 27 mixtures, failures, unknown states and lost devices, with the state of the worst as the result of DXGI 1.1 to 1.4 (CPU control)");
+}
+
 /* Random sizes, lifetimes and completions against a model of who owns what.
  * More submissions in flight than there are lists for them must only delay a
  * release. */
@@ -1298,6 +1374,7 @@ void offer_contracts()
    CHECK(s.allocations.empty() && s.memory.empty() && s.buffers.empty() && !s.errors && !s.renderWaits);
    CHECK(dev.chunks.empty()); cmd_destroy(&dev); runtime_device_destroy(&dev);
    std::puts("PASS: runtime-owned private image/buffer backing, optimal PTE kind, distinct buffers, GPU-gated Offer, deduplication, paging-retry Reclaim, stale CPU remapping and real render retirement (CPU control)");
+   residency_status_contract();
    trim_contracts();
    residency_use_contracts();
    budget_failure_contracts();
