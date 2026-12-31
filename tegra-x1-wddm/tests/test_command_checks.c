@@ -333,6 +333,36 @@ static void draw(void)
         put(any());
 }
 
+/* Without a macro: draws of one word each, or the start and the count of a large one */
+static void raw_draw(void)
+{
+    static const uint16_t packed[] = {
+        NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST, NVB197_DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST,
+        NVB197_DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_FIRST, NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_SUBSEQUENT,
+        NVB197_DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_SUBSEQUENT, NVB197_DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_SUBSEQUENT,
+    };
+    const uint32_t kind = choice(8);
+    if (kind < 6) {
+        const uint32_t count = 1 + below(one_in(8) ? 1024 : 8);
+        put(NONINCR(0, packed[kind], count));
+        for (uint32_t i = 0; i < count; i++)
+            put(any());
+        return;
+    }
+    const uint32_t start = kind == 6 ? NVB197_SET_VERTEX_ARRAY_START : NVB197_SET_INDEX_BUFFER_F;
+    if (one_in(4)) { /* no draw, and one from there */
+        put(INCR(0, start, 1));
+        put(any());
+        return;
+    }
+    const uint32_t values = one_in(16) ? 3 : 2; /* The third is something else behind the draw. */
+    put(IMMD(0, NVB197_BEGIN, below(16)));
+    put(INCR(0, start, values));
+    for (uint32_t i = 0; i < values; i++)
+        put(any());
+    put(IMMD(0, NVB197_END, 0));
+}
+
 static void constant_buffer(void)
 {
     const uint32_t group = NVB197_BIND_GROUP_CONSTANT_BUFFER(choice(5));
@@ -652,9 +682,9 @@ static void invalidate(void)
 
 /* The first ones are more frequent. */
 static void (*const kinds[])(void) = {
-    draw, constant_buffer, program, macro, state, unbind, root_constants, color_target_or_none, depth_target_or_none,
-    wait_for_idle, report, dispatch, invalidate, tables, program_memory, shader_memory, copy_engine, inline_data, stream_out,
-    render_enable, rare,
+    draw, raw_draw, constant_buffer, program, macro, state, unbind, root_constants, color_target_or_none,
+    depth_target_or_none, wait_for_idle, report, dispatch, invalidate, tables, program_memory, shader_memory, copy_engine,
+    inline_data, stream_out, render_enable, rare,
 };
 enum { KINDS = sizeof(kinds) / sizeof(*kinds) };
 
