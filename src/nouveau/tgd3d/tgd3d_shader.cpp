@@ -12,6 +12,7 @@
 #include "tgd3d_shader_shortcut.h"
 #include "tgd3d_legacy9_shader.h"
 #include "gm20b/driver.h"
+#include "gm20b/signature.h"
 
 #include "dxbc/dxbc_api.h"
 #include "dxbc/dxbc_signature.h"
@@ -503,63 +504,6 @@ bool lower_stream_output(const Shader *shader, ir::Builder &builder, const Strea
    for (auto it = first; it != last; ++it)
       lowered += it->getOpCode() == ir::OpCode::eDclXfb;
    return lowered == components;
-}
-
-/* The bytecode describes registers. The runtime signature describes their
- * use at the DDI boundary, including system names. Do not replace a numeric,
- * tessellation, capture, dual-source or sample variant. */
-static bool gm_signature(const Shader &s, const tgd3d_gm20b_program &p)
-{
-   const bool vs = s.stage == STAGE_VS;
-   if (p.vertex != unsigned(vs) || p.position > 16 || p.vertex_id > 16 ||
-       (vs && (!p.position || p.images || p.samplers)) ||
-       (!vs && (p.vertex_id || p.outputs != 1)) ||
-       (p.inputs | p.outputs) >= (1u << 16))
-      return false;
-   if (p.images || p.samplers) {
-      /* D3D9 and partial binding tables may have different strides.
-       * Check both ends of each range before accepting a sampled program. */
-      const Device *dev = s.dev;
-      constexpr uint32_t base = TGD3D_GM20B_PS_HANDLE;
-      static_assert(D3D_SAMPLER_SLOTS == TGD3D_GM20B_SAMPLERS);
-      if (!p.images || !p.samplers || dev->directSrvs < 16 ||
-          direct_srv_binding(dev, STAGE_PS, 0) != base + 16 ||
-          direct_srv_binding(dev, STAGE_PS, 15) != base + 31 ||
-          direct_sampler_binding(dev, STAGE_PS, 0) != base + 15 ||
-          direct_sampler_binding(dev, STAGE_PS, 15) != base)
-         return false;
-   }
-   for (unsigned side = 0; side < 2; ++side) {
-      const auto &entries = side ? s.outputs : s.inputs;
-      const uint8_t *masks = side ? p.output_mask : p.input_mask;
-      uint8_t seen[16] = {};
-      for (const auto &e : entries) {
-         if (e.Register >= 16 || !e.Mask || (e.Mask & ~15u) || (seen[e.Register] & e.Mask))
-            return false;
-         const bool vertex_id = !side && p.vertex_id == e.Register + 1;
-         const bool position = (bool(side) == vs) && p.position == e.Register + 1;
-         if (e.SystemValue != (vertex_id ? D3D10_SB_NAME_VERTEX_ID :
-                              position ? D3D10_SB_NAME_POSITION : D3D10_SB_NAME_UNDEFINED))
-            return false;
-         if (e.RegisterComponentType && e.RegisterComponentType !=
-             (vertex_id ? D3D10_SB_REGISTER_COMPONENT_UINT32 : D3D10_SB_REGISTER_COMPONENT_FLOAT32))
-            return false;
-         seen[e.Register] |= e.Mask;
-      }
-      for (unsigned r = 0; r < 16; ++r) {
-         const unsigned expected = !side && p.vertex_id == r + 1 ? 1 : masks[r];
-         /* DDI supplies signature components, whereas DXBC dcl_input
-          * can omit lanes not read by the instructions. For instance a
-          * float4 SV_Position often only consumes xy. Require the full
-          * read set within that same semantic and register. Never relax
-          * outputs, missing inputs, vertex IDs or undeclared registers. */
-         if (seen[r] == expected)
-            continue;
-         if (side || vs || !expected || (seen[r] & expected) != expected)
-            return false;
-      }
-   }
-   return true;
 }
 
 /* `background`: nobody needs the shader yet. If there is a program but no

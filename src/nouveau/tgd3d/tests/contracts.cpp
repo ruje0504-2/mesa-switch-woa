@@ -2,6 +2,7 @@
  * CPU controls of the production DDI code. No Vulkan driver is loaded.
  */
 #include "tgd3d.h"
+#include "gm20b/signature.h"
 #include "util/disk_cache.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include <algorithm>
@@ -3377,10 +3378,74 @@ template<typename F, typename Name> struct Recorded;
 template<typename R, typename... A, typename Name> struct Recorded<R(VKAPI_PTR *)(A...), Name> {
    static R VKAPI_CALL call(A...) { commands.push_back(Name::name); if constexpr (!std::is_void_v<R>) return R{}; }
 };
+/* D3DCompile retains signature inputs the shader does not read. The
+ * register numbers in the UAM program still follow the complete DDI. */
+static void gm20b_signature_contract()
+{
+   Shader s;
+   s.stage = STAGE_PS;
+   tgd3d_gm20b_program p = {};
+   auto entry = [](UINT r, BYTE mask) {
+      D3D11_1DDIARG_SIGNATURE_ENTRY2 e = {};
+      e.Register = r;
+      e.Mask = mask;
+      e.SystemValue = D3D10_SB_NAME_UNDEFINED;
+      e.RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_FLOAT32;
+      return e;
+   };
+   auto pos = entry(0, 15);
+   pos.SystemValue = D3D10_SB_NAME_POSITION;
+   s.inputs = {pos, entry(1, 3)};
+   s.outputs = {entry(0, 15)};
+   p.outputs = 1;
+   p.output_mask[0] = 15;
+   p.inputs = 2;
+   p.input_mask[1] = 3;
+   CHECK(gm_signature(s, p));   // TEXCOORD only, ignore SV_Position
+   s.inputs[0].Mask = 3;
+   CHECK(!gm_signature(s, p));  // unrecognized unused system signature
+   s.inputs[0] = pos;
+   s.inputs.push_back(pos);
+   s.inputs.back().Register = 2;
+   CHECK(!gm_signature(s, p));  // a second position
+   s.inputs.pop_back();
+   s.inputs[1].Mask = 1;
+   CHECK(!gm_signature(s, p));  // missing a live lane
+   s.inputs[1] = entry(2, 3);
+   CHECK(!gm_signature(s, p));  // live uv register shifted
+   s.inputs[1] = entry(1, 3);
+   s.inputs[0].SystemValue = D3D10_SB_NAME_IS_FRONT_FACE;
+   CHECK(!gm_signature(s, p));
+   s.inputs[0] = pos;
+   p.inputs |= 1;
+   CHECK(!gm_signature(s, p));  // declared register without mask
+   p.inputs = 1;
+   p.position = 1;
+   p.input_mask[1] = 0;
+   p.input_mask[0] = 3;
+   CHECK(gm_signature(s, p));   // SV_Position.xy only, ignore TEXCOORD
+   s.inputs[1].RegisterComponentType = D3D10_SB_REGISTER_COMPONENT_UINT32;
+   CHECK(!gm_signature(s, p));
+   s.inputs[1] = entry(1, 3);
+   s.inputs.push_back(entry(1, 2));
+   CHECK(!gm_signature(s, p));  // overlapping extra lanes
+   s.inputs.pop_back();
+   s.outputs[0].Mask = 3;
+   CHECK(!gm_signature(s, p));  // output still exact
+   s.outputs[0] = pos;
+   s.stage = STAGE_VS;
+   p.vertex = 1;
+   s.inputs[0] = entry(0, 3);
+   CHECK(!gm_signature(s, p));  // no exception for VS input
+   s.inputs.pop_back();
+   CHECK(gm_signature(s, p));
+}
+
 /* A live writer may refer to a different allocation at each draw.
  * A rejected draw must not consume space or change an earlier packet. */
 static void gm20b_draw_contract()
 {
+   gm20b_signature_contract();
    FrameStats spans;
    spans.draws = 2; // both stages ordinary
    spans.gm20bBound(true, false);
