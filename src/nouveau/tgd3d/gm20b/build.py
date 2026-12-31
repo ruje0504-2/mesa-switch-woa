@@ -56,6 +56,62 @@ CORRECTIONS = (
     ("nv50_ir_peephole.cpp",
      "      if (i->usesFlags())\n         break;\n      if " + ANY_ZERO,
      "      if (i->usesFlags())\n         break;\n      if " + FREE_ZERO),
+    # Folding these FP32 operations on the host can miss Maxwell FTZ,
+    # the sign of zero (MAD with a zero addend), or a hardware rounding
+    # step. Keep them on the GPU when DXBC forbids refactoring.
+    ("nv50_ir_peephole.cpp",
+     "      ImmediateValue src0, src1, src2;\n\n      if (i->srcExists(2) &&",
+     "      ImmediateValue src0, src1, src2;\n\n"
+     "      if (i->dType == TYPE_F32 &&\n"
+     "          (i->op == OP_SQRT || i->op == OP_MIN || i->op == OP_MAX))\n"
+     "         continue;\n\n"
+     "      if (i->precise && i->dType == TYPE_F32 &&\n"
+     "          (i->op == OP_ADD || i->op == OP_SUB || i->op == OP_MUL ||\n"
+     "           i->op == OP_MAD || i->op == OP_FMA || i->op == OP_DIV ||\n"
+     "           i->op == OP_RCP))\n"
+     "         continue;\n\n"
+     "      if (i->srcExists(2) &&"),
+    # min(x,x) and max(x,x) cannot discard a saturate modifier.
+    ("nv50_ir_peephole.cpp",
+     "   if (src0 != src1 || src0->reg.file != FILE_GPR)",
+     "   if (minmax->saturate || src0 != src1 || src0->reg.file != FILE_GPR)"),
+    # The same for the reciprocal which a division becomes.
+    ("nv50_ir_lowering_nvc0.cpp",
+     "   Instruction *rcp = bld.mkOp1(OP_RCP, i->dType, bld.getSSA(typeSizeof(i->dType)), i->getSrc(1));\n",
+     "   Instruction *rcp = bld.mkOp1(OP_RCP, i->dType, bld.getSSA(typeSizeof(i->dType)), i->getSrc(1));\n"
+     "   rcp->precise = i->precise;\n"),
+    # A saturating MOV becomes part of the instruction before it. GM107 has no
+    # such bit for conversions of integers, and that of IADD clamps integers.
+    ("nv50_ir_target_nvc0.cpp",
+     "   if (insn->op == OP_CVT)\n      return true;\n   if (!(opInfo",
+     "   if (insn->sType != TYPE_F32 || insn->dType != TYPE_F32)\n      return false;\n"
+     "   if (insn->op == OP_CVT)\n      return true;\n   if (!(opInfo"),
+    # A product may already have a power of two when it takes in another one.
+    ("nv50_ir_peephole.cpp",
+     "         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {\n            // c = mul a, b\n",
+     "         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f * exp2f(mul1->postFactor), e)) {\n"
+     "            // c = mul a, b\n"),
+    ("nv50_ir_peephole.cpp",
+     "      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {\n",
+     "      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f * exp2f(mul2->postFactor), e)) {\n"),
+    # The value of a constant operand has its sign already, and only the second
+    # operand can be emitted as a constant.
+    ("nv50_ir_peephole.cpp",
+     "         i->setSrc(s, new_ImmediateValue(\n"
+     "                      prog, imm0.reg.data.f32 * exp2f(i->postFactor)));\n         i->postFactor = 0;\n",
+     "         bld.setPosition(i, false);\n"
+     "         i->setSrc(s, bld.loadImm(NULL, imm0.reg.data.f32 * exp2f(i->postFactor)));\n"
+     "         i->src(s).mod = Modifier(0);\n         i->postFactor = 0;\n"),
+    # Two shifts by less than 32 each can leave nothing. A single one has to
+    # stay below 32 as well, since ISCADD takes just five bits of the sum.
+    ("nv50_ir_peephole.cpp",
+     "      case OP_SHL:\n         if (si->src(1).getImmediate(imm1)) {\n",
+     "      case OP_SHL:\n         if (si->src(1).getImmediate(imm1) &&\n"
+     "             imm0.reg.data.u32 + imm1.reg.data.u32 < 32) {\n"),
+    # The logarithm of zero, infinity or NaN fits no integer.
+    ("nv50_ir_target_nvc0.cpp",
+     "   e = static_cast<int>(log2f(f));\n",
+     "   if (!(f >= 0.125f && f <= 8.0f))\n      return false;\n   e = static_cast<int>(log2f(f));\n"),
     # Three constants of a MAD with saturation.
     ("nv50_ir_peephole.cpp",
      "   i->getSrc(0)->reg.size = typeSizeof(i->dType);\n\n   i->op = OP_MOV;\n}",

@@ -22,17 +22,20 @@ copy uses unsigned arithmetic for the three BitSet tail masks to avoid
 signed overflow with 31 bits. The same extraction step restricts comparison
 folding over masks, preserves absolute values and saturation, and keeps the
 floating point operations needed for strict zero, NaN and denormal behavior.
-It also propagates the precise flag to the dot product expansion. These
-edits require the pinned source and leave the input archive unchanged.
+It also propagates the precise flag to the dot product expansion and to the
+reciprocal of a division, merges a saturating MOV only into instructions
+that can saturate a float, and corrects the merging of scale factors and
+shifts. These edits require the pinned source and leave the input archive
+unchanged.
 Retain the upstream licenses when redistributing compiled code. No SDK or
 compiler binary belongs in this repository.
 
-The two synthetic SM4 programs in `test_folding.h` can also run through the
+The five synthetic SM4 programs in `test_folding.h` can also run through the
 pixel shader DDI. For readback use a 32 by 32 BGRA8 target with blending
 disabled or an additive draw over transparent black. Supply the normalized
 pixel centers in `v1.xy` and compare all four channels to the component
-formulas in that header. Use the same checks with UAM off and on. The host
-test only checks compilation and the stage interface.
+formulas in that header. Use the same checks with UAM off and on. On the
+host, `test_compiler` only checks compilation and the stage interface.
 
 From this directory, with LLVM-MinGW on the build machine, run
 
@@ -80,7 +83,8 @@ spawning the helper is unavailable, use the normal path.
   Helper protocol 0x55020004 requires the matching length table.
   The PS continues to require static indices.
   The supported operations include MOV, ADD, IADD, ITOF, MUL, MAD, DIV, GE, NE, DP2
-  through DP4, and a limited set of bit operations and conversions.
+  through DP4, MIN, MAX, SQRT and a limited set of bit operations and
+  conversions.
   GE and NE return full bitmasks. With minimum precision enabled, ordinary
   register operands with min16float or min10float annotations are evaluated
   at full precision. Source negation and absolute value are preserved.
@@ -100,8 +104,8 @@ spawning the helper is unavailable, use the normal path.
   slots t0..t15 and s0..s15 with implicit derivatives, unmodified RGBA
   results and a complete four-channel destination. Coordinates can come
   from perspective-correct or noperspective inputs at pixel center,
-  or from SV_Position. Centroid, sample and constant interpolation use
-  the regular path. For position w the
+  flat inputs from the leading vertex, or SV_Position. Centroid and
+  sample interpolation use the regular path. For position w the
   frontend takes the reciprocal of the interpolated 1/w. Comparison
   samplers, arrays, sample offsets, dynamic indexing, conversions of
   return type and unsupported swizzles still use normal translation.

@@ -44,7 +44,9 @@ int main()
 {
    // Exercise the exact pixel programs used in the hardware readback test.
    // These assertions cover acceptance and linkage, not GPU arithmetic.
-   for (const auto &pixel : {exercise(folding_ps), exercise(strict_ps)}) {
+   for (const auto &pixel : {exercise(folding_ps), exercise(strict_ps),
+                             exercise(constants_ps), exercise(constant_input_ps),
+                             exercise(range_ps)}) {
       assert(pixel.inputs == 2 && pixel.input_mask[1] == 3);
       assert(pixel.outputs == 1 && pixel.output_mask[0] == 15);
       assert(!pixel.images && !pixel.samplers);
@@ -139,7 +141,9 @@ int main()
    other[12] = other[22] = 15;
    auto sparse = exercise(other);
    assert(sparse.inputs == (1u << 15) && (sparse.sph[9] >> 24) == 0x0f);
-   for (unsigned mode : {0u, 1u, 3u, 5u, 6u, 7u, 8u}) {
+   other[10] = 0x03000862u; // nointerpolation
+   assert((exercise(other).sph[9] >> 24) == 0x05);
+   for (unsigned mode : {0u, 3u, 5u, 6u, 7u, 8u}) {
       other[10] = 0x03000062u | (mode << 11);
       miss(other, other[1], false);
    }

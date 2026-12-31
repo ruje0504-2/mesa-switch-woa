@@ -21,8 +21,8 @@ namespace {
  * independent of the Windows SDK, including in the host contract tests. */
 enum {
    ADD = 0, BIT_AND = 1, DIV = 14, DP2 = 15, DP3 = 16, DP4 = 17, GE = 29, IADD = 30, ISHL = 41, ITOF = 43,
-   MAD = 50, MOV = 54, MUL = 56, NE = 57, RET = 62, UTOF = 86, BFI = 140,
-   SAMPLE = 69, DCL_RESOURCE = 88, DCL_CBUFFER = 89, DCL_SAMPLER = 90,
+   MAD = 50, FMIN = 51, FMAX = 52, MOV = 54, MUL = 56, NE = 57, RET = 62, UTOF = 86, BFI = 140,
+   SAMPLE = 69, SQRT = 75, DCL_RESOURCE = 88, DCL_CBUFFER = 89, DCL_SAMPLER = 90,
    DCL_INPUT = 95, DCL_INPUT_SGV = 96, DCL_INPUT_PS = 98, DCL_INPUT_PS_SIV = 100, DCL_OUTPUT = 101,
    DCL_OUTPUT_SIV = 103, DCL_TEMPS = 104, DCL_GLOBAL_FLAGS = 106,
    MAX_REG = 16, MAX_TEMPS = 16, MAX_WORDS = 256,
@@ -42,7 +42,7 @@ struct Instruction {
 
 struct Frontend {
    bool vertex;
-   uint32_t inputs = 0, outputs = 0, screen_linear = 0;
+   uint32_t inputs = 0, outputs = 0, screen_linear = 0, flat_inputs = 0;
    int position = -1, vertex_id = -1;
    bool sm5;
    uint16_t cb_vectors[14] = {};
@@ -133,8 +133,10 @@ struct Frontend {
          /* One interpolation mode per input register, at pixel center. */
          if ((decl & ~0xf0u) != 0x00101002 || vertex_id == int(r) || (inputs & bit) ||
              (vertex ? op != DCL_INPUT || flags :
-                       op != DCL_INPUT_PS || (flags != (2u << 11) && flags != (4u << 11))))
+                       op != DCL_INPUT_PS || (flags != (1u << 11) &&
+                          flags != (2u << 11) && flags != (4u << 11))))
             return false;
+         if (flags == (1u << 11)) flat_inputs |= bit;
          if (flags == (4u << 11)) screen_linear |= bit;
          input_mask[r] = mask;
          inputs |= bit;
@@ -357,6 +359,9 @@ struct Frontend {
       case ADD: ins.opcode = TGSI_OPCODE_ADD; break;
       case MUL: ins.opcode = TGSI_OPCODE_MUL; break;
       case DIV: ins.opcode = TGSI_OPCODE_DIV; break;
+      case FMIN: ins.opcode = TGSI_OPCODE_MIN; break;
+      case FMAX: ins.opcode = TGSI_OPCODE_MAX; break;
+      case SQRT: ins.opcode = TGSI_OPCODE_SQRT; break;
       case GE: ins.opcode = TGSI_OPCODE_FSGE; break;
       case NE: ins.opcode = TGSI_OPCODE_FSNE; break;
       case MAD: ins.opcode = TGSI_OPCODE_MAD; break;
@@ -367,7 +372,8 @@ struct Frontend {
       }
       const unsigned width = op >= DP2 && op <= DP4 ? op - DP2 + 2 : 0;
       const unsigned lanes = width ? (1u << width) - 1 : ins.mask;
-      ins.nsrc = (op == MOV || op == UTOF || op == ITOF) ? 1 : op == MAD ? 3 : op == BFI ? 4 : 2;
+      ins.nsrc = (op == MOV || op == UTOF || op == ITOF || op == SQRT) ? 1 :
+                 op == MAD ? 3 : op == BFI ? 4 : 2;
       for (unsigned i = 0; i < ins.nsrc; ++i) {
          if (!source(ins.src[i], lanes) || (!fp && ins.src[i].modifier))
             return false;
@@ -546,8 +552,8 @@ struct Tokens {
             if (input && !f.vertex) {
                d.Declaration.Interpolate = 1;
                const bool linear = int(reg) == f.position || (f.screen_linear & (1u << reg));
-               d.Interp.Interpolate = linear ?
-                  TGSI_INTERPOLATE_LINEAR : TGSI_INTERPOLATE_PERSPECTIVE;
+               d.Interp.Interpolate = (f.flat_inputs & (1u << reg)) ? TGSI_INTERPOLATE_CONSTANT :
+                  linear ? TGSI_INTERPOLATE_LINEAR : TGSI_INTERPOLATE_PERSPECTIVE;
             }
             if (!add(d, tgsi_build_full_declaration))
                return false;
@@ -726,7 +732,7 @@ static int assign_slots(nv50_ir_prog_info *info)
    for (unsigned i = 0; i < info->numInputs; ++i) {
       auto &v = info->in[i];
       const bool position = !vertex && v.sn == TGSI_SEMANTIC_POSITION;
-      if (v.mask && !vertex && (v.flat || v.centroid ||
+      if (v.mask && !vertex && ((v.flat && v.linear) || v.centroid ||
           (position ? (v.si || !v.linear) :
                       (v.sn != TGSI_SEMANTIC_GENERIC || v.si != i))))
          return -1;
@@ -772,7 +778,8 @@ static bool assemble(const Frontend &f, const nv50_ir_prog_info &info,
       for (unsigned i = 0; i < info.numInputs; ++i) {
          const auto &v = info.in[i];
          const bool linear = int(i) == f.position || (f.screen_linear & (1u << i));
-         if (v.mask && bool(v.linear) != linear)
+         const bool flat = f.flat_inputs & (1u << i);
+         if (v.mask && (bool(v.linear) != linear || bool(v.flat) != flat))
             return false;
       }
    }
@@ -805,11 +812,11 @@ static bool assemble(const Frontend &f, const nv50_ir_prog_info &info,
       } else if (int(i) == f.position) {
          out->sph[5] |= unsigned(v.mask) << 28;
       } else {
-         /* Maxwell IMAP 2 is perspective, 3 is screen-linear. */
-         const bool linear = v.linear;
+         /* Maxwell IMAP 1 is constant, 2 perspective, 3 screen-linear. */
+         const unsigned mode = v.flat ? 1u : v.linear ? 3u : 2u;
          for (unsigned k = 0; k < 4; ++k)
             if (v.mask & (1u << k))
-               out->sph[6 + i / 4] |= (linear ? 3u : 2u) << (8 * (i % 4) + 2 * k);
+               out->sph[6 + i / 4] |= mode << (8 * (i % 4) + 2 * k);
       }
    }
    if (f.vertex) {
@@ -887,7 +894,7 @@ tgd3d_gm20b_compile_dxbc(const uint32_t *tokens, uint32_t count, bool vertex,
    info.assignSlots = assign_slots;
    if (nv50_ir_generate_code(&info) < 0)
       return false;
-   /* No sample shading, flat interpolation or alpha test. */
+   /* No sample shading, forced flat color override or alpha test. */
    if (info.bin.fixupData && info.bin.code)
       nv50_ir_apply_fixups(info.bin.fixupData, info.bin.code, false, false, 0);
    return assemble(f, info, output);
