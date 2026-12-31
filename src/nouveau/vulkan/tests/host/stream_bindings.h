@@ -22,9 +22,13 @@ struct StreamUbo {
    bool read = true;      /* false: the compiled shader does not look at it */
 };
 
-/* Goes through all reads of the root table in NAK's listing, which is what the
- * hardware will do. False if the shader was compiled without keeping one. */
+/* Goes through all reads of the root table in NAK's listing, or in the code if
+ * another compiler made the shader, which is what the hardware will do. False
+ * if there is neither. */
 bool stream_root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read);
+/* The same from the code, whether there is a listing or not */
+bool stream_code_root_reads(const nvk_probe_shader &shader,
+                            const std::function<void(uint32_t offset, uint32_t bytes)> &read);
 
 class StreamBindings {
 public:

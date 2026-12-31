@@ -40,6 +40,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <random>
+#include <set>
 
 extern "C" {
 #include "nvk_scene.h"
@@ -428,13 +429,23 @@ private:
 void
 Check::check_listing(const nvk_probe_shader &shader, const char *name)
 {
-   const bool listed = stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
+   std::set<uint32_t> listing, code;
+   const auto words = [](std::set<uint32_t> &reads, uint32_t offset, uint32_t bytes) {
+      for (uint32_t at = offset & ~3u; at < offset + bytes; at += 4)
+         reads.insert(at);
+   };
+   const bool listed = nvk_probe_shader_asm(&shader) && stream_root_reads(shader, [&](uint32_t offset, uint32_t bytes) {
       if (!nvk_probe_root_read_known(&shader, offset, bytes))
          error("%s reads %u bytes at %x of the root table behind the driver's back", name, bytes, offset);
+      words(listing, offset, bytes);
       checked_root_reads++;
    });
    if (!listed)
       error("%s has no listing", name);
+   /* Shaders of other compilers only have their code. */
+   stream_code_root_reads(shader, [&](uint32_t offset, uint32_t bytes) { words(code, offset, bytes); });
+   if (listing != code)
+      error("%s: %zu words of the root table read by its listing, %zu by its code", name, listing.size(), code.size());
 }
 
 void

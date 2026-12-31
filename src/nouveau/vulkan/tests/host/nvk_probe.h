@@ -51,6 +51,8 @@ uint32_t nvk_probe_pushes(VkCommandBuffer cmd, struct nvk_probe_push *pushes, ui
 /* NAK's listing, NULL unless the shader was created with
  * VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA. */
 const char *nvk_probe_shader_asm(const struct nvk_probe_shader *shader);
+/* The code itself, which another compiler may have made */
+const uint64_t *nvk_probe_shader_code(const struct nvk_probe_shader *shader, uint32_t *bytes);
 /* Does the driver know that the shader reads these bytes of the root table?
  * True as well if the driver always keeps them current. */
 bool nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset, uint32_t bytes);

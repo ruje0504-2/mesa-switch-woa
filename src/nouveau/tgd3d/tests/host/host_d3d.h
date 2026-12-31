@@ -61,6 +61,8 @@ struct ShaderDesc {
    uint32_t inputs = 1;            /* vertex attributes, or targets written by a pixel shader */
    uint32_t types = 0;             /* which the signature gives them, two bits each: float, uint, sint, unknown */
    bool array_textures = false;    /* declare the textures as arrays */
+   bool vertex_id = false;         /* vertex shaders: read SV_VertexID in register 4 */
+   bool instance_id = false;       /* and SV_InstanceID in register 5 */
    uint32_t salt = 0;              /* makes otherwise equal shaders differ */
 };
 std::vector<UINT> assemble(tgd3d::Stage stage, const ShaderDesc &desc);

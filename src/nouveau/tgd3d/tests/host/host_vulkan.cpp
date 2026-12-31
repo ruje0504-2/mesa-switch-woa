@@ -371,6 +371,28 @@ void VKAPI_PTR destroy_shader(VkDevice device, VkShaderEXT shader, const VkAlloc
    living[OBJECT_Shader] -= shader != VK_NULL_HANDLE;
    driver_destroy_shader(device, shader, a);
 }
+#ifdef NVK_TGD3D_GM20B_SHADER_VERSION
+/* UAM's come through the driver's own interface. */
+PFN_nvk_tgd3d_gm20b_shader driver_upload_program;
+VkResult VKAPI_PTR upload_program(VkDevice device, const tgd3d_gm20b_program *program, VkShaderEXT *out)
+{
+   const VkResult result = driver_upload_program(device, program, out);
+   living[OBJECT_Shader] += result == VK_SUCCESS;
+   return result;
+}
+void count_programs(const VkDeviceCreateInfo *info)
+{
+   for (auto *s = static_cast<const VkBaseInStructure *>(info->pNext); s; s = s->pNext) {
+      if (s->sType != VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA) continue;
+      auto *api = reinterpret_cast<const nvk_tgd3d_gm20b_shader_query *>(s)->api;
+      if (!api->upload) continue;
+      driver_upload_program = api->upload;
+      api->upload = upload_program;
+   }
+}
+#else
+void count_programs(const VkDeviceCreateInfo *) {}
+#endif
 
 PFN_vkDestroyDevice driver_destroy_device;
 void VKAPI_PTR destroy_device(VkDevice device, const VkAllocationCallbacks *a)
@@ -519,6 +541,7 @@ VkResult VKAPI_PTR create_device(VkPhysicalDevice physical, const VkDeviceCreate
       driver_gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(driver_gipa(instance, "vkGetDeviceProcAddr"));
       driver_submit = reinterpret_cast<PFN_vkQueueSubmit2>(driver_gdpa(*out, "vkQueueSubmit2"));
       if (hooks.transfer) create_marker(physical, *out);
+      count_programs(info);
    }
    return result;
 }

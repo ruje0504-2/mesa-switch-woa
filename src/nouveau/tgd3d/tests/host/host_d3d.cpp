@@ -9,9 +9,10 @@ namespace host {
 namespace {
 
 enum : UINT {
-   OP_ADD = 0, OP_EMIT = 19, OP_LD = 45, OP_MOV = 54, OP_RET = 62, OP_SAMPLE = 69, OP_SAMPLE_L = 72,
+   OP_ADD = 0, OP_EMIT = 19, OP_LD = 45, OP_MOV = 54, OP_RET = 62, OP_SAMPLE = 69, OP_SAMPLE_L = 72, OP_UTOF = 86,
    OP_DCL_RESOURCE = 88, OP_DCL_CONSTANT_BUFFER = 89, OP_DCL_SAMPLER = 90, OP_DCL_GS_OUTPUT_TOPOLOGY = 92,
-   OP_DCL_GS_INPUT_PRIMITIVE = 93, OP_DCL_MAX_OUTPUT_VERTICES = 94, OP_DCL_INPUT = 95, OP_DCL_INPUT_SIV = 97,
+   OP_DCL_GS_INPUT_PRIMITIVE = 93, OP_DCL_MAX_OUTPUT_VERTICES = 94, OP_DCL_INPUT = 95, OP_DCL_INPUT_SGV = 96,
+   OP_DCL_INPUT_SIV = 97,
    OP_DCL_INPUT_PS = 98, OP_DCL_OUTPUT = 101, OP_DCL_OUTPUT_SIV = 103, OP_DCL_TEMPS = 104,
 };
 /* Operand tokens: four components, .xyzw as mask or swizzle, immediate indices. */
@@ -19,7 +20,11 @@ enum : UINT {
    DST_TEMP = 0x001000f2, DST_OUT = 0x001020f2, DCL_IN = 0x001010f2, DCL_IN_GS = 0x002010f2,
    SRC_TEMP = 0x00100e46, SRC_IN = 0x00101e46, SRC_IN_GS = 0x00201e46, SRC_CB = 0x00208e46,
    SRC_RESOURCE = 0x00107e46, DCL_RESOURCE = 0x00107000, SAMPLER = 0x00106000, SRC_IMMEDIATE = 0x00004002,
+   DCL_IN_X = 0x00101012, SRC_IN_X = 0x00101006, /* only .x */
 };
+/* What the hardware counts, behind the attributes */
+constexpr struct { bool ShaderDesc::*read; UINT reg, name; } counted[] = {
+   {&ShaderDesc::vertex_id, 4, D3D10_SB_NAME_VERTEX_ID}, {&ShaderDesc::instance_id, 5, D3D10_SB_NAME_INSTANCE_ID}};
 
 struct Assembler {
    std::vector<UINT> code;
@@ -53,6 +58,7 @@ std::vector<UINT> assemble(tgd3d::Stage stage, const ShaderDesc &d)
 
    const UINT inputs = vs ? d.inputs : 1;
    if (vs) for (UINT i = 0; i < inputs; i++) a.op(OP_DCL_INPUT, {DCL_IN, i});
+   if (vs) for (const auto &c : counted) if (d.*c.read) a.op(OP_DCL_INPUT_SGV, {DCL_IN_X, c.reg, c.name});
    if (ps) a.op(OP_DCL_INPUT_PS, {DCL_IN, 1}, 2 /* linear */);
    if (gs) {
       a.op(OP_DCL_INPUT_SIV, {DCL_IN_GS, 3, 0, 1});
@@ -76,6 +82,11 @@ std::vector<UINT> assemble(tgd3d::Stage stage, const ShaderDesc &d)
    memcpy(&bits, &salt, 4);
    a.op(OP_MOV, {DST_TEMP, 0, SRC_IMMEDIATE, bits, bits, bits, bits});
    if (vs) for (UINT i = 0; i < inputs; i++) a.op(OP_ADD, {DST_TEMP, 0, SRC_TEMP, 0, SRC_IN, i});
+   if (vs) for (const auto &c : counted) {
+      if (!(d.*c.read)) continue;
+      a.op(OP_UTOF, {DST_TEMP, 1, SRC_IN_X, c.reg});
+      a.op(OP_ADD, {DST_TEMP, 0, SRC_TEMP, 0, SRC_TEMP, 1});
+   }
    /* The last declared row, so that a buffer bound too small shows. */
    for (UINT i = 0; i < 14; i++)
       if (d.constant_buffers >> i & 1)
@@ -319,6 +330,8 @@ ShaderObject D3D::shader(tgd3d::Stage stage, const ShaderDesc &desc)
    if (stage == tgd3d::STAGE_VS) {
       for (UINT i = 0; i < desc.inputs; i++)
          in.push_back({D3D10_SB_NAME_UNDEFINED, i, 15, 0, types[desc.types >> 2 * i & 3], 0});
+      for (const auto &c : counted)
+         if (desc.*c.read) in.push_back({D3D10_SB_NAME(c.name), c.reg, 1, 0, D3D10_SB_REGISTER_COMPONENT_UINT32, 0});
    } else {
       in.push_back({D3D10_SB_NAME_POSITION, 0, 15, 0, 3, 0});
       in.push_back({D3D10_SB_NAME_UNDEFINED, 1, 15, 0, 3, 0});
