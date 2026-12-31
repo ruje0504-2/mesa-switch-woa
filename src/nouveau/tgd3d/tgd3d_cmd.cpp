@@ -1026,11 +1026,15 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->native.enabled && dev->stats.renderPasses)
             trace(TGD3D_TRACE_GM20B_NATIVE, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativeDraws) << 32) | dev->stats.nativePasses);
+         if (dev->native.batch && dev->stats.nativeDraws)
+            trace(TGD3D_TRACE_GM20B_BATCH, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.nativePacked()) << 32) | dev->stats.nativePackets());
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
       dev->stats.gm20bDraws = dev->stats.gm20bFallbacks = dev->stats.gm20bPrepared = 0;
       dev->stats.nativeDraws = dev->stats.nativePasses = 0;
+      dev->stats.nativeCalls = dev->stats.nativeLarge = dev->stats.nativeEmpty = dev->stats.nativeJoined = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

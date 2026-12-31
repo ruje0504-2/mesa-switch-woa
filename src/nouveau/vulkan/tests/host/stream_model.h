@@ -56,6 +56,9 @@ struct StreamCounters {
    uint64_t submissions = 0, pushes = 0, words = 0;
    uint64_t packets = 0, macros = 0, command_buffers = 0;
    uint64_t draws = 0, dispatches = 0, clears = 0, copies = 0;
+   /* Draws of one word each and their packets, and those which begin and end
+    * without a macro */
+   uint64_t packed_draws = 0, packed_packets = 0, plain_draws = 0;
    uint64_t cbuf_binds = 0, inline_constant_words = 0;
    uint64_t validated_bytes = 0;
 };
@@ -104,6 +107,7 @@ public:
    }
 
    /* Called after the last instance of each draw, with state still current.
+    * One without any vertices is none, however it got here.
     * An occlusion query counts one sample for each of its vertices. */
    std::function<void(const StreamDraw &)> on_draw;
    std::function<void(const uint32_t *qmd)> on_dispatch;
@@ -138,6 +142,8 @@ private:
    struct Validator;
    void method(unsigned subc, uint32_t method, uint32_t value);
    void method3d(uint32_t method, uint32_t value);
+   bool packed_draw(uint32_t method, uint32_t value);
+   void check_topology(uint32_t op);
    void call_macro(uint32_t slot, const uint32_t *params, uint32_t count);
    void copy(uint32_t launch);
    void report(uint32_t operation);
@@ -173,6 +179,7 @@ private:
    uint32_t inline_left_ = 0;
    StreamDraw pending_;
    bool in_draw_ = false;
+   bool expanding_ = false; /* methods come from a macro or a packed draw instead of a packet */
    std::unique_ptr<Mme> mme_;
    std::unique_ptr<Validator> validator_;
 };

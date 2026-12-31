@@ -29,6 +29,7 @@ def slice_between(text: str, start: str, end: str, include_end: bool = False) ->
 
 h_chunk_slice = slice_between(tgd3d_h, "struct Retirement {", "enum class ResKind : uint8_t {")
 h_mutex_slice = slice_between(tgd3d_h, "struct DeviceDdiMutex {", "struct FrameStats {")
+h_stats_slice = slice_between(tgd3d_h, "struct FrameStats {", "\n};\n", include_end=True)
 h_scope_slice = slice_between(tgd3d_h, "struct AmortizedToken {", "static inline Resource *R(")
 h_deferred_slice = slice_between(tgd3d_h, "enum class DeferredType : uint8_t {", "/* Trim notifications can enter from a runtime worker")
 h_reserve_scope = slice_between(tgd3d_h, "struct DeferredReserveScope {", "void defer(")
@@ -457,6 +458,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_BATCH 62
 #define TGD3D_TRACE_GM20B_NATIVE 61
 #define TGD3D_TRACE_GM20B_STATE 60
 #define TGD3D_TRACE_GM20B_USE 59
@@ -613,7 +615,7 @@ struct FramePacerStub {
 };
 struct ShaderBinding { uint32_t binding; VkDescriptorType type; };
 enum { DIRTY_GRAPHICS_UAVS = 1, DIRTY_TEXTURES = 2, DIRTY_TEXEL_BUFFERS = 4, DIRTY_BLEND = 8, DIRTY_DEPTH_STENCIL = 16 };
-''' + h_deferred_slice + "\n" + h_mutex_slice + r'''
+''' + h_deferred_slice + "\n" + h_mutex_slice + h_stats_slice + r'''
 void ddi_lock_poll(unsigned) { std::this_thread::yield(); }
 struct Device : DeviceSlot {
    std::atomic<uint32_t> gm20bCompileFlags{0};
@@ -690,17 +692,9 @@ struct Device : DeviceSlot {
    View *computeUav[4]{}, *graphicsUav[4]{}, *rtv[4]{}, *dsv = nullptr;
    uint32_t dirty = 0;
    uint32_t dirtyUavs = 0;
-   struct {
-      uint32_t draws = 0, renderPasses = 0, submits = 0;
-      uint32_t gm20bDraws = 0, gm20bFallbacks = 0, gm20bPrepared = 0;
-      uint32_t gm20bStart = 0;
-      uint32_t nativeDraws = 0, nativePasses = 0;
-      uint64_t gm20bTotals = 0, gm20bMask = 0;
-      uint64_t gm20bUsage() const { return 0; }
-      uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0, backpressureNs = 0;
-   } stats;
+   FrameStats stats;
    struct {} gmWriter;
-   struct { bool enabled = false; } native;
+   struct { bool enabled = false, batch = false; } native;
    bool allowTeardown = true;
    bool forceGateFail = false;
 
@@ -710,11 +704,13 @@ struct Device : DeviceSlot {
    uint64_t completed();
 };
 
-static uint64_t nativeEvents[8];
-static unsigned nativeEventCount;
+static uint64_t nativeEvents[8], batchEvents[8];
+static unsigned nativeEventCount, batchEventCount;
 static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
    if (kind == TGD3D_TRACE_GM20B_NATIVE)
       nativeEvents[nativeEventCount++ % 8] = arg1;
+   else if (kind == TGD3D_TRACE_GM20B_BATCH)
+      batchEvents[batchEventCount++ % 8] = arg1;
 }
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
@@ -1217,7 +1213,10 @@ int main() {
             dev.cmd = 0x10; dev.cmdHasWork = true;
             dev.stats.draws = 3; dev.stats.renderPasses = 2;
             dev.native.enabled = true;
-            dev.stats.nativeDraws = 5 + i; dev.stats.nativePasses = 1 + i;
+            dev.stats.nativeDraws = 15 + i; dev.stats.nativePasses = 1 + i;
+            dev.native.batch = i != 0;
+            dev.stats.nativeCalls = 2; dev.stats.nativeLarge = 3; dev.stats.nativeEmpty = 4;
+            dev.stats.nativeJoined = 2 * i;
             if (!i) CHECK(flush(&dev, false) == S_OK);
          }
          CHECK(Present(&present) == S_OK);
@@ -1231,10 +1230,13 @@ int main() {
          CHECK(!dev.frame.submits && !dev.frame.sliceReuse);
          /* Every submission reports its own native draws and passes once. */
          CHECK(nativeEventCount == (enabled ? 2u : 0u));
-         CHECK(!enabled || (nativeEvents[0] == ((5ull << 32) | 1) &&
-                            nativeEvents[1] == ((6ull << 32) | 2)));
+         CHECK(!enabled || (nativeEvents[0] == ((15ull << 32) | 1) &&
+                            nativeEvents[1] == ((16ull << 32) | 2)));
          CHECK(!dev.stats.nativeDraws && !dev.stats.nativePasses);
-         nativeEventCount = 0;
+         /* So do those which put draws together, about all others than single ones. */
+         CHECK(batchEventCount == unsigned(enabled) && (!enabled || batchEvents[0] == ((7ull << 32) | 5)));
+         CHECK(!dev.stats.nativeCalls && !dev.stats.nativeLarge && !dev.stats.nativeEmpty && !dev.stats.nativeJoined);
+         nativeEventCount = batchEventCount = 0;
       }
       timingEnabled = false;
       CHECK(dev.chunks.size() == 1 && dev.idleDedicatedBytes);

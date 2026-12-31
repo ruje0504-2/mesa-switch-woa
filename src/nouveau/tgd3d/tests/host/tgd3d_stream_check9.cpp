@@ -260,6 +260,7 @@ private:
    void traced(unsigned number, const void *data, size_t bytes);
    void draw();
    void series();
+   void pieces();
    void draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count);
    /* One which nothing allows to read: behind the buffer, or behind what the
     * vertex shader of the last draw reads of it. */
@@ -285,13 +286,16 @@ private:
 
    struct {
       uint64_t draws, vertices, attributes, constants, promoted, unread, textures, samplers, indexed, user, moved, promises,
-         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later, native;
+         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later;
    } seen = {};
 
    Device9 *d3d_ = nullptr;
    State now_;
    uint32_t serial_ = 0, extents_ = 0;
    unsigned calm_ = 0;       /* so many draws still to come of such a phase */
+   bool again_ = false;      /* draws the next piece of the same buffers */
+   int64_t base_ = 0;        /* added to the last indices */
+   D3DPRIMITIVETYPE type_ = D3DPT_TRIANGLELIST;
    bool traces_ = false;     /* somebody listens to the events of the driver */
    unsigned emptied_ = 0;    /* times that one has told what a Present had to do before */
    uint64_t draws_expected_ = 0;
@@ -1352,7 +1356,7 @@ void
 Check9::expect(const Drawn &d)
 {
    Device *dev = state();
-   seen.native += native_pass(dev, 0);
+   recorded_by(dev);
    ExpectDraw e;
    const UINT count = d.count;
    [[maybe_unused]] const UINT (&strides)[3] = d.strides;
@@ -1585,8 +1589,14 @@ Check9::draw_buffers(D3DPRIMITIVETYPE type, UINT primitives, UINT count)
       if (high - low + 1 > have) return;
       /* The range the application declares may be wider than what it uses. */
       const UINT more = pick(have - (high - low)), below = std::min(low, pick(more + 1));
-      const UINT minimum = low - below, range = high - minimum + 1 + (more - below);
+      UINT minimum = low - below, range = high - minimum + 1 + (more - below);
       base = int64_t(pick(have - range + 1)) - minimum;
+      if (again_ && base_ + low >= 0 && base_ + high < have) {
+         base = base_;
+         minimum = low;
+         range = high - low + 1;
+      }
+      base_ = base;
       indexed_draw = {type, INT(base), minimum, range, start, primitives};
       if (chance(10)) refused(indexed_draw, low, high, count, Beyond);
       now_.indices->referred.push_back({start * size, (start + count) * size});
@@ -1678,8 +1688,10 @@ Check9::draw()
       d3d_->indices(now_.indices->handle, now_.indices->index_size);
    }
    const bool instanced = now_.declaration->instanced >= 0;
-   now_.instances = instanced ? 1 + pick(4) : 1;
-   now_.divisor = instanced ? 1 + pick(2) : 0;
+   if (!again_) {
+      now_.instances = instanced ? 1 + pick(4) : 1;
+      now_.divisor = instanced ? 1 + pick(2) : 0;
+   }
    /* Repeating the frequency calls on every draw can hide stale state.
     * A new device starts with both stream frequencies set to one. */
    const UINT rates[2] = {
@@ -1694,13 +1706,24 @@ Check9::draw()
    if (flushing_) d3d_->flush();
    static const D3DPRIMITIVETYPE types[] = {D3DPT_TRIANGLELIST, D3DPT_TRIANGLELIST, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP,
                                             D3DPT_TRIANGLEFAN, D3DPT_LINELIST, D3DPT_LINESTRIP, D3DPT_POINTLIST};
-   const D3DPRIMITIVETYPE type = types[chance(70) ? 0 : pick(8)];
+   if (!again_ || chance(10)) type_ = types[chance(70) ? 0 : pick(8)];
+   const D3DPRIMITIVETYPE type = type_;
    const UINT primitives = 1 + pick(type == D3DPT_TRIANGLELIST ? 33 : 90);
    const UINT count = type == D3DPT_TRIANGLELIST ? primitives * 3 : type == D3DPT_LINELIST ? primitives * 2 :
                       type == D3DPT_LINESTRIP ? primitives + 1 : type == D3DPT_POINTLIST ? primitives : primitives + 2;
    if (count > 100) return;
-   if (!instanced && chance(10)) draw_user(type, primitives, count);
+   if (!instanced && chance(again_ ? 2 : 10)) draw_user(type, primitives, count);
    else draw_buffers(type, primitives, count);
+}
+
+/* One draw after the other without any change in between, which a driver can
+ * put together. */
+void
+Check9::pieces()
+{
+   again_ = true;
+   for (unsigned n = 1 + pick(chance(1) ? 1500 : 30); n && !failed(); n--) draw();
+   again_ = false;
 }
 
 /* Two streams in one buffer. Before every draw the application rewrites a part
@@ -1756,6 +1779,8 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
          bind_target();
          for (unsigned i = 0; i < 3; i++) bind_stream(i);
          calm_ = 0;
+         base_ = 0;
+         type_ = D3DPT_TRIANGLELIST;
          for (unsigned i = 0; i < operations && !failed(); i++) {
             if (calm_) {
                calm_--;
@@ -1766,6 +1791,7 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
             for (unsigned n = pick(4); n; n--) step();
             if (chance(calm_ ? 4 : 20)) query();
             draw();
+            if (chance(5)) pieces();
             if (!calm_ && chance(1)) series();
          }
          release();
@@ -1804,7 +1830,7 @@ Check9::report() const
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), draws from locked buffers %" PRIu64
           ", late submissions %" PRIu64 ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises,
           s.discards, s.locked, gpu_.late, s.refused, s.queries);
-   printf("frames ended %" PRIu64 ", draws recorded without NVK %" PRIu64 "\n", s.presents, s.native);
+   printf("frames ended %" PRIu64 "\n", s.presents);
    if (s.by_others)
       printf("draws which a thread of the driver has made %" PRIu64 ", buffers completed between frames %" PRIu64 "\n",
              s.by_others, s.later);

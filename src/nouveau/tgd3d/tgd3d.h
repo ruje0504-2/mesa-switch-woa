@@ -913,6 +913,12 @@ struct FrameStats {
    }
    uint32_t draws = 0, renderPasses = 0;
    uint32_t nativeDraws = 0, nativePasses = 0; /* of these, without NVK; counted when a pass ends */
+   /* Of the native draws, those which are not packed: calls of NVK's macro, too
+    * large ones, and nothing at all. The last ones are in the packet of the
+    * draw before. */
+   uint32_t nativeCalls = 0, nativeLarge = 0, nativeEmpty = 0, nativeJoined = 0;
+   uint32_t nativePacked() const { return nativeDraws - nativeCalls - nativeLarge - nativeEmpty; }
+   uint32_t nativePackets() const { return nativePacked() - nativeJoined; }
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };

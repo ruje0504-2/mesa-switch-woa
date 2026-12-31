@@ -71,6 +71,23 @@ nvk_tgd3d_native_bindings(const struct nvk_shader *shader)
    return true;
 }
 
+/* The parameters of a draw which this shader sees.  Direct3D numbers vertices
+ * from the first one of the draw, so whoever reads the number of the hardware
+ * also needs to know where that starts.
+ */
+static uint8_t
+nvk_tgd3d_draw_parameters(const struct nvk_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_VERTEX)
+      return 0;
+
+   /* Bit of the attribute 0x2fc in the program header */
+   const bool vertex_id = shader->info.hdr[10] >> 31;
+   const struct nvk_root_reads *reads = &shader->cbuf_map.root_reads;
+   return (vertex_id || reads->base_vertex ? NVK_TGD3D_NATIVE_READS_VERTEX : 0) |
+          (reads->base_instance ? NVK_TGD3D_NATIVE_READS_INSTANCE : 0);
+}
+
 void
 nvk_tgd3d_init_native_shader(struct nvk_shader *shader)
 {
@@ -88,6 +105,7 @@ nvk_tgd3d_init_native_shader(struct nvk_shader *shader)
       .count = shader->push_dw_count,
       .last_count = shader->vtgm_push_dw_count,
       .registers = shader->info.num_gprs,
+      .draw_parameters = nvk_tgd3d_draw_parameters(shader),
    };
 }
 

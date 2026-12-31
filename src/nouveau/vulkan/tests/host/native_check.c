@@ -183,6 +183,22 @@ accepted_reading(struct nvk_root_reads reads)
    return accepted;
 }
 
+/* For a vertex shader with this word in its header. Other stages see nothing
+ * of a draw. */
+static uint8_t
+draw_parameters(uint32_t word, uint32_t header, struct nvk_root_reads reads)
+{
+   shader.info.hdr[word] = header;
+   shader.cbuf_map.root_reads = reads;
+   shader.info.stage = MESA_SHADER_FRAGMENT;
+   CHECK(native_shader() && !shader.tgd3d_native.draw_parameters);
+   shader.info.stage = MESA_SHADER_VERTEX;
+   CHECK(native_shader());
+   shader.info.hdr[word] = 0;
+   shader.cbuf_map.root_reads = (struct nvk_root_reads) {0};
+   return shader.tgd3d_native.draw_parameters;
+}
+
 static struct nvk_cbuf
 uniform_buffer(uint32_t set, uint32_t binding)
 {
@@ -219,6 +235,22 @@ check_shaders(void)
    CHECK(native->setup == shader.setup_id && native->last_setup == shader.vtgm_setup_id);
    CHECK(native->data_address == shader.data_addr && native->data_size == 0x30);
    CHECK(native->program == 0x4500 && native->registers == 7);
+
+   /* What a vertex shader asks about a draw: the number of a vertex, which is
+    * the attribute 0x2fc and so has the bit 351 in the header, or a word of
+    * the root table.  Neighbours of both mean something else.
+    */
+   const uint8_t vertex = NVK_TGD3D_NATIVE_READS_VERTEX;
+   const uint8_t instance = NVK_TGD3D_NATIVE_READS_INSTANCE;
+   const struct nvk_root_reads none = {0};
+   CHECK(!draw_parameters(10, 0, none));
+   CHECK(draw_parameters(10, 0x80000000, none) == vertex);
+   CHECK(!draw_parameters(10, 0x7fffffff, none));
+   CHECK(!draw_parameters(9, 0xffffffff, none) && !draw_parameters(11, 0xffffffff, none));
+   CHECK(draw_parameters(10, 0, (struct nvk_root_reads) {.base_vertex = 1}) == vertex);
+   CHECK(draw_parameters(10, 0, (struct nvk_root_reads) {.base_instance = 1}) == instance);
+   CHECK(draw_parameters(10, 0x80000000, (struct nvk_root_reads) {.base_instance = 1}) == (vertex | instance));
+   CHECK(!draw_parameters(10, 0, (struct nvk_root_reads) {.dynamic_buffers = 1}));
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_MESH; stage++) {
       shader.info.stage = stage;

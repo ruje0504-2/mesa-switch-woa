@@ -24,6 +24,8 @@ namespace tgd3d::gm20b {
 
 /* The next words go to neighbouring registers. */
 constexpr uint32_t increasing(uint32_t method, uint32_t words) { return 1u << 29 | words << 16 | method >> 2; }
+/* All of them go to the same one. */
+constexpr uint32_t repeated(uint32_t method, uint32_t words) { return 3u << 29 | words << 16 | method >> 2; }
 /* The first word goes to the method, all others to the one behind it. */
 constexpr uint32_t once(uint32_t method, uint32_t words) { return 5u << 29 | words << 16 | method >> 2; }
 /* The value is in the packet itself, if it is that small. */
@@ -288,6 +290,46 @@ constexpr uint32_t primitive_topology(VkPrimitiveTopology topology)
    case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return NVB197_SET_PRIMITIVE_TOPOLOGY_V_PATCHLIST;
    default: return NVB197_SET_PRIMITIVE_TOPOLOGY_V_TRIANGLELIST;
    }
+}
+
+/* ---- Draws ----
+ *
+ * NVK's macros, which come first, take any draw. A packed draw is a word: where
+ * it starts, how many vertices or indices there are, and the topology. For each
+ * size of an index there is a method. Anything larger is said in three packets.
+ */
+
+constexpr uint32_t PACKED_START_END = 1u << 16, PACKED_COUNT_END = 1u << 12;
+constexpr uint32_t packed_draw(uint32_t start, uint32_t count) { return start | count << 16; }
+
+/* A packet of them takes one more by its header, until that has this bit. */
+constexpr uint32_t ONE_MORE_DRAW = 1u << 16, NO_MORE_DRAWS = 1024 * ONE_MORE_DRAW;
+
+/* The topology as it is in a packed draw and in BEGIN, which have other numbers
+ * than the register. While that is in charge nothing depends on them. */
+constexpr uint32_t begin_op(VkPrimitiveTopology topology)
+{
+   switch (topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return NVB197_BEGIN_OP_POINTS;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return NVB197_BEGIN_OP_LINES;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return NVB197_BEGIN_OP_LINE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return NVB197_BEGIN_OP_TRIANGLE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return NVB197_BEGIN_OP_TRIANGLE_FAN;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return NVB197_BEGIN_OP_LINELIST_ADJCY;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return NVB197_BEGIN_OP_LINESTRIP_ADJCY;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return NVB197_BEGIN_OP_TRIANGLELIST_ADJCY;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return NVB197_BEGIN_OP_TRIANGLESTRIP_ADJCY;
+   case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return NVB197_BEGIN_OP_PATCH;
+   default: return NVB197_BEGIN_OP_TRIANGLES;
+   }
+}
+constexpr uint32_t PACKED_TOPOLOGY_SHIFT = 28;
+
+constexpr uint32_t PACKED_VERTICES = NVB197_DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST;
+constexpr uint32_t packed_indices(bool wide)
+{
+   return wide ? NVB197_DRAW_INDEX_BUFFER32_BEGIN_END_INSTANCE_FIRST :
+                 NVB197_DRAW_INDEX_BUFFER16_BEGIN_END_INSTANCE_FIRST;
 }
 
 /* An attribute which no element supplies reads as zeros. */

@@ -64,6 +64,9 @@ void main()
 #ifdef TABLE
    out_color += table[int(in_uv.z) & 7];
 #endif
+#ifdef DRAW_PARAMETERS /* the words which come with every draw */
+   out_uv.xy += vec2(gl_BaseVertex, gl_BaseInstance);
+#endif
 #ifdef PLANES
    gl_ClipDistance[0] = dot(frame.c[4], world);
    gl_ClipDistance[1] = dot(frame.c[5], world);

@@ -28,6 +28,19 @@ struct NativeState {
    uint32_t firstDraw = 0;     /* FrameStats::draws when it began */
    bool depth = false, stencil = false, floatDepth = false;
    uint8_t colors = 0;         /* which targets there are */
+   /* Draws without NVK's macro, see native_draw(). */
+   bool batch = false;
+   uint8_t parameters = 0;     /* what the vertex shader reads of a draw, NVK_TGD3D_NATIVE_READS_*, or ALL_CALL */
+   static constexpr uint8_t ALL_CALL = 0x80; /* without `batch` */
+   uint32_t topology = 0;      /* as part of a packed draw */
+   uint32_t indexedPacket = 0; /* begins one with a draw whose indices are as wide as those of the buffer */
+   /* Where the last packet of each kind ends, if a draw may join it: one with
+    * indices goes by the second pointer, others by the first. It only does
+    * while the next words go to the same place. Whatever has been written since
+    * is in between, unless the memory has another use, see return_cursor(). */
+   static inline const uint32_t NO_PACKET[1] = {};
+   const uint32_t *joins[2] = {NO_PACKET, NO_PACKET};
+   uint32_t *packet = nullptr;
 };
 
 /* Registers which are set together. */
@@ -61,6 +74,11 @@ struct NativeHardware {
    uint32_t depthClamp, logicOp, logicFunc, alphaControl, colorSelect, sampleMask;
    uint64_t writeMask;                    /* below the number of targets */
    uint32_t topology, restart, patch, lines;
+   /* Added to indices and to the number of an instance. The last call of NVK's
+    * macro has told shaders the other three. That is the first draw, so if one
+    * of these is known, all are. */
+   uint64_t baseVertex;
+   uint32_t baseInstance, shownBase, shownVertex, shownInstance;
 
    uint32_t attributesActive, streamsActive;
    uint32_t attributes[ATTRIBUTES];

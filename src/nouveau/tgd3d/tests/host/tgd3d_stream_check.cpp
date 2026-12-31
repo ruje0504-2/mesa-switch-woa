@@ -145,6 +145,7 @@ class Check : public StreamCheck {
 public:
    Check(const char *log_path, StreamFault fault) : StreamCheck(log_path, fault) {}
    void run(host::Adapter &adapter, unsigned seed, unsigned ops) override;
+   void finish() override;
    void report() const override;
 
 private:
@@ -170,7 +171,8 @@ private:
    void destroy();
    void forget();
    void step();
-   void draw();
+   void draw(bool again = false);
+   void draws();
    void expect(ExpectDraw &e, bool indexed);
    void set_constants(unsigned stage);
    void set_resources(unsigned stage);
@@ -216,7 +218,7 @@ private:
 
    struct {
       uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
-         readbacks, offers, dropped, sampled_depths, copies, rows, native, counting, uam_counting, uam[3];
+         readbacks, offers, dropped, sampled_depths, copies, rows, counting, uam_counting, uam[3];
    } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
 
@@ -224,6 +226,7 @@ private:
    Device11 *device_ = nullptr;
    D3D *d3d_ = nullptr;
    State now_;
+   struct { bool indexed, plain; int32_t base; uint32_t start_instance; } call_ = {}; /* the last draw */
    uint32_t serial_ = 0, extents_ = 0, sampler_lods_ = 0;
    uint64_t draws_expected_ = 0;
    std::deque<ExpectDraw> expected_;
@@ -489,12 +492,25 @@ Check::draw_seen(const StreamDraw &d)
        reg(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX) != e.start_instance)
       error("base vertex %d instance %u, Direct3D asked for %d and %u", (int)reg(NVB197_SET_GLOBAL_BASE_VERTEX_INDEX),
             reg(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX), e.base, e.start_instance);
-   /* The shaders subtract these from the hardware's vertex and instance ID. */
-   const unsigned vertex_group = e.stage[STAGE_VS].shader.group;
-   if (bindings_->base_vertex(vertex_group) != (e.call.indexed ? uint32_t(e.base) : e.call.first) ||
-       bindings_->base_instance(vertex_group) != e.start_instance)
-      error("the vertex shader sees base vertex %d instance %u", (int)bindings_->base_vertex(vertex_group),
-            bindings_->base_instance(vertex_group));
+   /* A shader which numbers vertices or instances subtracts the first one from
+    * what the hardware has. The others need not get that. */
+   const nvk_probe_shader &vs = e.stage[STAGE_VS].shader;
+   const uint32_t base_vertex = nvk_probe_root_base_vertex(), base_instance = nvk_probe_root_base_instance();
+   bool vertex = false, instance = false;
+   root_reads(vs, [&](uint32_t offset, uint32_t bytes) {
+      vertex |= base_vertex >= offset && base_vertex < offset + bytes;
+      instance |= base_instance >= offset && base_instance < offset + bytes;
+   });
+   if ((vertex && bindings_->base_vertex(vs.group) != (e.call.indexed ? uint32_t(e.base) : e.call.first)) ||
+       (instance && bindings_->base_instance(vs.group) != e.start_instance))
+      error("the vertex shader sees base vertex %d instance %u", (int)bindings_->base_vertex(vs.group),
+            bindings_->base_instance(vs.group));
+   if ((vertex && !nvk_probe_root_read_known(&vs, base_vertex, 4)) ||
+       (instance && !nvk_probe_root_read_known(&vs, base_instance, 4)))
+      error("%s asks for the start of a draw behind the driver's back", e.stage[STAGE_VS].name.c_str());
+   if (model_->matters(NVB197_SET_VERTEX_ID_BASE, d.indexed) &&
+       reg(NVB197_SET_VERTEX_ID_BASE) != (e.call.indexed ? uint32_t(e.base) : 0))
+      error("the vertex shader numbers vertices from %d", (int)reg(NVB197_SET_VERTEX_ID_BASE));
    for (unsigned s = 0; s < STAGES; s++) {
       if (e.stage[s].present)
          check_stage(e.stage[s], s);
@@ -1771,7 +1787,7 @@ void
 Check::expect(ExpectDraw &e, bool indexed)
 {
    uint64_t keys[STAGES] = {};
-   seen.native += native_pass(device_->state(), 0);
+   recorded_by(device_->state());
    if (now_.layout && now_.stage[STAGE_VS].shader) {
       for (const auto &element : now_.layout->elements) {
          const uint32_t type = element.Format == DXGI_FORMAT_R8G8B8A8_UINT ? 1 : element.Format == DXGI_FORMAT_R16G16_SINT ? 2 : 0;
@@ -1880,19 +1896,28 @@ Check::expect(ExpectDraw &e, bool indexed)
 }
 
 void
-Check::draw()
+Check::draw(bool again)
 {
    auto &ddi = d3d_->ddi;
    const D3D10DDI_HDEVICE h = d3d_->h;
    ExpectDraw e;
-   const bool indexed = chance(50), plain = chance(50);
+   /* Another piece of the same buffers mostly has the same base. */
+   if (!again || chance(10)) {
+      call_.indexed = chance(50);
+      call_.plain = chance(50);
+      call_.base = int(pick(64)) - 16;
+      call_.start_instance = call_.plain ? 0 : pick(1000);
+   }
+   const bool indexed = call_.indexed, plain = call_.plain;
    e.number = draws_++;
    e.call.indexed = indexed;
-   e.call.first = e.number; /* a different one for every draw */
-   e.call.count = 3 * (1 + pick(100));
-   e.call.instances = plain ? 1 : 1 + pick(3);
-   e.base = int(pick(64)) - 16;
-   e.start_instance = plain ? 0 : pick(1000);
+   /* Nearly always a different one for every draw. The hardware has short
+    * forms for a start of 16 bits and a count of 12 bits. */
+   e.call.first = chance(95) ? e.number : chance(50) ? 65530 + pick(12) : 65536 * (1 + pick(4)) + e.number;
+   e.call.count = chance(95) ? 3 * (1 + pick(100)) : chance(30) ? 0 : chance(70) ? 4090 + pick(12) : 3 * (1366 + pick(30000));
+   e.call.instances = plain || (again && chance(80)) ? 1 : chance(97) ? 1 + pick(6) : 0;
+   e.base = call_.base;
+   e.start_instance = call_.start_instance;
    if (flushing_)
       ddi.pfnFlush(h, 0);
    if (plain && indexed)
@@ -1906,6 +1931,10 @@ Check::draw()
    healthy("a draw");
    /* Direct3D defines these as no operation. Such a state should not last. */
    const bool shaded = now_.stage[STAGE_VS].shader, targets = now_.color[0] || now_.color[1] || now_.zeta;
+   if (!e.call.count || !e.call.instances) {
+      seen.dropped++;
+      return;
+   }
    if (!shaded || (indexed && !now_.ib) || !now_.viewports || !targets) {
       seen.dropped++;
       if (chance(70)) {
@@ -1928,6 +1957,15 @@ Check::draw()
          q->vertices += uint64_t(e.call.count) * e.call.instances;
    expected_.push_back(std::move(e));
    draws_expected_++;
+}
+
+/* Many applications draw the pieces of a buffer one after the other, without
+ * any change in between. A driver can put these together. */
+void
+Check::draws()
+{
+   for (unsigned n = 1 + pick(chance(1) ? 1500 : 30); n && !failed(); n--)
+      draw(true);
 }
 
 /* One change to what the next draw should see. */
@@ -2061,6 +2099,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
          d3d_ = &d3d;
          create();
          now_ = {};
+         call_ = {};
          d3d.ddi.pfnIaSetTopology(d3d.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
          set_shader(STAGE_VS, any(shaders_[STAGE_VS]));
          set_shader(STAGE_PS, any(shaders_[STAGE_PS]));
@@ -2076,6 +2115,8 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
             if (chance(20))
                query();
             draw();
+            if (chance(6))
+               draws();
          }
          /* Every other run destroys its objects while the last commands are
           * not even submitted. The GPU still needs all of them. */
@@ -2101,6 +2142,13 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
 }
 
 void
+Check::finish()
+{
+   if (seen.uam[0] >= 10000 && !seen.uam_counting)
+      error("none of %" PRIu64 " draws with a vertex shader of UAM counts vertices", seen.uam[0]);
+}
+
+void
 Check::report() const
 {
    const auto &s = seen;
@@ -2113,8 +2161,7 @@ Check::report() const
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
           ", events %" PRIu64 ", query results %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
-   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 ", draws recorded without NVK %" PRIu64 "\n",
-          s.copies, s.rows, s.native);
+   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 "\n", s.copies, s.rows);
    printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
    printf("draws with vertex shaders of UAM %" PRIu64 ", pixel shaders %" PRIu64 ", both %" PRIu64
           ", draws which count vertices or instances %" PRIu64 ", of these with UAM %" PRIu64 "\n", s.uam[0], s.uam[1],

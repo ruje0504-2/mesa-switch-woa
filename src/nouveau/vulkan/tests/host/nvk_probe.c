@@ -101,6 +101,12 @@ nvk_probe_root_read_known(const struct nvk_probe_shader *shader, uint32_t offset
       const uint32_t dynamic = nvk_root_descriptor_offset(dynamic_buffers);
       const uint32_t base = nvk_root_descriptor_offset(cs.base_group);
       const uint32_t count = nvk_root_descriptor_offset(cs.group_count);
+#if defined(NVK_TGD3D_NATIVE_VERSION) && NVK_TGD3D_NATIVE_VERSION >= 2
+      if (shader->group != NVK_PROBE_COMPUTE_GROUP &&
+          ((b == nvk_probe_root_base_vertex() && !reads->base_vertex) ||
+           (b == nvk_probe_root_base_instance() && !reads->base_instance)))
+         return false;
+#endif
       if (shader->group == NVK_PROBE_COMPUTE_GROUP && b < sets &&
           !(b - base < sizeof(root->cs.base_group) ? reads->base_group :
             b - count < sizeof(root->cs.group_count) ? reads->group_count : reads->other))

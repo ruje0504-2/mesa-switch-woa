@@ -1887,13 +1887,22 @@ gather_root_reads_intrin(UNUSED nir_builder *b, nir_intrinsic_instr *intrin,
           (start < dynamic &&
            end > starts + sizeof(root->set_dynamic_buffer_start)))
          reads->other = true;
+   } else {
+      const uint32_t base_vertex = nvk_root_descriptor_offset(draw.vs.base_vertex);
+      const uint32_t base_instance = nvk_root_descriptor_offset(draw.vs.base_instance);
+      if (start < base_vertex + sizeof(root->draw.vs.base_vertex) &&
+          end > base_vertex)
+         reads->base_vertex = true;
+      if (start < base_instance + sizeof(root->draw.vs.base_instance) &&
+          end > base_instance)
+         reads->base_instance = true;
    }
 
    return false;
 }
 
 /* Runs on fully lowered shaders.  Later passes may drop or merge loads but
- * never add reads of descriptor state or push constants.
+ * never add reads of descriptor state, push constants or draw parameters.
  */
 void
 nvk_nir_gather_root_reads(nir_shader *nir,

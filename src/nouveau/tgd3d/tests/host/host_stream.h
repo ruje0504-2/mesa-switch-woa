@@ -57,12 +57,17 @@ struct Level {
    std::vector<uint32_t> texels;
 };
 
-/* Did the driver record the last draw without NVK? Older ones cannot. */
+/* Did the driver record the last draw without NVK? Can it, and can it put draws
+ * together? Older ones cannot. */
 template<typename Device> auto native_pass(const Device *dev, int) -> decltype(dev->native.next != nullptr)
 {
    return dev->native.next != nullptr;
 }
 template<typename Device> bool native_pass(const Device *, long) { return false; }
+template<typename Device> auto native_able(const Device *dev, int) -> decltype(bool(dev->native.enabled)) { return dev->native.enabled; }
+template<typename Device> bool native_able(const Device *, long) { return false; }
+template<typename Device> auto native_batch(const Device *dev, int) -> decltype(bool(dev->native.batch)) { return dev->native.batch; }
+template<typename Device> bool native_batch(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -71,6 +76,8 @@ public:
 
    /* One workload, without and with a flush before each draw. */
    virtual void run(Adapter &adapter, unsigned seed, unsigned operations) = 0;
+   /* When all of them are over: what no draw uses has not been checked. */
+   virtual void finish() { }
    /* Prints what has been checked. */
    virtual void report() const = 0;
    bool failed() const { return failed_; }
@@ -135,6 +142,13 @@ protected:
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
    bool chance(unsigned percent) { return pick(100) < percent; }
    template<typename T> T *any(std::vector<std::unique_ptr<T>> &v) { return v[pick(v.size())].get(); }
+   /* Whenever the driver has just made a draw. */
+   template<typename Device> void recorded_by(const Device *dev)
+   {
+      native_.draws += native_pass(dev, 0);
+      native_.able += native_able(dev, 0);
+      native_.batch |= native_batch(dev, 0);
+   }
    /* Memory the commands being recorded now depend on. */
    void use(const tgd3d::RuntimeResource *runtime, const char *what) { used_.push_back({runtime, what}); }
    void dropped() { used_.clear(); }
@@ -199,6 +213,7 @@ private:
    StreamFault fault_;
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_;
+   struct { uint64_t draws, able; bool batch; } native_ = {}; /* without NVK, and those which could be */
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;

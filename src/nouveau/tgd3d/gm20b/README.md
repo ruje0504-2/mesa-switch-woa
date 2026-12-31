@@ -172,7 +172,8 @@ what the hardware has, `packets.h` how values are encoded, and `native.h`
 what `tgd3d_draw.cpp` calls. NVK offers the interface in
 `vk_internal_exts.h` only for this chip and a matching binding interface.
 Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
-to have all passes from NVK.
+to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
+the macro.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -195,12 +196,28 @@ to have all passes from NVK.
   indirect draws, several samples, forced sample counts and linear targets
   stay with NVK. They begin a pass of their own, even if the targets are the
   same.
+* A draw is one word if its start has at most 16 bits and its count at most
+  12: `DRAW_VERTEX_ARRAY_BEGIN_END_INSTANCE_FIRST` and its relatives for
+  indices, which contain begin, topology and end. As long as nothing else is
+  recorded, further draws only add a word to the packet, up to 1024. A
+  larger draw has begin, start, count and end of its own.
+* These draws see the base vertex and first instance in
+  `SET_GLOBAL_BASE_VERTEX_INDEX` and `SET_GLOBAL_BASE_INSTANCE_INDEX`, which
+  are written when they change. Only NVK's macro also writes the root table,
+  from which a vertex shader takes what it has to subtract from the
+  hardware's vertex and instance ID. `draw_parameters` says which shaders
+  do that. Their draws call the macro whenever one of these values is not
+  the one of the last call. Several instances also take the macro, which is
+  one call for any number of them, and so does the first draw behind NVK,
+  since none of the registers is known then.
 * With submission timing enabled, event 61 reports the submit sequence with
   the draws and the passes recorded here in the high and low 32 bits. Event
-  30 has the number of all draws and passes.
+  30 has the number of all draws and passes. Event 62 has the draws of one
+  word and the packets they are in.
 
 `../tests/native_contracts.cpp` checks this part alone. `stream_check` and
 `stream_check9` in `../tests/host` run random calls with the real NVK, decode
 the methods and compare the state at every draw with that of NVK's own passes
 (`TGD3D_GM20B_STATE=0`). The KMD's checks see all commands. No shader runs
-there. Nothing of this has been on the device yet.
+there. Nothing of this has been on the device yet. For the draws of one word
+in particular there only is the class header and what emulators do with it.
