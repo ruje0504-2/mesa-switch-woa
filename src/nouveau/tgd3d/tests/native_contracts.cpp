@@ -205,6 +205,16 @@ struct ConstantBuffer {
    bool operator==(const ConstantBuffer &o) const { return address == o.address && size == o.size; }
 };
 
+/* A buffer as NVK's commands and descriptors name it, or nothing at all: then
+ * there is no place in it either. */
+struct Named {
+   VkBuffer buffer = VK_NULL_HANDLE;
+   VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
+   Named() = default;
+   Named(VkBuffer b, VkDeviceSize at, VkDeviceSize bytes) : buffer(b), offset(at), size(bytes) { CHECK(b || !at); }
+   bool operator==(const Named &o) const { return buffer == o.buffer && offset == o.offset && size == o.size; }
+};
+
 uint32_t next_room = 4096;
 struct Driver {
    Device *dev = nullptr;
@@ -250,6 +260,9 @@ struct Driver {
    VkShaderEXT bound_shaders[6] = {};
    std::map<uint32_t, uint32_t> handles;
    std::map<uint32_t, ConstantBuffer> constants;
+   std::map<uint32_t, Named> streams, uniforms, counters; /* by slot, and by binding */
+   Named indices;
+   uint32_t updates = 0; /* of descriptor sets */
 
    Driver() { more(room); position = cursor; }
 
@@ -580,6 +593,26 @@ void provide(Device &dev)
    };
    dev.vk.CmdDrawIndirect = [](VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t) VKAPI_CALL {
       CHECK(driver->rendering); driver->command("CmdDrawIndirect");
+   };
+   dev.vk.CmdBindVertexBuffers2 = [](VkCommandBuffer, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets,
+                                    const VkDeviceSize *sizes, const VkDeviceSize *) VKAPI_CALL {
+      driver->command("CmdBindVertexBuffers2");
+      for (uint32_t i = 0; i < count; ++i) driver->streams[first + i] = {buffers[i], offsets[i], sizes[i]};
+   };
+   dev.vk.CmdBindIndexBuffer = [](VkCommandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType) VKAPI_CALL {
+      CHECK(buffer); /* There are no draws with indices without any. */
+      driver->command("CmdBindIndexBuffer");
+      driver->indices = {buffer, offset, VK_WHOLE_SIZE};
+   };
+   dev.vk.UpdateDescriptorSets = [](VkDevice, uint32_t count, const VkWriteDescriptorSet *write, uint32_t, const VkCopyDescriptorSet *) VKAPI_CALL {
+      for (++driver->updates; count; --count, ++write) {
+         const bool uniform = write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+         if (!uniform && write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            continue;
+         const Named named = {write->pBufferInfo->buffer, write->pBufferInfo->offset, write->pBufferInfo->range};
+         CHECK(named.buffer ? named.size != 0 : named == Named());
+         (uniform ? driver->uniforms : driver->counters)[write->dstBinding] = named;
+      }
    };
    dev.vk.CmdDrawIndirectByteCountEXT = [](VkCommandBuffer, uint32_t, uint32_t, VkBuffer, VkDeviceSize, uint32_t, uint32_t) VKAPI_CALL {
       CHECK(driver->rendering); driver->command("CmdDrawIndirectByteCountEXT");
@@ -2974,6 +3007,328 @@ void counters()
    CHECK(SUCCEEDED(dev.lost) && dev.stats.nativeCopies == 6 && !dev.stats.otherCopies && !dev.cmd);
 }
 
+/* In memory of tgd3d's own a buffer has no VkBuffer until a command of NVK's
+ * names it. If it cannot have one, that command is missing and so is whatever
+ * depends on it: nothing else is bound in its place, nothing is drawn or
+ * dispatched, and the device is lost. An empty slot is no such case. */
+struct Late {
+   static inline unsigned fails, made, gone, errors; /* 1: there is no VkBuffer, 2: none at this address */
+   static inline HRESULT error;
+   static void names(Device &dev)
+   {
+      fails = made = gone = errors = 0;
+      dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { ++errors; error = hr; };
+      dev.vk.CreateBuffer = [](VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *out) VKAPI_CALL {
+         if (fails == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         *out = handle<VkBuffer>(0x900 + ++made); return VK_SUCCESS;
+      };
+      dev.vk.DestroyBuffer = [](VkDevice, VkBuffer buffer, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(buffer); ++gone; };
+      dev.vk.Native.place_buffer = [](VkBuffer buffer, uint64_t address) VKAPI_CALL -> VkResult {
+         CHECK(buffer && address); return fails == 2 ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_SUCCESS;
+      };
+   }
+
+   Device &dev;
+   Chunk chunks[4];
+   Resource buffers[4]; /* one in each */
+   explicit Late(Device &device) : dev(device)
+   {
+      for (unsigned i = 0; i < 4; ++i) {
+         chunks[i].backing = handle<RuntimeResource *>(0x44); /* that is not NVK's */
+         chunks[i].address = UINT64_C(0x4'0000'0000) + 0x10000 * i;
+         chunks[i].size = 0x2000;
+         buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 0x800;
+         buffers[i].slice = {&chunks[i], 0x100 * (i + 1), 0x800};
+         buffers[i].bind = D3D10_DDI_BIND_CONSTANT_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER | D3D10_DDI_BIND_VERTEX_BUFFER;
+      }
+   }
+   void forget() { for (Chunk &c : chunks) c.buffer = VK_NULL_HANDLE; }
+   Named named(unsigned i, VkDeviceSize at, VkDeviceSize size) const { return {chunks[i].buffer, buffers[i].slice.offset + at, size}; }
+
+   /* `record` names those of `chunks` which are in `wanted`, and none of them
+    * can have a buffer. Then none of `missing` is recorded, and the device
+    * records nothing more. Were it still there, the same would do everything,
+    * because nothing has been taken for done. Returns what has been recorded
+    * then, and what was before in `before`. */
+   template<typename Record>
+   Steps without(unsigned why, unsigned wanted, Record record, const Steps &missing, Steps *before = nullptr, int line = __builtin_LINE())
+   {
+      const auto check = [line](bool good, const char *what) {
+         if (good) return;
+         std::fprintf(stderr, "%s:%d: %s\n", __FILE__, line, what);
+         std::exit(1);
+      };
+      const uint32_t draws = dev.stats.draws, updates = driver->updates;
+      fails = why; errors = gone = 0;
+      record();
+      const Steps first = driver->run();
+      for (const std::string &step : missing)
+         check(!std::count(first.begin(), first.end(), step), (step + " in spite of that").c_str());
+      check(errors == 1 && error == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost), "the device is not lost");
+      check(gone == (why == 2), "the VkBuffer is not destroyed");
+      check(dev.stats.draws == draws, "it counts as a draw");
+      check(driver->updates == updates || !std::count(missing.begin(), missing.end(), "CmdBindDescriptorSets"), "a set is filled for it");
+      const VertexBufferBindings &vb = dev.emittedVB;
+      bool same = dev.emittedIB == driver->indices.buffer && dev.emittedIBOffset == driver->indices.offset;
+      for (const auto &s : driver->streams) same &= s.second == Named(vb.buffers[s.first], vb.offsets[s.first], vb.sizes[s.first]);
+      check(same, "something is taken for bound");
+      for (unsigned i = 0; i < 4; ++i)
+         check(!(wanted >> i & 1) || !chunks[i].buffer, "a name which does not exist is kept");
+      record();
+      check(driver->run().empty() && errors == 1, "something is recorded without a device");
+      fails = 0;
+      dev.lost = S_OK;
+      record();
+      for (unsigned i = 0; i < 4; ++i)
+         check(!(wanted >> i & 1) || chunks[i].buffer, "it is not named later");
+      check(errors == 1, "an error without a cause");
+      if (before) *before = first;
+      return driver->run();
+   }
+};
+
+void missing_buffers()
+{
+   /* Vertices and indices of a draw: in a pass which is ready but for these,
+    * with other state to set as well, and when a pass begins. */
+   unsigned refused = 0, drawn = 0;
+   for (const bool prepared : {false, true}) { /* NVK has nothing left to do, so that Direct3D's calls write its macro. */
+      Fixture f(Late::names);
+      Driver &nvk = f.nvk;
+      Device &dev = f.dev;
+      Late late(dev);
+      nvk.dynamic[0] = !prepared;
+      f.adapter.vk.caps.transformFeedback = true;
+      f.programs[3].fits = false;
+      f.pixel_shader(&f.ps[2]);
+      f.layout.count = 2;
+      f.layout.elements[1] = f.layout.elements[0];
+      f.layout.elements[0].InputSlot = 1;
+      f.layout.elements[1].InputSlot = 3;
+      f.table.pfnIaSetInputLayout(f.h, {&f.layout});
+      D3D10DDI_DEVICEFUNCS ordinary = {};
+      draw_fill_table(&ordinary);
+      Resource arguments = f.buffers[0], source = f.buffers[0];
+      arguments.misc = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+      source.soCounter = {&f.chunk, 0x8000, 4};
+      source.soVertexStride = 16;
+      f.stream(0, &source, 16, 0);
+      const auto indices = [&](Resource &b, UINT offset) { f.table.pfnIaSetIndexBuffer(f.h, {&b}, DXGI_FORMAT_R16_UINT, offset); };
+
+      for (unsigned entry = 0; entry < 11; ++entry) {
+         const D3D10DDI_DEVICEFUNCS &table = entry < 4 ? f.table : ordinary;
+         const bool indexed = entry % 4 == 2 || entry % 4 == 3, calls = prepared && entry < 4;
+         const auto record = [&] {
+            switch (entry) {
+            case 0: case 4: table.pfnDraw(f.h, 3, 0); break;
+            case 1: case 5: table.pfnDrawInstanced(f.h, 3, 2, 0, 0); break;
+            case 2: case 6: table.pfnDrawIndexed(f.h, 3, 0, 0); break;
+            case 3: case 7: table.pfnDrawIndexedInstanced(f.h, 3, 2, 0, 0, 0); break;
+            case 8: table.pfnDrawAuto(f.h); break;
+            case 9: DrawIndirect11(f.h, {&arguments}, 0); break;
+            case 10: DrawIndexedIndirect11(f.h, {&arguments}, 0); break;
+            }
+         };
+         const std::string draws[] = {
+            calls ? draw(3) : "CmdDraw", calls ? draw(3, 2) : "CmdDraw", calls ? draw_indexed(3) : "CmdDrawIndexed",
+            calls ? draw_indexed(3, 2) : "CmdDrawIndexed", "CmdDraw", "CmdDraw", "CmdDrawIndexed", "CmdDrawIndexed",
+            "CmdDrawIndirectByteCountEXT", "CmdDrawIndirect", "CmdDrawIndexedIndirect"};
+         for (unsigned way = 0; way < 3; ++way) for (unsigned missing = 0; missing < 8; ++missing) for (const unsigned why : {1, 2}) {
+            /* All of it is there, in other places than next. */
+            Late::fails = Late::errors = 0;
+            f.stream(1, &f.buffers[1], 12, 0);
+            f.stream(3, &f.buffers[1], 16, 0x10);
+            indices(f.buffers[1], 0x20);
+            f.table.pfnDrawIndexed(f.h, 3, 0, 0);
+            CHECK(f.ordinary() && dev.passReady && !dev.dirty && !Late::errors);
+            nvk.run();
+
+            late.forget();
+            f.stream(1, missing & 1 ? &late.buffers[0] : &f.buffers[2], 12, 0x40);
+            f.stream(3, missing & 2 ? &late.buffers[1] : &f.buffers[2], 16, 0x80);
+            if (missing & 4) indices(late.buffers[2], 0x60);
+            if (way == 1) {
+               f.table.pfnIaSetTopology(f.h, dev.topology == D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ?
+                  D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            } else if (way == 2) {
+               CHECK(same(f.ends(), {"CmdEndRendering"}));
+            }
+            const bool indexed_draw = indexed || entry == 10;
+            const unsigned wanted = missing & (indexed_draw ? 7 : 3);
+            Steps steps, before;
+            if (wanted) {
+               Steps none = {draws[entry]};
+               if (wanted & 3) none.push_back("CmdBindVertexBuffers2");
+               if (wanted & 4) none.push_back("CmdBindIndexBuffer");
+               steps = late.without(why, wanted, record, none, &before);
+               CHECK(way ? contains(before, "CmdBeginRendering") == (way == 2) : before.empty());
+               ++refused;
+            } else {
+               Late::fails = why; /* Nobody asks for one which this draw does not read. */
+               const unsigned made = Late::made;
+               record();
+               steps = nvk.run();
+               CHECK(Late::made == made && !Late::errors && !late.chunks[2].buffer);
+               ++drawn;
+            }
+            const Steps all = before + steps; /* What is there may be bound before something is not. */
+            CHECK(steps.back() == draws[entry] && contains(all, "CmdBindVertexBuffers2") && nvk.rendering);
+            CHECK(contains(all, "CmdBindIndexBuffer") == (indexed_draw && (missing & 4)));
+            CHECK(nvk.streams[1] == (missing & 1 ? late.named(0, 0x40, 0x7c0) : Named(f.chunk.buffer, 0x3040, 0xfc0)));
+            CHECK(nvk.streams[3] == (missing & 2 ? late.named(1, 0x80, 0x780) : Named(f.chunk.buffer, 0x3080, 0xf80)));
+            if (indexed_draw) CHECK(nvk.indices == (missing & 4 ? late.named(2, 0x60, VK_WHOLE_SIZE) : Named(f.chunk.buffer, 0x2020, VK_WHOLE_SIZE)));
+         }
+         /* No buffer, or none behind the offset. */
+         late.forget();
+         for (unsigned way = 0; way < 2; ++way) {
+            Late::fails = 1;
+            Late::errors = 0;
+            f.stream(1, nullptr, 12, 0x40);
+            f.stream(3, &late.buffers[1], 16, 0x800);
+            if (way) f.ends();
+            record();
+            const Steps steps = nvk.run();
+            CHECK(steps.back() == draws[entry] && contains(steps, "CmdBindVertexBuffers2") == !way);
+            CHECK(nvk.streams[1] == Named() && nvk.streams[3] == Named() && !late.chunks[1].buffer && !Late::errors);
+         }
+      }
+      Late::fails = 0;
+   }
+   CHECK(refused == 2 * 3 * 2 * (6 * 6 + 5 * 7) && drawn == 2 * 3 * 2 * (6 * 2 + 5 * 1));
+
+   /* What a pixel shader counts in, or the same with nothing to count in. */
+   {
+      Fixture f([](Device &dev) {
+         Late::names(dev);
+         dev.adapter->vk.caps.graphicsUavSlots = 4;
+         dev.adapter->vk.caps.graphicsUavStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+      });
+      Driver &nvk = f.nvk;
+      Late late(f.dev);
+      const uint32_t binding = graphics_uav_binding(STAGE_PS, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      Shader counts;
+      f.program(counts, STAGE_PS, 2, 0);
+      counts.uavMask = 1 << 1;
+      counts.bindings = {{binding, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0}};
+      counts.srvs_known();
+      f.pixel_shader(&counts);
+      View view;
+      view.dev = &f.dev; view.res = &f.buffers[2]; view.type = ViewType::UAV;
+      const auto record = [&] { f.table.pfnDraw(f.h, 3, 0); };
+      for (const unsigned why : {1, 2}) {
+         late.forget();
+         view.counter = {&late.chunks[0], 0x40, 4};
+         f.dev.graphicsUav[1] = &view;
+         f.dev.dirty |= DIRTY_GRAPHICS_UAVS;
+         const Steps steps = late.without(why, 1, record, {"CmdBindDescriptorSets", "CmdDraw"});
+         CHECK(contains(steps, "CmdBindDescriptorSets") && steps.back() == "CmdDraw" && nvk.counters[binding] == Named(late.chunks[0].buffer, 0x40, 4));
+         late.forget();
+         for (View *none : {&view, static_cast<View *>(nullptr)}) {
+            const uint32_t updates = nvk.updates;
+            view.counter = {};
+            f.dev.graphicsUav[1] = none;
+            f.dev.dirty |= DIRTY_GRAPHICS_UAVS;
+            Late::fails = why;
+            record();
+            CHECK(nvk.run().back() == "CmdDraw" && nvk.updates == updates + 1 && nvk.counters[binding] == Named() && SUCCEEDED(f.dev.lost));
+         }
+         Late::fails = 0;
+      }
+   }
+
+   /* The same and constants for a dispatch, which may have its size in a buffer. */
+   {
+      Fixture f(Late::names);
+      Driver &nvk = f.nvk;
+      Device &dev = f.dev;
+      Late late(dev);
+      auto &caps = f.adapter.vk.caps;
+      caps.compute = true;
+      std::fill_n(caps.maxWorkgroups, 3, 100u);
+      Shader cs;
+      cs.dev = &dev; cs.stage = STAGE_CS;
+      cs.variants.push_back({0, handle<VkShaderEXT>(0x77)});
+      cs.bindings = {{5, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0}, {6, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0},
+                     {7, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0}};
+      StageBindings &stage = dev.stage[STAGE_CS];
+      stage.shader = &cs;
+      View view;
+      view.dev = &dev; view.res = &f.buffers[2]; view.type = ViewType::UAV;
+      late.buffers[3].misc = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+      TestQuery statistics(f, D3D11DDI_QUERY_PIPELINESTATS);
+      statistics.begin();
+      for (const bool indirect : {false, true}) {
+         const std::string dispatch = indirect ? "CmdDispatchIndirect" : "CmdDispatch";
+         const auto record = [&] {
+            if (indirect) DispatchIndirect11(f.h, {&late.buffers[3]}, 0);
+            else Dispatch11(f.h, 1, 2, 3);
+         };
+         for (unsigned missing = 1; missing < (indirect ? 16 : 8); ++missing) for (const unsigned why : {1, 2}) {
+            late.forget();
+            const auto constants = [&](unsigned slot, Resource &b) { stage.cb[slot] = &b; stage.cbOffset[slot] = 0x100; stage.cbBytes[slot] = 0x200; };
+            constants(2, missing & 1 ? late.buffers[0] : f.buffers[1]);
+            constants(3, missing & 2 ? late.buffers[1] : f.buffers[1]);
+            view.counter = {missing & 4 ? &late.chunks[2] : &f.chunk, 0x40, 4};
+            dev.computeUav[1] = &view;
+            if (indirect && !(missing & 8)) late.chunks[3].buffer = handle<VkBuffer>(0x800);
+            /* What is there can be bound before it turns out that there are no arguments. */
+            const bool sets = missing & 7;
+            const Steps steps = late.without(why, missing, record, sets ?
+               Steps{"CmdBindDescriptorSets", "CmdBindShadersEXT", "CmdBeginQuery", "CmdEndQuery", dispatch} : Steps{"CmdBeginQuery", "CmdEndQuery", dispatch});
+            CHECK(contains(steps, "CmdBindDescriptorSets") && contains(steps, "CmdBindShadersEXT") && contains(steps, dispatch));
+            CHECK(nvk.uniforms[5] == (missing & 1 ? late.named(0, 0x100, 0x200) : Named(f.chunk.buffer, 0x2100, 0x200)));
+            CHECK(nvk.uniforms[6] == (missing & 2 ? late.named(1, 0x100, 0x200) : Named(f.chunk.buffer, 0x2100, 0x200)));
+            CHECK(nvk.counters[7] == Named(missing & 4 ? late.chunks[2].buffer : f.chunk.buffer, 0x40, 4));
+         }
+         late.forget();
+         late.chunks[3].buffer = handle<VkBuffer>(0x800);
+         for (unsigned empty = 0; empty < 4; ++empty) { /* No buffer, nothing behind the offset, no bytes of it; no counter, no view. */
+            Late::fails = 1;
+            stage.cb[2] = empty ? &late.buffers[0] : nullptr;
+            stage.cbOffset[2] = empty == 1 ? 0x800 : 0;
+            stage.cbBytes[2] = empty == 2 ? 0 : 0x200;
+            if (empty == 3) stage.cb[2] = nullptr;
+            stage.cb[3] = nullptr;
+            view.counter = {};
+            dev.computeUav[1] = empty & 1 ? &view : nullptr;
+            const uint32_t updates = nvk.updates;
+            record();
+            CHECK(contains(nvk.run(), dispatch) && nvk.updates == updates + 1 && SUCCEEDED(dev.lost) && !late.chunks[0].buffer);
+            CHECK(nvk.uniforms[5] == Named() && nvk.uniforms[6] == Named() && nvk.counters[7] == Named());
+         }
+         Late::fails = 0;
+      }
+      statistics.end();
+      dev.stage[STAGE_CS] = {};
+   }
+
+   /* Constants in a descriptor set, as with other drivers. */
+   {
+      Fixture f([](Device &dev) {
+         dev.vk.Binding = {}; dev.vk.Gm20bDraw = {}; dev.vk.Native = {};
+         Late::names(dev);
+      });
+      Driver &nvk = f.nvk;
+      Late late(f.dev);
+      const auto record = [&] { f.table.pfnDraw(f.h, 3, 0); };
+      const uint32_t binding = STAGE_PS * D3D_CB_SLOTS + 3, other = 13;
+      for (const unsigned missing : {1, 2, 3}) for (const unsigned why : {1, 2}) {
+         late.forget();
+         f.constants(STAGE_VS, 13, missing & 1 ? &late.buffers[0] : &f.buffers[1]);
+         f.constants(STAGE_PS, 3, missing & 2 ? &late.buffers[1] : &f.buffers[1]);
+         const Steps steps = late.without(why, missing, record, {"CmdBindDescriptorSets", "CmdDraw"});
+         CHECK(contains(steps, "CmdBindDescriptorSets") && steps.back() == "CmdDraw");
+         CHECK(nvk.uniforms[other] == (missing & 1 ? late.named(0, 0, 0x800) : Named(f.chunk.buffer, 0x2000, 0x1000)));
+         CHECK(nvk.uniforms[binding] == (missing & 2 ? late.named(1, 0, 0x800) : Named(f.chunk.buffer, 0x2000, 0x1000)));
+         f.constants(STAGE_VS, 13, nullptr);
+         f.constants(STAGE_PS, 3, nullptr);
+         Late::fails = why;
+         CHECK(f.draws().back() == "CmdDraw" && nvk.uniforms[other] == Named() && nvk.uniforms[binding] == Named() && SUCCEEDED(f.dev.lost));
+         Late::fails = 0;
+      }
+   }
+}
+
 /* What goes wrong elsewhere stays an error, and does no harm here. */
 void failures()
 {
@@ -3079,6 +3434,7 @@ void native_contracts()
       reservations();
       batches();
       copies();
+      missing_buffers();
       failures();
    }
    command_memory();
@@ -3087,7 +3443,8 @@ void native_contracts()
    counters();
    own_memory = false;
    std::puts("PASS: passes recorded without NVK: when, what is left out, who has the 3D engine and the memory, refused draws, shaders found "
-             "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes and errors, with their "
+             "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes, buffers which NVK cannot name "
+             "and errors, with their "
              "words in NVK's memory and in that of tgd3d; what goes to NVK from there, in which order and when; copies and fills, what "
              "they wait for and what waits for them (CPU control)");
 }

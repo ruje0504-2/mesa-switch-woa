@@ -752,6 +752,8 @@ static bool bind_constant_buffer_set(Device *dev, VkCommandBuffer cmd)
          if (res && res->slice && offset < res->size && bytes) {
             info = {slice_buffer(dev, res->slice), res->slice.offset + offset,
                     std::min(bytes, res->size - offset)};
+            if (!info.buffer)
+               return false;
          } else {
             info = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};   /* reads zero */
          }
@@ -997,13 +999,25 @@ static UINT patch_points(D3D10_DDI_PRIMITIVE_TOPOLOGY topology)
    return value - D3D11_DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1;
 }
 
+/* Is there anything to read? */
+static inline bool has_vertices(const VertexBinding &vb)
+{
+   return vb.buffer && vb.buffer->slice && vb.offset < vb.buffer->size;
+}
+
 /* Streams which the layout does not read keep what they have. This also sets
- * the stride, so another one needs no new input layout. */
-static inline void bind_vertex_buffers(Device *dev)
+ * the stride, so another one needs no new input layout. False if one of the
+ * buffers cannot have a name: nothing is bound then, and nobody may draw. */
+static inline bool bind_vertex_buffers(Device *dev)
 {
    if (dev->native.next) {
       native_vertex_buffers(dev);
-      return;
+      return true;
+   }
+   for (uint32_t mask = dev->vertexSlots; mask; mask &= mask - 1) {
+      const VertexBinding &vb = dev->vb[__builtin_ctz(mask)];
+      if (has_vertices(vb) && !slice_buffer(dev, vb.buffer->slice))
+         return false;
    }
    VertexBufferBindings &bound = dev->emittedVB;
    uint32_t changed = 0;
@@ -1013,8 +1027,8 @@ static inline void bind_vertex_buffers(Device *dev)
       Resource *res = vb.buffer;
       VkBuffer buffer = VK_NULL_HANDLE;     /* an unbound stream reads zero */
       VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
-      if (res && res->slice && vb.offset < res->size) {
-         buffer = slice_buffer(dev, res->slice);
+      if (has_vertices(vb)) {
+         buffer = res->slice.chunk->buffer;
          offset = res->slice.offset + vb.offset;
          size = res->size - vb.offset;
          buffer_use(dev, res);
@@ -1034,16 +1048,20 @@ static inline void bind_vertex_buffers(Device *dev)
                                     bound.sizes + first, bound.strides + first);
       ++dev->frame.vertexBinds;
    }
+   return true;
 }
 
-static inline void bind_index_buffer(Device *dev)
+/* False as above. */
+static inline bool bind_index_buffer(Device *dev)
 {
    if (dev->native.next) {
       native_index_buffer(dev);
-      return;
+      return true;
    }
    Resource *res = dev->indexBuffer;
    const VkBuffer buffer = slice_buffer(dev, res->slice);
+   if (!buffer)
+      return false;
    const VkDeviceSize offset = res->slice.offset + dev->indexOffset;
    const auto type = dev->indexFormat == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
    if (buffer != dev->emittedIB || offset != dev->emittedIBOffset || type != dev->emittedIBType) {
@@ -1054,6 +1072,7 @@ static inline void bind_index_buffer(Device *dev)
       ++dev->frame.indexBinds;
    }
    buffer_use(dev, res);
+   return true;
 }
 
 constexpr uint32_t DIRTY_CLIP_RECTS = DIRTY_VIEWPORTS | DIRTY_SCISSORS;
@@ -1109,7 +1128,8 @@ static void emit_clip_rects(Device *dev, VkCommandBuffer cmd, uint32_t dirty)
    }
 }
 
-static void emit_state(Device *dev, VkCommandBuffer cmd)
+/* False if bind_vertex_buffers() says so. */
+static bool emit_state(Device *dev, VkCommandBuffer cmd)
 {
    const VulkanCaps &caps = *dev->caps;
    const uint32_t dirty = dev->dirty;
@@ -1383,8 +1403,7 @@ static void emit_state(Device *dev, VkCommandBuffer cmd)
          vk.CmdSetVertexInputEXT(cmd, binding_count, bindings, attribute_count, attributes);
       dev->vertexSlots = seen_bindings;
    }
-   if (dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS))
-      bind_vertex_buffers(dev);
+   return !(dirty & (DIRTY_VERTEX_INPUT | DIRTY_VERTEX_BUFFERS)) || bind_vertex_buffers(dev);
 }
 
 /* Those of dev->stage[].bound which are in `mask`. */
@@ -1634,8 +1653,8 @@ static bool prepare_draw_once(Device *dev, bool indexed)
       return false;
    constexpr uint32_t bindings = DIRTY_SLOTS | DIRTY_GRAPHICS_UAVS | DIRTY_INDEX_BUFFER | DIRTY_QUERIES |
                                  (DIRTY_SHADERS & ~dirty_shader(STAGE_GS));
-   if (dev->dirty & ~bindings)
-      emit_state(dev, cmd);
+   if ((dev->dirty & ~bindings) && !emit_state(dev, cmd))
+      return false;
    if ((dev->dirty & DIRTY_CONSTANTS) && !bind_constant_buffers(dev, cmd))
       return false;
    if (!bind_textures(dev, cmd))
@@ -1643,7 +1662,8 @@ static bool prepare_draw_once(Device *dev, bool indexed)
    if (output.uavs && (dev->dirty & DIRTY_GRAPHICS_UAVS) && !bind_graphics_uavs(dev, cmd))
       return false;
    if (indexed && (dev->dirty & DIRTY_INDEX_BUFFER)) {
-      bind_index_buffer(dev);
+      if (!bind_index_buffer(dev))
+         return false;
       dev->dirty &= ~DIRTY_INDEX_BUFFER;
    }
    for (uint64_t mask = output.uavs; mask; mask &= mask - 1) {
@@ -1686,12 +1706,10 @@ static bool bind_changed_textures(Device *dev)
 
 /* Nearly every mesh has buffers of its own. */
 [[gnu::noinline]]
-static void bind_changed_buffers(Device *dev, uint32_t dirty)
+static bool bind_changed_buffers(Device *dev, uint32_t dirty)
 {
-   if (dirty & DIRTY_INDEX_BUFFER)
-      bind_index_buffer(dev);
-   if (dirty & DIRTY_VERTEX_BUFFERS)
-      bind_vertex_buffers(dev);
+   return (!(dirty & DIRTY_INDEX_BUFFER) || bind_index_buffer(dev)) &&
+          (!(dirty & DIRTY_VERTEX_BUFFERS) || bind_vertex_buffers(dev));
 }
 
 /* A ready pass has already passed draw_valid() and has no UAV or stream
@@ -1711,8 +1729,8 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
    // texture path has established that it remains open.
    if (dirty & DIRTY_CLIP_RECTS)
       emit_clip_rects(dev, dev->cmd, dirty);
-   if (dirty & DIRTY_INPUT_BUFFERS)
-      bind_changed_buffers(dev, dirty);
+   if ((dirty & DIRTY_INPUT_BUFFERS) && !bind_changed_buffers(dev, dirty))
+      return false;
    if (dirty & DIRTY_CONSTANTS)
       set_constant_buffers_direct(dev, dev->cmd);
    if (dirty & DIRTY_QUERIES) {
