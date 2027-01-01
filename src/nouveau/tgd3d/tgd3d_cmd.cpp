@@ -1086,6 +1086,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->native.copies && (dev->stats.nativeCopies || dev->stats.otherCopies))
             trace(TGD3D_TRACE_GM20B_COPIES, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativeCopies) << 32) | dev->stats.otherCopies);
+         if (dev->vk.NativeMemory && (dev->stats.nativeMemories || dev->stats.otherMemories))
+            trace(TGD3D_TRACE_GM20B_MEMORY, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.nativeMemories) << 32) | dev->stats.otherMemories);
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
@@ -1094,6 +1097,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       dev->stats.nativeCalls = dev->stats.nativeLarge = dev->stats.nativeEmpty = dev->stats.nativeJoined = 0;
       dev->stats.commandWords = dev->stats.commandGaps = 0;
       dev->stats.nativeCopies = dev->stats.otherCopies = 0;
+      dev->stats.nativeMemories = dev->stats.otherMemories = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

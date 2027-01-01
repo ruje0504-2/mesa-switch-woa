@@ -718,11 +718,13 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    if (native.version == NVK_TGD3D_NATIVE_VERSION && native.size == sizeof(native) &&
        native.owner == *device && native.get_shader && native.get_target &&
        native.get_vertex_format && native.get_level && native.take && native.reserve && native.append &&
+       native.get_memory && native.place_image && native.place_buffer && native.end_address > native.first_address &&
        api->Gm20bDraw.owner == *device && api->Binding.owner == *device) {
       api->Native = native;
       api->NativeBatch = request_gm20b(L"TGD3D_GM20B_BATCH");
       api->NativeCommands = request_gm20b(L"TGD3D_GM20B_COMMANDS");
       api->NativeCopies = request_gm20b(L"TGD3D_GM20B_COPIES");
+      api->NativeMemory = request_gm20b(L"TGD3D_GM20B_MEMORY");
    }
    return VK_SUCCESS;
 }

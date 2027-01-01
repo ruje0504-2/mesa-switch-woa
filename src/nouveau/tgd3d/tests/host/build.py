@@ -18,20 +18,20 @@ legacy9_draw legacy9_shader legacy9_shader_ddi legacy9_texture native offer quer
 resource shader shader_cache state trace upload vk""".split()
 # Not built: video. host_absent.cpp answers for it.
 
+# The driver's own side of the runtime and the kernel, for every program.
+DRIVER = 'runtime runtime_queue dxgi'.split()
 # What stands around the driver. The benchmark and the stream check load the
-# NVK of the same tree and keep the kernel's side in host_runtime.cpp. The
-# contract tests bring their own substitutes for both and take the driver's
-# whole runtime half as shipped.
-AROUND = 'windows absent vulkan runtime'.split()
+# NVK of the same tree, and host_kernel.cpp answers the driver's callbacks. The
+# contract tests bring their own substitutes for both.
+AROUND = 'windows absent vulkan runtime kernel'.split()
 EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d', 'stream'], 'stream_check9': ['d3d9', 'stream']}
 # The benchmarks are linked once more with host_memory.cpp, as <name>-counts.
 COUNTED = ['bench', 'bench9']
 CONTRACTS = {
     'host': ['windows', 'absent'],
-    'driver': 'runtime runtime_queue dxgi'.split(),
     'tests': """runtime_contracts runtime_queue_contracts resource_contracts program_contracts shader_cache_contracts
 call_queue_contracts ddi11_contracts native_contracts overlap_contracts offer_contracts device_contracts legacy9_shader_contracts
-legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts""".split(),
+legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts memory_contracts""".split(),
 }
 
 DXBC = """sm3/sm3_{types,parser,disasm,converter,io_map,registers,resources}
@@ -76,11 +76,6 @@ def main():
         here / 'sdk', here, tgd3d, source / 'include', source / 'src', args.nvk_build / 'src', dxbc_src,
         source / 'src/nouveau/headers', source / 'src/nouveau/headers/nvidia/classes')]
     defines = [*dxbc_defs, '-DNOMINMAX', '-DNVK_WDDM_STREAM=1', '-DENABLE_SHADER_CACHE', '-DHAVE_STRUCT_TIMESPEC', '-DHAVE_PTHREAD']
-    # A tree to compare with may be older than the tracking of absent
-    # allocations; its driver looks through all resources itself.
-    if 'struct ResidencyRestore' not in (tgd3d / 'tgd3d.h').read_text():
-        defines.append('-DHOST_DRIVER_SCANS_RESIDENCY')
-
     if args.gm20b_test_lib:
         defines.append('-DTGD3D_GM20B_TEST_BACKEND')
     jobs = []
@@ -104,13 +99,13 @@ def main():
         if n == 'contracts':
             parts = CONTRACTS
         elif n == 'shim_contracts':
-            parts = {'host': ['windows', 'absent', 'runtime'], 'driver': [], 'tests': []}
+            parts = {'host': ['windows', 'absent', 'runtime', 'kernel'], 'tests': []}
         else:
-            parts = {'host': AROUND + EXTRA[n], 'driver': [], 'tests': []}
+            parts = {'host': AROUND + EXTRA[n], 'tests': []}
         checks = n not in COUNTED
         objs = [compile_one(here / f'tgd3d_{n}.cpp', checks)]
         objs += [compile_one(here / f'host_{f}.cpp', checks) for f in parts['host']]
-        objs += [compile_one(tgd3d / f'tgd3d_{f}.cpp', checks) for f in parts['driver']]
+        objs += [compile_one(tgd3d / f'tgd3d_{f}.cpp', checks) for f in DRIVER]
         objs += [compile_one(tgd3d / 'tests' / f'{f}.cpp', checks) for f in parts['tests']]
         # An older tree does not have all of them.
         core = [compile_one(f, checks) for f in (tgd3d / f'tgd3d_{c}.cpp' for c in CORE) if f.exists()]

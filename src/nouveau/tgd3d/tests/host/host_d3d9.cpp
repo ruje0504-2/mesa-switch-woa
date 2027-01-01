@@ -113,7 +113,11 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    if (how) watch(*how);
    initialize();
 }
-Device9::~Device9() { check(ddi.pfnDestroyDevice(handle), "DestroyDevice"); }
+Device9::~Device9()
+{
+   check(ddi.pfnDestroyDevice(handle), "DestroyDevice");
+   kernel_check_device(this);
+}
 
 HANDLE Device9::surface(UINT width, UINT height, D3DDDIFORMAT format, bool target)
 {

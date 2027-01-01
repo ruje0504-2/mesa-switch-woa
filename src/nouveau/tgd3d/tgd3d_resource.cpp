@@ -109,6 +109,31 @@ VkSampleCountFlags resource_sample_counts(Device *dev, DXGI_FORMAT format, UINT 
       VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT);
 }
 
+/* Gives an image memory which is allocated and mapped here. The resource of an
+ * application owns its allocation where that can be offered, and otherwise it
+ * has nothing to do with the runtime. S_FALSE if NVK has to do all of it. */
+static HRESULT place_image(Device *dev, Resource *res)
+{
+   ImageStorage &storage = res->storage;
+   nvk_tgd3d_native_memory need;
+   if (!dev->ownMemory || !dev->vk.Native.get_memory(storage.image, &need))
+      return S_FALSE;
+   HRESULT hr;
+   uint64_t address = 0;
+   if (runtime_private_allocations(dev) && res->hRT.handle) {
+      hr = runtime_memory_create(dev, need.size, need.alignment, need.kind, &storage.runtime);
+      if (hr == S_OK) address = runtime_memory_address(storage.runtime);
+   } else {
+      hr = image_slice_alloc(dev, need, &storage.slice);
+      if (hr == S_OK) address = storage.slice.address();
+   }
+   if (hr == S_OK) {
+      dev->vk.Native.place_image(storage.image, address);
+      ++dev->stats.nativeMemories;
+   }
+   return hr;
+}
+
 HRESULT image_create(Device *dev, Resource *res)
 {
    const FormatInfo *info = format_info(res->format);
@@ -186,7 +211,8 @@ HRESULT image_create(Device *dev, Resource *res)
     * the runtime owner this storage ends up holding: made below (private,
     * tiled shared) or already brought by the caller (linear shared and
     * back-buffer surfaces, the primary, every opened surface).
-    * storage_destroy gives back or consumes exactly these. */
+    * storage_destroy gives back or consumes exactly these. Without memory of
+    * NVK's that one goes back at once: a slice needs none. */
    const bool holdsRuntime = runtime || res->tiledShared ||
       (runtime_private_allocations(dev) && res->hRT.handle);
    DeferredReserveScope deferredReserve(dev, holdsRuntime ? 3 : 2);
@@ -262,7 +288,7 @@ HRESULT image_create(Device *dev, Resource *res)
                                  &res->storage.writtenAllocation);
          trace(TGD3D_TRACE_RESOURCE_PHASE, hr, 4, (uintptr_t)res);
       }
-   } else {
+   } else if ((hr = place_image(dev, res)) == S_FALSE) {
       VkMemoryRequirements req;
       dev->vk.GetImageMemoryRequirements(dev->vkdev, res->storage.image, &req);
       if (runtime_private_allocations(dev) && res->hRT.handle) {
@@ -299,7 +325,11 @@ HRESULT image_create(Device *dev, Resource *res)
       return hr;
    }
    deferredReserve.commit();
-   return hr;
+   if (res->storage.memory)
+      ++dev->stats.otherMemories;
+   else
+      unreserve_deferred(dev, 1);
+   return S_OK;
 }
 
 void storage_destroy(Device *dev, ImageStorage &storage, bool immediate)
@@ -372,6 +402,7 @@ void storage_destroy(Device *dev, ImageStorage &storage, bool immediate)
       defer(dev, DeferredType::Memory, (uint64_t)storage.memory, seq);
       defer(dev, DeferredType::Runtime, (uint64_t)(uintptr_t)storage.runtime, seq);
    }
+   slice_release(dev, storage.slice, ready ? 0 : seq);
    storage = ImageStorage();
 }
 
@@ -953,10 +984,13 @@ VkBufferView view_get_buffer(View *view)
 {
    Resource *res = view->res;
    Device *dev = view->dev;
-   const VkBuffer buffer = res->slice.buffer();
+   const Chunk *chunk = res->slice.chunk;
    const VkDeviceSize offset = res->slice.offset + view->bufferOffset;
-   if (view->bufferView && view->bufferViewBuffer == buffer && view->bufferViewOffset == offset)
+   if (view->bufferView && view->bufferViewChunk == chunk && view->bufferViewOffset == offset)
       return view->bufferView;
+   const VkBuffer buffer = slice_buffer(dev, res->slice);
+   if (!buffer)
+      return VK_NULL_HANDLE;
    DeferredReserveScope deferredReserve(dev, 1);
    if (!deferredReserve.ok()) {
       TG_ERROR(dev, E_OUTOFMEMORY);
@@ -976,7 +1010,7 @@ VkBufferView view_get_buffer(View *view)
    defer(dev, DeferredType::BufferView, (uint64_t)view->bufferView, dev->lastSeq());
    deferredReserve.commit();
    view->bufferView = nextView;
-   view->bufferViewBuffer = buffer;
+   view->bufferViewChunk = chunk;
    view->bufferViewOffset = offset;
    if (dev->directSrvs && view->type == ViewType::SRV)
       view->bufferHandle = dev->vk.Binding.get_texel_buffer_handle(nextView);
@@ -1422,11 +1456,11 @@ static void APIENTRY DestroyDepthStencilView(D3D10DDI_HDEVICE hDevice, D3D10DDI_
 
 static void buffer_renamed(Device *dev, Resource *res)
 {
-   /* A view may skip several renames. Vulkan can recycle a destroyed
-    * VkBuffer value at the same offset with a different GPU address.
+   /* A view may skip several renames. The storage can be in a new chunk at
+    * the place of one which is gone, with a different GPU address.
     * Invalidate the key now, keeping the old view for deferred release. */
    for (View *view = res->views; view; view = view->next)
-      view->bufferViewBuffer = VK_NULL_HANDLE;
+      view->bufferViewChunk = nullptr;
    if (res->bind & D3D10_DDI_BIND_VERTEX_BUFFER)
       dev->dirty |= DIRTY_VERTEX_BUFFERS;
    if (res->bind & D3D10_DDI_BIND_INDEX_BUFFER)
@@ -1852,8 +1886,9 @@ static bool copy_region(Device *dev, Resource *dst, UINT dst_sub, UINT dx, UINT 
       const VkDeviceSize end = box ? (VkDeviceSize)box->right : src->size;
       if (begin >= end || end > src->size || dx + (end - begin) > dst->size)
          return false;
-      if (!src->slice.buffer() || !dst->slice.buffer()) { TG_ERROR(dev, E_INVALIDARG); return false; }
-      const bool same_buffer = src->slice.buffer() == dst->slice.buffer();
+      for (const Slice &slice : {src->slice, dst->slice})
+         if (!slice || slice.chunk->kind == ChunkKind::Process) { TG_ERROR(dev, E_INVALIDARG); return false; }
+      const bool same_buffer = src->slice.chunk == dst->slice.chunk;
       const VkDeviceSize from = src->slice.offset + begin, to = dst->slice.offset + dx, bytes = end - begin;
       if (same_buffer && from == to) return true;
       bool copied;

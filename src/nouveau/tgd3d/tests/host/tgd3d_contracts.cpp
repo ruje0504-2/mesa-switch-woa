@@ -196,7 +196,7 @@ static const Contract contracts[] = {
    {"shader_contract", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_contract(g_PS, false, "tgd3d-ps.spv"); }},
    {"shader_cache_contracts", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_cache_contracts(false); }},
    C(tess_shader_contract), C(host_windows_contract), C(process_memory_failure_contract), C(input_buffers_contract),
-   C(call_queue_contracts), C(gm20b_draw_contract), C(gm20b_request::contract), C(lost_rotation_contract), C(native_contracts),
+   C(call_queue_contracts), C(gm20b_draw_contract), C(gm20b_request::contract), C(lost_rotation_contract), C(native_contracts), C(memory_contracts),
 };
 #undef C
 

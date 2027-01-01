@@ -5,8 +5,8 @@
  * The tgd3d frontend records render passes itself with what it gets through
  * struct nvk_tgd3d_native_api.  Its own stream checks compare what comes out.
  * This is about who gets the interface, what the driver keeps to itself, the
- * moments at which it takes the 3D engine back, and copies, see
- * native_copies.c.
+ * moments at which it takes the 3D engine back, and copies and memory of the
+ * frontend's, see native_copies.c.
  *
  * The driver is linked statically.  On Linux it takes the DRM shim, where
  * NOUVEAU_CHIPSET selects a chip which should not have the interface.
@@ -62,6 +62,9 @@ create_device(const struct nvk_tgd3d_native_api *question, bool interlock)
    CHECK(api.zero_page && api.zero_page == dev->zero_page->va->addr);
    CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.get_level);
    CHECK(api.take && api.reserve && api.append);
+   CHECK(api.get_memory && api.place_image && api.place_buffer);
+   CHECK(api.first_address == dev->nvkmd->va_start && api.end_address == dev->nvkmd->va_end);
+   CHECK(api.first_address < api.end_address && !((api.first_address | api.end_address) % 65536));
    return true;
 }
 

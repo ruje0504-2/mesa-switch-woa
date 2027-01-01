@@ -125,6 +125,7 @@ HRESULT device_layouts_create(Device *dev)
    /* Without memory for the commands they go into that of NVK. */
    if (dev->native.enabled && dev->vk.NativeCommands)
       dev->native.copies = dev->commands.create() && dev->vk.NativeCopies;
+   dev->ownMemory = runtime_memory_usable(dev);
    return S_OK;
 }
 
@@ -749,7 +750,7 @@ static bool bind_constant_buffer_set(Device *dev, VkCommandBuffer cmd)
          const VkDeviceSize offset = stage.cbOffset[slot];
          const VkDeviceSize bytes = stage.cbBytes[slot];
          if (res && res->slice && offset < res->size && bytes) {
-            info = {res->slice.buffer(), res->slice.offset + offset,
+            info = {slice_buffer(dev, res->slice), res->slice.offset + offset,
                     std::min(bytes, res->size - offset)};
          } else {
             info = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};   /* reads zero */
@@ -1013,7 +1014,7 @@ static inline void bind_vertex_buffers(Device *dev)
       VkBuffer buffer = VK_NULL_HANDLE;     /* an unbound stream reads zero */
       VkDeviceSize offset = 0, size = VK_WHOLE_SIZE;
       if (res && res->slice && vb.offset < res->size) {
-         buffer = res->slice.buffer();
+         buffer = slice_buffer(dev, res->slice);
          offset = res->slice.offset + vb.offset;
          size = res->size - vb.offset;
          buffer_use(dev, res);
@@ -1042,7 +1043,7 @@ static inline void bind_index_buffer(Device *dev)
       return;
    }
    Resource *res = dev->indexBuffer;
-   const VkBuffer buffer = res->slice.buffer();
+   const VkBuffer buffer = slice_buffer(dev, res->slice);
    const VkDeviceSize offset = res->slice.offset + dev->indexOffset;
    const auto type = dev->indexFormat == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
    if (buffer != dev->emittedIB || offset != dev->emittedIBOffset || type != dev->emittedIBType) {
@@ -1742,7 +1743,9 @@ template<typename DrawCommand>
       draw(cmd);
       return;
    }
-   VkBuffer buffer = target->slice.buffer(), counter = target->soCounter.buffer();
+   const VkBuffer buffer = slice_buffer(dev, target->slice), counter = slice_buffer(dev, target->soCounter);
+   if (!buffer || !counter)
+      return;
    dev->vk.CmdBindTransformFeedbackBuffersEXT(cmd, 0, 1, &buffer, &target->slice.offset, &target->size);
    dev->vk.CmdBeginTransformFeedbackEXT(cmd, 0, 1, &counter, &target->soCounter.offset);
    draw(cmd);
@@ -1965,11 +1968,14 @@ static void draw_indirect(Device *dev, Resource *args, UINT offset, bool indexed
     * buffer writes before indirect reads; retirement follows the same real
     * completion sequence as vertex/index buffers, including after renaming. */
    record_draw(dev, indexed, [&](VkCommandBuffer cmd) {
+      const VkBuffer buffer = slice_buffer(dev, args->slice);
+      if (!buffer)
+         return;
       buffer_use(dev, args);
       if (indexed)
-         dev->vk.CmdDrawIndexedIndirect(cmd, args->slice.buffer(), args->slice.offset + offset, 1, bytes);
+         dev->vk.CmdDrawIndexedIndirect(cmd, buffer, args->slice.offset + offset, 1, bytes);
       else
-         dev->vk.CmdDrawIndirect(cmd, args->slice.buffer(), args->slice.offset + offset, 1, bytes);
+         dev->vk.CmdDrawIndirect(cmd, buffer, args->slice.offset + offset, 1, bytes);
    });
 }
 
@@ -1995,10 +2001,12 @@ static void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice)
    if (!source || !source->soCounter || !source->soVertexStride) return;
    NativeRefusal refusal(dev);
    record_draw(dev, false, [&](VkCommandBuffer cmd) {
+      const VkBuffer counter = slice_buffer(dev, source->soCounter);
+      if (!counter)
+         return;
       source->soCounterLastUse = dev->recordingSeq();
       buffer_use(dev, source);
-      dev->vk.CmdDrawIndirectByteCountEXT(cmd, 1, 0, source->soCounter.buffer(), source->soCounter.offset,
-                                          vb.offset, source->soVertexStride);
+      dev->vk.CmdDrawIndirectByteCountEXT(cmd, 1, 0, counter, source->soCounter.offset, vb.offset, source->soVertexStride);
    });
 }
 

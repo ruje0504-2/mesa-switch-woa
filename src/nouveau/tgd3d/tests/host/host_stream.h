@@ -74,6 +74,9 @@ template<typename Device> bool native_memory(const Device *, long) { return fals
 /* The same for copies, which take the copy engine then. */
 template<typename Device> auto native_copies(const Device *dev, int) -> decltype(bool(dev->native.copies)) { return dev->native.copies; }
 template<typename Device> bool native_copies(const Device *, long) { return false; }
+/* And for memory, which it allocates with the runtime's device and maps by itself. */
+template<typename Device> auto native_maps(const Device *dev, int) -> decltype(bool(dev->ownMemory)) { return dev->ownMemory; }
+template<typename Device> bool native_maps(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -168,10 +171,11 @@ protected:
       native_.batch |= native_batch(dev, 0);
       native_.memory |= native_memory(dev, 0);
       native_.copies |= native_copies(dev, 0);
+      native_.maps |= native_maps(dev, 0);
       native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
-   void use(const tgd3d::RuntimeResource *runtime, const char *what) { used_.push_back({runtime, what}); }
+   void use(const tgd3d::RuntimeResource *runtime, const char *what) { used_.push_back({tgd3d::runtime_allocation(runtime), what}); }
    void dropped() { used_.clear(); }
 
    std::unique_ptr<StreamModel> model_;
@@ -250,14 +254,14 @@ private:
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
    /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
-   struct { uint64_t draws, able, alone; bool batch, memory, copies; } native_ = {};
+   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps; } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;
    bool inside_ = false;                         /* between the markers of a copy */
    bool engine_ = false;                         /* the copy engine is what is at work */
    uint64_t copies_ordered_ = 1;                 /* it has done everything from before this time */
-   struct Use { const tgd3d::RuntimeResource *runtime; const char *what; };
+   struct Use { uint32_t allocation; const char *what; };
    std::vector<Use> used_;
    unsigned seed_ = 0;
    uint32_t streams_ = 0;                        /* read by the last draw */

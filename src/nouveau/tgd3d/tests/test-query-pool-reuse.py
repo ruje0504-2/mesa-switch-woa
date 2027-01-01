@@ -350,6 +350,7 @@ static HRESULT flush(Device *dev, bool) {
    return S_OK;
 }
 static HRESULT slice_alloc(Device *, VkDeviceSize, VkDeviceSize, Slice *out) { *out = {}; return S_OK; }
+static VkBuffer slice_buffer(Device *, const Slice &slice) { return slice.buffer(); }
 static HRESULT slice_map(Device *, Slice) { return S_OK; }
 
 /* ---- Reports, which take the place of Vulkan's pools ---- */

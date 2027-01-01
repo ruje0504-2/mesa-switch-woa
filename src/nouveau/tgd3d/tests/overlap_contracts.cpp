@@ -542,7 +542,10 @@ static bool alike(const CopyRange &a, const CopyRange &b)
 }
 static bool notes(const CopyRange &range, VkBuffer buffer, const std::vector<Span> &bytes)
 {
-   return alike(range, {(uint64_t)(uintptr_t)buffer, 0, {UINT(bytes[0].begin), 0, 0}, {UINT(bytes[0].end), 1, 1}});
+   const auto &chunks = running->chunks;
+   const auto of = std::find_if(chunks.begin(), chunks.end(), [&](const Chunk *chunk) { return chunk->buffer == buffer; });
+   return of != chunks.end() &&
+      alike(range, {(uint64_t)(uintptr_t)*of, 0, {UINT(bytes[0].begin), 0, 0}, {UINT(bytes[0].end), 1, 1}});
 }
 static bool notes(const CopyRange &range, const Image &i, const VkImageSubresourceLayers &sub, VkOffset3D at, VkExtent3D size, bool level = false)
 {
@@ -693,7 +696,7 @@ static void draw_reads(Device &dev, Resource &r, const std::vector<uint16_t> &wa
       c.moves.push_back({&object<Image>(r.storage.image)->memory(), &c.seen->got, 0, 0, want.size()});
    } else {
       barrier_for_read(&dev, dev.bufferWriteSerial); buffer_use(&dev, &r);
-      c.moves.push_back({&bytes_of(r.slice.buffer()), &c.seen->got, r.slice.offset, 0, want.size()});
+      c.moves.push_back({&bytes_of(slice_buffer(&dev, r.slice)), &c.seen->got, r.slice.offset, 0, want.size()});
    }
    CHECK(cmd_draw(&dev)); otherWork = true; record(std::move(c)); pass = true;
 }
@@ -707,7 +710,7 @@ static void draw_writes(Device &dev, Resource &r, std::vector<uint16_t> &want, u
       c.moves.push_back({&c.seen->got, &object<Image>(r.storage.image)->memory(), 0, 0, want.size()});
    } else {
       buffer_use(&dev, &r, true); buffer_written(&dev);
-      c.moves.push_back({&c.seen->got, &bytes_of(r.slice.buffer()), 0, r.slice.offset, want.size()});
+      c.moves.push_back({&c.seen->got, &bytes_of(slice_buffer(&dev, r.slice)), 0, r.slice.offset, want.size()});
    }
    CHECK(cmd_draw(&dev)); otherWork = true; record(std::move(c));
 }

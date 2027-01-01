@@ -224,6 +224,17 @@ struct nvkmd_dev_ops {
                                enum nvkmd_mem_flags flags,
                                struct nvkmd_mem **mem_out);
 
+   /* Optional (may be NULL): an object for memory which somebody else has put
+    * into this address space, and leaves there for as long as the object
+    * exists.  It only makes these addresses known to nvkmd_dev_lookup_mem_by_va
+    * and the checks which depend on that: the memory cannot be mapped or bound,
+    * and is not freed with the object.
+    */
+   VkResult (*import_va)(struct nvkmd_dev *dev,
+                         struct vk_object_base *log_obj,
+                         uint64_t addr, uint64_t size_B,
+                         struct nvkmd_mem **mem_out);
+
    VkResult (*alloc_va)(struct nvkmd_dev *dev,
                         struct vk_object_base *log_obj,
                         enum nvkmd_va_flags flags, uint8_t pte_kind,
@@ -560,6 +571,13 @@ nvkmd_dev_import_host_ptr(struct nvkmd_dev *dev,
                           void *host_ptr, uint64_t size_B,
                           enum nvkmd_mem_flags flags,
                           struct nvkmd_mem **mem_out);
+
+/* NULL and VK_SUCCESS from a backend which need not know about the memory. */
+VkResult MUST_CHECK
+nvkmd_dev_import_va(struct nvkmd_dev *dev,
+                    struct vk_object_base *log_obj,
+                    uint64_t addr, uint64_t size_B,
+                    struct nvkmd_mem **mem_out);
 
 struct nvkmd_mem *
 nvkmd_dev_lookup_mem_by_va(struct nvkmd_dev *dev,

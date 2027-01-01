@@ -340,8 +340,10 @@ bool capture_indirect_invocations(Device *dev, VkCommandBuffer cmd, Resource *ar
          query_error(q, E_OUTOFMEMORY);
          return false;
       }
-      VkBufferCopy copy{arguments->slice.offset + offset, captured.offset, 3 * sizeof(UINT)};
-      dev->vk.CmdCopyBuffer(cmd, arguments->slice.buffer(), captured.buffer(), 1, &copy);
+      const VkBufferCopy copy{arguments->slice.offset + offset, captured.offset, 3 * sizeof(UINT)};
+      const VkBuffer from = slice_buffer(dev, arguments->slice), to = slice_buffer(dev, captured);
+      if (!from || !to) return false;
+      dev->vk.CmdCopyBuffer(cmd, from, to, 1, &copy);
       recorded = true;
    }
    if (recorded) {

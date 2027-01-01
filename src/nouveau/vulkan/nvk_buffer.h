@@ -13,6 +13,7 @@
 struct nvk_device_memory;
 struct nvk_physical_device;
 struct nvk_queue;
+struct nvkmd_mem;
 struct nvkmd_va;
 
 struct nvk_buffer {
@@ -20,6 +21,9 @@ struct nvk_buffer {
 
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct nvkmd_va *va;
+
+   /** Memory of the tgd3d frontend, if the backend has to know about that. */
+   struct nvkmd_mem *foreign_mem;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_buffer, vk.base, VkBuffer,

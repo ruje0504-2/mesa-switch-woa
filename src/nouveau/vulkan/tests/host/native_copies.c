@@ -5,6 +5,8 @@
  * The driver mostly takes shaders for copies, but knows how the copy engine
  * would do each of them.  The frontend has to launch the same, with what it is
  * told about a level of an image.  The kernel driver has to accept that.
+ *
+ * And images and buffers in memory which the driver has not allocated.
  */
 #include "nvk_buffer.h"
 #include "nvk_cmd_buffer.h"
@@ -309,6 +311,120 @@ create_image(const VkImageCreateInfo *info)
    return i;
 }
 
+static uint32_t placed;
+
+/* In memory of the frontend's an image is what it is in the driver's, but for
+ * the address.  With depth and stencil in 64 bits it has a second part for
+ * copies of the stencil, and that is something else in memory.
+ */
+static void
+check_placed(const struct image *i, const VkImageCreateInfo *info)
+{
+   VkImage handle;
+   NVK_HOST_VK(host->CreateImage(host->device, info, NULL, &handle));
+   VkMemoryRequirements req;
+   host->GetImageMemoryRequirements(host->device, handle, &req);
+   struct nvk_tgd3d_native_memory need;
+   const bool alone = info->format != VK_FORMAT_D32_SFLOAT_S8_UINT;
+   CHECK(api->get_memory(handle, &need) == alone);
+   if (!alone) {
+      host->DestroyImage(host->device, handle, NULL);
+      return;
+   }
+   placed++;
+   CHECK(need.size == req.size && need.alignment == req.alignment);
+   CHECK(need.kind == i->image->planes[0].nil.pte_kind);
+
+   const uint64_t address = ROUND_DOWN_TO(api->end_address - need.size, need.alignment);
+   const uint64_t base = nvk_image_base_address(i->image, 0);
+   api->place_image(handle, address);
+   for (uint32_t n = 0; n < info->mipLevels; n++) {
+      struct nvk_tgd3d_native_level a, b;
+      CHECK(api->get_level(i->handle, n, &a) && api->get_level(handle, n, &b));
+      CHECK(a.address - base == b.address - address);
+      b.address = a.address;
+      CHECK(!memcmp(&a, &b, sizeof(a)));
+   }
+   host->DestroyImage(host->device, handle, NULL);
+}
+
+/* The driver has compressed images and regions for ZCULL, if the kernel does,
+ * and knows what memory they need.  Windows has neither: from now on nor does
+ * this device.
+ */
+static void
+check_unusual_memory(void)
+{
+   struct nvk_physical_device *pdev =
+      (struct nvk_physical_device *)nvk_device_physical(nvk_device_from_handle(host->device));
+   uint32_t compressed = 0, regions = 0;
+   pdev->nvkmd->kmd_info.has_compression = true; /* no kernel driver here says so */
+   for (uint32_t n = 0; n < 4; n++) {
+      const bool depth = n % 2;
+      if (n == 2) {
+         pdev->debug_flags |= NVK_DEBUG_NO_COMPRESSION;
+         pdev->info.has_zcull_info = false;
+      }
+      VkImage handle;
+      NVK_HOST_VK(host->CreateImage(host->device, &(VkImageCreateInfo) {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+         .format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM, .extent = {1024, 1024, 1},
+         .mipLevels = 1, .arrayLayers = 1, .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      }, NULL, &handle));
+      struct nvk_image *image = nvk_image_from_handle(handle);
+      const bool special = image->can_compress || image->zcull.nil.size_B;
+      struct nvk_tgd3d_native_memory need;
+      CHECK(api->get_memory(handle, &need) == !special && !(special && n >= 2));
+      compressed += image->can_compress;
+      regions += image->zcull.nil.size_B > 0;
+      if (!special) { /* The frontend creates neither of these so far. */
+         image->vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+         CHECK(!api->get_memory(handle, &need));
+         image->vk.create_flags &= ~VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+         image->vk.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+         CHECK(!api->get_memory(handle, &need));
+         image->vk.usage &= ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+         CHECK(api->get_memory(handle, &need));
+      }
+      host->DestroyImage(host->device, handle, NULL);
+   }
+   CHECK(compressed);
+   if (!NVK_HOST_PUSH) /* the shim says that there are some */
+      CHECK(regions);
+}
+
+/* So is a buffer.  Where the kernel driver wants to be told about the arguments
+ * of an indirect call, the driver can find them there, too.
+ */
+static void
+check_placed_buffer(void)
+{
+   VK_FROM_HANDLE(nvk_device, dev, host->device);
+   const bool told = dev->nvkmd->ops->import_va != NULL;
+   const uint64_t address = api->end_address - (1 << 20);
+   uint64_t offset;
+   VkBuffer handle;
+   NVK_HOST_VK(host->CreateBuffer(host->device, &(VkBufferCreateInfo) {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 8192, .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+   }, NULL, &handle));
+   if (told)
+      CHECK(api->place_buffer(handle, api->end_address - 4096) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   NVK_HOST_VK(api->place_buffer(handle, address));
+   CHECK(vk_buffer_address(&nvk_buffer_from_handle(handle)->vk, 16) == address + 16);
+
+   struct nvkmd_mem *mem = nvkmd_dev_lookup_mem_by_va(dev->nvkmd, address + 8188, &offset);
+   CHECK((mem != NULL) == told);
+   if (mem) {
+      CHECK(offset == 8188 && mem->size_B == 8192);
+      nvkmd_mem_unref(mem);
+   }
+   CHECK(!nvkmd_dev_lookup_mem_by_va(dev->nvkmd, address - 1, &offset));
+   CHECK(!nvkmd_dev_lookup_mem_by_va(dev->nvkmd, address + 8192, &offset));
+   host->DestroyBuffer(host->device, handle, NULL);
+   CHECK(!nvkmd_dev_lookup_mem_by_va(dev->nvkmd, address, &offset));
+}
+
 /* A place in an image and what is there from it on, in elements */
 struct place {
    VkImageSubresourceLayers sub;
@@ -484,11 +600,14 @@ check_copies(struct nvk_host *h, const struct nvk_tgd3d_native_api *a)
    for (uint32_t i = 0; i < 200; i++)
       check_bytes(1 + ((uint64_t)pick(1u << 31) << 4 >> pick(32)));
 
+   check_unusual_memory();
    struct image images[IMAGES];
    for (uint32_t i = 0; i < IMAGES; i++) {
       images[i] = create_image(&infos[i]);
       CHECK(images[i].image->plane_count == 1);
+      check_placed(&images[i], &infos[i]);
    }
+   check_placed_buffer();
    uint32_t pairs = 0;
    for (uint32_t i = 0; i < IMAGES; i++) {
       /* The frontend has the driver tear these elements apart, and Vulkan does
@@ -516,7 +635,9 @@ check_copies(struct nvk_host *h, const struct nvk_tgd3d_native_api *a)
       .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
    });
    struct nvk_tgd3d_native_level level;
+   struct nvk_tgd3d_native_memory memory;
    CHECK(planes.image->plane_count == 2 && !api->get_level(planes.handle, 0, &level));
+   CHECK(!api->get_memory(planes.handle, &memory));
 
    /* The same for rows if there is more than one slice of them, which it does
     * not create so far.
@@ -540,5 +661,6 @@ check_copies(struct nvk_host *h, const struct nvk_tgd3d_native_api *a)
       host->FreeMemory(host->device, images[i].memory, NULL);
    }
    host->DestroyCommandPool(host->device, pool, NULL);
-   printf("%u copies, fills and waits are the same %u launches\n", compared, launched);
+   printf("%u copies, fills and waits are the same %u launches, %u images are the same in other memory\n",
+          compared, launched, placed);
 }

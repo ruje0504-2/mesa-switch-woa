@@ -143,6 +143,33 @@ struct Scene : D3D {
       manySamplesView = rtv(manySamples[0], four[0]);
       manySamplesDepthView = dsv(manySamples[1], four[1]);
    }
+   /* The runtime destroys every object before the device. */
+   ~Scene()
+   {
+      const auto all = [this](auto destroy, auto &...objects) { (remove(destroy, objects), ...); };
+      all(ddi.pfnDestroyQuery, queries);
+      all(ddi.pfnDestroyShaderResourceView, textureView, tableView, depthTextureView, bonesView, streamedView, mippedView, idleViews);
+      all(ddi.pfnDestroyRenderTargetView, colorView, manySamplesView);
+      all(ddi.pfnDestroyDepthStencilView, depthView, readOnlyDepthView, manySamplesDepthView);
+      all(ddi.pfnDestroyResource, color, depth, sampledDepth, textures, streamed, mipped, manySamples, idleTextures);
+      all(ddi.pfnDestroyResource, frameConstants, objectConstants, materialConstants, bigConstants, defaultConstants, vertices, indices,
+          dynamicVertices, dynamicIndices, table, bones, idle);
+      all(ddi.pfnDestroySampler, samplers);
+      all(ddi.pfnDestroyShader, vs, ps, bufferPs, newest);
+      all(ddi.pfnDestroyBlendState, blends);
+      all(ddi.pfnDestroyDepthStencilState, depths);
+      all(ddi.pfnDestroyRasterizerState, rasters);
+      all(ddi.pfnDestroyElementLayout, layouts);
+   }
+
+   template<typename Destroy, typename Handle> void remove(Destroy destroy, Object<Handle> &object)
+   {
+      if (object) destroy(h, object.handle);
+   }
+   template<typename Destroy, typename List> void remove(Destroy destroy, List &list)
+   {
+      for (auto &object : list) remove(destroy, object);
+   }
 
    void cb(Stage stage, UINT slot, const Buffer &b, UINT first = 0, UINT count = 4096)
    {
@@ -522,10 +549,6 @@ int main(int argc, char **argv)
       else
 #endif
          bench_run(scene, cases, options);
-      /* Objects go with the device; the runtime destroys them one by one. */
-      for (auto &b : scene.idle) scene.ddi.pfnDestroyResource(scene.h, b.handle);
-      for (auto &v : scene.idleViews) scene.ddi.pfnDestroyShaderResourceView(scene.h, v.handle);
-      for (auto &t : scene.idleTextures) scene.ddi.pfnDestroyResource(scene.h, t.handle);
    }
    return 0;
 }

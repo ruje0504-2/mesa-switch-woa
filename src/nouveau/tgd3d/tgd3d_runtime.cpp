@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: MIT
  *
- * Runtime-owned WDDM allocations: primaries, shared surfaces and surfaces
- * opened from another device. The D3D runtime owns the allocation; this
- * driver makes it resident and maps it into the process GPU address space on
- * the runtime's device, and the Vulkan image is bound to that same backing.
- * No runtime handle is cast to a KMT device or NT handle, and no path here
- * copies pixels: a second owner always sees what the first one rendered.
+ * WDDM allocations of the runtime's device. Some belong to the D3D runtime:
+ * primaries, shared surfaces and surfaces opened from another device. This
+ * driver makes them resident, and NVK binds an image to that same backing at an
+ * address which it reserves itself. No runtime handle is cast to a KMT device
+ * or NT handle, and no path here copies pixels: a second owner always sees what
+ * the first one rendered.
+ *
+ * The others are the driver's own, for all that nobody else is to see. With
+ * runtime_memory_create() they also get their address here. NVK's part is only
+ * to say what an image needs, and to be told where it is.
  *
  * The allocation and callback contracts follow the earlier, hardware-tested
  * owner implementation (tegra-x1-wddm/docs/D3D_RUNTIME_SHARING.md); one
@@ -38,6 +42,11 @@ struct Mapping {
    Mapping *next;
 };
 
+static constexpr uint64_t PAGE_BYTES = 4096;
+/* The kernel reserves whole pieces of the address space which are this large,
+ * and what it maps where it likes begins with any page. */
+static constexpr uint64_t RESERVED_BYTES = 65536;
+
 struct RuntimeResource {
    wsi_win32_memory memory;
    LONG refs;
@@ -56,6 +65,7 @@ struct RuntimeResource {
    uint64_t reclaim_fence;
    tg_gpu_primary_allocation_request primary_layout;
    void *cpu;
+   uint64_t address; /* on the GPU, if tgd3d has mapped it by itself */
    Mapping *mappings;
    RuntimeResource *next_owner, **owner_link;
    Device *owner_device;
@@ -465,6 +475,7 @@ void runtime_copy_callbacks(D3DDDI_DEVICECALLBACKS *out, const D3DDDI_DEVICECALL
    COPY(pfnDestroyPagingQueueCb);
    COPY(pfnLock2Cb);
    COPY(pfnUnlock2Cb);
+   COPY(pfnReserveGpuVirtualAddressCb);
    COPY(pfnMapGpuVirtualAddressCb);
    COPY(pfnFreeGpuVirtualAddressCb);
    COPY(pfnCreateContextVirtualCb);
@@ -541,9 +552,10 @@ void runtime_device_destroy(Device *dev)
    }
 }
 
-static HRESULT create_owner(Device *dev, D3D10DDI_HRTRESOURCE runtime, RuntimeResource **out)
+static HRESULT create_owner(Device *dev, D3D10DDI_HRTRESOURCE runtime, RuntimeResource **out,
+                            bool internal = false)
 {
-   if (!runtime.handle || !dev->pagingQueue)
+   if (!(runtime.handle || internal) || !dev->pagingQueue)
       return DXGI_ERROR_UNSUPPORTED;
    auto p = static_cast<RuntimeResource *>(calloc(1, sizeof(RuntimeResource)));
    if (!p)
@@ -568,9 +580,9 @@ static HRESULT create_owner(Device *dev, D3D10DDI_HRTRESOURCE runtime, RuntimeRe
    return S_OK;
 }
 
-HRESULT runtime_make_resident(Device *dev, RuntimeResource *p)
+/* Without `wait` it is up to the caller to wait for residency_fence. */
+static HRESULT make_resident(Device *dev, RuntimeResource *p, bool wait)
 {
-   if (!p) return S_OK; // internal Vulkan memory has its own owner
    if (!dev || p->device != dev->hRTDevice.handle || p->queue != dev->pagingQueue)
       return E_INVALIDARG;
    bool final_attempt = false;
@@ -610,13 +622,19 @@ retry:
             hr = S_OK;
          }
       }
-      if (SUCCEEDED(hr))
+      if (SUCCEEDED(hr) && wait) {
          hr = rt_trace(p, 3, wait_paging(p->callbacks, p->device, p->fence, p->fence_value,
                                          p->residency_fence), p->residency_fence);
-      if (SUCCEEDED(hr)) p->resident = true;
+         if (SUCCEEDED(hr)) p->resident = true;
+      }
    }
    ReleaseSRWLockExclusive(&p->lock);
    return hr;
+}
+
+HRESULT runtime_make_resident(Device *dev, RuntimeResource *p)
+{
+   return p ? make_resident(dev, p, true) : S_OK; // internal Vulkan memory has its own owner
 }
 
 HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining_budget)
@@ -707,16 +725,9 @@ static HRESULT make_ready(Device *dev, RuntimeResource *p, uint64_t bytes,
    return S_OK;
 }
 
-HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource,
-                                uint64_t bytes, RuntimeResource **out)
+/* An allocation of nobody but this device: `bytes` are whole pages. */
+static HRESULT allocate_private(RuntimeResource *p, uint64_t bytes, D3DKMT_HANDLE *kernel_resource)
 {
-   *out = nullptr;
-   if (!bytes || bytes > TG_GPU_MEMORY_BUDGET_BYTES)
-      return E_OUTOFMEMORY;
-   bytes = (bytes + 4095) & ~UINT64_C(4095);
-   RuntimeResource *p = nullptr;
-   HRESULT hr = create_owner(dev, resource, &p);
-   if (FAILED(hr)) return hr;
    p->device_owned = true;
    tg_gpu_allocation_request request = {
       TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE, bytes};
@@ -729,16 +740,141 @@ HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource,
     * object's lifetime; shared/primary resources keep their existing owner. */
    allocate.NumAllocations = 1;
    allocate.pAllocationInfo2 = &info;
-   hr = p->callbacks.pfnAllocateCb(p->device, &allocate);
+   const HRESULT hr = p->callbacks.pfnAllocateCb(p->device, &allocate);
    rt_trace(p, 1, hr, bytes);
    if (SUCCEEDED(hr)) {
       p->memory.allocation = info.hAllocation;
       p->associated = info.hAllocation != 0;
-      hr = make_ready(dev, p, bytes, allocate.hKMResource);
+      *kernel_resource = allocate.hKMResource;
    }
+   return hr;
+}
+
+HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource,
+                                uint64_t bytes, RuntimeResource **out)
+{
+   *out = nullptr;
+   if (!bytes || bytes > TG_GPU_MEMORY_BUDGET_BYTES)
+      return E_OUTOFMEMORY;
+   bytes = (bytes + 4095) & ~UINT64_C(4095);
+   RuntimeResource *p = nullptr;
+   HRESULT hr = create_owner(dev, resource, &p);
+   if (FAILED(hr)) return hr;
+   D3DKMT_HANDLE kernel_resource = 0;
+   hr = allocate_private(p, bytes, &kernel_resource);
+   if (SUCCEEDED(hr))
+      hr = make_ready(dev, p, bytes, kernel_resource);
    if (FAILED(hr)) { return cleanup_failed_create(p, hr); }
    *out = p;
    return S_OK;
+}
+
+bool runtime_memory_usable(const Device *dev)
+{
+   /* What the runtime's device has resident is there for its own contexts,
+    * and not for those which NVK creates without it. */
+   return dev->vk.NativeMemory && dev->vk.Native.owner == dev->vkdev && dev->runtimeQueueAccepted &&
+          dev->pagingQueue && dev->kt.pfnReserveGpuVirtualAddressCb;
+}
+
+/* An address for all of an allocation. The mapping goes with the allocation,
+ * and what is reserved for it has to be freed: see end_owner(). */
+static HRESULT map_private(const Device *dev, RuntimeResource *p, uint64_t alignment, uint32_t kind, uint64_t *fence)
+{
+   /* The limits are whole pieces as well, and the last address is not one. */
+   const uint64_t first = dev->vk.Native.first_address, end = dev->vk.Native.end_address - RESERVED_BYTES;
+   D3DDDI_MAPGPUVIRTUALADDRESS map = {};
+   if (alignment > PAGE_BYTES) {
+      Mapping *range = static_cast<Mapping *>(calloc(1, sizeof(*range)));
+      if (!range)
+         return E_OUTOFMEMORY;
+      D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {};
+      reserve.MinimumAddress = first;
+      reserve.MaximumAddress = end;
+      reserve.Size = p->memory.size + (alignment > RESERVED_BYTES ? alignment - RESERVED_BYTES : 0);
+      reserve.Size = (reserve.Size + RESERVED_BYTES - 1) & ~(RESERVED_BYTES - 1);
+      const HRESULT hr = rt_trace(p, 14, p->callbacks.pfnReserveGpuVirtualAddressCb(p->device, &reserve), reserve.Size);
+      if (FAILED(hr)) {
+         free(range);
+         return hr;
+      }
+      range->address = reserve.VirtualAddress;
+      range->size = reserve.Size;
+      range->next = p->mappings;
+      p->mappings = range;
+      map.BaseAddress = (reserve.VirtualAddress + alignment - 1) & ~(alignment - 1);
+      if (!reserve.VirtualAddress || map.BaseAddress - range->address > range->size - p->memory.size)
+         return E_FAIL;
+   }
+   map.hPagingQueue = p->queue;
+   map.MinimumAddress = first;
+   map.MaximumAddress = end;
+   map.hAllocation = p->memory.allocation;
+   map.SizeInPages = p->memory.size / PAGE_BYTES;
+   map.Protection.Write = 1;
+   map.DriverProtection = kind;
+   const HRESULT hr = rt_trace(p, 4, p->callbacks.pfnMapGpuVirtualAddressCb(p->device, &map), p->memory.size);
+   if (FAILED(hr) && hr != E_PENDING)
+      return hr;
+   *fence = map.PagingFenceValue;
+   p->address = map.VirtualAddress;
+   if (map.BaseAddress ? p->address != map.BaseAddress :
+       !p->address || (p->address & (PAGE_BYTES - 1)) || p->address < first || p->address > end - p->memory.size)
+      return E_FAIL;
+   return S_OK;
+}
+
+HRESULT runtime_memory_create(Device *dev, uint64_t bytes, uint64_t alignment, uint32_t kind, RuntimeResource **out)
+{
+   *out = nullptr;
+   if (!dev->ownMemory)
+      return S_FALSE;
+   if (!bytes || bytes > TG_GPU_MEMORY_BUDGET_BYTES)
+      return E_OUTOFMEMORY;
+   bytes = (bytes + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
+   RuntimeResource *p = nullptr;
+   HRESULT hr = create_owner(dev, {}, &p, true);
+   if (FAILED(hr)) return hr;
+   p->memory.size = bytes;
+   D3DKMT_HANDLE kernel_resource = 0;
+   hr = allocate_private(p, bytes, &kernel_resource);
+   if (SUCCEEDED(hr))
+      hr = make_resident(dev, p, false);
+   uint64_t mapped = 0;
+   if (SUCCEEDED(hr))
+      hr = map_private(dev, p, alignment, kind, &mapped);
+   /* The paging queue does one thing after the other: this is one wait, for
+    * the last of them. */
+   if (SUCCEEDED(hr)) {
+      const uint64_t fence = mapped > p->residency_fence ? mapped : p->residency_fence;
+      hr = rt_trace(p, 3, wait_paging(p->callbacks, p->device, p->fence, p->fence_value, fence), fence);
+   }
+   if (SUCCEEDED(hr)) {
+      p->resident = true;
+      *out = p;
+      return S_OK;
+   }
+   hr = cleanup_failed_create(p, hr);
+   if (hr == E_OUTOFMEMORY || hr == D3DDDIERR_OUTOFVIDEOMEMORY)
+      return E_OUTOFMEMORY;
+   if (hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+      return hr;
+   /* The system does not do it like this. NVK has another way to ask. */
+   trace(TGD3D_TRACE_RUNTIME_MEMORY, hr, UINT64_C(15) << 32, bytes);
+   dev->ownMemory = false;
+   return S_FALSE;
+}
+
+uint64_t runtime_memory_address(const RuntimeResource *p) { return p->address; }
+
+HRESULT runtime_memory_map(RuntimeResource *p, uint8_t **cpu)
+{
+   void *address = nullptr;
+   AcquireSRWLockExclusive(&p->lock);
+   const HRESULT hr = lock_cpu(p, &address);
+   ReleaseSRWLockExclusive(&p->lock);
+   *cpu = static_cast<uint8_t *>(address);
+   return hr;
 }
 
 bool runtime_requires_resource_lifetime(const RuntimeResource *p)

@@ -244,7 +244,8 @@ win_release_allocation(struct nvkmd_dev *dev, struct nvkmd_windows_mem *mem)
  * Ordinary, Win32-imported and WSI-imported memory all reserve a fresh primary
  * VA in win_finish_mem.  Shared backing and runtime write handles are not VA
  * aliases.  Only mem->va is indexed, matching the old list; additional image
- * VA bindings do not silently become new BO lookup aliases.
+ * VA bindings do not silently become new BO lookup aliases.  Memory of others
+ * lies at addresses which the kernel has given to nobody else, either.
  */
 static void
 win_add_mem_locked(struct nvkmd_dev *dev, struct nvkmd_mem *base)
@@ -526,6 +527,63 @@ win_import_wsi_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
    return win_finish_mem(dev, log, mem, alignment, kind, flags, out);
 }
 
+/* Memory of the runtime's device, which tgd3d has mapped.  A submission may
+ * name an address in it, for the arguments of an indirect call, and only does
+ * if it is registered here, see exec_va_range_live(). */
+struct nvkmd_windows_foreign_mem {
+   struct nvkmd_windows_mem mem;
+   struct nvkmd_va va;
+};
+
+static void
+win_free_foreign_mem(struct nvkmd_mem *base)
+{
+   struct nvkmd_windows_foreign_mem *foreign =
+      container_of(base, struct nvkmd_windows_foreign_mem, mem.base);
+   assert(foreign->mem.index_entry.state == WIN_MEMORY_INDEX_UNLINKED);
+   simple_mtx_destroy(&base->map_mutex);
+   free(foreign);
+}
+
+static VkResult
+win_map_foreign_mem(struct nvkmd_mem *base, struct vk_object_base *log,
+                    enum nvkmd_mem_map_flags flags, void *fixed, void **cpu)
+{
+   (void)base;
+   (void)flags;
+   (void)fixed;
+   (void)cpu;
+   return vk_error(log, VK_ERROR_MEMORY_MAP_FAILED);
+}
+
+static const struct nvkmd_mem_ops win_foreign_mem_ops = {
+   .free = win_free_foreign_mem,
+   .map = win_map_foreign_mem,
+   .log_handle = win_log_mem,
+};
+
+static VkResult
+win_import_va(struct nvkmd_dev *dev, struct vk_object_base *log,
+              uint64_t address, uint64_t size, struct nvkmd_mem **out)
+{
+   if (!size || address < dev->va_start || address >= dev->va_end ||
+       size > dev->va_end - address)
+      return vk_error(log, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   struct nvkmd_windows_foreign_mem *foreign = calloc(1, sizeof(*foreign));
+   if (!foreign)
+      return vk_error(log, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct nvkmd_mem *mem = &foreign->mem.base;
+   nvkmd_mem_init(dev, mem, &win_foreign_mem_ops, 0, size, TG_KMT_PAGE_SIZE);
+   foreign->va = (struct nvkmd_va) {
+      .dev = dev, .addr = address, .size_B = size,
+   };
+   mem->va = &foreign->va;
+   *out = mem;
+   return VK_SUCCESS;
+}
+
 uint32_t
 nvkmd_windows_written_allocation(struct nvkmd_mem *base)
 {
@@ -631,6 +689,7 @@ static const struct nvkmd_dev_ops win_dev_ops = {
    .alloc_tiled_mem = win_alloc_tiled_mem,
    .import_win32_handle = win_import_mem,
    .import_wsi_win32_memory = win_import_wsi_memory,
+   .import_va = win_import_va,
    .alloc_va = win_alloc_va,
    .create_ctx = nvkmd_windows_create_ctx,
    .add_mem_locked = win_add_mem_locked,

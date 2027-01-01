@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT
  *
- * What the tgd3d frontend needs for render passes which it records itself, see
- * struct nvk_tgd3d_native_api.
+ * What the tgd3d frontend needs for commands which it records itself, and for
+ * objects in memory of its own, see struct nvk_tgd3d_native_api.
  */
 #include "nvk_tgd3d_binding.h"
 
+#include "nvk_buffer.h"
 #include "nvk_cmd_buffer.h"
 #include "nvk_descriptor_set.h"
 #include "nvk_device.h"
@@ -14,6 +15,7 @@
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
 #include "nvk_shader.h"
+#include "nvkmd/nvkmd.h"
 
 #include "nv_push_cl9097.h"
 #include "nv_push_clb197.h"
@@ -211,6 +213,53 @@ nvk_tgd3d_get_native_level(VkImage handle, uint32_t level,
    return true;
 }
 
+/* All of it is one plane of texels, and any memory will do for that. */
+static VkBool32 VKAPI_CALL
+nvk_tgd3d_get_native_memory(VkImage handle,
+                            struct nvk_tgd3d_native_memory *info)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   if (image->plane_count != 1 || image->can_compress ||
+       image->zcull.nil.size_B > 0 ||
+       image->stencil_copy_temp.nil.size_B > 0 ||
+       (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       (image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+      return false;
+
+   *info = (struct nvk_tgd3d_native_memory) {
+      .size = image->image_size_B,
+      .alignment = image->image_align_B,
+      .kind = image->planes[0].nil.pte_kind,
+   };
+   return true;
+}
+
+static void VKAPI_CALL
+nvk_tgd3d_place_image(VkImage handle, uint64_t address)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   struct nvk_image_plane *plane = &image->planes[0];
+   assert(image->plane_count == 1 && plane->addr == 0 && plane->va == NULL);
+   assert(address != 0 && address % image->image_align_B == 0);
+   plane->addr = address + plane->plane_offset_B;
+}
+
+static VkResult VKAPI_CALL
+nvk_tgd3d_place_buffer(VkBuffer handle, uint64_t address)
+{
+   VK_FROM_HANDLE(nvk_buffer, buffer, handle);
+   struct nvk_device *dev =
+      container_of(buffer->vk.base.device, struct nvk_device, vk);
+   assert(buffer->vk.device_address == 0 && buffer->foreign_mem == NULL);
+
+   VkResult result = nvkmd_dev_import_va(dev->nvkmd, &dev->vk.base, address,
+                                         buffer->vk.size,
+                                         &buffer->foreign_mem);
+   if (result == VK_SUCCESS)
+      buffer->vk.device_address = address;
+   return result;
+}
+
 static VkBool32 VKAPI_CALL
 nvk_tgd3d_take_graphics(VkCommandBuffer command)
 {
@@ -263,10 +312,15 @@ nvk_tgd3d_negotiate_native(struct nvk_device *dev,
    query->api->sample_locations =
       nvk_root_descriptor_offset(draw.sample_locations);
    query->api->zero_page = dev->zero_page->va->addr;
+   query->api->first_address = dev->nvkmd->va_start;
+   query->api->end_address = dev->nvkmd->va_end;
    query->api->get_shader = nvk_tgd3d_get_native_shader;
    query->api->get_target = nvk_tgd3d_get_native_target;
    query->api->get_vertex_format = nvk_tgd3d_get_native_vertex_format;
    query->api->get_level = nvk_tgd3d_get_native_level;
+   query->api->get_memory = nvk_tgd3d_get_native_memory;
+   query->api->place_image = nvk_tgd3d_place_image;
+   query->api->place_buffer = nvk_tgd3d_place_buffer;
    query->api->take = nvk_tgd3d_take_graphics;
    query->api->reserve = nvk_tgd3d_reserve;
    query->api->append = nvk_tgd3d_append;

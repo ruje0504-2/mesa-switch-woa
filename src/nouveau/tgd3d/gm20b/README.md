@@ -174,7 +174,8 @@ what `tgd3d_draw.cpp` calls. NVK offers the interface in
 Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
 to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
 the macro, `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
-buffer at once, and `TGD3D_GM20B_COPIES=0` leaves copies to NVK.
+buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK, and
+`TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -213,6 +214,15 @@ buffer at once, and `TGD3D_GM20B_COPIES=0` leaves copies to NVK.
   is launched in order, and needs no barrier. `native_finish_copies()` waits
   for all of them before a barrier, before NVK gets its turn, and at the end of
   each piece of commands, since that can be a submission of its own.
+* Images and buffers get memory from the runtime, see `runtime_memory_create()`
+  in `../tgd3d_runtime.cpp`: an allocation, its residency and its address, with
+  one wait for both. NVK computes the layout of an image, says what that needs
+  (`get_memory`) and is told where it is (`place_image`). It gets a name for a
+  buffer only once one of its commands has to have it (`place_buffer`). An
+  alignment of more than 4 KiB takes a reserved range of addresses. This needs
+  contexts of the runtime's device, for it is this device which has the memory
+  resident. What others see is imported by NVK as before, and it allocates
+  D32_SFLOAT_S8_UINT, of which it keeps a second copy of the stencil values.
 * `nvk-native-check` in NVK's host tests compares the launches with those of
   NVK's own copy engine functions, register by register. The stream checks run
   them on a model which knows what is still being copied, and compare the
@@ -245,7 +255,9 @@ buffer at once, and `TGD3D_GM20B_COPIES=0` leaves copies to NVK.
   30 has the number of all draws and passes. Event 62 has the draws of one
   word and the packets they are in. Event 63 has the words in memory of
   tgd3d's own and how often NVK has joined before the end. It has recorded
-  nothing if that is 0.
+  nothing if that is 0. Event 64 has the copies and fills of the copy engine
+  and those of NVK, event 65 the memory from here and what NVK has allocated
+  or made a buffer of.
 
 `../tests/native_contracts.cpp` checks this part alone. `stream_check` and
 `stream_check9` in `../tests/host` run random calls with the real NVK, decode

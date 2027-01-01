@@ -139,16 +139,19 @@ static void chunk_add(Device *dev, Chunk *chunk)
 {
    chunk->index = uint32_t(dev->chunks.size());
    dev->chunks.push_back(chunk);
-   ++dev->frame.chunkCreate;
+   if (chunk->kind != ChunkKind::Image)
+      ++dev->frame.chunkCreate;
 }
 
-static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chunk **out,
-                             D3D10DDI_HRTRESOURCE resource = {})
+/* The allocation which a chunk has without NVK. */
+static RuntimeResource *own_memory(const Chunk *chunk)
 {
-   *out = nullptr;
-   Chunk *chunk = chunk_new(dev);
-   if (!chunk)
-      return E_OUTOFMEMORY;
+   return chunk->memory ? nullptr : chunk->runtime ? chunk->runtime : chunk->backing;
+}
+
+/* A buffer for all that a slice can be used for, without memory. */
+static HRESULT buffer_create(Device *dev, VkDeviceSize size, VkBuffer *buffer)
+{
    VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
    info.size = size;
    info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -159,11 +162,35 @@ static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chun
    if (dev->caps && dev->caps->transformFeedback)
       info.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-   HRESULT hr = resource_result(dev->vk.CreateBuffer(dev->vkdev, &info, nullptr, &chunk->buffer));
-   if (FAILED(hr)) {
-      delete chunk;
-      return hr;
+   return resource_result(dev->vk.CreateBuffer(dev->vkdev, &info, nullptr, buffer));
+}
+
+VkBuffer chunk_buffer(Device *dev, Chunk *chunk)
+{
+   VkBuffer buffer = VK_NULL_HANDLE;
+   HRESULT hr = own_memory(chunk) ? buffer_create(dev, chunk->size, &buffer) : E_FAIL;
+   if (SUCCEEDED(hr)) {
+      hr = resource_result(dev->vk.Native.place_buffer(buffer, chunk->address));
+      if (FAILED(hr)) {
+         dev->vk.DestroyBuffer(dev->vkdev, buffer, nullptr);
+         buffer = VK_NULL_HANDLE;
+      }
    }
+   if (FAILED(hr)) { /* A command is going to be missing. */
+      trace(TGD3D_TRACE_RUNTIME_MEMORY, hr, UINT64_C(16) << 32, chunk->size);
+      TG_ERROR(dev, D3DDDIERR_DEVICEREMOVED);
+      return VK_NULL_HANDLE;
+   }
+   ++dev->stats.otherMemories;
+   return chunk->buffer = buffer;
+}
+
+/* Memory for a chunk from NVK, or from the runtime with an address from NVK. */
+static HRESULT chunk_memory(Device *dev, VkDeviceSize size, Chunk *chunk, D3D10DDI_HRTRESOURCE resource)
+{
+   HRESULT hr = buffer_create(dev, size, &chunk->buffer);
+   if (FAILED(hr))
+      return hr;
    VkMemoryRequirements req;
    dev->vk.GetBufferMemoryRequirements(dev->vkdev, chunk->buffer, &req);
    VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -187,16 +214,45 @@ static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chun
       if (chunk->memory)
          dev->vk.FreeMemory(dev->vkdev, chunk->memory, nullptr);
       if (chunk->runtime) runtime_destroy(chunk->runtime);
-      delete chunk;
       return hr;
    }
    chunk->cpu = static_cast<uint8_t *>(cpu);
    if (dev->vk.Binding.owner)
       chunk->address = dev->vk.Binding.get_buffer_address(chunk->buffer);
-   chunk->size = size;
-   chunk->kind = kind;
    /* Bound retained memory by the actual backing requirement at page granularity. */
    chunk->charge = (req.size + 4095) & ~VkDeviceSize(4095);
+   ++dev->stats.otherMemories;
+   return S_OK;
+}
+
+static HRESULT chunk_create(Device *dev, VkDeviceSize size, ChunkKind kind, Chunk **out,
+                             D3D10DDI_HRTRESOURCE resource = {})
+{
+   *out = nullptr;
+   Chunk *chunk = chunk_new(dev);
+   if (!chunk)
+      return E_OUTOFMEMORY;
+   RuntimeResource *own = nullptr;
+   HRESULT hr = runtime_memory_create(dev, size, 256, 0, &own);
+   if (hr == S_OK) {
+      hr = runtime_memory_map(own, &chunk->cpu);
+      if (SUCCEEDED(hr)) {
+         (resource.handle ? chunk->runtime : chunk->backing) = own;
+         chunk->address = runtime_memory_address(own);
+         chunk->charge = (size + 4095) & ~VkDeviceSize(4095);
+         ++dev->stats.nativeMemories;
+      } else if (FAILED(runtime_destroy(own))) {
+         hr = D3DDDIERR_DEVICEREMOVED;
+      }
+   } else if (hr == S_FALSE) {
+      hr = chunk_memory(dev, size, chunk, resource);
+   }
+   if (FAILED(hr)) {
+      delete chunk;
+      return hr;
+   }
+   chunk->size = size;
+   chunk->kind = kind;
    chunk_add(dev, chunk);
    *out = chunk;
    return S_OK;
@@ -222,10 +278,12 @@ static void chunk_destroy(Device *dev, Chunk *chunk)
       delete chunk;
       return;
    }
-   dev->vk.DestroyBuffer(dev->vkdev, chunk->buffer, nullptr);
-   dev->vk.FreeMemory(dev->vkdev, chunk->memory, nullptr);
-   if (chunk->runtime) {
-      HRESULT hr = runtime_destroy(chunk->runtime);
+   if (chunk->buffer)
+      dev->vk.DestroyBuffer(dev->vkdev, chunk->buffer, nullptr);
+   if (chunk->memory)
+      dev->vk.FreeMemory(dev->vkdev, chunk->memory, nullptr);
+   for (RuntimeResource *owner : {chunk->runtime, chunk->backing}) {
+      HRESULT hr = runtime_destroy(owner);
       if (FAILED(hr)) TG_ERROR(dev, hr);
    }
    delete chunk;
@@ -339,6 +397,7 @@ HRESULT slice_map(Device *dev, Slice slice)
    if (FAILED(dev->lost)) return dev->lost;
    if (runtime_is_offered(slice.chunk->runtime)) return DXGI_ERROR_INVALID_CALL;
    if (slice.chunk->cpu) return S_OK;
+   if (RuntimeResource *own = own_memory(slice.chunk)) return runtime_memory_map(own, &slice.chunk->cpu);
    void *cpu = nullptr;
    HRESULT hr = resource_result(dev->vk.MapMemory(dev->vkdev, slice.chunk->memory,
                                                   0, VK_WHOLE_SIZE, 0, &cpu));
@@ -354,7 +413,7 @@ HRESULT slice_map(Device *dev, Slice slice)
 void slice_unmap(Device *dev, Slice slice)
 {
    if (slice && slice.chunk->runtime && slice.chunk->cpu && !slice.chunk->videoWrites) {
-      dev->vk.UnmapMemory(dev->vkdev, slice.chunk->memory);
+      if (slice.chunk->memory) dev->vk.UnmapMemory(dev->vkdev, slice.chunk->memory);
       slice.chunk->cpu = nullptr;
    }
 }
@@ -493,6 +552,26 @@ HRESULT process_slice_alloc(Device *dev, VkDeviceSize size, Slice *out)
    return S_OK;
 }
 
+HRESULT image_slice_alloc(Device *dev, const nvk_tgd3d_native_memory &need, Slice *out)
+{
+   *out = {};
+   if (FAILED(dev->lost)) return dev->lost;
+   Chunk *chunk = chunk_new(dev);
+   if (!chunk) return E_OUTOFMEMORY;
+   const HRESULT hr = runtime_memory_create(dev, need.size, need.alignment, need.kind, &chunk->backing);
+   if (hr != S_OK) {
+      delete chunk;
+      return hr;
+   }
+   chunk->kind = ChunkKind::Image;
+   chunk->size = chunk->used = need.size;
+   chunk->address = runtime_memory_address(chunk->backing);
+   chunk->live = 1;
+   chunk_add(dev, chunk);
+   *out = {chunk, 0, need.size};
+   return S_OK;
+}
+
 void slice_hold(Slice slice)
 {
    assert(slice.chunk->kind != ChunkKind::Slab); // One owner per slot.
@@ -541,7 +620,7 @@ static void chunk_returned(Device *dev, Chunk *chunk)
       return;
    }
    chunk->lastUse = 0;
-   if (chunk->kind == ChunkKind::Process) {
+   if (chunk->kind == ChunkKind::Process || chunk->kind == ChunkKind::Image) {
       chunk_destroy(dev, chunk);
       return;
    }

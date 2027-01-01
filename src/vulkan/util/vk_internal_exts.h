@@ -405,9 +405,13 @@ struct nvk_tgd3d_gm20b_draw_query {
  * and fills in compute shaders or by the copy engine, dispatches, barriers and
  * queries do not touch what the frontend has set.
  *
+ * The frontend can give memory of its own to images and buffers, too.  It gets
+ * that from the kernel by itself, and maps it into the address space which both
+ * of them share.
+ *
  * What the pointers below lead to lives as long as the object asked about.
  */
-#define NVK_TGD3D_NATIVE_VERSION 4u
+#define NVK_TGD3D_NATIVE_VERSION 5u
 /* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
  * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
  * The number of layers is missing in both. */
@@ -453,12 +457,18 @@ struct nvk_tgd3d_native_level {
    uint8_t samples_x, samples_y;        /* so many elements are a texel, or */
    uint8_t texels_x, texels_y;          /* so many texels an element */
 };
+/* What an image takes: one mapping of so many bytes. */
+struct nvk_tgd3d_native_memory {
+   uint64_t size, alignment;
+   uint32_t kind;                       /* of its page table entries */
+};
 struct nvk_tgd3d_native_api {
    uint32_t version, size;
    VkDevice owner;
    uint32_t macros, scratches;          /* NVK_MME_COUNT, NVK_MME_NUM_SCRATCH of the frontend */
    uint32_t handles, sample_locations;  /* offsets in constant buffer 0 */
    uint64_t zero_page;
+   uint64_t first_address, end_address; /* the GPU can use what is in between */
    /* Null if only NVK can bind this shader or draw into this view. */
    const struct nvk_tgd3d_native_shader *(VKAPI_PTR *get_shader)(VkShaderEXT shader);
    const uint32_t *(VKAPI_PTR *get_target)(VkImageView view);
@@ -466,6 +476,12 @@ struct nvk_tgd3d_native_api {
    uint32_t (VKAPI_PTR *get_vertex_format)(VkDevice device, VkFormat format);
    /* False if only NVK can copy from and to this image. */
    VkBool32 (VKAPI_PTR *get_level)(VkImage image, uint32_t level, struct nvk_tgd3d_native_level *info);
+   /* False if only vkAllocateMemory() has the right memory for this image. */
+   VkBool32 (VKAPI_PTR *get_memory)(VkImage image, struct nvk_tgd3d_native_memory *info);
+   /* Instead of vkBindImageMemory() and vkBindBufferMemory(): they begin at
+    * this address, and there is memory for all of them until they are gone. */
+   void (VKAPI_PTR *place_image)(VkImage image, uint64_t address);
+   VkResult (VKAPI_PTR *place_buffer)(VkBuffer buffer, uint64_t address);
    VkBool32 (VKAPI_PTR *take)(VkCommandBuffer command);
    /* Room for up to 512 words of the 3D engine at the writer's cursor.  There
     * always is some, even if the command buffer has run out of memory. */

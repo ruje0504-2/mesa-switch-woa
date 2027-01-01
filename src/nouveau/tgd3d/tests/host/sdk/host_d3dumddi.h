@@ -80,6 +80,15 @@ struct D3DDDICB_EVICT {
    union { struct { UINT EvictOnlyIfNecessary : 1, NotWrittenTo : 1, Reserved : 30; }; UINT Value; } Flags;
    UINT64 NumBytesToTrim;
 };
+enum D3DDDIGPUVIRTUALADDRESS_RESERVATION_TYPE { D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS };
+struct D3DDDI_RESERVEGPUVIRTUALADDRESS {
+   union { D3DKMT_HANDLE hPagingQueue, hAdapter; };
+   D3DGPU_VIRTUAL_ADDRESS BaseAddress, MinimumAddress, MaximumAddress; D3DGPU_SIZE_T Size;
+   union { D3DDDIGPUVIRTUALADDRESS_RESERVATION_TYPE ReservationType; UINT Reserved0; };
+   union { UINT64 DriverProtection, Reserved1; };
+   D3DGPU_VIRTUAL_ADDRESS VirtualAddress;
+   union { UINT64 PagingFenceValue, Reserved2; };
+};
 struct D3DDDI_MAPGPUVIRTUALADDRESS {
    D3DKMT_HANDLE hPagingQueue; D3DGPU_VIRTUAL_ADDRESS BaseAddress, MinimumAddress, MaximumAddress;
    D3DKMT_HANDLE hAllocation; D3DGPU_SIZE_T OffsetInPages, SizeInPages;
@@ -171,6 +180,7 @@ struct D3DDDI_DEVICECALLBACKS {
    HOST_CALLBACK(pfnDestroyPagingQueueCb, const D3DDDI_DESTROYPAGINGQUEUE)
    HOST_CALLBACK(pfnMakeResidentCb, D3DDDI_MAKERESIDENT)
    HOST_CALLBACK(pfnEvictCb, D3DDDICB_EVICT)
+   HOST_CALLBACK(pfnReserveGpuVirtualAddressCb, D3DDDI_RESERVEGPUVIRTUALADDRESS)
    HOST_CALLBACK(pfnMapGpuVirtualAddressCb, D3DDDI_MAPGPUVIRTUALADDRESS)
    HOST_CALLBACK(pfnFreeGpuVirtualAddressCb, const D3DDDICB_FREEGPUVIRTUALADDRESS)
    HOST_CALLBACK(pfnLock2Cb, D3DDDICB_LOCK2)
