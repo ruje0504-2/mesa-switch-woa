@@ -40,7 +40,16 @@ HRESULT check_fill(const Surface *res, const D3DDDIARG_COLORFILL *args);
  * once, whoever has called that function: the worker, or the application's
  * thread, after finish() (see CallQueue) or on the way through it. Therefore
  * nothing is taken for granted here which was found out before record() or
- * finish() and may be different after a call from there. */
+ * finish() and may be different after a call from there. A surface may even be
+ * gone: it is looked up again, and a call in the queue knows it by its handle.
+ *
+ * What creates, destroys or locks something should only come that way on the
+ * application's thread. As long as the worker makes calls the runtime merely
+ * takes note of a lost device, and reacts as soon as pfnSetAsyncCallbacksCb
+ * tells it that this is over; so says Microsoft's documentation of that
+ * function. But nothing here depends on it: if the worker comes with such a
+ * call, it waits until it is alone with what the application's thread looks at
+ * without having the turn, see Caller::alone(). */
 struct QueuedDevice {
    using Functions = D3DDDI_DEVICEFUNCS;
 
@@ -129,14 +138,19 @@ private:
          m_by = q.mutex.enter();
          m_first = q.mutex.outermost(m_by);
       }
-      ~Caller() { if (m_by) q.mutex.leave(m_by); }
+      ~Caller()
+      {
+         if (m_by) q.mutex.leave(m_by);
+         if (m_section) LeaveCriticalSection(&q.mutex.section);
+      }
       Caller(const Caller &) = delete;
       Caller &operator=(const Caller &) = delete;
 
       /* May it wait in the queue? */
       bool first() const { return m_first; }
-      /* What is known of the application's calls is not for the worker. */
-      bool application() const { return m_by; }
+      /* What is known of the application's calls is not for the worker, except
+       * after alone(). */
+      bool application() const { return m_by || m_alone; }
       /* Before the call goes to the driver. */
       void finish()
       {
@@ -148,12 +162,45 @@ private:
        * the inside of a call that has waited comes too late for what has been
        * written down since. The runtime has no reason for such a thing. */
       void keep_track() { if (!m_by || !q.calls.idle()) q.calls.give_up(); }
+      /* After finish(), for calls which change what there is and what of it is
+       * locked. The application's thread looks at that without the turn. */
+      void alone()
+      {
+         if (m_by) return;
+         m_section = q.stop_application();
+         m_alone = true;
+      }
 
    private:
       QueuedDevice &q;
       DeviceDdiMutex::Grant *m_by = nullptr;
-      bool m_first = false;
+      bool m_first = false, m_alone = false, m_section = false;
    };
+
+   /* For the worker. When this returns the application's threads are outside
+    * of all functions here, or the one inside waits for the turn and looks at
+    * nothing until it has it, which is after the worker's call. To enter
+    * `mutex` is not enough: that always waits for the one inside, and that one
+    * may be waiting for the worker. True: there is a section to leave. */
+   bool stop_application()
+   {
+      for (unsigned polls = 0; !TryEnterCriticalSection(&mutex.section); ++polls) {
+         if (calls.wanted()) return false;
+         ddi_lock_poll(polls);
+      }
+      // As in DeviceDdiMutex::enter_section(), which its next entry completes.
+      auto *const other = mutex.current.load(std::memory_order_relaxed);
+      if (other != &mutex.nobody) {
+         other->valid.store(false, std::memory_order_relaxed);
+         FlushProcessWriteBuffers();
+         for (unsigned polls = 0; other->inside.load(std::memory_order_relaxed) != DeviceDdiMutex::OUTSIDE; ++polls) {
+            if (calls.wanted()) break;
+            ddi_lock_poll(polls);
+         }
+         FlushProcessWriteBuffers();
+      }
+      return true;
+   }
 
    /* The same for the usual case, in as few instructions as possible: the
     * thread has the grant of the lock and is not inside of another call. If
@@ -190,6 +237,19 @@ private:
          Caller caller(q);
          caller.finish();
          return (q->direct.*member)(q->device, args...);
+      }
+   };
+
+   /* The same for those which create something that is looked up here. */
+   template<auto member> struct Creation;
+   template<typename Args, HRESULT (APIENTRY *Functions::*member)(HANDLE, Args *)> struct Creation<member> {
+      static HRESULT APIENTRY call(HANDLE h, Args *args)
+      {
+         auto *q = static_cast<QueuedDevice *>(h);
+         Caller caller(q);
+         caller.finish();
+         caller.alone();
+         return (q->direct.*member)(q->device, args);
       }
    };
 
@@ -471,14 +531,25 @@ private:
       caller.keep_track();
       return q->direct.pfnSetVertexShaderDecl(q->device, declaration);
    }
+   static HRESULT APIENTRY create_declaration(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERDECL *args, const D3DDDIVERTEXELEMENT *elements)
+   {
+      auto *q = static_cast<QueuedDevice *>(h);
+      Caller caller(q);
+      caller.finish();
+      caller.alone();
+      return q->direct.pfnCreateVertexShaderDecl(q->device, args, elements);
+   }
    static HRESULT APIENTRY delete_declaration(HANDLE h, HANDLE declaration)
    {
       auto *q = static_cast<QueuedDevice *>(h);
       Caller caller(q);
       caller.finish();
+      caller.alone();
+      // A call which waits may be going to bind it, and the driver will refuse.
+      caller.keep_track();
       // If it is bound the streams which draws are taken to read stay the same,
       // although there will be no such draw.
-      if (caller.application()) q->known_declaration(declaration) = {};
+      q->known_declaration(declaration) = {};
       return q->direct.pfnDeleteVertexShaderDecl(q->device, declaration);
    }
 
@@ -824,18 +895,25 @@ private:
       set(flags);
       return flags.Value;
    }
-   struct Lock { D3DDDIARG_LOCK args; Surface *buffer; BYTE *store; };
+   /* With a store there is the QueuedSurface::number of the buffer for it. */
+   struct Lock { D3DDDIARG_LOCK args; BYTE *store; UINT number; };
    static void make_lock(void *context, void *args)
    {
       auto *q = static_cast<QueuedDevice *>(context);
       auto &call = *static_cast<Lock *>(args);
       if (call.store) {
-         BYTE *const former = call.buffer->ownedBytes.release();
-         call.buffer->ownedBytes.reset(call.store);
-         call.buffer->queued.give_back(former);
+         Surface *const buffer = numbered(find_surface(q->device, call.args.hResource), call.number);
+         if (buffer) {
+            BYTE *const former = buffer->ownedBytes.release();
+            buffer->ownedBytes.reset(call.store);
+            buffer->queued.give_back(former);
+         } else {
+            delete[] call.store; // Destroyed from the inside of a call before this one, see drop_stores().
+         }
       }
       q->direct.pfnLock(q->device, &call.args);
    }
+   static Surface *numbered(Surface *surface, UINT number) { return surface && surface->queued.number == number ? surface : nullptr; }
    /* What a lock which went into the queue gets, and that there is one. */
    void lock_newest(QueuedSurface &buffer, D3DDDIARG_LOCK *args, UINT start)
    {
@@ -852,7 +930,7 @@ private:
       D3DDDI_LOCKFLAGS allowed{};
       allowed.RangeValid = allowed.WriteOnly = allowed.NoOverwrite = allowed.Discard = allowed.DoNotWait = 1;
       allowed.MightDrawFromLocked = res->mightDrawLocked;
-      const UINT width = res->queued.width;
+      const UINT width = res->queued.width, number = res->queued.number;
       if (!width || res->queued.locks || args->SubResourceIndex ||
           (flags.Value & ~allowed.Value) || flags.NoOverwrite == flags.Discard) return false;
       const UINT start = flags.RangeValid ? args->Range.Offset : 0, bytes = flags.RangeValid ? args->Range.Size : 0;
@@ -861,10 +939,13 @@ private:
       if (flags.Discard && !calls.idle() && !(store = take_store(res))) return false;
       auto *const lock = static_cast<Lock *>(calls.record(make_lock, sizeof(Lock)));
       if (!lock) {
-         if (store) res->queued.keep(store);
+         // What the runtime did on the way through that is not known here.
+         if (!store) return false;
+         if (Surface *const still = numbered(find(args->hResource), number)) still->queued.keep(store);
+         else delete[] store;
          return false;
       }
-      *lock = {*args, res, store};
+      *lock = {*args, store, number};
       if (store) res->queued.newest = store;
       lock_newest(res->queued, args, start);
       return true;
@@ -881,6 +962,8 @@ private:
       }
       return store;
    }
+   /* Those which have yet to come to the driver with a lock do not count any
+    * more either, but that has to free them. */
    void drop_stores(Surface *res)
    {
       storeBytes -= size_t(res->queued.stores) * res->width;
@@ -899,7 +982,7 @@ private:
             QueuedSurface &buffer = known.buffer->queued;
             if (!buffer.locks && args->Range.Offset < buffer.width && args->Range.Size <= buffer.width - args->Range.Offset) {
                if (auto *const lock = static_cast<Lock *>(q->calls.record_quickly(make_lock, sizeof(Lock)))) {
-                  *lock = {*args, known.buffer, nullptr};
+                  *lock = {*args, nullptr, 0};
                   q->lock_newest(buffer, args, args->Range.Offset);
                   return S_OK;
                }
@@ -911,12 +994,16 @@ private:
    __attribute__((noinline)) static HRESULT other_lock(QueuedDevice *q, D3DDDIARG_LOCK *args)
    {
       Caller caller(q);
-      Surface *const res = args && caller.application() ? q->find(args->hResource) : nullptr;
-      if (res && caller.first() && q->record_lock(res, args)) return S_OK;
+      const HANDLE resource = args ? args->hResource : nullptr;
+      if (caller.first())
+         if (Surface *const res = q->find(resource); res && q->record_lock(res, args)) return S_OK;
       caller.finish();
+      caller.alone();
       caller.keep_track();
       const HRESULT hr = q->direct.pfnLock(q->device, args);
-      q->count_locks(res); // All of them, if the runtime has come with some in between.
+      // All of them, if the runtime has come with some in between, and none of
+      // a surface which it has destroyed.
+      q->count_locks(q->find(resource));
       return hr;
    }
    static HRESULT APIENTRY unlock(HANDLE h, const D3DDDIARG_UNLOCK *args)
@@ -942,15 +1029,18 @@ private:
    __attribute__((noinline)) static HRESULT other_unlock(QueuedDevice *q, const D3DDDIARG_UNLOCK *args)
    {
       Caller caller(q);
-      Surface *const res = args && caller.application() ? q->find(args->hResource) : nullptr;
-      if (res && caller.first() && res->queued.waiting && !(args->Flags.Value | args->SubResourceIndex) && Unlock::record(q, args)) {
-         q->unlocked(res->queued);
-         return S_OK;
-      }
+      const HANDLE resource = args ? args->hResource : nullptr;
+      if (caller.first())
+         if (Surface *const res = q->find(resource);
+             res && res->queued.waiting && !(args->Flags.Value | args->SubResourceIndex) && Unlock::record(q, args)) {
+            q->unlocked(res->queued);
+            return S_OK;
+         }
       caller.finish();
+      caller.alone();
       caller.keep_track();
       const HRESULT hr = q->direct.pfnUnlock(q->device, args);
-      q->count_locks(res);
+      q->count_locks(q->find(resource));
       return hr;
    }
 
@@ -959,8 +1049,9 @@ private:
       auto *q = static_cast<QueuedDevice *>(h);
       Caller caller(q);
       caller.finish();
+      caller.alone();
       caller.keep_track();
-      if (Surface *const res = caller.application() ? q->find(resource) : nullptr) {
+      if (Surface *const res = q->find(resource)) {
          q->count_locks(res, 0, false);
          q->drop_stores(res);
          for (UINT i = 0; i < max_vertex_streams; ++i) {
@@ -1000,6 +1091,15 @@ private:
       }
       caller.finish();
       return q->direct.pfnIssueQuery(q->device, args);
+   }
+   static HRESULT APIENTRY destroy_query(HANDLE h, HANDLE query)
+   {
+      auto *q = static_cast<QueuedDevice *>(h);
+      Caller caller(q);
+      caller.finish();
+      caller.alone();
+      caller.keep_track(); // issue_query() may be just about to write something into it.
+      return q->direct.pfnDestroyQuery(q->device, query);
    }
    static HRESULT APIENTRY get_query_data(HANDLE h, const D3DDDIARG_GETQUERYDATA *args)
    {
@@ -1076,11 +1176,11 @@ inline bool QueuedDevice::install(Functions *table)
 #define TGD3D_QUEUED_AS(kind, member) mine.member = kind<&Functions::member>::call
    TGD3D_QUEUED_AS(Now, pfnSetDisplayMode);
    TGD3D_QUEUED(pfnPresent1, present);
-   TGD3D_QUEUED_AS(Now, pfnCreateResource2);
+   TGD3D_QUEUED_AS(Creation, pfnCreateResource2);
    TGD3D_QUEUED_AS(Now, pfnBufBlt1);
    TGD3D_QUEUED_AS(Now, pfnTexBlt1);
    TGD3D_QUEUED_AS(Now, pfnVolBlt1);
-   TGD3D_QUEUED_AS(Now, pfnOpenResource);
+   TGD3D_QUEUED_AS(Creation, pfnOpenResource);
    TGD3D_QUEUED_AS(Now, pfnQueryResourceResidency);
    TGD3D_QUEUED_AS(Now, pfnSetPriority);
    TGD3D_QUEUED_AS(Now, pfnUpdateSubresourceUP);
@@ -1093,8 +1193,8 @@ inline bool QueuedDevice::install(Functions *table)
    TGD3D_QUEUED_AS(Copy, pfnBlt);
    TGD3D_QUEUED(pfnClear, clear);
    TGD3D_QUEUED_AS(Copy, pfnColorFill);
-   TGD3D_QUEUED_AS(Now, pfnCreateQuery);
-   TGD3D_QUEUED_AS(Now, pfnDestroyQuery);
+   TGD3D_QUEUED_AS(Creation, pfnCreateQuery);
+   TGD3D_QUEUED(pfnDestroyQuery, destroy_query);
    TGD3D_QUEUED(pfnIssueQuery, issue_query);
    TGD3D_QUEUED(pfnGetQueryData, get_query_data);
    TGD3D_QUEUED(pfnFlush1, flush);
@@ -1103,7 +1203,7 @@ inline bool QueuedDevice::install(Functions *table)
    TGD3D_QUEUED_AS(Now, pfnSetMarkerMode);
    TGD3D_QUEUED_AS(Now, pfnSetMarker);
    TGD3D_QUEUED(pfnDestroyDevice, destroy_device);
-   TGD3D_QUEUED_AS(Now, pfnCreateVertexShaderDecl);
+   TGD3D_QUEUED(pfnCreateVertexShaderDecl, create_declaration);
    TGD3D_QUEUED(pfnSetVertexShaderDecl, set_declaration);
    TGD3D_QUEUED(pfnDeleteVertexShaderDecl, delete_declaration);
    TGD3D_QUEUED(pfnSetStreamSource, set_stream_source);

@@ -25,6 +25,7 @@
 
 void shader_cache_fail_next_new();
 int program_fail_new_after(int count);
+long program_live_allocations();
 
 namespace {
 using namespace tgd3d;

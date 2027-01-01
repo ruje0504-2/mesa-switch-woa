@@ -222,6 +222,7 @@ struct QueuedSurface {
    UINT locks = 0;         // Outstanding ones.
    bool waiting = false;   // There is one, and it went into the queue.
    UINT stores = 0;        // Of a buffer, beyond the first.
+   const UINT number = next_number(); // No other has it, also not one which comes to the same address later.
    BYTE *newest = nullptr; // The one which it will have when the queue is empty.
    BYTE *spare = nullptr;  // Unused ones. Each begins with the address of the next.
    char apartToo[64];
@@ -233,6 +234,11 @@ struct QueuedSurface {
    QueuedSurface &operator=(const QueuedSurface &) = delete;
 
    static size_t bytes(UINT width) { return std::max<size_t>(width, sizeof(BYTE *)); }
+   static UINT next_number()
+   {
+      static std::atomic<UINT> last{0};
+      return last.fetch_add(1, std::memory_order_relaxed) + 1;
+   }
    void give_back(BYTE *store)
    {
       BYTE *next = returned.load(std::memory_order_relaxed);
