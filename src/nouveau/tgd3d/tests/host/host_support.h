@@ -163,14 +163,21 @@ extern uint64_t submissions;
 /* Completes everything but the newest `owed` submissions. */
 void complete_submissions(size_t owed);
 size_t outstanding_submissions();
+/* About the newest submission, and what has to be over before it can begin:
+ * that is what its own context does before, and what others do before they
+ * signal what it waits for. */
 /* For a program which has the GPU do its work as soon as it is accepted: lets
- * the paging queues get as far as the contexts wait for them, and no further. */
+ * the paging queue get as far as something there waits for it, and no further. */
 void page_ahead();
+/* How much of what the paging queue has been asked for with the same device is
+ * neither done nor waited for there. */
+size_t not_paged();
 
 /* Set before a device is created, or while the driver is not at work. */
-enum class KernelCall { Allocate, MakeResident, Reserve, Map, Lock, Submit };
+enum class KernelCall { Allocate, MakeResident, Reserve, Map, Lock, Submit, CpuWait };
 struct KernelConfig {
    unsigned latency = 0;  /* submissions the GPU still owes when a new one arrives, see VulkanConfig */
+   unsigned prompt = 4;   /* with every so many-th request the paging queue is through with all of them when the call returns. 0: never */
    bool reuse = false;    /* addresses which are free are the first to be used again */
    uint64_t budget = 0;   /* more bytes than this are not resident without the driver having tried to do with less */
    std::function<bool(KernelCall)> fail; /* true: there is no memory for this one */

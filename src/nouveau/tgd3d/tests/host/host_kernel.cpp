@@ -4,9 +4,10 @@
  * monitored fences, allocations and GPU addresses.
  *
  * Windows is friendlier than this. Here a paging operation has no effect
- * before somebody waits for it, most of them at least, what the driver evicts
- * cannot be reached by the GPU from the same moment on, nor what it offers once
- * the work before that is done, and nothing may be left when its device goes.
+ * before somebody waits for it, most of them at least, and until then neither
+ * the memory nor the address can be given back. What the driver evicts cannot
+ * be reached by the GPU from the same moment on, nor what it offers once the
+ * work before that is done, and nothing may be left when its device goes.
  */
 #include "host_support.h"
 
@@ -46,6 +47,7 @@ struct Context {
 };
 std::map<HANDLE, Context> contexts; /* the oldest one first */
 HANDLE newest;
+HANDLE accepted_in; /* the context of the newest submission */
 size_t outstanding;
 std::vector<Fence *> fences;
 
@@ -84,6 +86,32 @@ uint64_t before_runtime(HANDLE device)
    return first;
 }
 
+/* Visits what the newest submission waits for and has not got yet, also by way
+ * of other contexts: each step which is in front of it, once. */
+template<typename Visit> void in_front(const Visit &visit)
+{
+   const auto last = contexts.find(accepted_in);
+   if (last == contexts.end()) return;
+   std::map<HANDLE, size_t> seen;
+   std::vector<std::pair<HANDLE, size_t>> todo = {{last->first, last->second.steps.size()}};
+   while (!todo.empty()) {
+      const auto [h, end] = todo.back();
+      todo.pop_back();
+      for (size_t &i = seen[h]; i < end; i++) {
+         const Step s = contexts.at(h).steps[i];
+         if (s.kind != Step::Wait || reached(s.fence, s.value)) continue;
+         visit(s);
+         for (const auto &other : contexts) {
+            const auto &steps = other.second.steps;
+            const auto signal = std::find_if(steps.begin(), steps.end(), [&](const Step &o) {
+               return o.kind == Step::Signal && o.fence == s.fence && o.value >= s.value;
+            });
+            if (signal != steps.end()) todo.push_back({other.first, size_t(signal - steps.begin())});
+         }
+      }
+   }
+}
+
 /* ------------------------------------------------------------------ */
 /* Memory                                                               */
 
@@ -94,6 +122,7 @@ struct Allocation {
    uint64_t size;
    uint8_t *cpu;
    unsigned resident = 0, locks = 0;
+   unsigned paged = 0; /* so many things the paging queue has yet to do with it */
    bool offered = false, taken = false;
    uint64_t offered_after = 0; /* the last submission which may still use it */
    std::vector<uint64_t> mappings;
@@ -210,13 +239,21 @@ void finish_paging(PagingQueue &q, uint64_t value)
    if (!reached(q.fence, value)) set(q.fence, value);
 }
 
-HRESULT page(PagingQueue &q, uint64_t *fence, std::function<void()> effect)
+HRESULT page(PagingQueue &q, uint64_t *fence, const std::vector<D3DKMT_HANDLE> &handles, std::function<void()> effect)
 {
    q.fence->queued = *fence = ++q.last;
-   q.pending.push_back({q.last, std::move(effect)});
+   for (const D3DKMT_HANDLE handle : handles) ++allocations.at(handle).paged;
+   q.pending.push_back({q.last, [handles, effect] {
+      for (const D3DKMT_HANDLE handle : handles)
+         if (const auto a = allocations.find(handle); a != allocations.end()) --a->second.paged;
+      effect();
+   }});
    /* Now and then all is done by the time the call returns. */
-   if (++kernel_counters.paging % 4) return E_PENDING;
+   ++kernel_counters.paging;
+   if (!kernel_config.prompt || kernel_counters.paging % kernel_config.prompt) return E_PENDING;
    finish_paging(q, q.last);
+   /* Every other time there is no value to wait for either. */
+   if (kernel_counters.paging / kernel_config.prompt % 2) *fence = 0;
    return S_OK;
 }
 
@@ -251,6 +288,7 @@ void context_destroy(HANDLE h)
    HOST_CHECK(context(h).steps.empty()); /* or it would never be done */
    contexts.erase(h);
    if (newest == h) newest = nullptr;
+   if (accepted_in == h) accepted_in = nullptr;
 }
 void context_wait(HANDLE h, Fence *f, uint64_t value)
 {
@@ -269,6 +307,7 @@ void context_work(HANDLE h)
 {
    context(h).steps.push_back({Step::Work, nullptr, ++submissions});
    context(h).working = true;
+   accepted_in = h;
    ++outstanding;
    if (hooks.accepted) hooks.accepted(submissions);
 }
@@ -308,9 +347,17 @@ void complete_submissions(size_t owed)
 size_t outstanding_submissions() { return outstanding; }
 void page_ahead()
 {
-   for (const auto &c : contexts)
-      for (const Step &s : c.second.steps)
-         if (s.kind == Step::Wait && s.fence->wanted) s.fence->wanted(s.value);
+   in_front([](const Step &s) { if (s.fence->wanted) s.fence->wanted(s.value); });
+}
+size_t not_paged()
+{
+   const auto c = contexts.find(accepted_in);
+   const auto q = c == contexts.end() ? paging.end() : paging.find(c->second.device);
+   if (q == paging.end()) return 0;
+   uint64_t waited = 0;
+   in_front([&](const Step &s) { if (s.fence == q->second.fence) waited = std::max(waited, s.value); });
+   const auto &pending = q->second.pending;
+   return std::count_if(pending.begin(), pending.end(), [waited](const Paging &p) { return p.value > waited; });
 }
 
 Fence *fence_create()
@@ -509,6 +556,7 @@ HRESULT APIENTRY submit(HANDLE h, const D3DDDICB_SUBMITCOMMAND *args)
 HRESULT APIENTRY cpu_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *args)
 {
    const FromDriver call(h);
+   if (kernel_config.fail && kernel_config.fail(KernelCall::CpuWait)) return E_OUTOFMEMORY;
    ++kernel_counters.cpu_waits;
    for (UINT i = 0; i < args->ObjectCount; i++) {
       Fence *f = fence_from_handle(args->ObjectHandleArray[i]);
@@ -578,12 +626,15 @@ HRESULT APIENTRY allocate(HANDLE h, D3DDDICB_ALLOCATE *args)
    ++kernel_counters.allocations;
    return S_OK;
 }
+/* Windows defers it until what has been queued before is done, unless it hears
+ * that nobody uses the memory. Here pfnDeallocateCb says so too: otherwise
+ * nobody would notice a driver which is too early. */
 HRESULT free_allocations(HANDLE h, HANDLE resource, UINT count, const D3DKMT_HANDLE *handles, bool now)
 {
    HOST_CHECK(!resource && count);
    for (UINT i = 0; i < count; i++) {
       const Allocation *a = allocation(h, handles[i]);
-      HOST_CHECK(a && !a->locks);
+      HOST_CHECK(a && !a->locks && (!now || !a->paged));
       if (!now) complete_submissions(0);
       destroy(handles[i]);
    }
@@ -616,7 +667,7 @@ HRESULT APIENTRY make_resident(HANDLE h, D3DDDI_MAKERESIDENT *args)
       /* It may not have to be, but it can: nothing is really scarce here. */
       if (!args->Flags.CantTrimFurther) return E_OUTOFMEMORY;
    }
-   return page(*q, &args->PagingFenceValue, [handle] {
+   return page(*q, &args->PagingFenceValue, {handle}, [handle] {
       const auto a = allocations.find(handle);
       if (a == allocations.end()) return;
       if (!a->second.resident++) resident_bytes += a->second.size;
@@ -628,7 +679,7 @@ HRESULT APIENTRY evict(HANDLE h, D3DDDICB_EVICT *args)
    const FromDriver call(h);
    for (UINT i = 0; i < args->NumAllocations; i++) {
       Allocation *a = allocation(h, args->AllocationList[i]);
-      HOST_CHECK(a && a->resident);
+      HOST_CHECK(a && a->resident && !a->paged);
       if (--a->resident) continue;
       resident_bytes -= a->size;
       refresh(*a);
@@ -643,7 +694,7 @@ HRESULT APIENTRY offer(HANDLE h, const D3DDDICB_OFFERALLOCATIONS *args)
    HOST_CHECK(!args->pResources);
    for (UINT i = 0; i < args->NumAllocations; i++) {
       Allocation *a = allocation(h, args->HandleList[i]);
-      HOST_CHECK(a && !a->offered && !a->locks);
+      HOST_CHECK(a && !a->offered && !a->locks && !a->paged);
       a->offered = true;
       a->offered_after = submissions;
       offered.push_back(args->HandleList[i]);
@@ -663,7 +714,7 @@ HRESULT APIENTRY reclaim(HANDLE h, D3DDDICB_RECLAIMALLOCATIONS2 *args)
       HOST_CHECK(a && a->offered);
       if (args->pDiscarded) args->pDiscarded[i] = FALSE;
    }
-   return page(*q, &args->PagingFenceValue, [handles] {
+   return page(*q, &args->PagingFenceValue, handles, [handles] {
       for (const D3DKMT_HANDLE handle : handles) {
          const auto a = allocations.find(handle);
          if (a == allocations.end()) continue;
@@ -676,7 +727,7 @@ HRESULT APIENTRY lock(HANDLE h, D3DDDICB_LOCK2 *args)
 {
    const FromDriver call(h);
    Allocation *a = allocation(h, args->hAllocation);
-   HOST_CHECK(a && !a->offered);
+   HOST_CHECK(a && !a->offered && !a->paged); /* this driver does not reach for it before */
    if (kernel_config.fail && kernel_config.fail(KernelCall::Lock)) return E_OUTOFMEMORY;
    ++a->locks;
    args->pData = a->cpu;
@@ -732,13 +783,15 @@ HRESULT APIENTRY map_address(HANDLE h, D3DDDI_MAPGPUVIRTUALADDRESS *args)
    mapped[address] = {address + size, offset, number, args->hAllocation, false, false};
    allocations.at(args->hAllocation).mappings.push_back(address);
    args->VirtualAddress = address;
-   return page(*q, &args->PagingFenceValue, [address, number] {
+   return page(*q, &args->PagingFenceValue, {args->hAllocation}, [address, number] {
       const auto m = mapped.find(address);
       if (m == mapped.end() || m->second.number != number) return;
       m->second.done = true;
       refresh(allocations.at(m->second.allocation));
    });
 }
+/* Windows would ignore what the paging queue has yet to do there. This driver
+ * does not rely on that, and frees nothing before it is done. */
 HRESULT APIENTRY free_address(HANDLE h, const D3DDDICB_FREEGPUVIRTUALADDRESS *args)
 {
    const FromDriver call(h);
@@ -747,12 +800,15 @@ HRESULT APIENTRY free_address(HANDLE h, const D3DDDICB_FREEGPUVIRTUALADDRESS *ar
    const auto r = reserved.find(address);
    if (r == reserved.end()) {
       const auto m = mapped.find(address);
-      HOST_CHECK(m != mapped.end() && m->second.end == end);
+      HOST_CHECK(m != mapped.end() && m->second.end == end && m->second.done);
       unmap(address);
       return S_OK;
    }
    HOST_CHECK(r->second.end == end && r->second.device == h);
-   for (auto m = mapped.lower_bound(address); m != mapped.end() && m->first < end; m = mapped.lower_bound(address)) unmap(m->first);
+   for (auto m = mapped.lower_bound(address); m != mapped.end() && m->first < end; m = mapped.lower_bound(address)) {
+      HOST_CHECK(m->second.done);
+      unmap(m->first);
+   }
    reserved.erase(r);
    left_behind.emplace(end - address, address);
    return S_OK;
