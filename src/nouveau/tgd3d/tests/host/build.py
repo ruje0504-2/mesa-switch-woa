@@ -31,7 +31,7 @@ CONTRACTS = {
     'host': ['windows', 'absent'],
     'tests': """runtime_contracts runtime_queue_contracts resource_contracts program_contracts shader_cache_contracts
 call_queue_contracts ddi11_contracts native_contracts overlap_contracts offer_contracts device_contracts legacy9_shader_contracts
-legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts memory_contracts""".split(),
+legacy9_shader_ddi_contracts legacy9_blend_ddi_contracts memory_contracts submit_contracts""".split(),
 }
 
 DXBC = """sm3/sm3_{types,parser,disasm,converter,io_map,registers,resources}

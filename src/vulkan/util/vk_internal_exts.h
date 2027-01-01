@@ -409,9 +409,13 @@ struct nvk_tgd3d_gm20b_draw_query {
  * that from the kernel by itself, and maps it into the address space which both
  * of them share.
  *
+ * And it can submit words to the queue without a command buffer: on a context
+ * of the runtime's, which the frontend itself has created for the queue, see
+ * struct wsi_win32_runtime.
+ *
  * What the pointers below lead to lives as long as the object asked about.
  */
-#define NVK_TGD3D_NATIVE_VERSION 5u
+#define NVK_TGD3D_NATIVE_VERSION 6u
 /* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
  * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
  * The number of layers is missing in both. */
@@ -462,6 +466,15 @@ struct nvk_tgd3d_native_memory {
    uint64_t size, alignment;
    uint32_t kind;                       /* of its page table entries */
 };
+/* What a submission to a queue takes which NVK has no part in. */
+struct nvk_tgd3d_native_queue {
+   void *context;                       /* from create_context(), null if it is not the runtime's */
+   uint64_t address;                    /* what such a submission names as its commands */
+   /* This has another value than before the last call of prepare() if there is
+    * something for NVK to do first.  Any thread can change it at any time, but
+    * before anybody can use the object which is the reason. */
+   const uint64_t *work;
+};
 struct nvk_tgd3d_native_api {
    uint32_t version, size;
    VkDevice owner;
@@ -497,6 +510,12 @@ struct nvk_tgd3d_native_api {
    /* They are a beginning of their own.  The command buffer drops everything it
     * has so far, and gets nothing from NVK after this either. */
 #define NVK_TGD3D_NATIVE_ALONE 2u
+   /* False if only vkQueueSubmit2() can submit to this queue. */
+   VkBool32 (VKAPI_PTR *get_queue)(VkQueue queue, struct nvk_tgd3d_native_queue *info);
+   /* What vkQueueSubmit2() does before it submits a command buffer: larger
+    * tables of descriptors, other memory for the local variables of shaders,
+    * and waiting for uploads. */
+   VkResult (VKAPI_PTR *prepare)(VkQueue queue);
 };
 struct nvk_tgd3d_native_query {
    VkStructureType sType;

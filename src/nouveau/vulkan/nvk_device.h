@@ -6,6 +6,7 @@
 #define NVK_DEVICE_H 1
 
 #include "nvk_private.h"
+#include "util/u_atomic.h"
 #include "util/u_graphics_api_marker.h"
 
 #include "nvk_edb_bview_cache.h"
@@ -65,6 +66,11 @@ struct nvk_device {
 
    struct nvk_upload_queue upload;
 
+   /* Counts up when there is something to do before the next submission of
+    * commands to any queue, see nvk_queue_prepare().
+    */
+   uint64_t queue_work;
+
    struct nvk_layer_dispatch_tables layer_dispatch;
    struct nvkmd_mem *zero_page;
    struct nvkmd_mem *interlock_memory;
@@ -91,6 +97,13 @@ struct nvk_device {
 };
 
 VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+
+/* To be called before somebody can use what the work is for. */
+static inline void
+nvk_device_add_queue_work(struct nvk_device *dev)
+{
+   p_atomic_inc(&dev->queue_work);
+}
 
 VkResult nvk_device_ensure_slm(struct nvk_device *dev,
                                uint32_t slm_bytes_per_lane,

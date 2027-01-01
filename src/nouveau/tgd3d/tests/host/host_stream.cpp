@@ -25,6 +25,13 @@ StreamCheck::StreamCheck(const char *log_path, StreamFault fault) : fault_(fault
       submitted_.insert(submitted_.end(), recorded_[cmd].begin(), recorded_[cmd].end());
       recorded_[cmd].clear();
    };
+   hooks.words = [this](uint64_t address, const uint32_t *words, uint32_t count, bool continues) {
+      Exec e;
+      e.continues = continues;
+      e.words.emplace_back(words, words + count);
+      e.pushes.push_back({address, count * 4, false, e.words[0].data()});
+      exec(std::move(e));
+   };
    hooks.accepted = [this](uint64_t n) {
       if (late_)
          gpu_.late++;
@@ -82,7 +89,6 @@ StreamCheck::exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t 
    /* The kernel copies the stream when it is submitted. Only data the driver
     * marks for a late fetch is still read from its memory. */
    Exec e;
-   e.submission = submissions + 1;
    e.pushes.assign(pushes, pushes + count);
    e.words.resize(count);
    for (uint32_t i = 0; i < count; i++) {
@@ -91,8 +97,15 @@ StreamCheck::exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t 
       e.words[i].assign(pushes[i].words, pushes[i].words + pushes[i].bytes / 4);
       e.pushes[i].words = e.words[i].data();
    }
-   self->pending_.push_back(std::move(e));
-   self->check_residency();
+   self->exec(std::move(e));
+}
+
+void
+StreamCheck::exec(Exec &&e)
+{
+   e.submission = submissions + 1;
+   pending_.push_back(std::move(e));
+   check_residency();
 }
 
 void
@@ -100,7 +113,8 @@ StreamCheck::execute(uint64_t n)
 {
    while (!pending_.empty() && pending_.front().submission <= n) {
       if (!failed()) {
-         model_->exec(pending_.front().pushes.data(), pending_.front().pushes.size());
+         const Exec &e = pending_.front();
+         model_->exec(e.pushes.data(), e.pushes.size(), e.continues);
          if (!model_->error.empty())
             error("%s", model_->error.c_str());
          /* The fence only tells that nothing else is at work. */
@@ -935,6 +949,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("%" PRIu64 " launches of the copy engine, and %" PRIu64 " transfers by NVK", gpu.launches, gpu.transfers);
    if (!check->failed() && native.maps != (kernel_counters.maps != 0))
       check->error("the driver has mapped memory %" PRIu64 " times", kernel_counters.maps);
+   if (!check->failed() && (native.submits ? t.alone && !kernel_counters.submits : kernel_counters.submits != 0))
+      check->error("%" PRIu64 " submissions without NVK", kernel_counters.submits);
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
@@ -942,6 +958,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("draws recorded without NVK %" PRIu64 "; draws of one word %" PRIu64 " in %" PRIu64 " packets, others without a macro %" PRIu64
           "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
    printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
+   printf("submissions of the driver's own %" PRIu64 "\n", kernel_counters.submits);
    printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
    printf("allocations %" PRIu64 ", mapped without NVK %" PRIu64 "; allocated by NVK %" PRIu64 "\n", kernel_counters.allocations,
           kernel_counters.maps, driver_allocations);

@@ -77,6 +77,12 @@ template<typename Device> bool native_copies(const Device *, long) { return fals
 /* And for memory, which it allocates with the runtime's device and maps by itself. */
 template<typename Device> auto native_maps(const Device *dev, int) -> decltype(bool(dev->ownMemory)) { return dev->ownMemory; }
 template<typename Device> bool native_maps(const Device *, long) { return false; }
+/* Does it submit what NVK has no part in? */
+template<typename Device> auto native_submits(const Device *dev, int) -> decltype(dev->nativeQueue.context != nullptr)
+{
+   return dev->nativeQueue.context != nullptr;
+}
+template<typename Device> bool native_submits(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -172,6 +178,7 @@ protected:
       native_.memory |= native_memory(dev, 0);
       native_.copies |= native_copies(dev, 0);
       native_.maps |= native_maps(dev, 0);
+      native_.submits |= native_submits(dev, 0);
       native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
@@ -227,10 +234,12 @@ private:
    using Change = std::pair<uint16_t, uint32_t>; /* method, value */
    struct Exec {
       uint64_t submission;
+      bool continues = false; /* the one before, with the state which that has left */
       std::vector<nvk_stream_push> pushes;
       std::vector<std::vector<uint32_t>> words;
    };
    static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count);
+   void exec(Exec &&submission);
    void execute(uint64_t submission);
    void check_residency();
    void record(VkCommandBuffer cmd, const Transfer &t);
@@ -254,7 +263,7 @@ private:
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
    /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
-   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps; } native_ = {};
+   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps, submits; } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;

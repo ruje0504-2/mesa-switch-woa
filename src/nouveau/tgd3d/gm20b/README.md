@@ -174,8 +174,9 @@ what `tgd3d_draw.cpp` calls. NVK offers the interface in
 Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
 to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
 the macro, `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
-buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK, and
-`TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers.
+buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
+`TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers, and
+`TGD3D_GM20B_SUBMIT=0` has `vkQueueSubmit2` submit everything.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -199,6 +200,15 @@ buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK, and
   words as well. Behind commands of NVK's they are its own, since the engine
   which had the last ones matters. The first barrier of a depth buffer always
   is, because only NVK knows about the memory for depth tiles.
+* Such a recording also goes to the queue without NVK, see `submit_words()` in
+  `../tgd3d_cmd.cpp`: one submission for each piece, on the context which tgd3d
+  has created for NVK's queue. There they run in the order in which both of
+  them submit, so nobody waits for anything but the runtime's own commands in
+  front. NVK only joins if its counter (`get_queue`) has moved, and then
+  `prepare` does what `vkQueueSubmit2` begins with: larger tables of
+  descriptors, more memory for local variables, and waiting for uploads. The
+  fence is the runtime's, and it is read and waited for without NVK. This takes
+  the runtime's contexts and fences. A queue of NVK's own has none of them.
 * With memory of its own tgd3d also counts samples and asks for the time.
   The GPU writes a `NativeReport` for each into a buffer of tgd3d's, which
   the CPU reads behind the fence of the submission. Its time is never zero
@@ -257,7 +267,8 @@ buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK, and
   tgd3d's own and how often NVK has joined before the end. It has recorded
   nothing if that is 0. Event 64 has the copies and fills of the copy engine
   and those of NVK, event 65 the memory from here and what NVK has allocated
-  or made a buffer of.
+  or made a buffer of. Event 66 has the pieces which were submitted from here,
+  and whether NVK has submitted everything (1) or had to prepare something (2).
 
 `../tests/native_contracts.cpp` checks this part alone. `stream_check` and
 `stream_check9` in `../tests/host` run random calls with the real NVK, decode

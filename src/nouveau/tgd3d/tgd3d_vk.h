@@ -182,6 +182,7 @@ struct VkDeviceApi {
    bool NativeCommands = false;        /* they need not go into its command buffers at once */
    bool NativeCopies = false;          /* then copies are recorded here as well */
    bool NativeMemory = false;          /* images and buffers can lie in memory which tgd3d has allocated */
+   bool NativeSubmit = false;          /* what is only recorded here can also be submitted from here */
 #define X(n) PFN_vk##n n = nullptr;
    TGD3D_VK_DEVICE_FUNCS(X)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)

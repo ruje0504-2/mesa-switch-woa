@@ -57,6 +57,9 @@ VkResult nvkmd_windows_status(struct vk_object_base *log, const char *operation,
                              LONG status, VkResult failure);
 VkResult nvkmd_windows_create_ctx(struct nvkmd_dev *dev, struct vk_object_base *log,
                                  enum nvkmd_engines engines, struct nvkmd_ctx **out);
+/* What wsi_win32_runtime::create_context has returned for this one, or NULL if
+ * it belongs to NVK alone. The address is what its submissions show the OS. */
+void *nvkmd_windows_ctx_runtime(const struct nvkmd_ctx *ctx, uint64_t *address);
 extern const struct vk_sync_type nvkmd_windows_sync_type;
 
 #endif

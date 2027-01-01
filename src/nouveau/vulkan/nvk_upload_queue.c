@@ -240,6 +240,7 @@ nvk_upload_queue_upload(struct nvk_device *dev,
 
    simple_mtx_lock(&queue->mutex);
    result = nvk_upload_queue_upload_locked(dev, queue, dst_addr, src, size);
+   nvk_device_add_queue_work(dev);
    simple_mtx_unlock(&queue->mutex);
 
    return result;
@@ -319,6 +320,7 @@ nvk_upload_queue_fill(struct nvk_device *dev,
 
    simple_mtx_lock(&queue->mutex);
    result = nvk_upload_queue_fill_locked(dev, queue, dst_addr, data, size);
+   nvk_device_add_queue_work(dev);
    simple_mtx_unlock(&queue->mutex);
 
    return result;

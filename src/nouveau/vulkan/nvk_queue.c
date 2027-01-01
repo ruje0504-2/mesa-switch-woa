@@ -454,39 +454,49 @@ next_push:
 }
 #endif
 
+VkResult
+nvk_queue_prepare(struct nvk_queue *queue)
+{
+   struct nvk_device *dev = nvk_queue_device(queue);
+   VkResult result = nvk_queue_state_update(queue, &queue->state);
+   if (result != VK_SUCCESS)
+      return result;
+
+   uint64_t upload_time_point;
+   result = nvk_upload_queue_flush(dev, &dev->upload, &upload_time_point);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The context runs everything in order, so that one wait covers all later
+    * submissions as well.
+    */
+   if (upload_time_point > queue->upload_time_point) {
+      struct vk_sync_wait wait = {
+         .sync = dev->upload.stream.sync,
+         .stage_mask = ~0,
+         .wait_value = upload_time_point,
+      };
+      result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base, 1, &wait);
+      if (result != VK_SUCCESS)
+         return result;
+
+      queue->upload_time_point = upload_time_point;
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 nvk_queue_submit_exec(struct nvk_queue *queue,
                       struct vk_queue_submit *submit)
 {
-   struct nvk_device *dev = nvk_queue_device(queue);
    VkResult result;
    if (submit->command_buffer_count > 0) {
-      assert(dev->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
+      assert(nvk_queue_device(queue)->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
 
-      result = nvk_queue_state_update(queue, &queue->state);
+      result = nvk_queue_prepare(queue);
       if (result != VK_SUCCESS)
          goto fail;
-
-      uint64_t upload_time_point;
-      result = nvk_upload_queue_flush(dev, &dev->upload, &upload_time_point);
-      if (result != VK_SUCCESS)
-         goto fail;
-
-      /* The context runs everything in order, so that one wait covers all
-       * later submissions as well.
-       */
-      if (upload_time_point > queue->upload_time_point) {
-         struct vk_sync_wait wait = {
-            .sync = dev->upload.stream.sync,
-            .stage_mask = ~0,
-            .wait_value = upload_time_point,
-         };
-         result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base, 1, &wait);
-         if (result != VK_SUCCESS)
-            goto fail;
-
-         queue->upload_time_point = upload_time_point;
-      }
    }
 
    result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base,

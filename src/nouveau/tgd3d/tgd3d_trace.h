@@ -99,6 +99,8 @@ enum tgd3d_trace_event {
                                        * 256 primary, 512 displayable. */
    TGD3D_TRACE_SHADER_BACKEND_ERROR = 53, /* Raw VkResult; stage << 32 | binary-cache << 16 |
                                            * returned-handle << 8 | VkShaderCodeTypeEXT; Shader address. */
+   TGD3D_TRACE_GM20B_SUBMIT = 66, /* submit sequence, parts which tgd3d has submitted without NVK << 32 | what NVK did:
+                                   * 1 = all of it, with vkQueueSubmit2(), 2 = something before it */
    TGD3D_TRACE_GM20B_MEMORY = 65, /* submit sequence, memory allocated and mapped without NVK << 32 | what NVK has made of
                                    * that, and buffers of it; only if there was any */
    TGD3D_TRACE_GM20B_COPIES = 64, /* submit sequence, copies and fills without NVK << 32 | those which it recorded */

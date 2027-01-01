@@ -137,6 +137,12 @@ VkResult nvk_queue_create(struct nvk_device *dev,
 
 void nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue);
 
+/* Everything which has to happen on the queue's context before commands that
+ * use any object of the device.  Nothing if nvk_device::queue_work has not
+ * changed since the last time.
+ */
+VkResult nvk_queue_prepare(struct nvk_queue *queue);
+
 #ifdef HAVE_SWITCH_PLATFORM
 /* False means Switch completion is unknown: retain the queue's resources
  * and quarantine its containing device.

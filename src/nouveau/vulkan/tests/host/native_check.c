@@ -5,8 +5,9 @@
  * The tgd3d frontend records render passes itself with what it gets through
  * struct nvk_tgd3d_native_api.  Its own stream checks compare what comes out.
  * This is about who gets the interface, what the driver keeps to itself, the
- * moments at which it takes the 3D engine back, and copies and memory of the
- * frontend's, see native_copies.c.
+ * moments at which it takes the 3D engine back, what it has to do before the
+ * frontend submits by itself, and copies and memory of the frontend's, see
+ * native_copies.c.
  *
  * The driver is linked statically.  On Linux it takes the DRM shim, where
  * NOUVEAU_CHIPSET selects a chip which should not have the interface.
@@ -63,20 +64,22 @@ create_device(const struct nvk_tgd3d_native_api *question, bool interlock)
    CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.get_level);
    CHECK(api.take && api.reserve && api.append);
    CHECK(api.get_memory && api.place_image && api.place_buffer);
+   CHECK(api.get_queue && api.prepare);
    CHECK(api.first_address == dev->nvkmd->va_start && api.end_address == dev->nvkmd->va_end);
    CHECK(api.first_address < api.end_address && !((api.first_address | api.end_address) % 65536));
    return true;
 }
 
+static const struct nvk_tgd3d_native_api right = {
+   .version = NVK_TGD3D_NATIVE_VERSION,
+   .size = sizeof(api),
+   .macros = NVK_MME_COUNT,
+   .scratches = NVK_MME_NUM_SCRATCH,
+};
+
 static bool
 check_negotiation(void)
 {
-   const struct nvk_tgd3d_native_api right = {
-      .version = NVK_TGD3D_NATIVE_VERSION,
-      .size = sizeof(api),
-      .macros = NVK_MME_COUNT,
-      .scratches = NVK_MME_NUM_SCRATCH,
-   };
    uint32_t accepted = 0;
    for (uint32_t i = 0; i < 9; i++) {
       struct nvk_tgd3d_native_api wrong = right;
@@ -497,6 +500,173 @@ check_pieces(void)
    host.DestroyCommandPool(host.device, pool, NULL);
 }
 
+/* What the queue's context has to do, and how that ends */
+static struct {
+   const struct nvkmd_ctx_ops *ops;
+   VkResult result;
+   uint32_t pushes, waits;
+   struct vk_sync_wait wait; /* the last one */
+} told;
+
+static VkResult
+tell_exec(struct nvkmd_ctx *ctx, struct vk_object_base *log, uint32_t count, const struct nvkmd_ctx_exec *execs)
+{
+   told.pushes += count;
+   if (told.result != VK_SUCCESS)
+      return told.result;
+   const struct nvkmd_ctx_ops *const ops = ctx->ops;
+   ctx->ops = told.ops;
+   const VkResult result = ctx->ops->exec(ctx, log, count, execs);
+   ctx->ops = ops;
+   return result;
+}
+
+static VkResult
+tell_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log, uint32_t count, const struct vk_sync_wait *waits)
+{
+   told.waits += count;
+   if (count)
+      told.wait = waits[count - 1];
+   const struct nvkmd_ctx_ops *const ops = ctx->ops;
+   ctx->ops = told.ops;
+   const VkResult result = ctx->ops->wait(ctx, log, count, waits);
+   ctx->ops = ops;
+   return result;
+}
+
+/* Whatever there is to do before a submission is done once. */
+static bool
+prepares(uint32_t pushes, uint32_t waits)
+{
+   told.pushes = told.waits = 0;
+   for (uint32_t i = 0; i < 2; i++) {
+      if (api.prepare(host.queue) != VK_SUCCESS || told.pushes != pushes || told.waits != waits)
+         return false;
+   }
+   return true;
+}
+
+/* The frontend only asks the driver to prepare the queue if the counter tells
+ * it to.  So that has to move with everything which vkQueueSubmit2() would do
+ * first. */
+static void
+check_queue(void)
+{
+   CHECK(create_device(&right, false));
+   VK_FROM_HANDLE(nvk_device, dev, host.device);
+   VK_FROM_HANDLE(vk_queue, vk, host.queue);
+   struct nvk_queue *const queue = container_of(vk, struct nvk_queue, vk);
+   struct nvk_host_buffer buffer = nvk_host_buffer_create(&host, 256);
+
+   /* Commands of the frontend's draw and copy.  This device has no contexts of
+    * the runtime's. */
+   struct nvk_tgd3d_native_queue native = {.context = &native};
+   const enum nvkmd_engines engines = queue->engines;
+   queue->engines = engines & ~NVKMD_ENGINE_3D;
+   CHECK(!api.get_queue(host.queue, &native));
+   queue->engines = engines & ~NVKMD_ENGINE_COPY;
+   CHECK(!api.get_queue(host.queue, &native));
+   queue->engines = engines;
+   CHECK(api.get_queue(host.queue, &native));
+   CHECK(!native.context && native.work == &dev->queue_work);
+
+   struct nvkmd_ctx_ops telling = *queue->exec_ctx->ops;
+   telling.exec = tell_exec;
+   telling.wait = tell_wait;
+   told.ops = queue->exec_ctx->ops;
+   told.result = VK_SUCCESS;
+   queue->exec_ctx->ops = &telling;
+
+   /* There is something before the first submission: the tables are new. */
+   CHECK(*native.work && !queue->state.images.alloc_count && !queue->state.samplers.alloc_count);
+   CHECK(api.prepare(host.queue) == VK_SUCCESS && told.pushes == 1);
+   CHECK(prepares(0, 0));
+
+   static const struct {
+      bool work;
+      uint8_t pushes, waits;
+   } cases[] = {
+      {false, 0, 0}, /* nothing new */
+      {true, 1, 0},  /* a larger table */
+      {true, 1, 0},  /* more local memory */
+      {false, 0, 0}, /* no more than there already is */
+      {true, 0, 1},  /* data, and */
+      {true, 0, 1},  /* a value for memory */
+      {true, 0, 1},  /* which somebody else has already sent on its way */
+      {true, 1, 1},  /* two things at once */
+      {true, 0, 0},  /* the same, but the driver submits something first */
+   };
+   VkCommandPool pool = nvk_host_command_pool(&host);
+   uint32_t local = 0x1000;
+   for (uint32_t i = 0; i < ARRAY_SIZE(cases); i++) {
+      const uint32_t descriptors = nvk_descriptor_table_alloc_count(&dev->images);
+      const uint64_t before = *native.work;
+      const struct nil_descriptor nothing = {0};
+      const uint32_t data[4] = {i};
+      switch (i) {
+      case 1:
+         do {
+            uint32_t index;
+            CHECK(*native.work == before);
+            CHECK(nvk_descriptor_table_add(dev, &dev->images, &nothing, sizeof(nothing), &index) == VK_SUCCESS);
+         } while (nvk_descriptor_table_alloc_count(&dev->images) == descriptors);
+         break;
+      case 2:
+         CHECK(nvk_device_ensure_slm(dev, local *= 2, 0) == VK_SUCCESS);
+         break;
+      case 3:
+         CHECK(nvk_device_ensure_slm(dev, local / 2, 0) == VK_SUCCESS);
+         break;
+      case 4:
+         CHECK(nvk_upload_queue_upload(dev, &dev->upload, buffer.address, data, sizeof(data)) == VK_SUCCESS);
+         break;
+      case 5:
+         CHECK(nvk_upload_queue_fill(dev, &dev->upload, buffer.address, i, buffer.size) == VK_SUCCESS);
+         break;
+      case 6:
+         CHECK(nvk_upload_queue_fill(dev, &dev->upload, buffer.address, i, buffer.size) == VK_SUCCESS);
+         CHECK(nvk_upload_queue_sync(dev, &dev->upload) == VK_SUCCESS);
+         break;
+      case 7:
+      case 8:
+         CHECK(nvk_device_ensure_slm(dev, local *= 2, 0) == VK_SUCCESS);
+         CHECK(nvk_upload_queue_upload(dev, &dev->upload, buffer.address, data, sizeof(data)) == VK_SUCCESS);
+         break;
+      }
+      CHECK((*native.work != before) == cases[i].work);
+      if (i == 8) {
+         VkCommandBuffer commands = nvk_host_command_buffer(&host, pool);
+         nvk_host_begin(&host, commands);
+         NVK_HOST_VK(host.EndCommandBuffer(commands));
+         told.pushes = told.waits = 0;
+         nvk_host_submit(&host, commands);
+         CHECK(told.pushes == 2 && told.waits == 1);
+      }
+
+      const uint64_t after = *native.work;
+      CHECK(prepares(cases[i].pushes, cases[i].waits));
+      if (cases[i].waits)
+         CHECK(told.wait.sync == dev->upload.stream.sync && told.wait.wait_value == dev->upload.last_time_point);
+      CHECK(*native.work == after);
+      CHECK(queue->state.images.alloc_count == nvk_descriptor_table_alloc_count(&dev->images));
+      CHECK(queue->state.slm.mem == dev->slm.mem && queue->state.slm.bytes_per_tpc == dev->slm.bytes_per_tpc);
+      CHECK(queue->upload_time_point == dev->upload.last_time_point);
+   }
+   host.DestroyCommandPool(host.device, pool, NULL);
+   nvk_host_buffer_finish(&host, &buffer);
+
+   /* Nothing may be submitted if this fails, by nobody */
+   CHECK(nvk_device_ensure_slm(dev, local * 2, 0) == VK_SUCCESS);
+   told.result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   CHECK(api.prepare(host.queue) == VK_ERROR_DEVICE_LOST);
+   told.result = VK_SUCCESS;
+   told.pushes = told.waits = 0;
+   CHECK(api.prepare(host.queue) == VK_ERROR_DEVICE_LOST && !told.pushes && !told.waits);
+   CHECK(host.QueueWaitIdle(host.queue) == VK_ERROR_DEVICE_LOST);
+   queue->exec_ctx->ops = told.ops;
+   nvk_host_destroy_device(&host);
+}
+
 int
 main(void)
 {
@@ -513,7 +683,11 @@ main(void)
       check_pieces();
       check_copies(&host, &api);
    }
-   nvk_host_close(&host);
+   NVK_HOST_VK(host.DeviceWaitIdle(host.device));
+   nvk_host_destroy_device(&host);
+   if (found)
+      check_queue();
+   nvk_host_close_instance(&host);
    printf("PASS: %s\n", found ? "the interface keeps its word" : "this chip does not have the interface");
    return 0;
 }
