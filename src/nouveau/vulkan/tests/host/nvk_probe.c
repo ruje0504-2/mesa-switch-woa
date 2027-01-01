@@ -12,6 +12,8 @@
 
 #include "vk_pipeline_layout.h"
 
+#include "clb0b5.h"
+
 static struct nvk_probe_shader
 probe(const struct nvk_shader *shader)
 {
@@ -216,6 +218,40 @@ nvk_probe_image_bytes(VkImage handle)
 {
    VK_FROM_HANDLE(nvk_image, image, handle);
    return nvk_image_size_B(image, 0);
+}
+
+bool
+nvk_probe_image_level(VkImage handle, uint64_t address, struct nvk_probe_level *out)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   const struct nvk_image_plane *plane = &image->planes[0];
+   const struct nil_image *nil = &plane->nil;
+   const uint64_t begin = nvk_image_plane_base_address(plane);
+   if (address < begin || address - begin >= nil->size_B)
+      return false;
+   const uint32_t layer = image->vk.array_layers > 1 ? (address - begin) / nil->array_stride_B : 0;
+   const uint64_t offset = address - begin - layer * (uint64_t)nil->array_stride_B;
+   uint32_t level = image->vk.mip_levels - 1;
+   while (level && nil->levels[level].offset_B > offset)
+      level--;
+   const struct nil_image_level *lvl = &nil->levels[level];
+   const enum pipe_format format = nil->format.p_format;
+   const uint32_t samples_y = image->vk.samples >= 16 ? 4 : image->vk.samples >= 4 ? 2 : 1;
+   const uint32_t height = u_minify(image->vk.extent.height, level) * samples_y;
+   *out = (struct nvk_probe_level) {
+      .level = level,
+      .layer = layer,
+      .offset = offset - lvl->offset_B,
+      .row_stride = lvl->row_stride_B,
+      .height = DIV_ROUND_UP(height, util_format_get_blockheight(format)),
+      .depth = u_minify(image->vk.extent.depth, level),
+      .element_bytes = util_format_get_blocksize(format),
+      .blocks = NVVAL(NVB0B5, SET_DST_BLOCK_SIZE, HEIGHT, lvl->tiling.y_log2) |
+                NVVAL(NVB0B5, SET_DST_BLOCK_SIZE, DEPTH, lvl->tiling.z_log2) |
+                NVDEF(NVB0B5, SET_DST_BLOCK_SIZE, GOB_HEIGHT, GOB_HEIGHT_FERMI_8),
+      .linear = lvl->tiling.gob_type == NIL_GOB_TYPE_LINEAR,
+   };
+   return true;
 }
 
 uint32_t

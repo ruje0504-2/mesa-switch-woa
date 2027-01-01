@@ -240,6 +240,12 @@ static void dxgi_self_blt(UINT sx, UINT sy, UINT dx, UINT dy)
    args.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
    CHECK(t.pfnBlt1(&args) == S_OK);
    CHECK(copies.size() == 2 && images == 2 && memories == 2 && dev.deferred.size() == 2);
+   /* The next copy has to know which rectangle this one reads and which it writes. */
+   const auto is = [](const CopyRange &range, const Image *of, UINT x, UINT y) {
+      return range.object == uint64_t(uintptr_t(of)) && !range.sub && range.begin[0] == x && range.begin[1] == y && !range.begin[2] &&
+             range.end[0] == x + 8 && range.end[1] == y + 5 && range.end[2] == 1;
+   };
+   CHECK(dev.copiesSinceBarrier == 1 && is(dev.copiesTo[0], image, dx, dy) && is(dev.copiesFrom[0], copies[1].srcImage, 0, 0));
    retire(&dev); CHECK(images == 2 && memories == 2);
    execute(dev); CHECK(image->bytes == expected && images == 1 && memories == 1);
    // Fail after the source snapshot has already been recorded, at rotated
@@ -602,7 +608,7 @@ static void init_rows(Device &dev, Adapter &adapter)
       CHECK(count == 1);
       Command c; c.moves.push_back({&bytes_of(src), &bytes_of(dst), r->srcOffset, r->dstOffset, r->size});
       c.reads = read_by(c, false); c.writes = written_by(c, false);
-      CHECK(notes(target(), dst, c.writes) && (uploading ? !source().object : notes(source(), src, c.reads)));
+      CHECK(notes(target(), dst, c.writes) && notes(source(), src, c.reads));
       CHECK(!meet(c.reads, c.writes)); copied(std::move(c));
    };
    dev.vk.CmdCopyImage = [](VkCommandBuffer, VkImage src, VkImageLayout, VkImage dst, VkImageLayout, UINT count,

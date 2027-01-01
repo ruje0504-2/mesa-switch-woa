@@ -11,6 +11,7 @@
  * That all registers end up as they do with NVK is not checked here, but by the
  * stream checks in tests/host, which run the real one.
  */
+#include "gm20b/copies.h"
 #include "gm20b/native.h"
 #include "gm20b/tgd3d_gm20b_shader.h"
 
@@ -27,6 +28,7 @@
 #include <vector>
 
 int program_fail_new_after(int count); /* contracts.cpp */
+void shader_cache_fail_next_new();
 long program_live_allocations();
 
 namespace tgd3d {
@@ -72,7 +74,7 @@ template<typename H, typename T> H handle(T n) { return (H)(uintptr_t)n; }
 /* Do the words go to memory of tgd3d's own? */
 bool own_memory;
 /* It then does some of these itself, and one step here is all words of it. */
-const std::string BEGIN = "own begin", BARRIER = "own barrier", FIRST_USE = "own first use", END = "own end";
+const std::string BEGIN = "own begin", BARRIER = "own barrier", FIRST_USE = "own first use", END = "own end", COPIED = "own copies done";
 std::string barrier() { return own_memory ? BARRIER : "CmdPipelineBarrier2"; }
 constexpr uint32_t NOTHING = immediate(NVB197_NO_OPERATION, 0); /* fills up memory, and is no step */
 
@@ -108,6 +110,62 @@ std::string draw_indexed(uint32_t count, uint32_t instances = 1, uint32_t start 
 /* Draws of one word each in a packet, and those which come to it later. */
 std::string packed(uint32_t method, const std::vector<uint32_t> &draws) { return words("packed", method, draws); }
 std::string joined(uint32_t method, const std::vector<uint32_t> &draws) { return words("joined", method, draws); }
+
+/* A launch of the copy engine, between rows in memory or blocks of an image:
+ * so many bytes or elements in so many lines. */
+std::string rows(uint64_t address, uint32_t pitch)
+{
+   char text[60];
+   std::snprintf(text, sizeof(text), "%llx by %x", (unsigned long long)address, pitch);
+   return text;
+}
+std::string blocks(uint64_t address, uint32_t size, const VkExtent3D &all, const VkOffset3D &at)
+{
+   char text[120];
+   std::snprintf(text, sizeof(text), "%llx of %x in %ux%ux%u from %d,%d,%d", (unsigned long long)address, size, all.width, all.height,
+                 all.depth, at.x, at.y, at.z);
+   return text;
+}
+std::string copy(const std::string &to, const std::string &from, uint32_t width, uint32_t lines, uint32_t element = 0, bool waits = false)
+{
+   char text[80];
+   std::snprintf(text, sizeof(text), "%s %ux%u", waits ? "copy in order" : "copy", width, lines);
+   std::string out = std::string(text) + " to " + to + ", from " + from;
+   if (element) {
+      std::snprintf(text, sizeof(text), ", elements of %u", element);
+      out += text;
+   }
+   return out;
+}
+std::string launched(const std::map<uint32_t, uint32_t> &registers, uint32_t launch)
+{
+   const auto reg = [&](uint32_t method) { CHECK(registers.count(method)); return registers.at(method); };
+   const auto address = [&](uint32_t method) { return uint64_t(reg(method)) << 32 | reg(method + 4); };
+   const auto level = [&](uint32_t method, uint64_t at) {
+      const uint32_t origin = reg(method + 20);
+      return blocks(at, reg(method), {reg(method + 4), reg(method + 8), reg(method + 12)},
+                    {int32_t(origin & 0xffff), int32_t(origin >> 16), int32_t(reg(method + 16))});
+   };
+   const bool waits = (launch & 3) == COPY_IN_ORDER, elements = launch & COPY_ELEMENTS, fills = registers.count(NVB0B5_SET_REMAP_CONST_A);
+   const bool from_rows = launch & COPY_FROM_ROWS, to_rows = launch & COPY_TO_ROWS;
+   CHECK(launch == ((waits ? COPY_IN_ORDER : COPY_ANYTIME) | COPY_FLUSH | COPY_LINES | (elements ? COPY_ELEMENTS : 0) |
+                    (from_rows ? COPY_FROM_ROWS : 0) | (to_rows ? COPY_TO_ROWS : 0)));
+   /* Everything which this one needs, and nothing else. */
+   CHECK(registers.size() == (fills ? 8u : 8u + elements + 6u * !from_rows + 6u * !to_rows));
+   uint32_t element = 0;
+   if (elements) {
+      const uint32_t parts = reg(NVB0B5_SET_REMAP_COMPONENTS);
+      const uint32_t size = NVVAL_GET(parts, NVB0B5, SET_REMAP_COMPONENTS, COMPONENT_SIZE) + 1;
+      element = size * (NVVAL_GET(parts, NVB0B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS) + 1);
+      CHECK(element == size * (NVVAL_GET(parts, NVB0B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS) + 1));
+   }
+   const std::string to = to_rows ? rows(address(NVB0B5_OFFSET_OUT_UPPER), reg(NVB0B5_PITCH_OUT)) :
+                                    level(NVB0B5_SET_DST_BLOCK_SIZE, address(NVB0B5_OFFSET_OUT_UPPER));
+   const std::string from = fills ? words("words", 1, {reg(NVB0B5_SET_REMAP_CONST_A)}) :
+                            from_rows ? rows(address(NVB0B5_OFFSET_IN_UPPER), reg(NVB0B5_PITCH_IN)) :
+                                        level(NVB0B5_SET_SRC_BLOCK_SIZE, address(NVB0B5_OFFSET_IN_UPPER));
+   return copy(to, from, reg(NVB0B5_LINE_LENGTH_IN), reg(NVB0B5_LINE_COUNT), element, waits);
+}
 
 bool is_command(const std::string &step) { return !step.compare(0, 3, "Cmd") || !step.compare(0, 4, "set_"); }
 
@@ -175,9 +233,15 @@ struct Driver {
    uint32_t draws = 0;               /* which it had then */
    const uint32_t *ahead = nullptr;  /* the same in words which NVK does not have yet, if some of them have been executed */
    std::map<uint32_t, uint32_t> registers;
+   std::map<uint32_t, uint32_t> copy_registers;     /* since the last launch: the KMD forgets the others */
    std::map<uint32_t, std::vector<uint32_t>> calls; /* the last arguments of each macro */
    std::vector<uint32_t> table = std::vector<uint32_t>(1024, UNUSED);
    ConstantBuffer buffers[GROUP_COUNT][18];
+
+   /* Images which others than NVK can copy, with their first level, and how
+    * often somebody has asked for one. */
+   std::map<VkImage, nvk_tgd3d_native_level> levels;
+   uint32_t asked = 0;
 
    /* What the last commands of these kinds have. */
    VkRenderingInfo info;
@@ -304,6 +368,7 @@ void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
       {BARRIER, {WAIT_FOR_WRITES, DROP_TEXELS, DROP_BUFFERS, WAIT_FOR_ENGINES}},
       {FIRST_USE, {DROP_TEXELS, DROP_BUFFERS, WAIT_FOR_ENGINES}},
       {END, {WAIT_FOR_WRITES, WAIT_FOR_ENGINES}},
+      {COPIED, {COPIES_DONE[0], COPIES_DONE[1], COPIES_DONE[2], COPIES_DONE[3]}},
    };
    for (const auto &o : own) {
       if (!own_memory || end - p < ptrdiff_t(o.words.size()) || !std::equal(o.words.begin(), o.words.end(), p))
@@ -319,6 +384,17 @@ void Driver::run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps)
    packet = nullptr;
    if (type == COMMAND >> 29) {
       steps.push_back(names.at(header & ~COMMAND));
+      return;
+   }
+   if (subchannel == COPY_ENGINE >> 13) {
+      CHECK(own_memory && type == (method == NVB0B5_LAUNCH_DMA ? 4 : 1) && (type == 4 || count <= end - p));
+      if (type == 4) {
+         steps.push_back(launched(copy_registers, count));
+         copy_registers.clear();
+         return;
+      }
+      for (uint32_t i = 0; i < count; ++i)
+         CHECK(copy_registers.insert({method + 4 * i, *p++}).second);
       return;
    }
    CHECK(!subchannel && (type == 1 || type == 3 || type == 4 || type == 5));
@@ -571,7 +647,17 @@ void provide(Device &dev)
       if (driver->bound - driver->cursor < ptrdiff_t(words)) driver->more(std::max(words, driver->room));
    };
    native.append = [](VkCommandBuffer, uint32_t *words, uint32_t count, uint32_t flags) VKAPI_CALL { driver->append(words, count, flags); };
+   native.get_level = [](VkImage image, uint32_t level, nvk_tgd3d_native_level *info) VKAPI_CALL -> VkBool32 {
+      const auto found = driver->levels.find(image);
+      ++driver->asked;
+      if (found == driver->levels.end())
+         return false;
+      *info = found->second;
+      info->address += level * UINT64_C(0x1000000);
+      return true;
+   };
    dev.vk.NativeCommands = own_memory;
+   dev.vk.NativeCopies = true; /* which needs the other one */
 }
 
 /* ---- A device with something to draw ---- */
@@ -708,7 +794,10 @@ struct Fixture {
    /* The memory where the words of the passes go: which piece it is, how much
     * of that is in use, and how much is to be left of it. */
    size_t piece() const { return own_memory ? CommandMemoryCheck::piece(dev.commands) : nvk.pieces.size() - 1; }
-   const uint32_t *piece_start() const { return own_memory ? dev.commands.end - CommandMemory::length : nvk.pieces.back().memory.get(); }
+   const uint32_t *piece_start() const
+   {
+      return own_memory ? dev.commands.end + CommandMemory::LAST_WORDS - CommandMemory::length : nvk.pieces.back().memory.get();
+   }
    ptrdiff_t place() const { return (dev.native.next ? dev.native.next : own_memory ? dev.commands.next : nvk.cursor) - piece_start(); }
    void leave(uint32_t words)
    {
@@ -2182,7 +2271,8 @@ void batches()
       }
       /* With less room the first piece is larger than the others, as the
        * state before the first draw has to fit. */
-      CHECK(got == want && (room < 700 || most == std::min(room - 1, 1024u)));
+      const uint32_t words = own_memory ? room - CommandMemory::LAST_WORDS : room;
+      CHECK(got == want && (room < 700 || most == std::min(words - 1, 1024u)));
       CHECK(f.packets() == packets && f.ends().empty());
       f.nvk.check_end();
    }
@@ -2376,7 +2466,7 @@ void reservations()
 /* The memory by itself. */
 void command_memory()
 {
-   constexpr uint32_t LENGTH = CommandMemory::PIECE_WORDS, KEPT = 16;
+   constexpr uint32_t LENGTH = CommandMemory::PIECE_WORDS - CommandMemory::LAST_WORDS, KEPT = 16;
    const long allocations = program_live_allocations();
    {
       CommandMemory m;
@@ -2421,10 +2511,12 @@ void command_memory()
       CHECK(m.grow() && m.pending() && m.grow());
       CHECK(m.pending() && Check::piece(m) == 2 && m.end - m.next == ptrdiff_t(LENGTH));
       fill(LENGTH);
-      CHECK(m.next == m.end && m.grow());
+      CHECK(m.next == m.end);
+      for (uint32_t i = 0; i < CommandMemory::LAST_WORDS; ++i) *m.next++ = 0; /* behind all others in the same piece */
+      CHECK(m.pending() && m.grow());
       fill(1);
       hand_over();
-      CHECK(was({{8, 3, false}, {11, LENGTH, true}, {11 + LENGTH, 1, true}}) && !m.pending());
+      CHECK(was({{8, 3, false}, {11, CommandMemory::PIECE_WORDS, true}, {11 + LENGTH, 1, true}}) && !m.pending());
       fill(2);
       CHECK(m.grow());
       hand_over(); /* the piece which is full now, and nothing of the next */
@@ -2593,6 +2685,295 @@ void own_recordings()
    CHECK(submit() && same(nvk.ended, {"CmdEndRendering", "CmdPipelineBarrier2"}) && nvk.appended == Flags{HEADER});
 }
 
+std::string moves(const Slice &to, uint32_t at, const Slice &from, uint32_t source, uint32_t bytes, bool waits = false)
+{
+   return copy(rows(to.address() + at, bytes), rows(from.address() + source, bytes), bytes, 1, 0, waits);
+}
+std::string fills(const Slice &to, uint32_t at, uint32_t count, uint32_t value, bool waits = false)
+{
+   return copy(rows(to.address() + at, 4 * count), words("words", 1, {value}), count, 1, 4, waits);
+}
+
+/* Copies and fills with words from here: which ones these are, what they wait
+ * for, and what comes behind them. That their registers are those which NVK
+ * uses is checked in its tests/host/native_copies.c. */
+void copies()
+{
+   const Length length(700);
+   Fixture f([](Device &dev) { dev.vk.QueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) VKAPI_CALL { return VK_SUCCESS; }; });
+   Device &dev = f.dev;
+   Driver &nvk = f.nvk;
+   const FrameStats &stats = dev.stats;
+   const Slice &a = f.buffers[0].slice, &b = f.buffers[1].slice, &c = f.buffers[2].slice;
+   ImageStorage &image = f.images[3].storage, &other = f.images[1].storage;
+   const VkBufferImageCopy region = {a.offset + 0x40, 64, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1}, {8, 4, 0}, {20, 10, 1}};
+   const auto texels = [&](const Resource &r) { return texels_of(&r, 3, region.imageOffset, region.imageExtent); };
+   const auto upload = [&] { return copy_to_image(&dev, image, a, region, texels(f.images[3]), bytes_of(a, 0x40, 0xa00)); };
+   const std::string NVK_BARRIER = "CmdPipelineBarrier2", NVK_UPLOAD = "CmdCopyBufferToImage";
+   if (!own_memory) { /* NVK does them all. */
+      CHECK(!dev.native.copies);
+      nvk.levels[image.image] = {};
+      CHECK(copy_bytes(&dev, a, 0x10, b, 0x20, 0x31) && same(nvk.run(), {NVK_BARRIER, "CmdCopyBuffer"}));
+      CHECK(fill_bytes(&dev, c, 0, 16, 1) && same(nvk.run(), {"CmdFillBuffer"}));
+      CHECK(upload() && same(nvk.run(), {NVK_BARRIER, NVK_UPLOAD}) && !stats.nativeCopies && stats.otherCopies == 3);
+      return;
+   }
+   CHECK(dev.native.copies);
+
+   /* One waits for others only if they have something in common that is written. */
+   CHECK(copy_bytes(&dev, a, 0x10, b, 0x20, 0x30) && same(nvk.run(), {BEGIN, BARRIER, moves(a, 0x10, b, 0x20, 0x30)}));
+   CHECK(copy_bytes(&dev, a, 0x40, b, 0x20, 0x30) && same(nvk.run(), {moves(a, 0x40, b, 0x20, 0x30)}));
+   CHECK(copy_bytes(&dev, c, 0, a, 0x6f, 4) && same(nvk.run(), {moves(c, 0, a, 0x6f, 4, true)}));
+   CHECK(copy_bytes(&dev, a, 0x10, b, 0, 4) && same(nvk.run(), {moves(a, 0x10, b, 0, 4)})); /* The first ones are over. */
+   CHECK(copy_bytes(&dev, b, 3, c, 0x100, 1) && same(nvk.run(), {moves(b, 3, c, 0x100, 1, true)}));
+   CHECK(fill_bytes(&dev, c, 0x100, 8, 7) && same(nvk.run(), {fills(c, 0x100, 2, 7, true)}));
+   CHECK(fill_bytes(&dev, c, 0x108, 4, 8) && same(nvk.run(), {fills(c, 0x108, 1, 8)}));
+   CHECK(fill_bytes(&dev, c, 0x104, 4, 9) && same(nvk.run(), {fills(c, 0x104, 1, 9, true)}));
+   for (uint32_t i = 0; i < 40; ++i) /* or if there are too many */
+      CHECK(copy_bytes(&dev, a, 16 * i, b, 16 * i, 16) && same(nvk.run(), {moves(a, 16 * i, b, 16 * i, 16, i % 12 == 11)}));
+   /* Much takes more than one, and only the first of them can have to wait. */
+   const Slice all = {&f.chunk, 0, f.chunk.size};
+   const uint64_t base = f.chunk.address;
+   constexpr uint32_t line = CopyBytes::LONGEST;
+   CHECK(copy_bytes(&dev, all, 0x80000, all, 1, 3 * line + 5) &&
+         same(nvk.run(), {copy(rows(base + 0x80000, line), rows(base + 1, line), line, 3, 0, true),
+                          copy(rows(base + 0x80000 + 3 * line, 5), rows(base + 1 + 3 * line, 5), 5, 1)}));
+   CHECK(fill_bytes(&dev, all, 4, 7 * line + 8, 5) &&
+         same(nvk.run(), {copy(rows(base + 4, line), words("words", 1, {5}), line / 4, 7, 4, true),
+                          copy(rows(base + 4 + 7 * line, 8), words("words", 1, {5}), 2, 1, 4)}));
+   CHECK(stats.nativeCopies == 50 && !stats.otherCopies && !dev.cmd);
+
+   /* Draws wait for them, and they for draws. */
+   Steps steps = f.draws();
+   CHECK(steps[0] == COPIED && steps[1] == BARRIER && begins(steps, draw(3)) && f.native() && !dev.cmd);
+   CHECK(copy_bytes(&dev, a, 0, b, 0, 4) && same(nvk.run(), {BARRIER, moves(a, 0, b, 0, 4)}) && !dev.rendering);
+   CHECK(same(f.draws(), {COPIED, BARRIER, draw(3)}));
+   CHECK(copy_bytes(&dev, a, 0, b, 0, 4) && SUCCEEDED(flush(&dev, false)));
+   CHECK(same(nvk.ended, {BARRIER, moves(a, 0, b, 0, 4), COPIED, END}) && nvk.appended[0] & NVK_TGD3D_NATIVE_ALONE);
+
+   /* They are in one piece of the memory with everything they need. */
+   CHECK(copy_bytes(&dev, a, 0, b, 0, 4));
+   for (uint32_t room = 0; room < 40; ++room) {
+      CHECK(cmd_mark(&dev));
+      f.leave(room);
+      nvk.run();
+      const size_t piece = f.piece();
+      const bool copying = dev.native.copying; /* This is over if the last piece has been full. */
+      CHECK(copying || room > 4 + 4 + CopyBytes::WORDS);
+      CHECK(copy_bytes(&dev, a, 0, b, 0, 4) && f.piece() == piece + (room < 4 + 4 + CopyBytes::WORDS));
+      CHECK(same(nvk.run(), (copying ? Steps{COPIED} : Steps{}) + Steps{BARRIER, moves(a, 0, b, 0, 4)}));
+   }
+   /* Each piece can be a submission of its own, and has to wait for its copies
+    * then, however little room there is. */
+   const auto ends_with_copies = [&](size_t before) {
+      const auto pieces = CommandMemoryCheck::pending(dev);
+      const uint32_t *const end = pieces[pieces.size() - 1 - (f.piece() - before)].end;
+      return std::equal(std::begin(COPIES_DONE), std::end(COPIES_DONE), end - std::size(COPIES_DONE));
+   };
+   CHECK(cmd_mark(&dev) && copy_bytes(&dev, a, 0, b, 0, 16) && nvk.run().size() == 3);
+   for (uint32_t i = 1, more = 0; more < 3; ++i) {
+      const size_t piece = f.piece();
+      CHECK(copy_bytes(&dev, a, 16 * (i % 12), b, 16 * (i % 12), 16));
+      const std::string moved = moves(a, 16 * (i % 12), b, 16 * (i % 12), 16, i % 12 == 0);
+      if (f.piece() == piece) {
+         CHECK(same(nvk.run(), {moved}));
+         continue;
+      }
+      CHECK(same(nvk.run(), {COPIED, moved}) && f.piece() == piece + 1 && ends_with_copies(piece));
+      ++more;
+   }
+   for (uint32_t room = 0; room < 2 * CopyBytes::WORDS + 4; ++room) {
+      /* This takes two of them. */
+      const auto twice = [&] { return copy_bytes(&dev, all, 0x80000, all, 1, 3 * line + 5); };
+      const std::string first = copy(rows(base + 0x80000, line), rows(base + 1, line), line, 3),
+                        second = copy(rows(base + 0x80000 + 3 * line, 5), rows(base + 1 + 3 * line, 5), 5, 1);
+      CHECK(cmd_mark(&dev) && twice() && nvk.run().back() == second);
+      dev.copiesSinceBarrier = 0; /* as if there was no other */
+      f.leave(room);
+      nvk.run();
+      const size_t piece = f.piece();
+      CHECK(twice() && f.piece() == piece + (room < 2 * CopyBytes::WORDS) && dev.native.copying);
+      steps = nvk.run();
+      CHECK(room < CopyBytes::WORDS       ? same(steps, {COPIED, first, second}) :
+            room < 2 * CopyBytes::WORDS ? same(steps, {first, COPIED, second}) :
+                                            same(steps, {first, second}));
+      CHECK(f.piece() == piece || ends_with_copies(piece));
+   }
+   steps = f.draws();
+   CHECK(steps[0] == COPIED && steps[1] == BARRIER && begins(steps, draw(3)));
+   CHECK(copy_bytes(&dev, a, 0, b, 0, 4) && same(nvk.run(), {BARRIER, moves(a, 0, b, 0, 4)}));
+
+   /* Images: from the level and the layer which are meant, a slice at a time. */
+   constexpr uint64_t IMAGE = UINT64_C(0x6'0000'0000), LEVEL = 0x1000000, LAYER = 0x100000;
+   nvk.levels[image.image] = {IMAGE, LAYER, 0x200, 0x80, 100, 60, 8, false, 2, 1, 4, 1, 1, 1, 1};
+   nvk.levels[other.image] = {2 * IMAGE, LAYER, 0x300, 0xc0, 190, 50, 1, true, 0, 0, 4, 1, 1, 1, 1};
+   const auto texel = [&](int32_t x, int32_t y, int32_t z) { return blocks(IMAGE + LEVEL + 2 * LAYER, 0x1120, {0x80, 60, 8}, {x, y, z}); };
+   const uint64_t memory = a.address() + 0x40;
+   CHECK(cmd_mark(&dev) && upload() && same(nvk.run(), {COPIED, BARRIER, copy(texel(8, 4, 0), rows(memory, 0x100), 20, 10, 4)}));
+   VkBufferImageCopy slices = region;
+   slices.imageOffset.z = 5;
+   slices.imageExtent.depth = 3;
+   CHECK(copy_from_image(&dev, a, image, slices, bytes_of(a, 0x40, 0x1e00), texels(f.images[3])) &&
+         same(nvk.run(), {copy(rows(memory, 0x100), texel(8, 4, 5), 20, 10, 4, true), copy(rows(memory + 0xa00, 0x100), texel(8, 4, 6), 20, 10, 4),
+                          copy(rows(memory + 0x1400, 0x100), texel(8, 4, 7), 20, 10, 4)}));
+   const VkImageCopy both = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {3, 2, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1}, {40, 30, 1}, {16, 8, 1}};
+   const auto between = [&] { return copy_image(&dev, image, other, both, texels(f.images[3]), texels(f.images[1])); };
+   const std::string own = copy(texel(40, 30, 1), rows(2 * IMAGE + 2 * 0x300 + 12, 0x300), 16, 8, 4, true);
+   CHECK(between() && same(nvk.run(), {own}));
+   /* NVK is asked for a level once, as long as it is the same one. */
+   CHECK(nvk.asked == 2 && between() && upload() && nvk.asked == 2);
+   VkImageCopy down = {both.dstSubresource, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 2, 2, 1}, {4, 0, 0}, {5, 6, 1}};
+   nvk.run();
+   CHECK(copy_image(&dev, image, image, down, texels(f.images[3]), texels(f.images[3])) && nvk.asked == 4);
+   CHECK(same(nvk.run(), {copy(blocks(IMAGE + 2 * LEVEL + 2 * LAYER, 0x1120, {0x80, 60, 8}, {4, 0, 0}), texel(0, 0, 0), 5, 6, 4, true)}));
+   CHECK(between() && nvk.asked == 4); /* The source came last. */
+   nvk.run();
+   /* The first use drops what caches have of it, also for the one which is read. */
+   image.layoutReady = other.layoutReady = false;
+   CHECK(between() && same(nvk.run(), {FIRST_USE, FIRST_USE, own}) && !dev.cmd);
+   image.layoutReady = false;
+   CHECK(upload() && same(nvk.run(), {COPIED, BARRIER, FIRST_USE, copy(texel(8, 4, 0), rows(memory, 0x100), 20, 10, 4)}));
+   CHECK(copy_bytes(&dev, b, 0, c, 0, 4) && same(nvk.run(), {moves(b, 0, c, 0, 4)})); /* Nobody has to wait for that. */
+
+   /* A clear which has not found its pass comes before a copy of the same image. */
+   const auto back = [&] {
+      const VkImageCopy from = {both.dstSubresource, both.dstOffset, both.srcSubresource, both.srcOffset, both.extent};
+      return copy_image(&dev, other, image, from, texels(f.images[1]), texels(f.images[3]));
+   };
+   for (unsigned to = 0; to < 2; ++to) {
+      FLOAT color[4] = {1, 0, 0, 1};
+      f.table.pfnClearRenderTargetView(f.h, {&f.views[1]}, color);
+      CHECK(copy_bytes(&dev, b, 0x10 + 8 * to, c, 0, 4) && upload() && dev.pendingClears.size() == 1);
+      nvk.run();
+      CHECK((to ? back() : between()) && dev.pendingClears.empty());
+      steps = nvk.run();
+      const auto clear = std::find(steps.begin(), steps.end(), call(NVK_MME_CLEAR, {clear_color(0), 1}));
+      const size_t left = steps.end() - clear;
+      CHECK(left > 3 && steps[steps.size() - 2] == BARRIER && !is_command(steps.back()));
+      CHECK(steps.back() == (to ? copy(rows(2 * IMAGE + 2 * 0x300 + 12, 0x300), texel(40, 30, 1), 16, 8, 4) :
+                                  copy(texel(40, 30, 1), rows(2 * IMAGE + 2 * 0x300 + 12, 0x300), 16, 8, 4)));
+   }
+
+   /* NVK gets those of which it alone knows how. It waits for the ones before,
+    * and the next one from here for these if that depends on them. */
+   for (unsigned why = 0; why < 7; ++why) {
+      const nvk_tgd3d_native_level was[2] = {nvk.levels[image.image], nvk.levels[other.image]};
+      const auto forget = [&] { image.copiedLevel = other.copiedLevel = UINT32_MAX; }; /* These are other images now. */
+      const uint32_t before = stats.otherCopies;
+      CHECK(cmd_mark(&dev));
+      f.leave(600); /* No piece ends in between. */
+      CHECK(copy_bytes(&dev, b, 0, c, 0, 4));
+      nvk.run();
+      switch (why) {
+      case 0: nvk.levels.erase(image.image); break;
+      case 1: nvk.levels.erase(other.image); break;
+      case 2: nvk.levels[other.image].element_bytes = 8; break;
+      case 3: nvk.levels[image.image].samples_x = 2; break;
+      case 4: nvk.levels[other.image].samples_y = 2; break;
+      case 5: image.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; break;
+      case 6: other.aspects = VK_IMAGE_ASPECT_STENCIL_BIT; break;
+      }
+      forget();
+      CHECK(between() && same(nvk.run(), {COPIED, NVK_BARRIER, "CmdCopyImage"}) && stats.otherCopies == before + 1);
+      if (why == 0 || why == 5) {
+         CHECK(copy_from_image(&dev, a, image, region, bytes_of(a, 0x40, 0xa00), texels(f.images[3])) &&
+               same(nvk.run(), {NVK_BARRIER, "CmdCopyImageToBuffer"}));
+         CHECK(upload() && same(nvk.run(), {NVK_BARRIER, NVK_UPLOAD}));
+      }
+      nvk.levels[image.image] = was[0];
+      nvk.levels[other.image] = was[1];
+      forget();
+      image.aspects = other.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      CHECK(copy_bytes(&dev, b, 0, c, 0, 4) && same(nvk.run(), {moves(b, 0, c, 0, 4)}));
+      CHECK(copy_bytes(&dev, c, 0x10, b, 0, 4) && same(nvk.run(), {COPIED, BARRIER, moves(c, 0x10, b, 0, 4)}));
+      CHECK(copy_bytes(&dev, c, 0, b, 0, 4) && same(nvk.run(), {moves(c, 0, b, 0, 4)}));
+      CHECK(copy_bytes(&dev, b, 0, c, 0, 4) && same(nvk.run(), {moves(b, 0, c, 0, 4, true)}));
+      /* Nothing has gone out of order. */
+      CHECK(cmd_begin(&dev) && same(nvk.run(), {COPIED, NVK_BARRIER}));
+      nvk.command("CmdDispatch");
+      nvk.run();
+      CHECK(copy_bytes(&dev, b, 0, c, 0, 4) && same(nvk.run(), {NVK_BARRIER, moves(b, 0, c, 0, 4)}));
+   }
+   /* Stencil goes along where nobody has to take it out. */
+   image.aspects = other.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   CHECK(cmd_mark(&dev) && between());
+   CHECK(nvk.run().back() == copy(texel(40, 30, 1), rows(2 * IMAGE + 2 * 0x300 + 12, 0x300), 16, 8, 4));
+   /* NVK may have to do something before the first use of depth. The copy comes
+    * after that, and somebody has to wait for it. */
+   image.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   image.layoutReady = false;
+   CHECK(cmd_mark(&dev) && copy_from_image(&dev, a, image, region, bytes_of(a, 0x40, 0xa00), texels(f.images[3])));
+   CHECK(same(nvk.run(), {COPIED, BARRIER, NVK_BARRIER, copy(rows(memory, 0x100), texel(8, 4, 0), 20, 10, 4)}));
+   CHECK(SUCCEEDED(flush(&dev, false)) && same(nvk.ended, {COPIED, END}));
+
+   /* Nothing is recorded any more once the device is lost. */
+   f.dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+   CHECK(!copy_bytes(&dev, a, 0, b, 0, 4) && !fill_bytes(&dev, a, 0, 4, 0) && !upload() && !between() && !dev.recording());
+}
+
+/* Without the switch they are NVK's, with the rest from here as before. */
+void copies_by_nvk()
+{
+   Fixture f([](Device &dev) { dev.vk.NativeCopies = false; });
+   const Slice &a = f.buffers[0].slice, &b = f.buffers[1].slice;
+   CHECK(!f.dev.native.copies && f.dev.commands.usable());
+   CHECK(copy_bytes(&f.dev, a, 0, b, 0, 4) && same(f.nvk.run(), {"CmdPipelineBarrier2", "CmdCopyBuffer"}));
+   Steps steps = f.draws();
+   CHECK(steps[0] == "CmdPipelineBarrier2" && begins(steps, draw(3)));
+   CHECK(copy_bytes(&f.dev, a, 0, b, 0, 4) && same(f.nvk.run(), {"CmdPipelineBarrier2", "CmdCopyBuffer"}));
+
+   /* So they are if the device gets no memory for commands. */
+   Fixture g([](Device &dev) {
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *) VKAPI_CALL {
+         shader_cache_fail_next_new(); /* the last thing before that */
+         return VK_SUCCESS;
+      };
+   });
+   CHECK(g.dev.vk.NativeCopies && !g.dev.commands.usable() && !g.dev.native.copies);
+   CHECK(copy_bytes(&g.dev, g.buffers[0].slice, 0, g.buffers[1].slice, 0, 4) &&
+         same(g.nvk.run(), {"CmdPipelineBarrier2", "CmdCopyBuffer"}));
+}
+
+/* Those which Direct3D has calls of their own for: the counter of a buffer for
+ * streams, the one of a view which appends, and what a view of a buffer shows. */
+void counters()
+{
+   Fixture f;
+   Device &dev = f.dev;
+   Driver &nvk = f.nvk;
+   f.adapter.vk.caps.transformFeedback = true;
+   f.adapter.vk.caps.maxFeedbackBuffer = UINT_MAX;
+   Resource &stream = f.buffers[0], &counts = f.buffers[1], &data = f.buffers[2];
+   stream.bind |= D3D10_DDI_BIND_STREAM_OUTPUT;
+   stream.soCounter = {&f.chunk, 0x8000, 4};
+   const D3D10DDI_HRESOURCE streams[2] = {{nullptr}, {&stream}};
+   const UINT begin[2] = {8, 0x24}, append[2] = {0, UINT_MAX};
+   f.table.pfnSoSetTargets(f.h, 2, 2, streams, begin);
+   CHECK(same(nvk.run(), {BEGIN, BARRIER, fills(stream.soCounter, 0, 1, 0x24)}) && dev.soTargets[1] == &stream);
+   f.table.pfnSoSetTargets(f.h, 2, 2, streams, append); /* It goes on where it is. */
+   CHECK(same(nvk.run(), {}));
+
+   View views[2];
+   for (View &v : views) {
+      v.dev = &dev; v.res = &data; v.type = ViewType::UAV; v.format = DXGI_FORMAT_R32_UINT;
+      v.bufferOffset = 0x40; v.bufferRange = 0x80;
+      v.counter = {&f.chunk, 0x8010 + 4 * VkDeviceSize(&v - views), 4};
+   }
+   const D3D11DDI_HUNORDEREDACCESSVIEW both[2] = {{&views[0]}, {&views[1]}};
+   const UINT initial[2] = {5, 7}, second[2] = {UINT_MAX, 6};
+   CsSetUavs(f.h, 1, 2, both, initial);
+   CHECK(same(nvk.run(), {fills(views[0].counter, 0, 1, 5), fills(views[1].counter, 0, 1, 7)}));
+   CHECK(dev.computeUav[1] == &views[0] && dev.computeUav[2] == &views[1]);
+   CsSetUavs(f.h, 1, 2, both, second);
+   CHECK(same(nvk.run(), {fills(views[1].counter, 0, 1, 6, true)}));
+   CopyStructureCount11(f.h, {&counts}, 0x18, both[1]);
+   CHECK(same(nvk.run(), {moves(counts.slice, 0x18, views[1].counter, 0, 4, true)}) && counts.sliceLastWrite == dev.recordingSeq());
+   const UINT values[4] = {9, 1, 2, 3}; /* Only the first one counts. */
+   ClearUavUint11(f.h, both[0], values);
+   CHECK(same(nvk.run(), {fills(data.slice, 0x40, 0x20, 9)}) && data.sliceLastWrite == dev.recordingSeq());
+   CHECK(SUCCEEDED(dev.lost) && dev.stats.nativeCopies == 6 && !dev.stats.otherCopies && !dev.cmd);
+}
+
 /* What goes wrong elsewhere stays an error, and does no harm here. */
 void failures()
 {
@@ -2697,12 +3078,16 @@ void native_contracts()
       last_words();
       reservations();
       batches();
+      copies();
       failures();
    }
    command_memory();
    own_recordings();
+   copies_by_nvk();
+   counters();
    own_memory = false;
    std::puts("PASS: passes recorded without NVK: when, what is left out, who has the 3D engine and the memory, refused draws, shaders found "
              "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes and errors, with their "
-             "words in NVK's memory and in that of tgd3d; what goes to NVK from there, in which order and when (CPU control)");
+             "words in NVK's memory and in that of tgd3d; what goes to NVK from there, in which order and when; copies and fills, what "
+             "they wait for and what waits for them (CPU control)");
 }

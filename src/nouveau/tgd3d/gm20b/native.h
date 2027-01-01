@@ -10,13 +10,13 @@
  * written.
  *
  * The words go to memory of tgd3d's own, see commands.h, and so do the barriers
- * next to such passes, what a recording begins and ends with, timestamps, and
- * the counting of samples. NVK tells what it knows about its shaders and image
- * views, see nvk_tgd3d_native_api, and still records everything else: copies,
- * compute shaders, blits, other counters, and the passes which native_fits() or
- * native_begin() turn down. If a recording has any of that, its command buffer
- * takes over what comes before, see cmd_nvk(). Without memory of its own tgd3d
- * writes into NVK's from the start.
+ * next to such passes, what a recording begins and ends with, timestamps, the
+ * counting of samples, and copies, see copies.h. NVK tells what it knows about
+ * its shaders, images and their views, see nvk_tgd3d_native_api, and still
+ * records everything else: compute shaders, blits, other counters, and the
+ * passes which native_fits() or native_begin() turn down. If a recording has any
+ * of that, its command buffer takes over what comes before, see cmd_nvk().
+ * Without memory of its own tgd3d writes into NVK's from the start.
  *
  * Neither side knows what the other one did to the 3D engine. NVK notices by
  * itself when it needs that again, and then sets everything anew. The next pass
@@ -40,6 +40,9 @@ constexpr uint32_t NATIVE_ROOM = 512;
 uint32_t *native_more(Device *dev, uint32_t words);
 /* The next piece of Device::commands. */
 void native_grow(Device *dev);
+/* What comes next may depend on any copy, or is not from here. There always is
+ * room for this. */
+void native_finish_copies(Device *dev);
 
 /* Who writes more words than asked for is not noticed as long as there are
  * more, which is nearly always. So the tests look at each function. */
@@ -66,15 +69,20 @@ static inline uint32_t *native_room(Device *dev, uint32_t words)
    return p;
 }
 
-/* Whole packets between two passes, in Device::commands. */
+/* The same between two passes, in Device::commands. */
+static inline uint32_t *native_command_room(Device *dev, uint32_t words)
+{
+   if (__builtin_expect(dev->commands.end - dev->commands.next < ptrdiff_t(words), false))
+      native_grow(dev);
+   return dev->commands.next;
+}
+
+/* Whole packets there. */
 template<typename... Words> static inline void native_words(Device *dev, Words... words)
 {
-   CommandMemory &m = dev->commands;
-   if (__builtin_expect(m.end - m.next < ptrdiff_t(sizeof...(words)), false))
-      native_grow(dev);
-   uint32_t *p = m.next;
+   uint32_t *p = native_command_room(dev, sizeof...(words));
    ((*p++ = words), ...);
-   m.next = p;
+   dev->commands.next = p;
 }
 
 /* ---- Passes ---- */

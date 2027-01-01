@@ -9,6 +9,7 @@
 #include "nvk_descriptor_set.h"
 #include "nvk_device.h"
 #include "nvk_format.h"
+#include "nvk_image.h"
 #include "nvk_image_view.h"
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
@@ -163,6 +164,53 @@ nvk_tgd3d_get_native_vertex_format(VkDevice owner, VkFormat format)
    return value;
 }
 
+/* As in nouveau_copy_rect_image() */
+static VkBool32 VKAPI_CALL
+nvk_tgd3d_get_native_level(VkImage handle, uint32_t level,
+                           struct nvk_tgd3d_native_level *info)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   if (image->plane_count != 1)
+      return false;
+
+   const struct nvk_image_plane *plane = &image->planes[0];
+   const struct nil_image *nil = &plane->nil;
+   const struct nil_image_level *lvl = &nil->levels[level];
+   const struct nil_Extent4D_Elements extent =
+      nil_extent4d_px_to_el(nil_image_level_extent_px(nil, level),
+                            nil->format, nil->sample_layout);
+   const struct nil_Extent4D_Samples samples =
+      nil_px_extent_sa(nil->sample_layout);
+   const enum pipe_format format = nil->format.p_format;
+   const uint32_t element_size_B = util_format_get_blocksize(format);
+   const bool linear = lvl->tiling.gob_type == NIL_GOB_TYPE_LINEAR;
+
+   /* Rows of slices would need an address of their own */
+   if (linear && extent.depth > 1)
+      return false;
+   assert(linear || (nil_gob_type_height(lvl->tiling.gob_type) == 8 &&
+                     lvl->tiling.x_log2 == 0));
+
+   *info = (struct nvk_tgd3d_native_level) {
+      .address = nvk_image_plane_base_address(plane) + lvl->offset_B,
+      .layer_stride = nil->array_stride_B,
+      .row_stride = lvl->row_stride_B,
+      .row_elements = lvl->row_stride_B / element_size_B,
+      .width = extent.width,
+      .height = extent.height,
+      .depth = extent.depth,
+      .linear = linear,
+      .block_height = lvl->tiling.y_log2,
+      .block_depth = lvl->tiling.z_log2,
+      .element_bytes = element_size_B,
+      .samples_x = samples.width,
+      .samples_y = samples.height,
+      .texels_x = util_format_get_blockwidth(format),
+      .texels_y = util_format_get_blockheight(format),
+   };
+   return true;
+}
+
 static VkBool32 VKAPI_CALL
 nvk_tgd3d_take_graphics(VkCommandBuffer command)
 {
@@ -218,6 +266,7 @@ nvk_tgd3d_negotiate_native(struct nvk_device *dev,
    query->api->get_shader = nvk_tgd3d_get_native_shader;
    query->api->get_target = nvk_tgd3d_get_native_target;
    query->api->get_vertex_format = nvk_tgd3d_get_native_vertex_format;
+   query->api->get_level = nvk_tgd3d_get_native_level;
    query->api->take = nvk_tgd3d_take_graphics;
    query->api->reserve = nvk_tgd3d_reserve;
    query->api->append = nvk_tgd3d_append;

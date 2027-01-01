@@ -407,7 +407,7 @@ struct nvk_tgd3d_gm20b_draw_query {
  *
  * What the pointers below lead to lives as long as the object asked about.
  */
-#define NVK_TGD3D_NATIVE_VERSION 3u
+#define NVK_TGD3D_NATIVE_VERSION 4u
 /* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
  * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
  * The number of layers is missing in both. */
@@ -440,6 +440,19 @@ struct nvk_tgd3d_native_shader {
 #define NVK_TGD3D_NATIVE_READS_INSTANCE 2u
    uint8_t draw_parameters;
 };
+/* A level of an image as the copy engine takes it.  That counts in elements,
+ * which are compressed blocks, or samples, or else the texels themselves. */
+struct nvk_tgd3d_native_level {
+   uint64_t address;                    /* of the first layer */
+   uint64_t layer_stride;               /* in bytes, from one layer to the next */
+   uint32_t row_stride, row_elements;   /* from one row to the next, in bytes and in elements */
+   uint32_t width, height, depth;
+   uint32_t linear;                     /* there are only rows, and no blocks of GOBs */
+   uint8_t block_height, block_depth;   /* log2 of the GOBs */
+   uint8_t element_bytes;
+   uint8_t samples_x, samples_y;        /* so many elements are a texel, or */
+   uint8_t texels_x, texels_y;          /* so many texels an element */
+};
 struct nvk_tgd3d_native_api {
    uint32_t version, size;
    VkDevice owner;
@@ -451,13 +464,16 @@ struct nvk_tgd3d_native_api {
    const uint32_t *(VKAPI_PTR *get_target)(VkImageView view);
    /* The parts of SET_VERTEX_ATTRIBUTE_A which depend on the format, or 0. */
    uint32_t (VKAPI_PTR *get_vertex_format)(VkDevice device, VkFormat format);
+   /* False if only NVK can copy from and to this image. */
+   VkBool32 (VKAPI_PTR *get_level)(VkImage image, uint32_t level, struct nvk_tgd3d_native_level *info);
    VkBool32 (VKAPI_PTR *take)(VkCommandBuffer command);
    /* Room for up to 512 words of the 3D engine at the writer's cursor.  There
     * always is some, even if the command buffer has run out of memory. */
    void (VKAPI_PTR *reserve)(VkCommandBuffer command, uint32_t words);
    /* Continues with up to NVK_TGD3D_NATIVE_PIECE words which are somewhere else.
-    * They are whole packets of the 3D engine, or for the host, and nobody may
-    * change them before the command buffer has been submitted, once. */
+    * They are whole packets, and if there are any of the copy engine it has
+    * finished its work with the last one.  Nobody may change them before the
+    * command buffer has been submitted, once. */
    void (VKAPI_PTR *append)(VkCommandBuffer command, uint32_t *words, uint32_t count, uint32_t flags);
 #define NVK_TGD3D_NATIVE_PIECE 16384u
    /* The submission may write into the 32 bytes in front of the words. */

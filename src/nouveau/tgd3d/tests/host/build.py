@@ -13,7 +13,7 @@ import shlex
 import subprocess
 import sys
 
-CORE = """blit clear cmd compute ddi11 device draw entry format legacy9 legacy9_device
+CORE = """blit clear cmd compute copy ddi11 device draw entry format legacy9 legacy9_device
 legacy9_draw legacy9_shader legacy9_shader_ddi legacy9_texture native offer query
 resource shader shader_cache state trace upload vk""".split()
 # Not built: video. host_absent.cpp answers for it.

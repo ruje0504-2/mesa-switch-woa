@@ -3825,13 +3825,14 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
          CHECK(!asked[2] && api->version == NVK_TGD3D_NATIVE_VERSION && api->size == sizeof(*api) && !api->owner);
          CHECK(api->macros == NVK_MME_COUNT && api->scratches == NVK_MME_NUM_SCRATCH);
          asked[2] = true;
-         api->owner = missing == 6 ? handle<VkDevice>(0x20c) : owner; // of another device
+         api->owner = missing == 7 ? handle<VkDevice>(0x20c) : owner; // of another device
          if (missing != 0) api->get_shader = [](VkShaderEXT) VKAPI_CALL -> const nvk_tgd3d_native_shader * { return nullptr; };
          if (missing != 1) api->get_target = [](VkImageView) VKAPI_CALL -> const uint32_t * { return nullptr; };
          if (missing != 2) api->get_vertex_format = [](VkDevice, VkFormat) VKAPI_CALL { return 0u; };
          if (missing != 3) api->take = [](VkCommandBuffer) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
          if (missing != 4) api->reserve = [](VkCommandBuffer, uint32_t) VKAPI_CALL {};
          if (missing != 5) api->append = [](VkCommandBuffer, uint32_t *, uint32_t, uint32_t) VKAPI_CALL {};
+         if (missing != 6) api->get_level = [](VkImage, uint32_t, nvk_tgd3d_native_level *) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
          break;
       }
       case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The other two depend on it.
@@ -3876,7 +3877,7 @@ public:
 static void switches()
 {
    const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), state(L"TGD3D_GM20B_STATE"), batch(L"TGD3D_GM20B_BATCH"),
-                 commands(L"TGD3D_GM20B_COMMANDS"), bindings(L"TGD3D_DIRECT_BINDINGS");
+                 commands(L"TGD3D_GM20B_COMMANDS"), copies(L"TGD3D_GM20B_COPIES"), bindings(L"TGD3D_DIRECT_BINDINGS");
    VulkanAdapter adapter;
    adapter.nvk = true;
    adapter.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
@@ -3892,15 +3893,15 @@ static void switches()
       VkQueue queue;
       CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
    };
-   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *n, const wchar_t *p, const wchar_t *c, const wchar_t *b) {
-      draw.set(d); shader.set(s); state.set(n); batch.set(p); commands.set(c); bindings.set(b);
+   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *n, const wchar_t *p, const wchar_t *c, const wchar_t *e, const wchar_t *b) {
+      draw.set(d); shader.set(s); state.set(n); batch.set(p); commands.set(c); copies.set(e); bindings.set(b);
    };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
-      for (int without = 0; without < 1 + 5 * 4; without++) { // Nothing, or one of the five in each way.
-         const wchar_t *value[5] = {on, on, on, on, on};
+      for (int without = 0; without < 1 + 6 * 4; without++) { // Nothing, or one of the six in each way.
+         const wchar_t *value[6] = {on, on, on, on, on, on};
          if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
-         set(value[0], value[1], value[2], value[3], value[4], nullptr);
+         set(value[0], value[1], value[2], value[3], value[4], value[5], nullptr);
          for (int match = 0; match < 2; match++) {
             granted = match != 0;
             VkDeviceApi api;
@@ -3910,50 +3911,54 @@ static void switches()
             CHECK((api.GmShader.upload != nullptr) == (granted && asked[1]));
             CHECK((api.Native.owner != nullptr) == (granted && asked[2] && asked[0])); // It writes where the draws do.
             CHECK(api.NativeBatch == (api.Native.owner && value[3] == on)); // Only of these draws, and NVK need not know.
-            CHECK(api.NativeCommands == (api.Native.owner && value[4] == on)); // The same for where they are recorded.
+            CHECK(api.NativeCommands == (api.Native.owner && value[4] == on)); // The same for where they are recorded,
+            CHECK(api.NativeCopies == (api.Native.owner && value[5] == on));   // and for who records copies there.
          }
       }
    }
    granted = true;
-   set(nullptr, nullptr, nullptr, nullptr, nullptr, L"0"); // No buffers for the shaders.
+   set(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, L"0"); // No buffers for the shaders.
    VkDeviceApi unbound;
    open(unbound);
    CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner && !unbound.NativeBatch &&
-         !unbound.NativeCommands);
-   set(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-   for (missing = 0; missing < 7; missing++) {
+         !unbound.NativeCommands && !unbound.NativeCopies);
+   set(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+   for (missing = 0; missing < 8; missing++) {
       VkDeviceApi incomplete;
       open(incomplete);
-      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && !incomplete.NativeBatch && !incomplete.NativeCommands);
+      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && !incomplete.NativeBatch && !incomplete.NativeCommands &&
+            !incomplete.NativeCopies);
    }
    missing = -1;
    adapter.nvk = false; // Another driver is not asked.
    VkDeviceApi other;
    open(other);
    CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner && !other.NativeBatch &&
-         !other.NativeCommands);
+         !other.NativeCommands && !other.NativeCopies);
 }
 
 /* The same whatever was set for this run, and that is still there after it. */
 static void contract()
 {
    static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_GM20B_BATCH",
-                                              L"TGD3D_GM20B_COMMANDS", L"TGD3D_DIRECT_BINDINGS"};
-   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2]), variable(names[3]), variable(names[4]), variable(names[5])};
+                                              L"TGD3D_GM20B_COMMANDS", L"TGD3D_GM20B_COPIES", L"TGD3D_DIRECT_BINDINGS"};
+   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2]), variable(names[3]), variable(names[4]),
+                               variable(names[5]), variable(names[6])};
    {
-      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]), Setting(names[4]), Setting(names[5])};
+      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]), Setting(names[4]),
+                                  Setting(names[5]), Setting(names[6])};
       const std::wstring much(1000, L'1');
       const wchar_t *const presets[] = {nullptr, L"", L"0", L"1", L"something else", much.c_str()};
       for (int first = 0; first < 6; first++) for (int step = 0; step < 3; step++) { // All alike or all different.
          const auto preset = [&](int i) { return presets[(first + i * step) % 6]; };
-         for (int i = 0; i < 6; i++) settings[i].set(preset(i));
+         for (int i = 0; i < 7; i++) settings[i].set(preset(i));
          switches();
-         for (int i = 0; i < 6; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
+         for (int i = 0; i < 7; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
       }
    }
-   for (int i = 0; i < 6; i++) CHECK(variable(names[i]) == outside[i]);
-   std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off, and packed draws and memory of their own "
-             "in these; bindings, other drivers, refusals, incomplete interfaces and presets (CPU control)");
+   for (int i = 0; i < 7; i++) CHECK(variable(names[i]) == outside[i]);
+   std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off, and packed draws, memory of their own "
+             "and copies in these; bindings, other drivers, refusals, incomplete interfaces and presets (CPU control)");
 }
 }
 

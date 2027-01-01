@@ -46,10 +46,20 @@ struct StreamDraw {
 /* One launch of the copy engine. A side which is not linear is a block-linear
  * surface, given by its first byte; its contents are not modelled. */
 struct StreamCopy {
+   /* A side which is no plain memory but a level of an image, in elements */
+   struct Blocks {
+      uint32_t size = 0, width = 0, height = 0, depth = 0;
+      uint32_t layer = 0, x = 0, y = 0; /* where the copy begins */
+   };
    uint64_t src = 0, dst = 0;
    bool src_linear = false, dst_linear = false;
    uint32_t src_pitch = 0, dst_pitch = 0;
    uint32_t src_line_bytes = 0, dst_line_bytes = 0, lines = 0;
+   uint32_t element_bytes = 1;
+   Blocks src_blocks, dst_blocks;
+   bool fills = false; /* with one word, and reads nothing */
+   bool whole = true;  /* no part of an element is left out or goes to another place */
+   bool waits = false; /* until those before it are done */
 };
 
 struct StreamCounters {

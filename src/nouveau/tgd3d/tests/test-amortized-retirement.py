@@ -50,12 +50,14 @@ cmd_completed = "static unsigned completionCalls;\n" + cmd_completed.replace(
     "uint64_t Device::completed()\n{", "uint64_t Device::completed()\n{\n   ++completionCalls;", 1)
 cmd_defer_wait = slice_between(cmd_cpp, "static void destroy_deferred(", "bool cleanup_idle(")
 cmd_flush = cmd_cpp[cmd_cpp.index("static HRESULT flush_recorded(Device *dev, bool waitForSpace)\n{"):cmd_cpp.rindex("\n}")]
-cmd_hand_over = slice_between(cmd_cpp, "static VkCommandBuffer hand_over(", "\n}\n", include_end=True)
+cmd_hand_over = (slice_between(cmd_cpp, "void native_finish_copies(", "\n}\n", include_end=True) +
+                 slice_between(cmd_cpp, "static VkCommandBuffer hand_over(", "\n}\n", include_end=True))
 cmd_records_here = slice_between(cmd_cpp, "static bool records_here(", "\n}\n", include_end=True)
 # Memory for commands is a class of its own, which needs nothing else.
 commands_h = slice_between((root / "gm20b/commands.h").read_text(), "class CommandMemory {", "\n};\n", include_end=True)
-native_words = slice_between((root / "gm20b/native.h").read_text(),
-                             "template<typename... Words> static inline void native_words(", "\n}\n", include_end=True)
+native_h = (root / "gm20b/native.h").read_text()
+native_words = (slice_between(native_h, "static inline uint32_t *native_command_room(", "\n}\n", include_end=True) +
+                slice_between(native_h, "template<typename... Words> static inline void native_words(", "\n}\n", include_end=True))
 cmd_wait_sequence = slice_between(cmd_cpp, "HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason)\n{", "\n}\n", include_end=True)
 
 upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.rindex("\n}")]
@@ -464,6 +466,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_COPIES 64
 #define TGD3D_TRACE_GM20B_COMMANDS 63
 #define TGD3D_TRACE_GM20B_BATCH 62
 #define TGD3D_TRACE_GM20B_NATIVE 61
@@ -570,7 +573,10 @@ struct Adapter {
    Device *undrainedDevices = nullptr;
 };
 constexpr uint32_t NVK_TGD3D_NATIVE_HEADER = 1, NVK_TGD3D_NATIVE_ALONE = 2; /* as in vk_internal_exts.h */
-namespace gm20b { enum : uint32_t { WAIT_FOR_WRITES = 0x100, WAIT_FOR_ENGINES }; }
+namespace gm20b {
+enum : uint32_t { WAIT_FOR_WRITES = 0x100, WAIT_FOR_ENGINES };
+constexpr uint32_t COPIES_DONE[4] = {0x200, 0x201, 0x202, 0x203};
+}
 struct VkDeviceApi {
    struct { void (*append)(VkCommandBuffer, uint32_t *, uint32_t, uint32_t) = nullptr; } Native;
    struct { bool upload = false; } GmShader;
@@ -704,7 +710,7 @@ struct Device : DeviceSlot {
    uint32_t dirtyUavs = 0;
    FrameStats stats;
    struct {} gmWriter;
-   struct { bool enabled = false, batch = false; } native;
+   struct { bool enabled = false, batch = false, copies = false, copying = false; } native;
    CommandMemory commands;
    uint64_t workSinceBarrier = 0;
    bool allowTeardown = true;
@@ -717,8 +723,8 @@ struct Device : DeviceSlot {
    uint64_t completed();
 };
 
-static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8];
-static unsigned nativeEventCount, batchEventCount, commandEventCount;
+static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8];
+static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount;
 static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
    if (kind == TGD3D_TRACE_GM20B_NATIVE)
       nativeEvents[nativeEventCount++ % 8] = arg1;
@@ -726,6 +732,8 @@ static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0)
       batchEvents[batchEventCount++ % 8] = arg1;
    else if (kind == TGD3D_TRACE_GM20B_COMMANDS)
       commandEvents[commandEventCount++ % 8] = arg1;
+   else if (kind == TGD3D_TRACE_GM20B_COPIES)
+      copyEvents[copyEventCount++ % 8] = arg1;
 }
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
@@ -1234,8 +1242,10 @@ int main() {
                dev.cmd = 0;
                dev.commands.begin();
                native_words(&dev, 1u, 2u, 3u);
+               dev.native.copying = true; /* The last one is a copy. */
                dev.vk.Native.append = [](VkCommandBuffer cmd, uint32_t *words, uint32_t count, uint32_t flags) {
-                  CHECK(cmd == 0x20 && count == 5 && words[0] == 1 && words[4] == gm20b::WAIT_FOR_ENGINES);
+                  CHECK(cmd == 0x20 && count == 9 && words[0] == 1 && words[8] == gm20b::WAIT_FOR_ENGINES);
+                  CHECK(std::equal(std::begin(gm20b::COPIES_DONE), std::end(gm20b::COPIES_DONE), words + 3));
                   CHECK(flags == (NVK_TGD3D_NATIVE_ALONE | NVK_TGD3D_NATIVE_HEADER));
                };
             }
@@ -1245,6 +1255,8 @@ int main() {
             dev.native.batch = i != 0;
             dev.stats.nativeCalls = 2; dev.stats.nativeLarge = 3; dev.stats.nativeEmpty = 4;
             dev.stats.nativeJoined = 2 * i;
+            dev.native.copies = i != 0;
+            dev.stats.nativeCopies = 8; dev.stats.otherCopies = 9;
             if (!i) CHECK(flush(&dev, false) == S_OK);
          }
          CHECK(Present(&present) == S_OK);
@@ -1265,10 +1277,13 @@ int main() {
          CHECK(batchEventCount == unsigned(enabled) && (!enabled || batchEvents[0] == ((7ull << 32) | 5)));
          CHECK(!dev.stats.nativeCalls && !dev.stats.nativeLarge && !dev.stats.nativeEmpty && !dev.stats.nativeJoined);
          /* And how many words did not go through NVK, and how often it came in between. */
-         CHECK(commandEventCount == unsigned(enabled) && (!enabled || commandEvents[0] == 5ull << 32));
+         CHECK(commandEventCount == unsigned(enabled) && (!enabled || commandEvents[0] == 9ull << 32));
          CHECK(!dev.recording() && !dev.stats.commandWords && !dev.stats.commandGaps);
+         /* Who recorded copies, if they need not be NVK's. Nothing runs on at the end. */
+         CHECK(copyEventCount == unsigned(enabled) && (!enabled || copyEvents[0] == ((8ull << 32) | 9)));
+         CHECK(!dev.native.copying && !dev.stats.nativeCopies && !dev.stats.otherCopies);
          dev.commands.destroy();
-         nativeEventCount = batchEventCount = commandEventCount = 0;
+         nativeEventCount = batchEventCount = commandEventCount = copyEventCount = 0;
       }
       timingEnabled = false;
       CHECK(dev.chunks.size() == 1 && dev.idleDedicatedBytes);

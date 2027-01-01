@@ -229,6 +229,9 @@ struct ImageStorage {
     * one was replaced or went without its image, but never too few. */
    uint32_t cachedViews = 0;
    bool viewsDeferred = false;          /* others may wait for their destruction */
+   /* What NVK says about the level which was copied last, see tgd3d_copy.cpp. */
+   uint32_t copiedLevel = UINT32_MAX;
+   nvk_tgd3d_native_level level = {};
 };
 
 struct SubLayout {
@@ -925,6 +928,7 @@ struct FrameStats {
    /* Words in Device::commands, and how often NVK has recorded something in
     * between. */
    uint32_t commandWords = 0, commandGaps = 0;
+   uint32_t nativeCopies = 0, otherCopies = 0; /* by the copy engine with words from here, and by NVK; also fills */
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -1119,8 +1123,9 @@ struct Device : DeviceSlot {
    uint64_t firstCommandQpc = 0;
 
    /* Unless there was other work since the last barrier: what the copies
-    * behind it write and read, see copy_begin(). */
+    * behind it write and read, see tgd3d_copy.cpp. */
    uint32_t copiesSinceBarrier = 0;
+   bool copiesHere = false; /* NVK has recorded none of them */
    CopyRange copiesTo[12], copiesFrom[12];
 
    NativeHardware hardware{};
@@ -1279,8 +1284,10 @@ HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER, D3D10DDIARG_CREATEDEVICE *);
 void mark_amortized_processing(Device *dev);
 
 /* tgd3d_cmd.cpp: command recording, submission and the queue fence */
+/* Begins a recording if there is none. False if nothing can be recorded. With
+ * `nvk` its command buffer is the first to get something. */
+bool open_recording(Device *dev, bool nvk = false);
 VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write = nullptr);
-VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to, const CopyRange &from);
 bool prepare_image_writes(Device *dev, const ImageStorage *const *images, UINT count);
 VkCommandBuffer cmd_draw(Device *dev);        /* mark subsequent recording without inserting another barrier */
 bool cmd_mark(Device *dev);                   /* the same if it is not settled that NVK records what comes next */
@@ -1325,6 +1332,22 @@ void flush_pending_clears(Device *dev, const View *except_bound);
 void APIENTRY ClearView11(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, void *,
                           const FLOAT[4], const D3D10_DDI_RECT *, UINT);
 void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10_DDI_RECT *, UINT);
+
+/* tgd3d_copy.cpp: each of them waits for what it depends on. False if it is not
+ * recorded, which only the loss of the device or of memory is a reason for.
+ * What an image is copied to and from has to be given twice, since other images
+ * can have the same memory. The offsets of a region count from the beginning of
+ * the buffer. */
+CopyRange bytes_of(const Slice &slice, VkDeviceSize begin, VkDeviceSize bytes);
+CopyRange texels_of(const Resource *res, UINT sub, const VkOffset3D &at, const VkExtent3D &size);
+bool copy_bytes(Device *dev, const Slice &to, VkDeviceSize at, const Slice &from, VkDeviceSize source, VkDeviceSize bytes);
+bool fill_bytes(Device *dev, const Slice &slice, VkDeviceSize at, VkDeviceSize bytes, uint32_t value);
+bool copy_to_image(Device *dev, ImageStorage &image, const Slice &slice, const VkBufferImageCopy &region, const CopyRange &to,
+                   const CopyRange &from);
+bool copy_from_image(Device *dev, const Slice &slice, ImageStorage &image, const VkBufferImageCopy &region, const CopyRange &to,
+                     const CopyRange &from);
+bool copy_image(Device *dev, ImageStorage &target, ImageStorage &source, const VkImageCopy &region, const CopyRange &to,
+                const CopyRange &from);
 
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
