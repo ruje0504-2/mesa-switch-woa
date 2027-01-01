@@ -569,12 +569,12 @@ static void own_memory_contract()
 static void gate_contract()
 {
    using namespace host;
-   Runtime r;
+   Runtime other, r; /* the last one sees what the GPU gets to */
    D3DDDI_MAKERESIDENT there;
    D3DDDI_MAPGPUVIRTUALADDRESS at;
    Fence *const paged = fence_from_handle(r.queue.hSyncObject), *const f = fence_create();
-   const HANDLE a = context_create(&r), b = context_create(&r), foreign = context_create(&at);
-   D3DKMT_HANDLE memory[3];
+   const HANDLE a = context_create(&r), b = context_create(&r), c = context_create(&r), foreign = context_create(&other);
+   D3DKMT_HANDLE memory[7];
    const auto ask = [&](unsigned i) {
       memory[i] = r.allocate(4096);
       r.from_now_on();
@@ -612,10 +612,74 @@ static void gate_contract()
    r.wait(at.PagingFenceValue);
    context_work(a);
    HOST_CHECK(!not_paged() && r.reached.size() == 3);
+
+   /* Two of them signal the fence. What waits for the first value goes on with
+    * whichever signal comes first, and only one of the two waits for memory. */
+   ask(3);
+   context_signal(b, f, 3);
+   context_wait(c, paged, at.PagingFenceValue);
+   context_signal(c, f, 4);
+   context_wait(a, f, 3);
+   context_work(a);
+   page_ahead();
+   HOST_CHECK(not_paged() == 2 && r.reached.size() == 3);
+   context_wait(a, f, 4); /* and for this one that is in the way */
+   context_work(a);
+   HOST_CHECK(!not_paged() && r.reached.size() == 3);
+   page_ahead();
+   HOST_CHECK(!not_paged() && r.reached.size() == 4);
+
+   /* If each waits for some, what both wait for is there. It does not matter
+    * in which order they do it, or that one waits for another one. */
+   ask(4);
+   const uint64_t less = at.PagingFenceValue;
+   ask(5);
+   context_wait(b, paged, at.PagingFenceValue);
+   context_signal(b, f, 5);
+   context_wait(c, paged, less);
+   context_signal(c, f, 6);
+   context_wait(b, f, 6);
+   context_signal(b, f, 7);
+   context_wait(a, f, 5);
+   context_work(a);
+   HOST_CHECK(not_paged() == 2);
+   page_ahead();
+   HOST_CHECK(not_paged() == 2 && backing(memory[4]) == Backing::Usable && r.reached.size() == 5);
+   context_wait(a, f, 7);
+   context_work(a);
+   page_ahead();
+   HOST_CHECK(!not_paged() && r.reached.size() == 6);
+
+   /* Another device has a paging queue of its own. That one may be in the way
+    * as well, but it says nothing about the memory of this one. */
+   const D3DKMT_HANDLE theirs = other.allocate(4096);
+   ask(6);
+   HOST_CHECK(other.resident(theirs, &there) == E_PENDING);
+   context_wait(foreign, fence_from_handle(other.queue.hSyncObject), there.PagingFenceValue);
+   context_signal(foreign, f, 8);
+   context_wait(a, f, 8);
+   context_work(a);
+   HOST_CHECK(not_paged() == 2 && backing(theirs) == Backing::Evicted);
+   page_ahead();
+   HOST_CHECK(not_paged() == 2 && backing(theirs) == Backing::Usable && r.reached.size() == 6);
+   context_wait(a, paged, at.PagingFenceValue);
+   context_work(a);
+   HOST_CHECK(!not_paged() && r.reached.size() == 6);
    complete_submissions(0);
-   for (const HANDLE h : {a, b, foreign}) context_destroy(h);
+   HOST_CHECK(!not_paged() && r.reached.size() == 7); /* the newest one is done */
+
+   /* What is there already is not signaled again. */
+   context_work(b);
+   context_signal(c, f, 9);
+   complete_submissions(outstanding_submissions());
+   HOST_CHECK(f->value == 9 && outstanding_submissions() == 1);
+   context_wait(b, f, 9);
+   context_work(b);
+   HOST_CHECK(!not_paged());
+   for (const HANDLE h : {a, b, c, foreign}) context_destroy(h);
    HOST_CHECK(!not_paged());
    fence_destroy(f->handle);
+   other.deallocate(theirs);
    for (const D3DKMT_HANDLE m : memory) r.deallocate(m);
 }
 

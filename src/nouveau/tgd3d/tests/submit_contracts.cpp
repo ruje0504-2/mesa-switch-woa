@@ -27,6 +27,7 @@ void submit_contracts();
 #ifdef TGD3D_CPU_SYNC_CONTROL
 void submit_contracts() { } /* That build has no fences of the runtime's. */
 #else
+int program_fail_new_after(int count); /* contracts.cpp */
 namespace {
 template<typename T> T h(uintptr_t v) { return (T)v; }
 using Words = std::vector<uint32_t>;
@@ -383,6 +384,30 @@ void parts()
    }
 }
 
+/* There is no room for the last words, and no memory for another piece. The
+ * commands of this one are gone then, so nobody gets any of them. */
+void no_room()
+{
+   for (const unsigned pieces : {1u, 3u}) for (const bool copying : {false, true}) for (const unsigned left : {0u, 1u, 3u, 5u}) {
+      if (left >= (copying ? COPIED.size() : 0) + END.size()) continue;
+      for (const bool memory : {true, false}) {
+         Fixture f; Device &dev = f.dev;
+         const Short length(64);
+         f.record(); CHECK(f.submits("iPWCSg"));
+         for (unsigned i = 0; i < pieces; ++i) f.fill();
+         dev.commands.next -= left; dev.native.copying = copying;
+         if (!memory) program_fail_new_after(0);
+         const HRESULT hr = flush(&dev, false);
+         program_fail_new_after(-1);
+         const std::string calls = s.take();
+         if (memory) { CHECK(hr == S_OK && dev.submitted == 2 && calls.size() == expected("iWCSg").size() + pieces && s.ends()); continue; }
+         CHECK(FAILED(hr) && hr == dev.lost && calls.empty() && s.errors == 1 && s.error == D3DDDIERR_DEVICEREMOVED);
+         CHECK(dev.submitted == 1 && dev.gated == !one && !dev.uncertainSubmit && s.ends() && s.value[RENDER] == 1);
+         CHECK(FAILED(flush(&dev, false)) && FAILED(flush_present(&dev, nullptr)) && s.take().empty());
+      }
+   }
+}
+
 /* What the runtime can flip to is named with everything which writes it. */
 void primaries()
 {
@@ -471,10 +496,11 @@ void paging()
       s.failing = 'm'; dev.pagingWanted = 8; f.record();
       CHECK(f.submits("mziWCSg") && s.value[PAGING] == 8 && s.ends() && !s.errors);
    }
-   for (const bool work : {false, true}) for (const bool gone : {false, true}) {
+   for (const bool work : {false, true}) for (const bool gone : {false, true}) for (const uint64_t wanted : {0, 1}) {
+      if (!gone && !wanted) continue;
       Fixture f(change); Device &dev = f.dev;
       if (work) f.record();
-      dev.pagingWanted = 1;
+      dev.pagingWanted = wanted;
       if (gone) s.value[PAGING] = UINT64_MAX;
       dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT { s.calls += 'm'; return E_FAIL; };
       s.failing = 'z';
@@ -618,6 +644,7 @@ void submit_contracts()
       one = context;
       order();
       parts();
+      no_room();
       primaries();
       mixed();
       paging();

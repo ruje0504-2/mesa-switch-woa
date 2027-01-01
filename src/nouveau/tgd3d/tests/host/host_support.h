@@ -164,8 +164,9 @@ extern uint64_t submissions;
 void complete_submissions(size_t owed);
 size_t outstanding_submissions();
 /* About the newest submission, and what has to be over before it can begin:
- * that is what its own context does before, and what others do before they
- * signal what it waits for. */
+ * that is what its own context does before, and what another one does before it
+ * signals what that waits for. If several may signal it, only what they have
+ * in common counts, as it goes on with the first one. */
 /* For a program which has the GPU do its work as soon as it is accepted: lets
  * the paging queue get as far as something there waits for it, and no further. */
 void page_ahead();
