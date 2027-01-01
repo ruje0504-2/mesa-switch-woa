@@ -11,6 +11,7 @@
 #include "vulkan/util/vk_internal_exts.h"
 #include "vulkan/util/vk_wsi_win32_memory.h"
 
+#include <atomic>
 #include <dlfcn.h>
 #include <map>
 #include <mutex>
@@ -57,18 +58,21 @@ struct Batch {
    }
 };
 
-/* As nvkmd_windows_queue.c has it done on a context of the runtime's. */
-void through_runtime(bool signal, const std::vector<std::pair<Fence *, uint64_t>> &list)
+/* As nvkmd_windows_queue.c has it done on a context of the runtime's. False if
+ * there is no GPU any more. */
+bool through_runtime(bool signal, const std::vector<std::pair<Fence *, uint64_t>> &list)
 {
-   if (list.empty()) return;
+   if (list.empty()) return true;
    std::vector<uint32_t> handles;
    std::vector<uint64_t> values;
    for (const auto &l : list) {
       handles.push_back(l.first->handle);
       values.push_back(l.second);
    }
-   HOST_CHECK(transport.gpu_sync(transport.context, transport_context, signal, handles.size(), handles.data(),
-                                 values.data()) == VK_SUCCESS);
+   const VkResult result = transport.gpu_sync(transport.context, transport_context, signal, handles.size(), handles.data(),
+                                              values.data());
+   HOST_CHECK(result == VK_SUCCESS || kernel_gone());
+   return result == VK_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -88,11 +92,27 @@ bool take(Fault kind)
 /* ------------------------------------------------------------------ */
 /* Entry points                                                         */
 
+/* NVK asks the kernel for something, which may find that the GPU has gone. */
+bool lost()
+{
+   kernel_moment();
+   return kernel_gone();
+}
+
+/* NVK passes the kernel's word for that on, but what Vulkan foresees for a
+ * function may be all that comes through. */
+VkResult without_gpu(VkResult foreseen)
+{
+   static std::atomic<unsigned> asked;
+   return asked++ % 2 ? VK_ERROR_DEVICE_LOST : foreseen;
+}
+
 struct Semaphore { Fence *fence; bool imported; };
 Semaphore *S(VkSemaphore s) { return reinterpret_cast<Semaphore *>(s); }
 
 VkResult VKAPI_PTR create_semaphore(VkDevice, const VkSemaphoreCreateInfo *, const VkAllocationCallbacks *, VkSemaphore *out)
 {
+   if (lost()) return without_gpu(VK_ERROR_OUT_OF_DEVICE_MEMORY);
    *out = reinterpret_cast<VkSemaphore>(new Semaphore{fence_create(), false});
    return VK_SUCCESS;
 }
@@ -115,6 +135,7 @@ VkResult VKAPI_PTR import_semaphore(VkDevice, const VkImportSemaphoreWin32Handle
 VkResult VKAPI_PTR get_counter(VkDevice, VkSemaphore s, uint64_t *value)
 {
    ++counter_queries;
+   if (lost() && counter_queries % 2) return VK_ERROR_DEVICE_LOST; /* or the value which a fence has then */
    if (take(Fault::CounterError)) return VK_ERROR_DEVICE_LOST;
    if (take(Fault::CounterRemoved)) { *value = UINT64_MAX; return VK_SUCCESS; }
    *value = __atomic_load_n(&S(s)->fence->value, __ATOMIC_ACQUIRE);
@@ -124,17 +145,23 @@ VkResult VKAPI_PTR wait_semaphores(VkDevice, const VkSemaphoreWaitInfo *info, ui
 {
    ++counter_waits;
    HOST_CHECK(info->semaphoreCount == 1);
+   if (lost() && counter_waits % 2) return VK_ERROR_DEVICE_LOST;
    Fence *fence = S(info->pSemaphores[0])->fence;
    return fence_wait(fence, info->pValues[0]) ? VK_SUCCESS : VK_TIMEOUT;
 }
 VkResult VKAPI_PTR signal_semaphore(VkDevice, const VkSemaphoreSignalInfo *info)
 {
+   if (lost()) return VK_SUCCESS;
    fence_signal(S(info->semaphore)->fence, info->value);
    return VK_SUCCESS;
 }
 VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *info, VkFence fence)
 {
    HOST_CHECK(count == 1 && !fence);
+   if (lost()) {
+      ++kernel_counters.refused;
+      return VK_ERROR_DEVICE_LOST;
+   }
    if (take(Fault::SubmitLost)) return VK_ERROR_DEVICE_LOST;
    Batch batch;
    for (uint32_t i = 0; i < info->waitSemaphoreInfoCount; i++) {
@@ -154,9 +181,9 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
    const VkResult result = driver_submit(queue, 1, &plain, VK_NULL_HANDLE);
    if (result != VK_SUCCESS) return result;
    if (runtime_context) {
-      through_runtime(false, batch.waits);
+      if (!through_runtime(false, batch.waits)) return VK_ERROR_DEVICE_LOST;
       context_work(runtime_context);
-      through_runtime(true, batch.signals);
+      if (!through_runtime(true, batch.signals)) return VK_ERROR_DEVICE_LOST;
    } else {
       if (!own_context) own_context = context_create(own_device);
       for (const auto &w : batch.waits) context_wait(own_context, w.first, w.second);
@@ -185,6 +212,7 @@ VkBool32 VKAPI_PTR get_queue(VkQueue queue, nvk_tgd3d_native_queue *out)
 }
 VkResult VKAPI_PTR prepare(VkQueue queue)
 {
+   if (lost()) return VK_ERROR_DEVICE_LOST;
    const VkResult result = driver_prepare(queue);
    if (result != VK_SUCCESS) return result;
    /* Here it would keep what it has to do until it has something to submit. */
@@ -210,6 +238,9 @@ struct Memory { VkDeviceSize size; uintptr_t mapping; };
 std::unordered_map<VkDeviceMemory, Memory> memories;
 std::map<uintptr_t, uintptr_t> mappings; /* start, end */
 
+PFN_vkDeviceWaitIdle driver_wait_idle;
+VkResult VKAPI_PTR wait_idle(VkDevice device) { return lost() ? VK_ERROR_DEVICE_LOST : driver_wait_idle(device); }
+
 int64_t living_memory;
 PFN_vkAllocateMemory driver_allocate;
 PFN_vkFreeMemory driver_free;
@@ -219,6 +250,7 @@ PFN_vkMapMemory driver_map;
 std::unordered_map<VkDeviceMemory, const wsi_win32_memory *> imports;
 VkResult VKAPI_PTR allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
+   if (lost()) return without_gpu(VK_ERROR_OUT_OF_DEVICE_MEMORY);
    if (take(Fault::OutOfMemory)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    VkMemoryAllocateInfo plain = *info;
    const auto *owner = static_cast<const wsi_memory_allocate_info *>(info->pNext);
@@ -258,6 +290,7 @@ void VKAPI_PTR free_memory(VkDevice device, VkDeviceMemory memory, const VkAlloc
 }
 VkResult VKAPI_PTR map_memory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **out)
 {
+   if (lost()) return without_gpu(VK_ERROR_MEMORY_MAP_FAILED);
    const VkResult result = driver_map(device, memory, offset, size, flags, out);
    const auto it = memories.find(memory);
    if (result == VK_SUCCESS && it != memories.end()) {
@@ -624,6 +657,7 @@ PFN_vkVoidFunction VKAPI_PTR get_device_proc_addr(VkDevice device, const char *n
 #define FOLLOW(n, function, original) \
    if (!strcmp(name, "vk" #n)) original = reinterpret_cast<PFN_vk##n>(driver_gdpa(device, name)); \
    REPLACE(n, function)
+   FOLLOW(DeviceWaitIdle, wait_idle, driver_wait_idle);
    FOLLOW(AllocateMemory, allocate_memory, driver_allocate);
    FOLLOW(FreeMemory, free_memory, driver_free);
    FOLLOW(MapMemory, map_memory, driver_map);
@@ -687,6 +721,7 @@ void VKAPI_PTR get_properties(VkPhysicalDevice device, VkPhysicalDevicePropertie
 VkResult VKAPI_PTR create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                  const VkAllocationCallbacks *a, VkDevice *out)
 {
+   if (lost()) return VK_ERROR_DEVICE_LOST;
    std::vector<const char *> extensions;
    for (uint32_t i = 0; i < info->enabledExtensionCount; i++)
       if (strcmp(info->ppEnabledExtensionNames[i], VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME))

@@ -104,7 +104,7 @@ HRESULT device_layouts_create(Device *dev)
    VkPipelineLayoutCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
    info.setLayoutCount = caps.graphicsSetCount();
    info.pSetLayouts = dev->setLayouts;
-   const VkResult result = dev->vk.CreatePipelineLayout(dev->vkdev, &info, nullptr, &dev->pipelineLayout);
+   VkResult result = dev->vk.CreatePipelineLayout(dev->vkdev, &info, nullptr, &dev->pipelineLayout);
    if (result != VK_SUCCESS) return resource_result(result);
 
    /* Direct3D 10 default sampler for a slot the application left empty. */
@@ -116,8 +116,8 @@ HRESULT device_layouts_create(Device *dev)
    sampler.maxAnisotropy = 1.0f;
    sampler.maxLod = VK_LOD_CLAMP_NONE;
    sampler.compareOp = VK_COMPARE_OP_NEVER;
-   if (dev->vk.CreateSampler(dev->vkdev, &sampler, nullptr, &dev->defaultSampler) != VK_SUCCESS)
-      return E_OUTOFMEMORY;
+   result = dev->vk.CreateSampler(dev->vkdev, &sampler, nullptr, &dev->defaultSampler);
+   if (result != VK_SUCCESS) return resource_result(result);
    if (dev->directSrvs)
       dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
    dev->native.enabled = dev->directSrvs && dev->vk.Native.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS;

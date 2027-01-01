@@ -372,7 +372,8 @@ HRESULT initialize_graphics_device(Device *dev, bool use_runtime_queue, bool all
          const VkResult result = dev->adapter->vk.createDevice(&dev->vkdev, &dev->vk, &dev->queue,
             dev->runtimeQueue ? &dev->runtimeTransport : nullptr);
          hr = result == VK_SUCCESS ? S_OK :
-              result == VK_ERROR_OUT_OF_HOST_MEMORY ? E_OUTOFMEMORY : DXGI_ERROR_UNSUPPORTED;
+              result == VK_ERROR_OUT_OF_HOST_MEMORY ? E_OUTOFMEMORY :
+              result == VK_ERROR_DEVICE_LOST ? D3DDDIERR_DEVICEREMOVED : DXGI_ERROR_UNSUPPORTED;
          dev->runtimeQueueAccepted = dev->runtimeQueue && SUCCEEDED(hr);
       }
       trace(TGD3D_TRACE_DEVICE_STAGE, hr, stage, identity);

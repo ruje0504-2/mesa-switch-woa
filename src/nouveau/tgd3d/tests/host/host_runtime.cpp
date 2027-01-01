@@ -26,6 +26,8 @@ static void APIENTRY set_error(D3D10DDI_HRTCORELAYER layer, HRESULT hr)
 {
    auto *device = static_cast<Device11 *>(layer.handle);
    device->error = hr;
+   device->removed |= trouble() && removal(hr);
+   device->denied |= memory_recent() && hr == E_OUTOFMEMORY;
    ++device->errors;
 }
 static void APIENTRY amortize(D3D10DDI_HRTCORELAYER layer) { ++static_cast<Device11 *>(layer.handle)->amortized; }
@@ -48,6 +50,11 @@ Device11::Device11(Adapter &adapter, bool threads)
    args.Flags = 2u << 4 | (threads ? 0 : D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION);
    args.ppfnRetrieveSubObject = &retrieve;
    const HRESULT hr = tgd3d::CreateDevice({&adapter.state}, &args);
+   if (not_made(hr) && trouble()) {
+      HOST_CHECK(!slot.state);
+      kernel_check_device(this);
+      throw Gone{};
+   }
    if (FAILED(hr)) {
       fprintf(stderr, "CreateDevice: 0x%08x\n", (unsigned)hr);
       abort();

@@ -747,6 +747,58 @@ static void submission_contract()
 #endif
 }
 
+/* A device cannot be made if one of these fails, and the runtime is told why: a GPU which has gone away is no lack of memory. */
+static void device_creation_contract()
+{
+   struct Case { VkResult vulkan; HRESULT ddi; };
+   static VkResult failure;
+   static unsigned calls, failing;
+   Adapter adapter;
+   for (const Case &c : {Case{VK_ERROR_DEVICE_LOST, D3DDDIERR_DEVICEREMOVED}, {VK_ERROR_OUT_OF_HOST_MEMORY, E_OUTOFMEMORY},
+                         {VK_ERROR_OUT_OF_DEVICE_MEMORY, E_OUTOFMEMORY}, {VK_ERROR_UNKNOWN, E_FAIL}}) {
+      failure = c.vulkan;
+      reset(); Device dev; init_device(dev, &adapter);
+#ifdef TGD3D_CPU_SYNC_CONTROL
+      constexpr unsigned semaphores = 1;
+#else
+      constexpr unsigned semaphores = 2; // The second one lets the queue begin. Only NVK has it.
+      dev.kt.pfnCreateSynchronizationObject2Cb = [](HANDLE, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *) APIENTRY -> HRESULT {
+         CHECK(false && "a fence although there is no semaphore for it"); return E_FAIL;
+      };
+      dev.kt.pfnDestroySynchronizationObjectCb = [](HANDLE, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *) APIENTRY -> HRESULT { return S_OK; };
+      dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT { return S_OK; };
+#endif
+      dev.nvk = true;
+      dev.vk.CreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo *, const VkAllocationCallbacks *, VkSemaphore *out) VKAPI_CALL {
+         *out = handle<VkSemaphore>(0x40 + calls);
+         return calls++ == failing ? failure : VK_SUCCESS;
+      };
+      for (failing = 0; failing < semaphores; failing++) {
+         calls = 0;
+         CHECK(sync_create(&dev) == c.ddi && calls == failing + 1);
+      }
+      dev.vk.CreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo *, const VkAllocationCallbacks *, VkCommandPool *) VKAPI_CALL { return failure; };
+      CHECK(cmd_create(&dev) == c.ddi);
+      dev.vk.CreateDescriptorSetLayout = [](VkDevice, const VkDescriptorSetLayoutCreateInfo *, const VkAllocationCallbacks *, VkDescriptorSetLayout *out) VKAPI_CALL {
+         *out = handle<VkDescriptorSetLayout>(0x50); return calls++ == failing ? failure : VK_SUCCESS;
+      };
+      dev.vk.CreatePipelineLayout = [](VkDevice, const VkPipelineLayoutCreateInfo *, const VkAllocationCallbacks *, VkPipelineLayout *out) VKAPI_CALL {
+         *out = handle<VkPipelineLayout>(0x51); return calls++ == failing ? failure : VK_SUCCESS;
+      };
+      dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL {
+         *out = handle<VkSampler>(0x52); return calls++ == failing ? failure : VK_SUCCESS;
+      };
+      for (failing = 0;; failing++) { // The layouts of some sets, that of all of them, and the sampler for an empty slot.
+         calls = 0;
+         const HRESULT hr = device_layouts_create(&dev);
+         if (calls == failing) { CHECK(hr == S_OK && calls > 3); break; }
+         CHECK(hr == c.ddi && calls == failing + 1);
+      }
+      CHECK(!setErrorCalls && SUCCEEDED(dev.lost)); // CreateDevice returns it.
+   }
+   std::puts("PASS: every step of creating a device tells a lost GPU from a lack of memory");
+}
+
 static void nonblocking_map()
 {
    reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
@@ -1660,7 +1712,7 @@ static void retirement_oom_contract()
       program_fail_new_after(0);
       defer(&dev, DeferredType::Image, (uint64_t)img, 8);
       program_fail_new_after(-1);
-      CHECK(dev.lost == DXGI_ERROR_DEVICE_REMOVED && dev.unqueuedDeferredHandles);
+      CHECK(dev.lost == D3DDDIERR_DEVICEREMOVED && dev.unqueuedDeferredHandles);
       CHECK(!viewsDestroyed && !imagesDestroyed && dev.deferred.size() == 1);
       cmd_destroy(&dev);
    }
@@ -1774,7 +1826,7 @@ static void incomplete_fence_keeps_resources()
          } : +[](VkDevice, const VkSemaphoreWaitInfo *, uint64_t) VKAPI_CALL -> VkResult {
             ++cpuWaits; return VK_ERROR_DEVICE_LOST;
          };
-      CHECK(wait_sequence(&dev, 1, TGD3D_WAIT_DESTROY) == DXGI_ERROR_DEVICE_REMOVED);
+      CHECK(wait_sequence(&dev, 1, TGD3D_WAIT_DESTROY) == D3DDDIERR_DEVICEREMOVED);
       CHECK(lastError == D3DDDIERR_DEVICEREMOVED && setErrorCalls == 1);
       CHECK(cpuWaits == (result == VK_TIMEOUT ? 30u : 1u));
       CHECK(!completedValue && !cpuSignals && !viewsDestroyed);
@@ -1803,7 +1855,7 @@ static void removed_fence_never_completes()
       }
       const HRESULT hr = mode == 0 ? flush(&dev, false) :
          wait_sequence(&dev, 1, TGD3D_WAIT_READBACK);
-      CHECK(hr == DXGI_ERROR_DEVICE_REMOVED && dev.lost == hr);
+      CHECK(hr == D3DDDIERR_DEVICEREMOVED && dev.lost == hr);
       CHECK(lastError == D3DDDIERR_DEVICEREMOVED && setErrorCalls == 1);
       CHECK(dev.submitted == 1 && submissions == 1 && !viewsDestroyed && !cpuSignals);
       CHECK(dev.submittedCommands.size() == 1 && dev.deferred.size() == 1);
@@ -1846,7 +1898,7 @@ static void completion_failure_propagates()
       completionReads = 0; completionFailureRead = 1;
       hook_counter(dev);
       const HRESULT hr = flush(&dev, false);
-      CHECK(hr == DXGI_ERROR_DEVICE_REMOVED && dev.lost == hr);
+      CHECK(hr == D3DDDIERR_DEVICEREMOVED && dev.lost == hr);
       CHECK(lastError == D3DDDIERR_DEVICEREMOVED && setErrorCalls == 1);
       CHECK(dev.submitted == 1 && submissions == 1 && completionReads == 1);
 #ifndef TGD3D_CPU_SYNC_CONTROL
@@ -1876,7 +1928,7 @@ static void completion_failure_propagates()
       CHECK(completionReads == 1);
 #endif
       completionReads = 0; completionFailureRead = 1;
-      CHECK(flush(&dev, true) == DXGI_ERROR_DEVICE_REMOVED && dev.lost == DXGI_ERROR_DEVICE_REMOVED);
+      CHECK(flush(&dev, true) == D3DDDIERR_DEVICEREMOVED && dev.lost == D3DDDIERR_DEVICEREMOVED);
       CHECK(completionReads == 1 && !cpuWaits && setErrorCalls == 1);
       cmd_destroy(&dev);
    }
@@ -1897,7 +1949,7 @@ static void completion_failure_propagates()
       completionReads = 0; completionFailureRead = failRead;
       hook_counter(dev);
       const HRESULT hr = flush(&dev, true);
-      CHECK(hr == DXGI_ERROR_DEVICE_REMOVED && dev.lost == hr);
+      CHECK(hr == D3DDDIERR_DEVICEREMOVED && dev.lost == hr);
       CHECK(lastError == D3DDDIERR_DEVICEREMOVED && setErrorCalls == 1);
       CHECK(completionReads == failRead);
       CHECK(cpuWaits == (failRead >= waitStartRead ? 1u : 0u));
@@ -1922,7 +1974,7 @@ static void completion_failure_propagates()
       completedValue = mode == 3 ? 1 : 0;
       hook_counter(dev);
       const HRESULT hr = wait_sequence(&dev, mode ? 1 : 0, TGD3D_WAIT_MODE_CHANGE);
-      CHECK(hr == DXGI_ERROR_DEVICE_REMOVED && dev.lost == hr);
+      CHECK(hr == D3DDDIERR_DEVICEREMOVED && dev.lost == hr);
       CHECK(lastError == D3DDDIERR_DEVICEREMOVED && setErrorCalls == 1);
       CHECK(completionReads == completionFailureRead);
       CHECK(cpuWaits == (mode == 2 ? 1u : 0u) && !cpuSignals && !viewsDestroyed);
@@ -1959,13 +2011,13 @@ static void device_error_contract()
                          D3DDDIERR_DEVICEREMOVED}) {
       reset(); Device dev; init_device(dev, &adapter);
       TG_ERROR(&dev, error);
-      CHECK(dev.lost == error && lastError == D3DDDIERR_DEVICEREMOVED);
-      CHECK(!cmd_begin(&dev) && FAILED(flush(&dev, true)) && !submissions);
+      CHECK(dev.lost == D3DDDIERR_DEVICEREMOVED && lastError == D3DDDIERR_DEVICEREMOVED);
+      CHECK(!cmd_begin(&dev) && flush(&dev, true) == D3DDDIERR_DEVICEREMOVED && !submissions);
    }
    reset(); Device dev; init_device(dev, &adapter);
    TG_ERROR(&dev, E_INVALIDARG);
    CHECK(lastError == E_INVALIDARG && SUCCEEDED(dev.lost));
-   std::puts("PASS: device loss uses the D3D DDI callback code and blocks new submissions");
+   std::puts("PASS: device loss uses the D3D DDI code for the callback and for what is returned, and blocks new submissions");
 }
 
 /* A fifth source subresource evicts a blit view. If creating the
@@ -7142,6 +7194,7 @@ int main(int argc, char **argv)
    overlap_contracts();
    clear_view_contract();
    device_error_contract();
+   device_creation_contract();
    rotated_views(); lost_rotation_contract(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); native_contracts(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();

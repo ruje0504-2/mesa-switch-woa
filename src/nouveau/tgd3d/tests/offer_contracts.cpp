@@ -15,6 +15,7 @@
 #include <map>
 #include <random>
 #include <type_traits>
+#include <utility>
 
 using namespace tgd3d;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
@@ -40,7 +41,7 @@ struct State {
    std::map<uintptr_t, uint64_t> buffers;
    std::map<uintptr_t, std::vector<BYTE>> pooled; // memory of the driver itself, not the runtime's
    UINT pooledAllocations = 0;
-   bool failPooled = false;
+   bool failPooled = false, failImport = false;
    UINT nextAllocation = 0x500, nextMemory = 0x100, nextBuffer = 0x700, nextView = 0x900;
    UINT offers = 0, reclaims = 0, deallocations = 0, pagingWaits = 0, renderWaits = 0;
    UINT locks = 0, unlocks = 0, unmaps = 0, kinds = 0, errors = 0;
@@ -200,6 +201,7 @@ void init(Device *dev, Adapter *adapter)
       CHECK(import->sType == VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA);
       const auto *owner = import->win32_memory;
       CHECK(owner && owner->adapter_luid == 0x112233 && a->allocationSize <= owner->size);
+      if (s.failImport) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       *out = h<VkDeviceMemory>(++s.nextMemory);
       const uint64_t address = 0x100000 + ((uint64_t)s.nextMemory << 18);
       owner->retain(owner->context);
@@ -570,6 +572,18 @@ static void buffer_rename_contracts()
    a->sliceLastUse = dev.submitted;
    CHECK(map(a, true) != last && !a->slice.chunk->runtime && last[0] == 0x77);
    s.render = dev.submitted; retire(&dev);
+   // NVK imports the memory of the runtime. That it has none left may be all
+   // it says of a device which is gone, and then the fence knows better.
+   for (const bool gone : {false, true}) {
+      static HRESULT last; last = S_OK;
+      const auto report = std::exchange(dev.um.pfnSetErrorCb, [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { last = hr; });
+      const auto blocks = s.allocations.size();
+      D3D10DDI_MIPINFO mip = {5000,1,1,5000,1,1}; desc.pMipInfoList = &mip;
+      s.failImport = true; s.render = gone ? UINT64_MAX : dev.submitted;
+      table.pfnCreateResource({&dev}, &desc, {d}, {h<HANDLE>(1)});
+      CHECK(last == (gone ? D3DDDIERR_DEVICEREMOVED : E_OUTOFMEMORY) && FAILED(dev.lost) == gone && s.allocations.size() == blocks);
+      s.failImport = false; s.render = dev.submitted; dev.lost = S_OK; dev.um.pfnSetErrorCb = report;
+   }
    // Without memory for the pool the runtime may still find room.
    create(d, 5000); d->sliceLastUse = ++dev.submitted; s.failPooled = true;
    CHECK(map(d, true) && resource_runtime(d) && d->slice.chunk->kind == ChunkKind::Dedicated && !s.errors);

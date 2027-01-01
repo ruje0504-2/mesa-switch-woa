@@ -45,11 +45,12 @@ void Device::setError(HRESULT hr, const char *file, int line)
       hr = D3DDDIERR_DEVICEREMOVED;
    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == D3DDDIERR_DEVICEREMOVED ||
        hr == DXGI_ERROR_DEVICE_RESET) {
-      lost = hr;
       /* SetErrorCb consumes D3D DDI errors, not DXGI API return values.
        * The runtime treats DXGI_ERROR_DEVICE_REMOVED/RESET as critical
-       * driver errors here instead of the documented removal notification. */
-      hr = D3DDDIERR_DEVICEREMOVED;
+       * driver errors here instead of the documented removal notification.
+       * `lost` is what the DDIs of Direct3D 9 and DXGI return from now on,
+       * and for those the same error is documented. */
+      lost = hr = D3DDDIERR_DEVICEREMOVED;
    }
    if (um.pfnSetErrorCb)
       um.pfnSetErrorCb(hRTCoreLayer, hr);
@@ -80,6 +81,18 @@ uint64_t Device::completed()
    return value;
 }
 
+/* Once the GPU has gone Windows gives nobody any memory, and all that Vulkan
+ * has for it may be that there is none left. The fence of the queue knows. */
+HRESULT memory_result(Device *dev, VkResult result)
+{
+   const HRESULT hr = resource_result(result);
+   if (hr == E_OUTOFMEMORY) {
+      dev->completed();
+      if (FAILED(dev->lost)) return dev->lost;
+   }
+   return hr;
+}
+
 bool sequence_done(Device *dev, uint64_t seq)
 {
    if (seq > dev->submitted || (seq && FAILED(dev->lost))) return false;
@@ -94,8 +107,9 @@ HRESULT sync_create(Device *dev)
    VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
    VkSemaphoreCreateInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
-   if (dev->vk.CreateSemaphore(dev->vkdev, &info, nullptr, &dev->fence) != VK_SUCCESS)
-      return E_OUTOFMEMORY;
+   VkResult result = dev->vk.CreateSemaphore(dev->vkdev, &info, nullptr, &dev->fence);
+   if (result != VK_SUCCESS)
+      return resource_result(result);
 
 #ifdef TGD3D_CPU_SYNC_CONTROL
    /* Diagnostic build: reproduce the old desktop UMD's synchronous Flush /
@@ -113,8 +127,10 @@ HRESULT sync_create(Device *dev)
    /* One says what the queue has done. The other one lets it begin when the
     * runtime's context has got that far, if it has one of its own. */
    const unsigned count = dev->oneContext ? 1 : 2;
-   if (count > 1 && dev->vk.CreateSemaphore(dev->vkdev, &info, nullptr, &dev->ingress) != VK_SUCCESS)
-      return E_OUTOFMEMORY;
+   if (count > 1)
+      result = dev->vk.CreateSemaphore(dev->vkdev, &info, nullptr, &dev->ingress);
+   if (result != VK_SUCCESS)
+      return resource_result(result);
 
    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
    auto share = gdi ? reinterpret_cast<PFN_ShareObjects>(
@@ -129,9 +145,8 @@ HRESULT sync_create(Device *dev)
       create.Info.MonitoredFence.EngineAffinity = 1;
       HRESULT hr;
       if (dev->runtimeQueueAccepted) {
-         VkResult result = dev->runtimeTransport.create_fence(dev->runtimeTransport.context, 0,
-            &dev->runtimeFenceOwners[i]);
-         hr = result == VK_SUCCESS ? S_OK : result == VK_ERROR_OUT_OF_HOST_MEMORY ? E_OUTOFMEMORY : E_FAIL;
+         hr = resource_result(dev->runtimeTransport.create_fence(dev->runtimeTransport.context, 0,
+            &dev->runtimeFenceOwners[i]));
          create.hSyncObject = dev->runtimeFenceOwners[i].handle;
          create.Info.MonitoredFence.FenceValueCPUVirtualAddress =
             const_cast<UINT64 *>(dev->runtimeFenceOwners[i].value);
@@ -163,10 +178,10 @@ HRESULT sync_create(Device *dev)
          owner.version = 1; owner.device_cookie = dev->hRTDevice.handle;
          owner.fence_token = dev->runtimeFenceOwners[i].token; import.pNext = &owner;
       }
-      VkResult result = dev->vk.ImportSemaphoreWin32HandleKHR(dev->vkdev, &import);
+      result = dev->vk.ImportSemaphoreWin32HandleKHR(dev->vkdev, &import);
       CloseHandle(handle);
       if (result != VK_SUCCESS)
-         return E_FAIL;
+         return resource_result(result);
       if (!i)
          dev->runtimeFenceValue = static_cast<const volatile UINT64 *>(
             create.Info.MonitoredFence.FenceValueCPUVirtualAddress);
@@ -204,8 +219,7 @@ HRESULT cmd_create(Device *dev)
    VkCommandPoolCreateInfo info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
    info.queueFamilyIndex = dev->caps->queueFamily;
-   return dev->vk.CreateCommandPool(dev->vkdev, &info, nullptr, &dev->cmdPool) == VK_SUCCESS ?
-      S_OK : E_OUTOFMEMORY;
+   return resource_result(dev->vk.CreateCommandPool(dev->vkdev, &info, nullptr, &dev->cmdPool));
 }
 
 void cmd_destroy(Device *dev)
@@ -1173,6 +1187,8 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       /* What is presented now may be there only since a moment ago. */
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
       return dev->lost;
+   } else {
+      dev->stats.submission = 0; /* The next submission has not waited for that. */
    }
    /* Every submission, including upload/readback-triggered ones, must be
     * visible to subsequent runtime signals and waits, even if the optional

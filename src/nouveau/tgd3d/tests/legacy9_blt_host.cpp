@@ -441,6 +441,13 @@ static void test_present_rotation(LegacyDevice &dev, Surface &first, Surface &se
    script.result = D3DDDIERR_DEVICEREMOVED; run(1, D3DDDIERR_DEVICEREMOVED, failed);
    script.result = S_OK; assert(device->lost == D3DDDIERR_DEVICEREMOVED); run(0, D3DDDIERR_DEVICEREMOVED, refused);
    device->lost = S_OK;
+   // So are codes of the API in its place, but only by this call: the later
+   // ones use that which the DDI has for it.
+   for (HRESULT status : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET}) {
+      script.result = status; run(1, status, failed);
+      script.result = S_OK; assert(device->lost == D3DDDIERR_DEVICEREMOVED); run(0, D3DDDIERR_DEVICEREMOVED, refused);
+      device->lost = S_OK;
+   }
    // Device reset: a DDI nested in PresentCb loses the device and PresentCb
    // still succeeds. That frame is not reported as presented, nothing waits
    // for pacing, and neither buffer reaches flush or callback afterwards.

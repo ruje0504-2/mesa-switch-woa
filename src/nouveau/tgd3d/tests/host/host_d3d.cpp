@@ -123,7 +123,13 @@ std::vector<UINT> assemble(tgd3d::Stage stage, const ShaderDesc &d)
 
 void D3D::check(const char *what) const
 {
-   if (!dev.errors) return;
+   if (!dev.errors) return memory_over();
+   if (kernel_gone() ? not_made(dev.error) : dev.removed || dev.denied) {
+      /* An error from this very call means for the runtime that there is no
+       * such object, so it never destroys that. One from before does not. */
+      if (dev.errors == known_) return;
+      throw Gone{};
+   }
    fprintf(stderr, "%s: 0x%08x\n", what, (unsigned)dev.error);
    abort();
 }
@@ -145,7 +151,7 @@ Buffer D3D::buffer(UINT bytes, UINT bind, UINT usage, const void *data, UINT mis
    d.SampleDesc.Count = 1;
    d.MipLevels = d.ArraySize = 1;
    d.ByteStride = stride;
-   b.reset(ddi.pfnCalcPrivateResourceSize(h, &d));
+   begin(b, ddi.pfnCalcPrivateResourceSize(h, &d));
    ddi.pfnCreateResource(h, &d, b.handle, {b.memory.get()});
    check("CreateResource(buffer)");
    return b;
@@ -173,7 +179,7 @@ Texture D3D::texture(const TextureDesc &t)
    d.SampleDesc.Count = t.samples;
    d.MipLevels = t.mips;
    d.ArraySize = t.layers;
-   out.reset(ddi.pfnCalcPrivateResourceSize(h, &d));
+   begin(out, ddi.pfnCalcPrivateResourceSize(h, &d));
    ddi.pfnCreateResource(h, &d, out.handle, {out.memory.get()});
    check("CreateResource(texture)");
    return out;
@@ -187,7 +193,7 @@ ShaderResourceView D3D::srv(const Texture &texture, const TextureDesc &t, UINT m
    d.Format = t.format;
    d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
    d.Tex2D = {mip, layer, t.mips - mip, t.layers - layer};
-   v.reset(ddi.pfnCalcPrivateShaderResourceViewSize(h, &d));
+   begin(v, ddi.pfnCalcPrivateShaderResourceViewSize(h, &d));
    ddi.pfnCreateShaderResourceView(h, &d, v.handle, {v.memory.get()});
    check("CreateShaderResourceView");
    return v;
@@ -201,7 +207,7 @@ ShaderResourceView D3D::buffer_srv(const Buffer &buffer, DXGI_FORMAT format, UIN
    d.Format = format;
    d.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
    d.Buffer = {first, count};
-   v.reset(ddi.pfnCalcPrivateShaderResourceViewSize(h, &d));
+   begin(v, ddi.pfnCalcPrivateShaderResourceViewSize(h, &d));
    ddi.pfnCreateShaderResourceView(h, &d, v.handle, {v.memory.get()});
    check("CreateShaderResourceView(buffer)");
    return v;
@@ -215,7 +221,7 @@ RenderTargetView D3D::rtv(const Texture &texture, const TextureDesc &t)
    d.Format = t.format;
    d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
    d.Tex2D = {0, 0, 1};
-   v.reset(ddi.pfnCalcPrivateRenderTargetViewSize(h, &d));
+   begin(v, ddi.pfnCalcPrivateRenderTargetViewSize(h, &d));
    ddi.pfnCreateRenderTargetView(h, &d, v.handle, {v.memory.get()});
    check("CreateRenderTargetView");
    return v;
@@ -230,7 +236,7 @@ DepthStencilView D3D::dsv(const Texture &texture, const TextureDesc &t, UINT fla
    d.Flags = flags;
    d.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
    d.Tex2D = {0, 0, 1};
-   v.reset(ddi.pfnCalcPrivateDepthStencilViewSize(h, &d));
+   begin(v, ddi.pfnCalcPrivateDepthStencilViewSize(h, &d));
    ddi.pfnCreateDepthStencilView(h, &d, v.handle, {v.memory.get()});
    check("CreateDepthStencilView");
    return v;
@@ -245,7 +251,7 @@ SamplerState D3D::sampler(float max_lod, D3D10_DDI_FILTER filter)
    d.MaxAnisotropy = 1;
    d.ComparisonFunc = D3D10_DDI_COMPARISON_NEVER;
    d.MaxLOD = max_lod;
-   s.reset(ddi.pfnCalcPrivateSamplerSize(h, &d));
+   begin(s, ddi.pfnCalcPrivateSamplerSize(h, &d));
    ddi.pfnCreateSampler(h, &d, s.handle, {s.memory.get()});
    check("CreateSampler");
    return s;
@@ -258,7 +264,7 @@ BlendObject D3D::blend(bool enable, UINT8 mask, D3D10_DDI_BLEND dst)
    for (auto &t : d.RenderTarget)
       t = {enable, FALSE, D3D10_DDI_BLEND_SRC_ALPHA, dst, D3D10_DDI_BLEND_OP_ADD, D3D10_DDI_BLEND_ONE,
            D3D10_DDI_BLEND_ZERO, D3D10_DDI_BLEND_OP_ADD, D3D11_1_DDI_LOGIC_OP_COPY, mask};
-   b.reset(ddi.pfnCalcPrivateBlendStateSize(h, &d));
+   begin(b, ddi.pfnCalcPrivateBlendStateSize(h, &d));
    ddi.pfnCreateBlendState(h, &d, b.handle, {b.memory.get()});
    check("CreateBlendState");
    return b;
@@ -275,7 +281,7 @@ DepthObject D3D::depth(bool enable, bool write, D3D10_DDI_COMPARISON_FUNC func, 
    d.StencilReadMask = d.StencilWriteMask = 0xff;
    d.FrontFace = d.BackFace = {D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_KEEP, D3D10_DDI_STENCIL_OP_REPLACE,
                                D3D10_DDI_COMPARISON_ALWAYS};
-   o.reset(ddi.pfnCalcPrivateDepthStencilStateSize(h, &d));
+   begin(o, ddi.pfnCalcPrivateDepthStencilStateSize(h, &d));
    ddi.pfnCreateDepthStencilState(h, &d, o.handle, {o.memory.get()});
    check("CreateDepthStencilState");
    return o;
@@ -290,7 +296,7 @@ RasterObject D3D::raster(D3D10_DDI_CULL_MODE cull, bool scissor, int bias, D3D10
    d.DepthBias = bias;
    d.DepthClipEnable = TRUE;
    d.ScissorEnable = scissor;
-   o.reset(ddi.pfnCalcPrivateRasterizerStateSize(h, &d));
+   begin(o, ddi.pfnCalcPrivateRasterizerStateSize(h, &d));
    ddi.pfnCreateRasterizerState(h, &d, o.handle, {o.memory.get()});
    check("CreateRasterizerState");
    return o;
@@ -300,7 +306,7 @@ LayoutObject D3D::layout(const D3D10DDIARG_INPUT_ELEMENT_DESC *elements, UINT co
 {
    LayoutObject o;
    const D3D10DDIARG_CREATEELEMENTLAYOUT d = {elements, count};
-   o.reset(ddi.pfnCalcPrivateElementLayoutSize(h, &d));
+   begin(o, ddi.pfnCalcPrivateElementLayoutSize(h, &d));
    ddi.pfnCreateElementLayout(h, &d, o.handle, {o.memory.get()});
    check("CreateElementLayout");
    return o;
@@ -314,7 +320,7 @@ QueryObject D3D::query(D3D10DDI_QUERY type)
 {
    QueryObject o;
    const D3D10DDIARG_CREATEQUERY d = {type, 0};
-   o.reset(ddi.pfnCalcPrivateQuerySize(h, &d));
+   begin(o, ddi.pfnCalcPrivateQuerySize(h, &d));
    ddi.pfnCreateQuery(h, &d, o.handle, {o.memory.get()});
    check("CreateQuery");
    return o;
@@ -344,7 +350,7 @@ ShaderObject D3D::shader(tgd3d::Stage stage, const ShaderDesc &desc)
       out.push_back({D3D10_SB_NAME_UNDEFINED, 1, 15, 0, 3, 0});
    }
    const D3D11_1DDIARG_STAGE_IO_SIGNATURES io = {in.data(), (UINT)in.size(), out.data(), (UINT)out.size()};
-   s.reset(ddi.pfnCalcPrivateShaderSize(h, code.data(), &io));
+   begin(s, ddi.pfnCalcPrivateShaderSize(h, code.data(), &io));
    auto create = stage == tgd3d::STAGE_VS ? ddi.pfnCreateVertexShader :
                  stage == tgd3d::STAGE_GS ? ddi.pfnCreateGeometryShader : ddi.pfnCreatePixelShader;
    create(h, code.data(), s.handle, {s.memory.get()}, &io);

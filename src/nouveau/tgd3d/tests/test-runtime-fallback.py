@@ -27,10 +27,12 @@ using HRESULT=int32_t;using VkResult=int;using UINT=unsigned;
 #define DXGI_ERROR_UNSUPPORTED (-4)
 #define DXGI_ERROR_INVALID_CALL (-5)
 #define E_FAIL (-6)
+#define D3DDDIERR_DEVICEREMOVED (-7)
 #define SUCCEEDED(x) ((x)>=0)
 #define FAILED(x) ((x)<0)
 #define VK_SUCCESS 0
 #define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
+#define VK_ERROR_DEVICE_LOST (-4)
 #define D3DWDDM2_0_DDI_INTERFACE_VERSION 2
 #define D3D11_1_DDI_INTERFACE_VERSION 1
 #define D3D10_0_7_DDI_INTERFACE_VERSION 3
@@ -84,11 +86,12 @@ int main(){unsigned checks=0;
   delete d.runtimeQueue;++checks;
  }
  // A real context/device failure must not become the compatibility fallback.
- for(unsigned failure=0;failure<3;++failure){
+ for(unsigned failure=0;failure<4;++failure){
   Adapter a;Caps caps{true};Device d{};d.adapter=&a;d.caps=&caps;d.interfaceVersion=1;d.nvk=true;d.hRTDevice.handle=&d;
   d.kt={(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1};
-  context_result=failure==0?E_FAIL:S_OK;vk_result=failure==1?VK_ERROR_OUT_OF_HOST_MEMORY:-2;vk_calls=late_calls=0;
-  HRESULT h=initialize_graphics_device(&d,true,true);assert(h==(failure==0?E_FAIL:failure==1?E_OUTOFMEMORY:DXGI_ERROR_UNSUPPORTED));
+  context_result=failure==0?E_FAIL:S_OK;vk_result=failure==1?VK_ERROR_OUT_OF_HOST_MEMORY:failure==3?VK_ERROR_DEVICE_LOST:-2;vk_calls=late_calls=0;
+  HRESULT h=initialize_graphics_device(&d,true,true);
+  assert(h==(failure==0?E_FAIL:failure==1?E_OUTOFMEMORY:failure==3?D3DDDIERR_DEVICEREMOVED:DXGI_ERROR_UNSUPPORTED));
   assert(!late_calls);delete d.runtimeQueue;++checks;
  }
  // NVK's queue may have the runtime's context if it is one of the runtime's at all, and nobody has switched that off.

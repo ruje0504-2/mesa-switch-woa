@@ -29,6 +29,13 @@ uint64_t submissions;
 
 namespace {
 
+std::atomic<bool> gone{false};
+std::atomic<uint64_t> moments{0};
+uint64_t last_moment = UINT64_MAX;
+/* The same for memory, for which any thread of the driver may ask. */
+std::atomic<uint64_t> asked{0}, last_asked{UINT64_MAX};
+std::atomic<bool> missing{false}, recent{false};
+
 bool reached(const Fence *f, uint64_t value) { return __atomic_load_n(&f->value, __ATOMIC_ACQUIRE) >= value; }
 void set(Fence *f, uint64_t value) { __atomic_store_n(&f->value, value, __ATOMIC_RELEASE); }
 
@@ -328,6 +335,7 @@ void context_work(HANDLE h)
 }
 void context_runtime(HANDLE h)
 {
+   if (gone) return;
    context(h).steps.push_back({Step::Runtime, nullptr, submissions});
    context(h).working = false;
    complete_submissions(outstanding);
@@ -416,6 +424,47 @@ bool fence_wait(Fence *f, uint64_t value)
    return true;
 }
 
+void kernel_remove(uint64_t after) { last_moment = moments + after; }
+void kernel_moment()
+{
+   if (moments++ != last_moment) return;
+   gone = true;
+   for (auto &c : contexts) {
+      c.second.steps.clear();
+      c.second.working = false;
+   }
+   outstanding = 0;
+   for (auto &q : paging) q.second.pending.clear();
+   for (Fence *f : fences) {
+      if (!f) continue;
+      f->queued = UINT64_MAX;
+      set(f, UINT64_MAX);
+   }
+}
+uint64_t kernel_moments() { return moments; }
+bool kernel_gone() { return gone; }
+void kernel_return()
+{
+   for (const auto &c : contexts) HOST_CHECK(!gone || !c.second.device); /* they never come back */
+   gone = false;
+   moments = 0;
+   last_moment = UINT64_MAX;
+   missing = recent = false;
+   asked = 0;
+   last_asked = UINT64_MAX;
+}
+
+void memory_fail(uint64_t after) { last_asked = asked + after; }
+bool memory_moment()
+{
+   if (asked++ != last_asked) return false;
+   return missing = recent = true;
+}
+uint64_t memory_moments() { return asked; }
+bool memory_failed() { return missing; }
+bool memory_recent() { return recent; }
+void memory_over() { recent = false; }
+
 Backing backing(uint32_t handle)
 {
    if (!handle) return Backing::Usable;
@@ -471,7 +520,7 @@ void AsyncCallbacks::leave() { HOST_CHECK(!--m_inside); }
 
 namespace {
 
-/* A call back into the runtime. */
+/* A call back into the runtime, which passes most of them on to the kernel. */
 class FromDriver {
 public:
    explicit FromDriver(HANDLE device)
@@ -480,6 +529,7 @@ public:
       if (const auto known = async_devices.find(device); known != async_devices.end()) m_rules = known->second;
       ReleaseSRWLockExclusive(&async_lock);
       if (m_rules) m_rules->enter();
+      kernel_moment();
    }
    ~FromDriver() { if (m_rules) m_rules->leave(); }
 
@@ -490,10 +540,17 @@ private:
 /* ------------------------------------------------------------------ */
 /* Callbacks                                                            */
 
+bool refused()
+{
+   kernel_counters.refused += gone;
+   return gone;
+}
+
 HRESULT APIENTRY create_context(HANDLE h, D3DDDICB_CREATECONTEXTVIRTUAL *args)
 {
    const FromDriver call(h);
    HOST_CHECK(!args->NodeOrdinal && args->EngineAffinity == 1);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    args->hContext = context_create(h);
    ++kernel_counters.contexts;
    return S_OK;
@@ -510,6 +567,7 @@ HRESULT APIENTRY create_fence(HANDLE h, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *a
 {
    const FromDriver call(h);
    HOST_CHECK(args->Info.Type == D3DDDI_MONITORED_FENCE);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    Fence *f = fence_create();
    f->device = h;
    f->value = f->queued = args->Info.MonitoredFence.InitialFenceValue;
@@ -528,6 +586,7 @@ HRESULT APIENTRY gpu_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTF
 {
    const FromDriver call(h);
    HOST_CHECK(context(args->hContext).device == h);
+   if (refused()) return D3DDDIERR_DEVICEREMOVED;
    ++kernel_counters.gates;
    for (UINT i = 0; i < args->ObjectCount; i++) {
       Fence *f = fence_from_handle(args->ObjectHandleArray[i]);
@@ -541,6 +600,7 @@ HRESULT APIENTRY gpu_signal(HANDLE h, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT
 {
    const FromDriver call(h);
    HOST_CHECK(context(args->hContext).device == h);
+   if (refused()) return D3DDDIERR_DEVICEREMOVED;
    ++kernel_counters.signals;
    for (UINT i = 0; i < args->ObjectCount; i++)
       context_signal(args->hContext, fence_from_handle(args->ObjectHandleArray[i]), args->MonitoredFenceValueArray[i]);
@@ -559,6 +619,7 @@ HRESULT APIENTRY submit(HANDLE h, const D3DDDICB_SUBMITCOMMAND *args)
    HOST_CHECK(args->PrivateDriverDataSize == sizeof(*request) + args->CommandLength);
    HOST_CHECK(request->version == TG_GPU_SUBMIT_ABI && request->size == args->PrivateDriverDataSize &&
               request->command_bytes == args->CommandLength && !request->reserved);
+   if (refused()) return D3DDDIERR_DEVICEREMOVED;
    if (kernel_config.fail && kernel_config.fail(KernelCall::Submit)) return E_OUTOFMEMORY;
    ++kernel_counters.submits;
    if (hooks.words)
@@ -573,6 +634,8 @@ HRESULT APIENTRY cpu_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTF
    const FromDriver call(h);
    if (kernel_config.fail && kernel_config.fail(KernelCall::CpuWait)) return E_OUTOFMEMORY;
    ++kernel_counters.cpu_waits;
+   /* Whether this finds the device gone or the fence there is a matter of luck. */
+   if (gone && kernel_counters.cpu_waits % 2) return D3DDDIERR_DEVICEREMOVED;
    for (UINT i = 0; i < args->ObjectCount; i++) {
       Fence *f = fence_from_handle(args->ObjectHandleArray[i]);
       HOST_CHECK(f && f->device == h);
@@ -586,6 +649,7 @@ HRESULT APIENTRY cpu_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTF
 HRESULT APIENTRY cpu_signal(HANDLE h, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *args)
 {
    const FromDriver call(h);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    for (UINT i = 0; i < args->ObjectCount; i++) {
       Fence *f = fence_from_handle(args->ObjectHandleArray[i]);
       HOST_CHECK(f && f->device == h && args->FenceValueArray[i] > f->queued);
@@ -599,6 +663,7 @@ HRESULT APIENTRY create_paging_queue(HANDLE h, D3DDDICB_CREATEPAGINGQUEUE *args)
    const FromDriver call(h);
    static D3DKMT_HANDLE last = 0x7000;
    HOST_CHECK(!paging.count(h) && !args->PhysicalAdapterIndex);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    PagingQueue &q = paging[h];
    q.handle = ++last;
    q.fence = fence_create();
@@ -630,6 +695,7 @@ HRESULT APIENTRY allocate(HANDLE h, D3DDDICB_ALLOCATE *args)
    if (info.Flags.Primary || info.PrivateDriverDataSize != sizeof(*request)) return E_NOTIMPL;
    HOST_CHECK(request->version == TG_GPU_ALLOCATION_ABI && request->flags == TG_GPU_ALLOCATION_CPU_VISIBLE &&
               request->bytes && !(request->bytes % PAGE));
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    if (kernel_config.fail && kernel_config.fail(KernelCall::Allocate)) return E_OUTOFMEMORY;
    void *cpu = mmap(nullptr, request->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
    if (cpu == MAP_FAILED) return E_OUTOFMEMORY;
@@ -649,7 +715,7 @@ HRESULT free_allocations(HANDLE h, HANDLE resource, UINT count, const D3DKMT_HAN
    HOST_CHECK(!resource && count);
    for (UINT i = 0; i < count; i++) {
       const Allocation *a = allocation(h, handles[i]);
-      HOST_CHECK(a && !a->locks && (!now || !a->paged));
+      HOST_CHECK(a && !a->locks && (!now || !a->paged || gone));
       if (!now) complete_submissions(0);
       destroy(handles[i]);
    }
@@ -674,6 +740,7 @@ HRESULT APIENTRY make_resident(HANDLE h, D3DDDI_MAKERESIDENT *args)
    const D3DKMT_HANDLE handle = args->AllocationList[0];
    Allocation *a = allocation(h, handle);
    HOST_CHECK(a && !a->offered);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    ++kernel_counters.residency;
    if (kernel_config.fail && kernel_config.fail(KernelCall::MakeResident)) return E_OUTOFMEMORY;
    if (kernel_config.budget && !a->resident && resident_bytes + a->size > kernel_config.budget) {
@@ -692,6 +759,7 @@ HRESULT APIENTRY make_resident(HANDLE h, D3DDDI_MAKERESIDENT *args)
 HRESULT APIENTRY evict(HANDLE h, D3DDDICB_EVICT *args)
 {
    const FromDriver call(h);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    for (UINT i = 0; i < args->NumAllocations; i++) {
       Allocation *a = allocation(h, args->AllocationList[i]);
       HOST_CHECK(a && a->resident && !a->paged);
@@ -707,6 +775,7 @@ HRESULT APIENTRY offer(HANDLE h, const D3DDDICB_OFFERALLOCATIONS *args)
 {
    const FromDriver call(h);
    HOST_CHECK(!args->pResources);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    for (UINT i = 0; i < args->NumAllocations; i++) {
       Allocation *a = allocation(h, args->HandleList[i]);
       HOST_CHECK(a && !a->offered && !a->locks && !a->paged);
@@ -723,6 +792,7 @@ HRESULT APIENTRY reclaim(HANDLE h, D3DDDICB_RECLAIMALLOCATIONS2 *args)
    const FromDriver call(h);
    PagingQueue *q = paging_queue(h, args->PagingQueue);
    HOST_CHECK(q && !args->pResources);
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    std::vector<D3DKMT_HANDLE> handles(args->HandleList, args->HandleList + args->NumAllocations);
    for (UINT i = 0; i < args->NumAllocations; i++) {
       const Allocation *a = allocation(h, handles[i]);
@@ -743,6 +813,7 @@ HRESULT APIENTRY lock(HANDLE h, D3DDDICB_LOCK2 *args)
    const FromDriver call(h);
    Allocation *a = allocation(h, args->hAllocation);
    HOST_CHECK(a && !a->offered && !a->paged); /* this driver does not reach for it before */
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    if (kernel_config.fail && kernel_config.fail(KernelCall::Lock)) return E_OUTOFMEMORY;
    ++a->locks;
    args->pData = a->cpu;
@@ -762,6 +833,7 @@ HRESULT APIENTRY reserve_address(HANDLE h, D3DDDI_RESERVEGPUVIRTUALADDRESS *args
    const FromDriver call(h);
    HOST_CHECK(!args->hAdapter && !args->BaseAddress && args->Size); /* the runtime knows the adapter */
    if ((args->MinimumAddress | args->MaximumAddress | args->Size) % BLOCK) return E_INVALIDARG;
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    if (kernel_config.fail && kernel_config.fail(KernelCall::Reserve)) return E_OUTOFMEMORY;
    const uint64_t address = pick(std::max(args->MinimumAddress, FIRST), args->MaximumAddress, args->Size, BLOCK);
    if (!address) return E_OUTOFMEMORY;
@@ -779,6 +851,7 @@ HRESULT APIENTRY map_address(HANDLE h, D3DDDI_MAPGPUVIRTUALADDRESS *args)
    const uint64_t offset = args->OffsetInPages * PAGE, size = args->SizeInPages * PAGE;
    HOST_CHECK(q && a && size && !args->Protection.NoAccess && !args->Protection.Zero);
    if (offset > a->size || size > a->size - offset || args->BaseAddress % PAGE) return E_INVALIDARG;
+   if (gone) return D3DDDIERR_DEVICEREMOVED;
    if (kernel_config.fail && kernel_config.fail(KernelCall::Map)) return E_OUTOFMEMORY;
    uint64_t address = args->BaseAddress;
    if (address) {
@@ -815,13 +888,13 @@ HRESULT APIENTRY free_address(HANDLE h, const D3DDDICB_FREEGPUVIRTUALADDRESS *ar
    const auto r = reserved.find(address);
    if (r == reserved.end()) {
       const auto m = mapped.find(address);
-      HOST_CHECK(m != mapped.end() && m->second.end == end && m->second.done);
+      HOST_CHECK(m != mapped.end() && m->second.end == end && (m->second.done || gone));
       unmap(address);
       return S_OK;
    }
    HOST_CHECK(r->second.end == end && r->second.device == h);
    for (auto m = mapped.lower_bound(address); m != mapped.end() && m->first < end; m = mapped.lower_bound(address)) {
-      HOST_CHECK(m->second.done);
+      HOST_CHECK(m->second.done || gone);
       unmap(m->first);
    }
    reserved.erase(r);

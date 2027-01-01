@@ -627,7 +627,7 @@ static void primary_mode_completion_contract()
       if (c.wait == VK_SUCCESS) {
          CHECK(hr == S_OK && modeCallbacks == 1 && !modeErrors && modeCompleted == 1);
       } else {
-         CHECK(hr == DXGI_ERROR_DEVICE_REMOVED && dev.lost == hr);
+         CHECK(hr == D3DDDIERR_DEVICEREMOVED && dev.lost == hr);
          CHECK(!modeCallbacks && modeErrors == 1 && !modeCompleted);
       }
       /* This fixture imports runtime metadata only: no real GPU backing or
@@ -878,7 +878,9 @@ static void presentation13_contracts()
          failure == 2 ? std::vector<unsigned>{1, 2} :
          failure == 3 || failure == 5 ? std::vector<unsigned>{1, 2, 3} :
          std::vector<unsigned>{1, 2, 3, 4};
-      CHECK(presentOrder == expected && result == (failure ? DXGI_ERROR_DEVICE_REMOVED : S_OK));
+      // The callback's own code is returned as it is.
+      CHECK(presentOrder == expected && result == (!failure ? S_OK : failure == 4 ? modernPresentStatus : D3DDDIERR_DEVICEREMOVED));
+      CHECK(dev.lost == (failure ? D3DDDIERR_DEVICEREMOVED : S_OK));
       CHECK(dev.completed() == 0 && dev.submittedCommands.size() == (failure == 1 || failure == 2 ? 0u : 1u));
       if (!failure) {
          presentOrder.clear(); presentPlaneEnabled = false;
@@ -1360,6 +1362,15 @@ static void displayable_owner_contract(UINT interface_version)
       CHECK(rotate(6) == DXGI_ERROR_DEVICE_RESET && presentCalls == 8);
       presentReset = nullptr;
       CHECK(rotate(7) == DXGI_ERROR_DEVICE_RESET && presentCalls == 8);
+      // PresentCb's own code for a removal is the result of this call. Later
+      // ones have that of the DDI, and no callback.
+      for (HRESULT gone : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, D3DDDIERR_DEVICEREMOVED}) {
+         producer.lost = S_OK; presentResult = gone;
+         const unsigned calls = presentCalls;
+         CHECK(rotate(8) == gone && presentCalls == calls + 1 && producer.lost == D3DDDIERR_DEVICEREMOVED);
+         presentResult = S_OK;
+         CHECK(rotate(9) == D3DDDIERR_DEVICEREMOVED && presentCalls == calls + 1);
+      }
       producer.lost = S_OK;
       producer.hContext = savedContext;
       presentLegacy = nullptr;
@@ -1779,6 +1790,13 @@ static void shared_offer_contracts()
    DXGI_DDI_ARG_OFFERRESOURCES offer = {(DXGI_DDI_HDEVICE)&producer, &resource, 1, D3DDDI_OFFER_PRIORITY_NORMAL};
    CHECK(dxgi.pfnOfferResources(&offer) == E_OUTOFMEMORY && offers == 1);
    CHECK(!runtime_is_offered(source.storage.runtime) && producer.stage[STAGE_PS].srv[0] == &view);
+   for (HRESULT gone : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, D3DDDIERR_DEVICEREMOVED}) {
+      offerResult = gone; offers = 0; // Its own code now, and that of the DDI from then on.
+      CHECK(dxgi.pfnOfferResources(&offer) == gone && offers == 1 && producer.lost == D3DDDIERR_DEVICEREMOVED);
+      CHECK(dxgi.pfnOfferResources(&offer) == D3DDDIERR_DEVICEREMOVED && offers == 1);
+      CHECK(!runtime_is_offered(source.storage.runtime) && producer.stage[STAGE_PS].srv[0] == &view);
+      producer.lost = S_OK;
+   }
    offerResult = S_OK;
    CHECK(dxgi.pfnOfferResources(&offer) == S_OK && offers == 2);
    CHECK(runtime_is_offered(source.storage.runtime) && !runtime_is_offered(opened.storage.runtime));
@@ -1932,7 +1950,8 @@ void runtime_contracts()
    CHECK(dxgi.pfnPresent(&present) == DXGI_ERROR_UNSUPPORTED && presents == 5);
    present.Flags.AllowTearing = 0;
    presentStatus = DXGI_ERROR_DEVICE_REMOVED;
-   CHECK(dxgi.pfnPresent(&present) == DXGI_ERROR_DEVICE_REMOVED && FAILED(producer.lost));
+   CHECK(dxgi.pfnPresent(&present) == DXGI_ERROR_DEVICE_REMOVED && producer.lost == D3DDDIERR_DEVICEREMOVED);
+   CHECK(dxgi.pfnPresent(&present) == D3DDDIERR_DEVICEREMOVED);
    CHECK(SUCCEEDED(runtime_destroy(p)));
    runtime_device_destroy(&consumer); runtime_device_destroy(&producer);
    std::puts("PASS: rejected ignored owner import; Present preserves token/status and caller intervals 0..4 without a sync override; invalid interval/tearing still rejected (CPU control)");
