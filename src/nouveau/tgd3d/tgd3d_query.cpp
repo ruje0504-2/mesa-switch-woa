@@ -588,15 +588,18 @@ static void APIENTRY QueryGetData(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY hand
          dev->um.pfnSetErrorCb(dev->hRTCoreLayer, DXGI_DDI_ERR_WASSTILLDRAWING);
       return;
    }
-   if (!data)
-      return;
-   if (!q->ranges.empty()) {
+   /* Vulkan's results are there when the fence says so. Reports could still be
+    * missing, which shows when they are read. That is also done for a caller
+    * who only asks: "ready" has to hold for the next call as well. */
+   if (!q->ranges.empty() && (data || !q->ranges.front().pool->pool)) {
       const VkResult result = query_read(dev, q, query_type(q));
       if (result != VK_SUCCESS) {
          TG_ERROR(dev, result == VK_NOT_READY ? DXGI_DDI_ERR_WASSTILLDRAWING : DXGI_ERROR_DEVICE_REMOVED);
          return;
       }
    }
+   if (!data)
+      return;
    switch (q->type) {
    case D3D10DDI_QUERY_TIMESTAMPDISJOINT: {
       D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {UINT64_C(1000000000), FALSE};
