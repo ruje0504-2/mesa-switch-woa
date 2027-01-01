@@ -106,9 +106,9 @@ StreamCheck::found(const char *format, va_list args)
 void
 StreamCheck::error(const char *format, ...)
 {
-   if (kernel_gone() && driver_thread) /* the application will be told */
+   if (kernel_gone() && (driver_thread || passing_on())) /* the application will be told */
       return;
-   if (trouble() && !driver_thread && !executing_ && (told() || denied()))
+   if (trouble() && !driver_thread && !passing_on() && !executing_ && (told() || denied()))
       throw Gone{};
    va_list args;
    va_start(args, format);

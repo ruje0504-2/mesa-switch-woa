@@ -127,6 +127,12 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    if (FAILED(hr)) kernel_check_device(this);
    created(hr, "CreateDevice");
    handle = args.hDevice;
+#ifdef HOST_DRIVER_QUEUE
+   /* The functions tell whether there is a queue, while the handle does not. */
+   D3DDDI_DEVICEFUNCS plain = {};
+   tgd3d::legacy9::install_query_functions(&plain);
+   has_queue_ = ddi.pfnCreateQuery != plain.pfnCreateQuery;
+#endif
    if (how) watch(*how);
    try {
       initialize();
@@ -446,7 +452,9 @@ HRESULT APIENTRY Device9::waited(HANDLE h, const D3DDDIARG_WINFO *args)
    const std::unique_ptr<std::function<void()>> owner(what);
    auto *const legacy = static_cast<tgd3d::legacy9::LegacyDevice *>(h);
    static_cast<Device9 *>(legacy->slot.state->hRTDevice.handle)->seen_by_driver();
+   passing_on = true;
    (*what)();
+   passing_on = false;
    return S_OK;
 }
 
@@ -470,8 +478,7 @@ tgd3d::Device *Device9::state() const
 {
    auto *device = static_cast<tgd3d::legacy9::LegacyDevice *>(handle);
 #ifdef HOST_DRIVER_QUEUE
-   const char *const worker = getenv("TGD3D_D3D9_WORKER");
-   if (worker && worker[0] == '1') device = static_cast<tgd3d::legacy9::QueuedDevice *>(handle)->device;
+   if (has_queue_) device = static_cast<tgd3d::legacy9::QueuedDevice *>(handle)->device;
 #endif
    return device->slot.state;
 }
@@ -480,7 +487,8 @@ void Device9::watch(const Watch &how)
 {
 #ifdef HOST_DRIVER_QUEUE
    const char *const worker = getenv("TGD3D_D3D9_WORKER");
-   if (worker && worker[0] == '1') {
+   HOST_CHECK(has_queue_ == (worker && worker[0] == '1') || memory_failed()); /* then it does without */
+   if (has_queue_) {
       queue_ = static_cast<tgd3d::legacy9::QueuedDevice *>(handle);
       HOST_CHECK(queue_->runtime == this && queue_->device->queued);
       driver_ = queue_->device;
@@ -505,6 +513,8 @@ void Device9::watch(const Watch &how)
    driver_ = static_cast<tgd3d::legacy9::LegacyDevice *>(handle);
 #endif
 }
+
+thread_local bool Device9::passing_on = false;
 
 void Device9::then(std::function<void()> what)
 {

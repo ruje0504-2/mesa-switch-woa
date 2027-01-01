@@ -115,6 +115,7 @@ public:
    void then(std::function<void()> what);
    void finish(); /* the driver gets all calls */
    bool queued() const { return queue_ != nullptr; }
+   static thread_local bool passing_on; /* is this thread the one which does it, whoever's it is? */
    tgd3d::legacy9::LegacyDevice *driver() const { return driver_; }
    HRESULT drawn() const { return drawn_; } /* the driver's answer to the last draw it got from the queue */
    uint64_t drawn_by_others() const { return drawn_by_others_; } /* than the application's thread */
@@ -142,6 +143,7 @@ private:
    D3DDDI_DEVICECALLBACKS callbacks = {};
    unsigned presents_ = 0;
    bool removed_ = false, denied_ = false;
+   bool has_queue_ = false;
 
    tgd3d::legacy9::LegacyDevice *driver_ = nullptr;
    tgd3d::legacy9::QueuedDevice *queue_ = nullptr;

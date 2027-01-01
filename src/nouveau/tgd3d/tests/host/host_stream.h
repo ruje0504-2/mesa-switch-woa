@@ -127,6 +127,8 @@ protected:
    /* Has the driver told the application so? That does not look at anything
     * the driver has done from then on. */
    virtual bool told() const = 0;
+   /* Or is it only passing on what the application has asked for before? */
+   virtual bool passing_on() const { return false; }
    /* Or has a call failed as there was no memory? The next one may not. */
    virtual bool denied() const = 0;
    /* When the application is about to leave a device which there still is. */

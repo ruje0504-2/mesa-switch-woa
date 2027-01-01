@@ -222,6 +222,7 @@ private:
       d3d_->flush();
    }
    bool told() const override { return d3d_ && d3d_->removed(); }
+   bool passing_on() const override { return Device9::passing_on; }
    bool denied() const override { return d3d_ && d3d_->denied(); }
    const Device *driver() const override { return d3d_ ? state() : nullptr; }
 
@@ -1177,7 +1178,9 @@ Check9::look_at(const QueryRef &q)
    if (hr != S_OK) return false;
    if (executed_ < q.draws)
       error("a query was ready after %" PRIu64 " of %" PRIu64 " draws", executed_.load(), q.draws);
-   if (samples != DWORD(q.vertices))
+   /* One of the draws in the queue may not have had the memory it needs, and
+    * the application has not heard of that yet. */
+   if (samples != DWORD(q.vertices) && !(d3d_->queued() && memory_failed()))
       error("a query counted %u of %" PRIu64 " samples", unsigned(samples), q.vertices);
    seen.queries++;
    return !failed();
@@ -1421,6 +1424,7 @@ void
 Check9::expect(const Drawn &d)
 {
    if (failed()) return; /* answered() may have refused it, and then there are no shaders */
+   if (Device9::passing_on && FAILED(d3d_->drawn())) return; /* answered() is about that */
    Device *dev = state();
    recorded_by(dev);
    ExpectDraw e;
@@ -1523,6 +1527,7 @@ Check9::answered(HRESULT hr, HRESULT expected, const char *what, unsigned kind)
       error("%s (%u) returned %08x, which is no answer to any draw", what, kind, unsigned(hr));
    d3d_->then([=] {
       const HRESULT answer = waits ? d3d_->drawn() : hr;
+      if (waits && memory_failed() && not_made(answer)) return; /* the application will hear of it */
       if (answer != expected) error("%s (%u) returned %08x instead of %08x", what, kind, unsigned(answer), unsigned(expected));
    });
 }
@@ -1909,6 +1914,13 @@ Check9::pass(host::Adapter &adapter, unsigned seed, unsigned operations)
       try {
          work(seed, operations);
       } catch (const Gone &) {
+      }
+      /* What a call in the queue finds out is told by the next one which waits for it. */
+      if (memory_failed() && device.queued() && !told()) {
+         try {
+            device.flush();
+         } catch (const Gone &) {
+         }
       }
       if (kernel_gone() || told()) afterwards();
       ended();

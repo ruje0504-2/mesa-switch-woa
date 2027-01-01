@@ -40,7 +40,8 @@ namespace tgd3d {
  *  - From the inside of `announce`, record() returns null, and finish() makes
  *    all calls written down before, as it always does.
  *  - From the inside of a call which the worker makes, the worker goes to the
- *    driver, since it has the turn. Only on_worker() and give_up() are for it.
+ *    driver, since it has the turn. Only on_worker(), wanted() and give_up()
+ *    are for it.
  *
  * If one of the first two happens while record() makes room, that returns null,
  * too: what its caller took for granted may have changed. Of the calls which
@@ -159,6 +160,10 @@ public:
 
    /* Is it the worker who asks? It may, from the inside of a call. */
    bool on_worker() const { return m_worker.load(std::memory_order_relaxed) == NtCurrentTeb(); }
+
+   /* For the worker, there: whether the application's thread waits for the
+    * turn. If so, that does nothing else before the worker's call is over. */
+   bool wanted() const { return m_wanted.load(); }
 
    struct Counters {
       uint32_t offers = 0;  /* of the turn */

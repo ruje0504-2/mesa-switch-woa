@@ -41,6 +41,8 @@ struct QueueFixture : TriangleFixture {
 
    // The rest is the application's.
    UINT recorded = 0, vertices = 0; // The latter in the buffer which was bound last.
+   std::mutex widthsLock;
+   std::map<HANDLE, UINT> widths; // Of all buffers from here, also of those which are gone.
    std::atomic<bool> held{false}, released{false};
 
    explicit QueueFixture(bool granted, HRESULT toBegin = S_OK, const QueueSizes &sizes = {}) : answer(toBegin)
@@ -276,6 +278,8 @@ struct QueueFixture : TriangleFixture {
       CHECK(front.pfnCreateResource2(handle, &desc) == S_OK);
       auto *const made = static_cast<Surface *>(desc.hResource);
       CHECK(made->concurrent == (dynamic && !external) && made->queued.width == (made->concurrent ? bytes : 0));
+      std::lock_guard<std::mutex> lock(widthsLock);
+      widths[made] = bytes;
       return made;
    }
    void destroy(Surface *surface) { CHECK(front.pfnDestroyResource(handle, surface) == S_OK); }
@@ -327,7 +331,9 @@ struct QueueFixture : TriangleFixture {
    {
       const D3DDDIARG_SETSTREAMSOURCE args{stream, buffer, offset, stride};
       const HRESULT hr = front.pfnSetStreamSource(handle, &args);
-      if (hr == S_OK && buffer) vertices = (static_cast<Surface *>(buffer)->width - offset) / stride;
+      std::lock_guard<std::mutex> lock(widthsLock);
+      const auto width = widths.find(buffer); // The buffer itself may be gone.
+      if (hr == S_OK && width != widths.end()) vertices = (width->second - offset) / stride;
       return hr;
    }
    HRESULT set_indices(HANDLE buffer, UINT size = 2)
@@ -1189,6 +1195,414 @@ void queued_decl_at_return(bool granted)
    f.show(0, 5);
    CHECK(!f.held.load() && f.draws == 1);
    f.finish();
+}
+
+// The same from the inside of an earlier call, while the one which binds the
+// declaration waits already. The driver will refuse that.
+void queued_decl_in_between(bool granted)
+{
+   const auto corners = QueueFixture::corners(5);
+   for (const bool worker : {true, false}) {
+      QueueFixture f(granted);
+      const HANDLE other = f.declare(1);
+      auto *external = f.buffer(QueueFixture::triangle, false, 0, false, corners.data());
+      CHECK(f.set_stream(external) == S_OK);
+      for (const HANDLE one : {other, f.declaration}) CHECK(f.front.pfnSetVertexShaderDecl(f.handle, one) == S_OK);
+      f.finish();
+      f.hold();
+      f.then([&] { CHECK(f.queue->calls.on_worker() == worker && f.front.pfnDeleteVertexShaderDecl(f.handle, other) == S_OK); });
+      CHECK(f.front.pfnSetVertexShaderDecl(f.handle, other) == S_OK && f.held.load());
+      if (worker) f.let_go();
+      f.finish();
+      // Stream zero is still the one which counts, and it belongs to the caller.
+      f.show(0, 5);
+      CHECK(f.queue->calls.idle() && f.draws == 1 && !f.queue->calls.open());
+   }
+}
+
+// Queries of which there is only the state.
+void stand_in_queries(D3D10DDI_DEVICEFUNCS &graphics)
+{
+   graphics.pfnCreateQuery = [](D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEQUERY *, D3D10DDI_HQUERY query, D3D10DDI_HRTQUERY) APIENTRY {
+      new (query.pDrvPrivate) Query{D(h)};
+   };
+   graphics.pfnDestroyQuery = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY { static_cast<Query *>(query.pDrvPrivate)->~Query(); };
+   graphics.pfnQueryBegin = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY {
+      static_cast<Query *>(query.pDrvPrivate)->state = QueryState::Active;
+   };
+   graphics.pfnQueryEnd = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY {
+      static_cast<Query *>(query.pDrvPrivate)->state = QueryState::Ended;
+   };
+}
+HANDLE make_query(QueueFixture &f)
+{
+   D3DDDIARG_CREATEQUERY args{D3DDDIQUERYTYPE_OCCLUSION, nullptr};
+   CHECK(f.front.pfnCreateQuery(f.handle, &args) == S_OK && args.hQuery);
+   return args.hQuery;
+}
+void drop_query(QueueFixture &f, HANDLE query) { CHECK(f.front.pfnDestroyQuery(f.handle, query) == S_OK); }
+
+// For functions of the driver in which the runtime comes back, once.
+std::function<void()> visitBefore, visitAfter;
+template<auto member> struct Visited;
+template<typename Result, typename... Args, Result (APIENTRY *D3DDDI_DEVICEFUNCS::*member)(HANDLE, Args...)>
+struct Visited<member> {
+   static inline Result (APIENTRY *driver)(HANDLE, Args...);
+   static Result APIENTRY call(HANDLE h, Args... args)
+   {
+      if (visitBefore) std::exchange(visitBefore, nullptr)();
+      const Result result = driver(h, args...);
+      if (visitAfter) std::exchange(visitAfter, nullptr)();
+      return result;
+   }
+   static void install(D3DDDI_DEVICEFUNCS &table)
+   {
+      driver = table.*member;
+      table.*member = call;
+   }
+};
+// The number of allocations, as soon as no worker of an earlier fixture is about
+// to leave any more, and the same again when a fixture and all that came into
+// being with it are gone.
+long allocations_before()
+{
+   long allocations = program_live_allocations();
+   for (UINT same = 0; same < 20; ++same) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (program_live_allocations() == allocations) continue;
+      allocations = program_live_allocations();
+      same = 0;
+   }
+   return allocations;
+}
+void nothing_left(long allocations)
+{
+   for (UINT polls = 0; program_live_allocations() != allocations && polls < 5000; ++polls)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   CHECK(program_live_allocations() == allocations);
+}
+
+// The runtime destroys what a call is about while that is on its way: as soon
+// as it hears that the worker begins or is through, from the inside of an
+// earlier call, whoever makes that, or from the inside of this one. The driver
+// refuses it then. Nobody looks at what is gone, nothing stays behind, and what
+// is kept track of here is as it has to be.
+void queued_vanishing(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle;
+   enum : UINT { Promised, Renewed, Order, Stream, Declare, Issue, Waiting, records, // These are written down.
+                 Plain = records, Locked, Ask, Destroy, DropQuery, DropDeclaration, kinds };
+   enum : UINT { Begins, Restarts, Earlier, Behind, inRecord, // While there is no room for it, or
+                 Closed = inRecord, EarlierClosed, BehindClosed, Before, After, occasions }; // on the way to the driver.
+   const Corners memory = QueueFixture::corners(7);
+   const long allocations = allocations_before();
+   for (UINT all = 0; all < occasions * kinds; ++all) {
+      const UINT occasion = all / kinds, kind = all % kinds;
+      if ((occasion < inRecord && kind >= records) || (occasion == After && kind >= Destroy)) continue;
+      const bool query = kind == Issue || kind == Ask || kind == DropQuery, declaration = kind == Declare || kind == DropDeclaration;
+      {
+         QueueFixture f(granted);
+         CallQueue &calls = f.queue->calls;
+         stand_in_queries(f.legacy.graphics);
+         auto *const buffer = kind == Order ? f.buffer(6, true, 2) : f.buffer(triangle);
+         const HANDLE asked = make_query(f), declared = f.declare(1);
+         if (kind == Waiting || kind == Locked) {
+            f.lock(buffer, 0, triangle, kind == Waiting ? QueueFixture::Promise : QueueFixture::Plain);
+            CHECK(buffer->queued.waiting == (kind == Waiting));
+         }
+         f.finish();
+         UINT visits = 0;
+         const auto vanish = [&] {
+            ++visits;
+            if (query) drop_query(f, asked);
+            else if (declaration) CHECK(f.front.pfnDeleteVertexShaderDecl(f.handle, declared) == S_OK);
+            else f.destroy(buffer);
+         };
+         // One call waits, and there is no room for the next one.
+         calls.batchBytes = calls.wakeBytes = 1;
+         std::atomic<bool> inside{false};
+         switch (occasion) {
+         case Begins: f.beginning = vanish; f.expect(1); break;
+         case Restarts: case Closed: f.expect(1); CHECK(calls.push()); f.returning = vanish; break;
+         case Earlier: case EarlierClosed: f.then(vanish); break;
+         case Behind: case BehindClosed:
+            f.then([&] {
+               CHECK(calls.on_worker());
+               inside = true;
+               CallQueueTest::wait_until([&] { return CallQueueTest::wanted(calls); });
+               vanish();
+            });
+            CHECK(calls.push());
+            CallQueueTest::wait_until([&] { return inside.load(); });
+            break;
+         case Before: visitBefore = vanish; break;
+         case After: visitAfter = vanish; break;
+         }
+         if (occasion != Begins) calls.restartBytes = 1;
+         if (occasion >= inRecord) calls.open(false);
+         auto &direct = f.queue->direct;
+         HRESULT hr = S_OK;
+         switch (kind) {
+         case Promised: case Renewed: case Plain: {
+            Visited<&D3DDDI_DEVICEFUNCS::pfnLock>::install(direct);
+            D3DDDIARG_LOCK args{};
+            args.hResource = buffer;
+            args.Flags.NoOverwrite = kind == Promised;
+            args.Flags.Discard = kind == Renewed;
+            hr = f.front.pfnLock(f.handle, &args);
+            break;
+         }
+         case Waiting: case Locked:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnUnlock>::install(direct);
+            hr = f.try_unlock(buffer);
+            break;
+         case Stream:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnSetStreamSource>::install(direct);
+            hr = f.set_stream(buffer, 0, 12, 1);
+            break;
+         case Order:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnSetIndices>::install(direct);
+            hr = f.set_indices(buffer);
+            break;
+         case Declare:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnSetVertexShaderDecl>::install(direct);
+            hr = f.front.pfnSetVertexShaderDecl(f.handle, declared);
+            break;
+         case Issue: {
+            Visited<&D3DDDI_DEVICEFUNCS::pfnIssueQuery>::install(direct);
+            D3DDDIARG_ISSUEQUERY args{asked, {}};
+            args.Flags.End = 1;
+            hr = f.front.pfnIssueQuery(f.handle, &args);
+            break;
+         }
+         case Ask: {
+            Visited<&D3DDDI_DEVICEFUNCS::pfnGetQueryData>::install(direct);
+            DWORD pixels = 0;
+            const D3DDDIARG_GETQUERYDATA args{asked, &pixels};
+            hr = f.front.pfnGetQueryData(f.handle, &args);
+            break;
+         }
+         case Destroy:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnDestroyResource>::install(direct);
+            hr = f.front.pfnDestroyResource(f.handle, buffer);
+            break;
+         case DropQuery:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnDestroyQuery>::install(direct);
+            hr = f.front.pfnDestroyQuery(f.handle, asked);
+            break;
+         case DropDeclaration:
+            Visited<&D3DDDI_DEVICEFUNCS::pfnDeleteVertexShaderDecl>::install(direct);
+            hr = f.front.pfnDeleteVertexShaderDecl(f.handle, declared);
+            break;
+         }
+         CHECK(visits == 1 && hr == (occasion == After ? S_OK : E_INVALIDARG) && calls.idle());
+         f.beginning = f.returning = nullptr;
+         calls.batchBytes = 1u << 20; // From here on the worker hears of nothing.
+         calls.wakeBytes = calls.restartBytes = 1u << 30;
+         calls.open(true);
+         // No call waits any more if one which had waited has brought that about.
+         const bool late = occasion == Earlier || occasion == Behind || occasion == EarlierClosed || occasion == BehindClosed;
+         CHECK(calls.open() == !late);
+         // Nothing counts as locked: a draw takes along what it reads.
+         CHECK(f.front.pfnSetVertexShaderDecl(f.handle, f.declaration) == S_OK && f.set_memory(memory.data()) == S_OK);
+         f.show(0, 7);
+         CHECK(calls.idle() == late);
+         f.finish();
+         CHECK(f.draws == 1);
+         if (!query) drop_query(f, asked);
+      }
+      nothing_left(allocations);
+   }
+}
+
+// A lock which waits has other memory for its buffer, and a call before it
+// destroys that, or even puts another one into its place.
+void queued_orphans(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle;
+   UINT places = 0;
+   const long allocations = allocations_before();
+   for (UINT all = 0; all < 20; ++all) {
+      const bool worker = all & 1, replaced = all & 2;
+      {
+         QueueFixture f(granted);
+         auto *const buffer = f.buffer(triangle), *const other = f.buffer(triangle);
+         Surface *next = nullptr;
+         f.hold();
+         f.then([&] {
+            CHECK(f.queue->calls.on_worker() == worker);
+            f.destroy(buffer);
+            if (replaced) next = f.buffer(triangle);
+         });
+         // Locked and unlocked again and again, each time with memory of its own.
+         for (UINT i = 0; i < 3; ++i) {
+            f.put(f.lock(buffer, 0, triangle, QueueFixture::Renew), 1 + i);
+            f.unlock(buffer);
+         }
+         CHECK(f.held.load() && buffer->queued.stores == 3);
+         if (worker) f.let_go();
+         f.finish();
+         CHECK(!f.queue->calls.open());
+         if (next) {
+            // What comes to the same place gets the calls for the handle, but not the memory.
+            places += next == buffer;
+            CHECK(!next->locked && !next->queued.stores && next->queued.newest == next->bufferData());
+            for (UINT i = 0; i < triangle; ++i) CHECK(!next->bufferData()[i]);
+         }
+         f.put(f.lock(other, 0, triangle, QueueFixture::Renew), 9);
+         f.unlock(other);
+         CHECK(f.set_stream(other) == S_OK);
+         f.show(0, 9);
+         CHECK(f.draws == 1);
+      }
+      nothing_left(allocations);
+   }
+   std::printf("a buffer came to the place of another one %u times\n", places);
+}
+
+// What creates, destroys or locks something has to wait, if it comes from the
+// worker, until the application's thread is outside of the functions of the
+// queue: that looks at surfaces, queries and declarations without the turn. If
+// it waits for the turn itself nobody waits for the other.
+void queued_alone(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle;
+   enum : UINT { Outside, Inside, Nested, Wants, places };
+   for (UINT all = 0; all < 9 * places; ++all) {
+      const UINT kind = all / places, place = all % places;
+      QueueFixture f(granted);
+      CallQueue &calls = f.queue->calls;
+      stand_in_queries(f.legacy.graphics);
+      auto *const buffer = f.buffer(triangle), *const locked = f.buffer(triangle);
+      const HANDLE query = make_query(f), declaration = f.declare(1);
+      HANDLE other = nullptr;
+      f.lock(locked, 0, 0, QueueFixture::Plain);
+      f.finish();
+      std::atomic<bool> ready{false}, go{false}, done{false};
+      f.then([&] {
+         CHECK(calls.on_worker());
+         ready = true;
+         CallQueueTest::wait_until([&] { return go.load(); });
+         switch (kind) {
+         case 0: f.buffer(triangle); break;
+         case 1: f.destroy(buffer); break;
+         case 2: f.lock(buffer, 0, 0, QueueFixture::Plain); break;
+         case 3: f.unlock(locked); break;
+         case 4: f.declare(0); break;
+         case 5: CHECK(f.front.pfnDeleteVertexShaderDecl(f.handle, declaration) == S_OK); break;
+         case 6: other = make_query(f); break;
+         case 7: drop_query(f, query); break;
+         case 8: { D3DDDIARG_OPENRESOURCE none{}; CHECK(f.front.pfnOpenResource(f.handle, &none) != S_OK); break; }
+         }
+         done = true;
+      });
+      CHECK(calls.push());
+      CallQueueTest::wait_until([&] { return ready.load(); });
+      auto &mutex = f.queue->mutex;
+      auto *const by = place == Outside ? nullptr : mutex.enter(); // As all those functions begin.
+      auto *const again = place == Nested ? mutex.enter() : nullptr;
+      go = true;
+      if (place == Wants) {
+         calls.finish();
+         CHECK(done.load());
+      } else if (by) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(3));
+         CHECK(!done.load());
+      }
+      if (again) mutex.leave(again);
+      if (by) mutex.leave(by);
+      CallQueueTest::wait_until([&] { return done.load(); });
+      f.finish();
+      // Only what goes or changes ends the waiting of calls.
+      CHECK(calls.open() == (kind == 0 || kind == 4 || kind == 6 || kind == 8));
+      f.put(f.lock(f.buffer(triangle), 0, triangle, QueueFixture::Renew), 1);
+      if (kind != 7) drop_query(f, query);
+      if (other) drop_query(f, other);
+   }
+}
+
+// The same without any order, for a sanitizer: the worker creates objects while
+// the application's thread looks for others, and destroys one which that uses.
+void queued_visits(bool granted, uint32_t seed)
+{
+   constexpr UINT triangle = QueueFixture::triangle;
+   std::mt19937 random(seed);
+   const auto pick = [&](size_t count) { return UINT(random() % count); };
+   {
+      QueueFixture f(granted, S_OK, {64, 256, 5});
+      stand_in_queries(f.legacy.graphics);
+      // More than are remembered.
+      std::vector<Surface *> buffers(900);
+      std::vector<HANDLE> declarations(150), queries(20), created_queries;
+      for (auto &one : buffers) one = f.buffer(triangle);
+      for (UINT i = 0; i < declarations.size(); ++i) declarations[i] = f.declare(i % 4);
+      for (auto &one : queries) one = make_query(f);
+      UINT created = 0, byWorker = 0;
+      for (UINT i = 0; i < 3000; ++i) {
+         if (!pick(4)) f.then([&, kind = pick(3)] {
+            ++created;
+            byWorker += f.queue->calls.on_worker();
+            if (!kind) f.buffer(triangle);
+            else if (kind == 1) f.declare(0);
+            else created_queries.push_back(make_query(f));
+         });
+         CHECK(f.set_stream(buffers[pick(buffers.size())]) == S_OK);
+         CHECK(f.front.pfnSetVertexShaderDecl(f.handle, declarations[pick(declarations.size())]) == S_OK);
+         D3DDDIARG_ISSUEQUERY args{queries[pick(queries.size())], {}};
+         args.Flags.End = 1;
+         CHECK(f.front.pfnIssueQuery(f.handle, &args) == S_OK);
+         auto *const one = buffers[pick(buffers.size())];
+         f.lock(one, 0, triangle, pick(2) ? QueueFixture::Promise : QueueFixture::Renew);
+         f.unlock(one);
+      }
+      f.finish();
+      CHECK(f.queue->calls.open() && created > 500);
+      for (const auto *all : {&queries, &created_queries})
+         for (const HANDLE one : *all) drop_query(f, one);
+      std::printf("%u of %u objects created by the worker\n", byWorker, created);
+   }
+   const long allocations = allocations_before();
+   for (UINT round = 0; round < 60; ++round) {
+      {
+         QueueFixture f(granted, S_OK, {64, 64, 5});
+         stand_in_queries(f.legacy.graphics);
+         auto *const buffer = f.buffer(triangle), *const order = f.buffer(6, true, 2);
+         const HANDLE declaration = f.declare(1), query = make_query(f);
+         const UINT when = pick(40), kind = round % 4;
+         std::atomic<bool> gone{false};
+         UINT refused = 0;
+         for (UINT i = 0, after = 0; after < 5; ++i) {
+            if (i == when) f.then([&] {
+               switch (kind) {
+               case 0: f.destroy(buffer); break;
+               case 1: f.destroy(order); break;
+               case 2: CHECK(f.front.pfnDeleteVertexShaderDecl(f.handle, declaration) == S_OK); break;
+               case 3: drop_query(f, query); break;
+               }
+               gone = true;
+            });
+            after += gone.load();
+            // Until then the results depend on who is faster. Nothing is
+            // written into what is locked.
+            D3DDDIARG_ISSUEQUERY args{query, {}};
+            args.Flags.End = 1;
+            D3DDDIARG_LOCK lock{};
+            lock.hResource = buffer;
+            lock.Flags.NoOverwrite = pick(2);
+            lock.Flags.Discard = !lock.Flags.NoOverwrite;
+            const HRESULT results[]{f.set_stream(buffer), f.set_indices(order), f.front.pfnSetVertexShaderDecl(f.handle, declaration),
+                                    f.front.pfnIssueQuery(f.handle, &args), f.front.pfnLock(f.handle, &lock), f.try_unlock(buffer)};
+            for (const HRESULT hr : results) {
+               CHECK(hr == S_OK || hr == E_INVALIDARG);
+               refused += hr != S_OK;
+            }
+         }
+         f.finish();
+         CHECK(!f.queue->calls.open() && refused >= 5);
+         if (kind != 3) drop_query(f, query);
+      }
+      nothing_left(allocations);
+   }
 }
 
 // What the driver refuses leaves the former binding, as it knows at once.
@@ -2150,16 +2564,7 @@ void queued_queries(bool granted)
    static UINT asked;
    asked = 0;
    auto &graphics = f.legacy.graphics;
-   graphics.pfnCreateQuery = [](D3D10DDI_HDEVICE h, const D3D10DDIARG_CREATEQUERY *, D3D10DDI_HQUERY query, D3D10DDI_HRTQUERY) APIENTRY {
-      new (query.pDrvPrivate) Query{D(h)};
-   };
-   graphics.pfnDestroyQuery = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY { static_cast<Query *>(query.pDrvPrivate)->~Query(); };
-   graphics.pfnQueryBegin = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY {
-      static_cast<Query *>(query.pDrvPrivate)->state = QueryState::Active;
-   };
-   graphics.pfnQueryEnd = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY query) APIENTRY {
-      static_cast<Query *>(query.pDrvPrivate)->state = QueryState::Ended;
-   };
+   stand_in_queries(graphics);
    graphics.pfnQueryGetData = [](D3D10DDI_HDEVICE, D3D10DDI_HQUERY, void *data, UINT bytes, UINT) APIENTRY {
       const UINT64 count = 77;
       CHECK(bytes == sizeof(count) && !QueueFixture::current->announced);
@@ -2409,6 +2814,11 @@ void queued_device_contracts()
       queued_between(granted);
       queued_late_changes(granted);
       queued_decl_at_return(granted);
+      queued_decl_in_between(granted);
+      queued_vanishing(granted);
+      queued_orphans(granted);
+      queued_alone(granted);
+      for (uint32_t seed = 1; seed <= 3; ++seed) queued_visits(granted, seed);
       queued_refusals(granted);
       queued_without_worker(granted);
       queued_creation(granted);
