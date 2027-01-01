@@ -1921,7 +1921,7 @@ Check::draw(bool again)
    e.base = call_.base;
    e.start_instance = call_.start_instance;
    if (flushing_)
-      ddi.pfnFlush(h, 0);
+      device_->flush();
    if (plain && indexed)
       ddi.pfnDrawIndexed(h, e.call.count, e.call.first, e.base);
    else if (plain)
@@ -2072,7 +2072,7 @@ Check::step()
          if (FAILED(hr)) error("trim failed: 0x%08x", (unsigned)hr);
       }
       break;
-   case 37: if (chance(30)) ddi.pfnFlush(h, 0); break;
+   case 37: if (chance(30)) device_->flush(); break;
    case 38:
       if (chance(20)) {
          set_latency(pick(4));
@@ -2125,7 +2125,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
          /* Every other run destroys its objects while the last commands are
           * not even submitted. The GPU still needs all of them. */
          if (!failed() && seed % 2) {
-            d3d.ddi.pfnFlush(d3d.h, 0);
+            device.flush();
             healthy("the last flush");
             complete_submissions(0);
             for (auto &q : queries_)

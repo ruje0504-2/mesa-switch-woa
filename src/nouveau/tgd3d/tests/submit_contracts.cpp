@@ -32,8 +32,11 @@ template<typename T> T h(uintptr_t v) { return (T)v; }
 using Words = std::vector<uint32_t>;
 Words operator+(Words a, const Words &b) { a.insert(a.end(), b.begin(), b.end()); return a; }
 
-/* The context of the runtime's, which also presents, and that of the queue. */
+/* The context of the runtime's, which also presents, and that of the queue.
+ * The first one may also have to do for both. */
 enum Context { RUNTIME, QUEUE };
+bool one;
+Context working() { return one ? RUNTIME : QUEUE; }
 enum Fence { RENDER, INGRESS };
 constexpr uintptr_t DEVICE = 0x1000, CONTEXT = 0x2000, FENCE = 0x21, SEMAPHORE = 0x31;
 constexpr uint64_t ADDRESS = UINT64_C(0x3f0010000);
@@ -49,7 +52,8 @@ struct State {
     * (i)ndicates that the queue may begin, NVK (P)repares, the queue (W)aits
     * for the start, takes (C)ommands and (S)ignals the end, for which the
     * context of the runtime has to (g)ate. Also submissions by (N)VK, and when
-    * the CPU goes to sleep (Z). */
+    * the CPU goes to sleep (Z). With one context for all of that there is
+    * nothing to indicate, to wait for or to gate. */
    std::string calls;
    Device *dev = nullptr;
    char failing = 0;
@@ -101,6 +105,12 @@ struct State {
    }
 } s;
 
+std::string expected(std::string calls)
+{
+   if (one) calls.erase(std::remove_if(calls.begin(), calls.end(), [](char c) { return c == 'i' || c == 'W' || c == 'g'; }), calls.end());
+   return calls;
+}
+
 Context context_at(HANDLE handle)
 {
    CHECK(handle == h<HANDLE>(CONTEXT + RUNTIME) || handle == h<HANDLE>(CONTEXT + QUEUE));
@@ -111,8 +121,9 @@ HRESULT sync(Context context, char what, UINT count, const D3DKMT_HANDLE *handle
    CHECK(count == 1);
    const Fence fence = Fence(handles[0] - FENCE);
    /* Each of the four has one direction. */
-   CHECK(fence == ((context == RUNTIME) == (what == 's') ? INGRESS : RENDER));
-   if (s.fails(context == RUNTIME ? what == 's' ? 'i' : 'g' : what == 's' ? 'S' : 'W')) return s.failure;
+   CHECK(one ? context == RUNTIME && what == 's' && fence == RENDER :
+               fence == ((context == RUNTIME) == (what == 's') ? INGRESS : RENDER));
+   if (s.fails(context == working() ? what == 's' ? 'S' : 'W' : what == 's' ? 'i' : 'g')) return s.failure;
    s.steps[context].push_back({what, fence, values[0]});
    return S_OK;
 }
@@ -120,10 +131,10 @@ HRESULT sync(Context context, char what, UINT count, const D3DKMT_HANDLE *handle
 void callbacks(D3DDDI_DEVICECALLBACKS &cb)
 {
    cb.pfnCreateContextVirtualCb = [](HANDLE d, D3DDDICB_CREATECONTEXTVIRTUAL *a) APIENTRY -> HRESULT {
-      CHECK(d == h<HANDLE>(DEVICE)); a->hContext = h<HANDLE>(CONTEXT + QUEUE); ++s.contexts; return S_OK;
+      CHECK(d == h<HANDLE>(DEVICE) && !one); a->hContext = h<HANDLE>(CONTEXT + QUEUE); ++s.contexts; return S_OK;
    };
    cb.pfnDestroyContextCb = [](HANDLE, const D3DDDICB_DESTROYCONTEXT *a) APIENTRY -> HRESULT {
-      CHECK(context_at(a->hContext) == QUEUE && s.contexts--); return S_OK;
+      CHECK(context_at(a->hContext) == working() && s.contexts--); return S_OK;
    };
    cb.pfnCreateSynchronizationObject2Cb = [](HANDLE, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *a) APIENTRY -> HRESULT {
       CHECK(s.fences < 2); s.value[s.fences] = a->Info.MonitoredFence.InitialFenceValue;
@@ -152,7 +163,7 @@ void callbacks(D3DDDI_DEVICECALLBACKS &cb)
    };
    cb.pfnSubmitCommandCb = [](HANDLE d, const D3DDDICB_SUBMITCOMMAND *a) APIENTRY -> HRESULT {
       CHECK(d == h<HANDLE>(DEVICE) && a->Commands == ADDRESS && !a->Flags.Value && !a->Reserved);
-      CHECK(a->BroadcastContextCount == 1 && context_at(a->BroadcastContext[0]) == QUEUE && a->RenderCBSequence == ++s.sequence);
+      CHECK(a->BroadcastContextCount == 1 && context_at(a->BroadcastContext[0]) == working() && a->RenderCBSequence == ++s.sequence);
       tg_gpu_submit_request request;
       CHECK(a->PrivateDriverDataSize > sizeof(request));
       std::memcpy(&request, a->pPrivateDriverData, sizeof(request));
@@ -163,7 +174,7 @@ void callbacks(D3DDDI_DEVICECALLBACKS &cb)
       Part part = {Words(a->CommandLength / 4), {a->WrittenPrimaries, a->WrittenPrimaries + a->NumPrimaries}};
       std::memcpy(part.words.data(), static_cast<const BYTE *>(a->pPrivateDriverData) + sizeof(request), a->CommandLength);
       s.parts.push_back(std::move(part));
-      s.steps[QUEUE].push_back({'x', RENDER, 0});
+      s.steps[working()].push_back({'x', RENDER, 0});
       return S_OK;
    };
 }
@@ -185,13 +196,14 @@ void vulkan(VkDeviceApi &vk)
    vk.ResetCommandBuffer = [](VkCommandBuffer, VkCommandBufferResetFlags) VKAPI_CALL { CHECK(s.nvk); ++s.resets; return VK_SUCCESS; };
    vk.QueueSubmit2 = [](VkQueue queue, uint32_t count, const VkSubmitInfo2 *a, VkFence fence) VKAPI_CALL -> VkResult {
       CHECK(s.nvk && queue == h<VkQueue>(2) && count == 1 && !fence && a->commandBufferInfoCount == 1);
+      CHECK(!one || !a->waitSemaphoreInfoCount);
       if (s.fails('N')) return VK_ERROR_DEVICE_LOST;
       const auto add = [](char what, uint32_t n, const VkSemaphoreSubmitInfo *info) {
          for (uint32_t i = 0; i < n; ++i)
-            s.steps[QUEUE].push_back({what, Fence((uintptr_t)info[i].semaphore - SEMAPHORE), info[i].value});
+            s.steps[working()].push_back({what, Fence((uintptr_t)info[i].semaphore - SEMAPHORE), info[i].value});
       };
       add('w', a->waitSemaphoreInfoCount, a->pWaitSemaphoreInfos);
-      s.steps[QUEUE].push_back({'x', RENDER, 0});
+      s.steps[working()].push_back({'x', RENDER, 0});
       add('s', a->signalSemaphoreInfoCount, a->pSignalSemaphoreInfos);
       return VK_SUCCESS;
    };
@@ -224,8 +236,11 @@ struct Fixture {
       dev.interfaceVersion = D3D11_1_DDI_INTERFACE_VERSION;
       dev.vkdev = h<VkDevice>(1); dev.queue = h<VkQueue>(2);
       dev.presentLatency = 2; // Whatever the environment says.
-      dev.fence = h<VkSemaphore>(SEMAPHORE + RENDER); dev.ingress = h<VkSemaphore>(SEMAPHORE + INGRESS);
+      dev.fence = h<VkSemaphore>(SEMAPHORE + RENDER);
+      if (!one) dev.ingress = h<VkSemaphore>(SEMAPHORE + INGRESS);
       dev.hRTDevice.handle = h<HANDLE>(DEVICE); dev.hContext = h<HANDLE>(CONTEXT + RUNTIME);
+      dev.shareContext = one;
+      s.contexts = one; // That one will be the queue's, which destroys it.
       dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { ++s.errors; s.error = hr; };
       callbacks(dev.kt); vulkan(dev.vk);
 
@@ -234,8 +249,9 @@ struct Fixture {
       const wsi_win32_runtime &runtime = dev.runtimeTransport;
       CHECK(runtime.create_context(runtime.context, WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COMPUTE | WSI_WIN32_RUNTIME_COPY,
                                    &s.token) == VK_SUCCESS);
+      CHECK(dev.oneContext == one && s.contexts == 1 && dev.hContext == h<HANDLE>(CONTEXT + RUNTIME));
       dev.runtimeQueueAccepted = true;
-      for (auto &owner : dev.runtimeFenceOwners) CHECK(runtime.create_fence(runtime.context, 0, &owner) == VK_SUCCESS);
+      for (int i = 0; i < 2 - one; ++i) CHECK(runtime.create_fence(runtime.context, 0, &dev.runtimeFenceOwners[i]) == VK_SUCCESS);
       dev.runtimeFence = dev.runtimeFenceOwners[RENDER].handle; dev.runtimeIngress = dev.runtimeFenceOwners[INGRESS].handle;
       dev.runtimeFenceValue = dev.runtimeFenceOwners[RENDER].value;
       dev.vk.Binding.owner = dev.vk.Native.owner = dev.vkdev;
@@ -251,7 +267,7 @@ struct Fixture {
       const wsi_win32_runtime runtime = dev.runtimeTransport;
       for (auto &owner : dev.runtimeFenceOwners) runtime.release_fence(runtime.context, owner.token);
       CHECK(runtime.destroy_context(runtime.context, s.token) == VK_SUCCESS);
-      CHECK(runtime_queue_finish(&dev) == S_OK && !s.contexts && !s.fences);
+      CHECK(runtime_queue_finish(&dev) == S_OK && !s.contexts && !s.fences && !dev.oneContext && !dev.hContext == one);
    }
    Fixture(const Fixture &) = delete;
 
@@ -274,14 +290,16 @@ struct Fixture {
       s.nvk = true;
       return cmd_begin(&dev) != VK_NULL_HANDLE;
    }
-   bool submits(const char *calls)
+   bool submits(const char *all)
    {
+      const std::string calls = expected(all);
       const uint64_t before = dev.submitted;
       s.parts.clear();
       const HRESULT hr = flush(&dev, false);
-      if (hr != S_OK || s.calls != calls || dev.submitted != before + 1 || dev.gated != dev.submitted || dev.recording())
-         std::fprintf(stderr, "%08x after %s instead of %s\n", unsigned(hr), s.calls.c_str(), calls);
-      return s.take() == calls && hr == S_OK && dev.submitted == before + 1 && dev.gated == dev.submitted && !dev.recording() &&
+      const uint64_t gated = one ? 0 : dev.submitted;
+      if (hr != S_OK || s.calls != calls || dev.submitted != before + 1 || dev.gated != gated || dev.recording())
+         std::fprintf(stderr, "%08x after %s instead of %s\n", unsigned(hr), s.calls.c_str(), calls.c_str());
+      return s.take() == calls && hr == S_OK && dev.submitted == before + 1 && dev.gated == gated && !dev.recording() &&
              !dev.cmd && !dev.cmdHasWork && !dev.writtenCount && dev.sharedImages.empty() && !dev.stats.parts && !dev.stats.submission;
    }
 };
@@ -308,13 +326,13 @@ void order()
    CHECK(f.submits("iWCSg") && s.parts.size() == 1 && s.parts[0].words == BEGIN + words + END);
    s.work += 2; f.record(); CHECK(f.submits("iPWCSg"));
    f.record(); CHECK(f.submits("iWCSg") && dev.submitted == 4);
-   CHECK(flush(&dev, true) == S_OK && s.take().empty() && dev.gated == 4); // The last one is for everybody.
+   CHECK(flush(&dev, true) == S_OK && s.take().empty() && dev.gated == (one ? 0 : 4)); // The last one is for everybody.
 
    /* Something may come while NVK is at work, and is for the next time. */
    ++s.work; f.record();
    dev.vk.Native.prepare = [](VkQueue) VKAPI_CALL -> VkResult { s.calls += 'P'; s.work += s.work == 4; return VK_SUCCESS; };
    CHECK(f.submits("iPWCSg") && (f.record(), f.submits("iPWCSg")) && (f.record(), f.submits("iWCSg")));
-   CHECK(s.ends() && s.value[RENDER] == 7 && s.value[INGRESS] == 7 && !s.errors);
+   CHECK(s.ends() && s.value[RENDER] == 7 && s.value[INGRESS] == (one ? 0 : 7) && !s.errors);
 }
 
 /* A recording can have more words than a submission. None of these ends while
@@ -377,7 +395,7 @@ void primaries()
       const ImageStorage *const next = &image;
       CHECK(prepare_image_writes(&dev, &next, 1)); f.record(); image_use(&dev, image, true);
    }
-   CHECK(s.take() == "iWCSg" && s.parts.back().written == std::vector<uint32_t>(names.begin(), names.begin() + 16));
+   CHECK(s.take() == expected("iWCSg") && s.parts.back().written == std::vector<uint32_t>(names.begin(), names.begin() + 16));
    CHECK(f.submits("iWCSg") && s.parts[0].written == std::vector<uint32_t>(names.begin() + 16, names.end()) && s.ends());
 }
 
@@ -419,25 +437,26 @@ void failures()
    for (const Case &c : {Case{'i', 0, "i", false}, {'P', 0, "iP", true}, {'W', 0, "iPW", true}, {'C', 0, "iPWC", true}, {'C', 1, "iPWCC", true},
                          {'S', 0, "iPWCCCS", true}, {'g', 0, "iPWCCCSg", false}})
       for (const HRESULT failure : {E_FAIL, E_OUTOFMEMORY, D3DDDIERR_DEVICEREMOVED, E_INVALIDARG}) {
+         if (expected({c.call}).empty()) continue; // There is no such call.
          Fixture f; Device &dev = f.dev;
          const Short length(64);
          f.fill(); f.fill(); f.record();
          dev.framePools.push_back(h<VkDescriptorPool>(9));
          s.failing = c.call; s.after = c.after; s.failure = failure;
          const bool submitted = c.call == 'g';
-         CHECK(flush(&dev, false) == DXGI_ERROR_DEVICE_REMOVED && s.take() == c.calls);
+         CHECK(flush(&dev, false) == DXGI_ERROR_DEVICE_REMOVED && s.take() == expected(c.calls));
          CHECK(s.errors == 1 && s.error == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && dev.uncertainSubmit == c.uncertain);
          CHECK(dev.submitted == submitted && !dev.gated && dev.framePools.size() == 1 && dev.submittedCommands.empty());
          CHECK(s.ends() && s.value[RENDER] == submitted);
          /* That is the end of it. */
          CHECK(!cmd_mark(&dev) && FAILED(flush(&dev, false)) && FAILED(flush_present(&dev, nullptr)) && s.take().empty());
          /* Nobody knows what the GPU still does, until there is no context. */
-         s.nvk = true; CHECK(cleanup_idle(&dev) && s.contexts == !c.uncertain);
+         s.nvk = true; CHECK(cleanup_idle(&dev) && s.contexts == !c.uncertain && !dev.hContext == (one && c.uncertain));
       }
    /* Neither does anything once the context is gone. */
    Fixture f;
    f.record(); CHECK(runtime_queue_quiesce(&f.dev) == S_OK && !s.contexts);
-   CHECK(FAILED(flush(&f.dev, false)) && s.take() == "iP" && f.dev.uncertainSubmit && s.value[RENDER] == 0);
+   CHECK(FAILED(flush(&f.dev, false)) && s.take() == expected("iP") && f.dev.uncertainSubmit && s.value[RENDER] == 0);
 }
 
 /* Only the fence says that a submission is over, and nobody asks Vulkan. */
@@ -453,16 +472,16 @@ void completion()
       CHECK(wait_sequence(&dev, 2, TGD3D_WAIT_BACKPRESSURE) == S_OK && s.take().empty());
       CHECK(wait_sequence(&dev, 3, TGD3D_WAIT_BACKPRESSURE) == S_OK && s.take() == "Z" && s.value[RENDER] == 3);
       f.record(); // And if it is not submitted yet:
-      CHECK(wait_sequence(&dev, 5, TGD3D_WAIT_BACKPRESSURE) == S_OK && s.take() == "iWCSgZ" && s.value[RENDER] == 5);
+      CHECK(wait_sequence(&dev, 5, TGD3D_WAIT_BACKPRESSURE) == S_OK && s.take() == expected("iWCSgZ") && s.value[RENDER] == 5);
 
       /* Frames wait for the one before the last. */
       for (unsigned i = 0; i < 4; ++i) {
-         f.record(); CHECK(flush_present(&dev, nullptr) == S_OK && s.take() == (i < 2 ? "iWCSg" : "iWCSgZ"));
+         f.record(); CHECK(flush_present(&dev, nullptr) == S_OK && s.take() == expected(i < 2 ? "iWCSg" : "iWCSgZ"));
          CHECK(s.value[RENDER] == (i < 2 ? 5 : 4 + i));
       }
       /* An application which does not wait for anything has to, sometime. */
       const uint64_t done = s.value[RENDER];
-      do { f.record(); CHECK(flush(&dev, true) == S_OK && dev.submitted <= done + 9); } while (s.take() == "iWCSg");
+      do { f.record(); CHECK(flush(&dev, true) == S_OK && dev.submitted <= done + 9); } while (s.take() == expected("iWCSg"));
       CHECK(dev.submitted == done + 9 && s.value[RENDER] == done + 1 && s.ends() && !s.errors);
    }
    for (const unsigned times : {0u, 1u, 29u, 30u}) { // seconds
@@ -528,10 +547,10 @@ void ordinary()
       s.value[RENDER] = 1; CHECK(FAILED(wait_sequence(&dev, 2, TGD3D_WAIT_BACKPRESSURE)) && waits == 1 && s.take().empty());
    }
    CHECK(asked == 4);
-   /* Nor can it be done without one of the fences. */
+   /* Nor can it be done without one of the fences, if it takes both. */
    {
       Fixture f([](Device &dev) { dev.runtimeIngress = 0; });
-      CHECK(!f.dev.nativeQueue.context);
+      CHECK(!f.dev.nativeQueue.context == !one);
    }
    static void *token;
    Fixture f([](Device &dev) { token = std::exchange(dev.runtimeFenceOwners[RENDER].token, nullptr); });
@@ -542,15 +561,18 @@ void ordinary()
 
 void submit_contracts()
 {
-   order();
-   parts();
-   primaries();
-   mixed();
-   failures();
-   completion();
-   ordinary();
-   std::puts("PASS: submissions without NVK's queue: order of the calls, words and requests, more than one part, written primaries, "
-             "what NVK prepares, one timeline with its own, every failure, completion by the fence alone, and the ordinary way where "
-             "something is missing (CPU control)");
+   for (const bool context : {false, true}) {
+      one = context;
+      order();
+      parts();
+      primaries();
+      mixed();
+      failures();
+      completion();
+      ordinary();
+   }
+   std::puts("PASS: submissions without NVK's queue, in a context of its own and in the one which presents: order of the calls, words and "
+             "requests, more than one part, written primaries, what NVK prepares, one timeline with its own, every failure, completion by "
+             "the fence alone, and the ordinary way where something is missing (CPU control)");
 }
 #endif

@@ -951,6 +951,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("the driver has mapped memory %" PRIu64 " times", kernel_counters.maps);
    if (!check->failed() && (native.submits ? t.alone && !kernel_counters.submits : kernel_counters.submits != 0))
       check->error("%" PRIu64 " submissions without NVK", kernel_counters.submits);
+   if (!check->failed() && t.submissions && native.one_context != !kernel_counters.gates)
+      check->error("the GPU has to wait %" PRIu64 " times with %s", kernel_counters.gates, native.one_context ? "one context" : "two contexts");
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
@@ -958,7 +960,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("draws recorded without NVK %" PRIu64 "; draws of one word %" PRIu64 " in %" PRIu64 " packets, others without a macro %" PRIu64
           "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
    printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
-   printf("submissions of the driver's own %" PRIu64 "\n", kernel_counters.submits);
+   printf("submissions of the driver's own %" PRIu64 "; contexts %" PRIu64 ", signals in them %" PRIu64 ", waits %" PRIu64 "\n",
+          kernel_counters.submits, kernel_counters.contexts, kernel_counters.signals, kernel_counters.gates);
    printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
    printf("allocations %" PRIu64 ", mapped without NVK %" PRIu64 "; allocated by NVK %" PRIu64 "\n", kernel_counters.allocations,
           kernel_counters.maps, driver_allocations);

@@ -495,14 +495,16 @@ HRESULT runtime_device_create(Device *dev)
        !cb.pfnMakeResidentCb || !cb.pfnMapGpuVirtualAddressCb || !cb.pfnFreeGpuVirtualAddressCb ||
        !cb.pfnWaitForSynchronizationObjectFromCpuCb || !cb.pfnLock2Cb || !cb.pfnUnlock2Cb)
       return DXGI_ERROR_UNSUPPORTED;
-   /* NVK's kernel context is invisible to the D3D runtime. The runtime
-    * needs a context of its own for implicit synchronization and Present. */
+   /* The D3D runtime needs a context for implicit synchronization and Present.
+    * It can be that of NVK's queue as well, see runtime_queue_prepare(), and
+    * then has to be good for everything which that does. */
    HRESULT hr;
    HANDLE handle = nullptr;
    if (modern) {
       D3DWDDM2_0DDICB_CREATECONTEXTVIRTUAL context = {};
       context.EngineAffinity = 1;
-      context.ContextTypeFlags = D3DWDDM2_0DDI_CONTEXTTYPE_3D | D3DWDDM2_0DDI_CONTEXTTYPE_COPY;
+      context.ContextTypeFlags = D3DWDDM2_0DDI_CONTEXTTYPE_3D | D3DWDDM2_0DDI_CONTEXTTYPE_COPY |
+                                 (dev->shareContext ? D3DWDDM2_0DDI_CONTEXTTYPE_COMPUTE : 0);
       hr = dev->createContextVirtual(dev->hRTCoreLayer, &context);
       handle = context.hContext;
    } else {

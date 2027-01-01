@@ -341,6 +341,17 @@ struct VulkanAdapter {
 
 disk_cache *create_shader_cache(const VkPhysicalDeviceShaderObjectPropertiesEXT &properties);
 
+/* Every process asks for all of the paths which consist of GM20B's commands
+ * and shaders or of its kernel driver's contexts, and NVK grants them for that
+ * chip. Each can be left out for comparisons: any value but 1 does that. A
+ * variable with nothing in it is like none. */
+inline bool gm20b_requested(const wchar_t *variable)
+{
+   wchar_t setting[2] = {};
+   const DWORD length = GetEnvironmentVariableW(variable, setting, 2);
+   return !length || (length == 1 && setting[0] == L'1');
+}
+
 }
 
 #endif

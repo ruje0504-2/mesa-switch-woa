@@ -16,6 +16,21 @@ static_assert(CommandMemory::PIECE_WORDS * sizeof(uint32_t) == TG_GPU_SUBMIT_MAX
               CommandMemory::HEADER_WORDS * sizeof(uint32_t) ==
                  sizeof(tg_gpu_submit_request) + sizeof(tg_gpu_submit_indirect));
 
+/* This blocks until the context is through with everything it has got. */
+static HRESULT close_context(Device *dev, HANDLE &context)
+{
+   D3DDDICB_DESTROYCONTEXT args = {}; args.hContext = context;
+   const HRESULT hr = dev->kt.pfnDestroyContextCb(dev->hRTDevice.handle, &args);
+   trace(TGD3D_TRACE_RUNTIME_TRANSPORT, hr, UINT64_C(2) << 32, reinterpret_cast<uintptr_t>(context));
+   if (FAILED(hr)) return hr; // preserve the handle for a later finish
+   if (dev->hContext == context) {
+      dev->hContext = nullptr;
+      dev->oneContext = false;
+   }
+   context = nullptr;
+   return hr;
+}
+
 struct RuntimeSubmitContext {
    RuntimeSubmitContext *next = nullptr;
    HANDLE handle = nullptr;
@@ -96,11 +111,8 @@ static VkResult destroy_context(void *opaque, void *token)
    c->closing = true;
    c->released = true;
    if (c->handle) {
-      D3DDDICB_DESTROYCONTEXT args = {}; args.hContext = c->handle;
-      const HRESULT hr = state->device->kt.pfnDestroyContextCb(state->device->hRTDevice.handle, &args);
-      trace(TGD3D_TRACE_RUNTIME_TRANSPORT, hr, UINT64_C(2) << 32, reinterpret_cast<uintptr_t>(c->handle));
-      if (FAILED(hr)) return result(hr); // preserve the handle for a later finish
-      c->handle = nullptr;
+      const HRESULT hr = close_context(state->device, c->handle);
+      if (FAILED(hr)) return result(hr);
    }
    AcquireSRWLockExclusive(&state->lock);
    auto **link = &state->contexts;
@@ -123,8 +135,13 @@ static VkResult create_context(void *opaque, uint32_t types, void **token)
    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
    trace(TGD3D_TRACE_RUNTIME_TRANSPORT, E_PENDING, (UINT64_C(1) << 32) | types, 0);
    Device *dev = state->device;
-   HRESULT hr;
-   if (dev->interfaceVersion != D3DWDDM2_0_DDI_INTERFACE_VERSION) {
+   HRESULT hr = S_OK;
+   /* The queue which draws gets the context which presents, and nobody has to
+    * care for the order of the two. From now on it is one of these here. */
+   const bool shared = dev->shareContext && !dev->oneContext && dev->hContext && (types & WSI_WIN32_RUNTIME_3D);
+   if (shared) {
+      c->handle = dev->hContext;
+   } else if (dev->interfaceVersion != D3DWDDM2_0_DDI_INTERFACE_VERSION) {
       // The D3D9 and older D3D10/11 DDIs use the kernel callback on hRTDevice.
       // GM20B routes graphics, compute and copies to node 0, engine mask 1.
       D3DDDICB_CREATECONTEXTVIRTUAL args = {};
@@ -140,7 +157,7 @@ static VkResult create_context(void *opaque, uint32_t types, void **token)
    trace(TGD3D_TRACE_RUNTIME_TRANSPORT, hr, (UINT64_C(1) << 32) | types, reinterpret_cast<uintptr_t>(c->handle));
    if (!c->handle) { delete c; return FAILED(hr) ? result(hr) : VK_ERROR_INITIALIZATION_FAILED; }
    AcquireSRWLockExclusive(&state->lock);
-   bool duplicate = c->handle == state->device->hContext;
+   bool duplicate = !shared && c->handle == dev->hContext;
    for (auto *existing = state->contexts; existing; existing = existing->next)
       duplicate |= existing->handle == c->handle;
    if (duplicate) {
@@ -154,6 +171,7 @@ static VkResult create_context(void *opaque, uint32_t types, void **token)
       destroy_context(state, c); // retain a partial handle if its cleanup also fails
       return result(hr);
    }
+   dev->oneContext |= shared;
    *token = c;
    return VK_SUCCESS;
 }
@@ -464,11 +482,8 @@ static VkResult quiesce(void *opaque)
       ContextCall call(state, c, true);
       c->closing = true;
       if (!c->handle) continue;
-      D3DDDICB_DESTROYCONTEXT args = {}; args.hContext = c->handle;
-      const HRESULT hr = state->device->kt.pfnDestroyContextCb(state->device->hRTDevice.handle, &args);
-      trace(TGD3D_TRACE_RUNTIME_TRANSPORT, hr, UINT64_C(2) << 32, reinterpret_cast<uintptr_t>(c->handle));
-      if (SUCCEEDED(hr)) c->handle = nullptr;
-      else status = result(hr);
+      const HRESULT hr = close_context(state->device, c->handle);
+      if (FAILED(hr)) status = result(hr);
    }
    return status;
 }

@@ -49,13 +49,15 @@ struct Callbacks {void *pfnCreateContextVirtualCb,*pfnDestroyContextCb,*pfnSubmi
  *pfnSignalSynchronizationObjectFromGpuCb,*pfnWaitForSynchronizationObjectFromCpuCb,*pfnSignalSynchronizationObjectFromCpuCb;};
 struct Caps{bool formatA8;};
 static unsigned vk_calls,late_calls;static bool adopted;static VkResult vk_result;static HRESULT context_result;
+static bool requested,shares;static unsigned contexts;
+static bool gm20b_requested(const wchar_t *variable){assert(!wcscmp(variable,L"TGD3D_GM20B_CONTEXT"));return requested;}
 struct Adapter{struct Vk {VkResult createDevice(void**,int*,void**,wsi_win32_runtime *p){++vk_calls;adopted=p!=nullptr;return vk_result;}}vk;};
 struct Device {Adapter *adapter;Callbacks kt;unsigned interfaceVersion;bool nvk;
  struct {void *handle;}hRTDevice,hRTCoreLayer;void *createContextVirtual;
  RuntimeQueueState *runtimeQueue{};wsi_win32_runtime runtimeTransport{};void *vkdev{},*queue{};int vk{};
- bool runtimeQueueAccepted{},hasA8{};Caps *caps;};
+ bool runtimeQueueAccepted{},hasA8{},shareContext{},oneContext{};Caps *caps;};
 template<class... T>static void trace(T...){}
-static HRESULT runtime_device_create(Device*){return context_result;}
+static HRESULT runtime_device_create(Device *d){shares=d->shareContext;++contexts;return context_result;} // its context has to suit both
 static HRESULT sync_create(Device*){++late_calls;return S_OK;}
 static HRESULT cmd_create(Device*){++late_calls;return S_OK;}
 static HRESULT device_layouts_create(Device*){++late_calls;return S_OK;}
@@ -88,10 +90,19 @@ int main(){unsigned checks=0;
   HRESULT h=initialize_graphics_device(&d,true,true);assert(h==(failure==0?E_FAIL:failure==1?E_OUTOFMEMORY:DXGI_ERROR_UNSUPPORTED));
   assert(!late_calls);delete d.runtimeQueue;++checks;
  }
- printf("PASS: %u production queue-admission/initialization controls; optional DDI11 fallback, complete shared ownership, mandatory callback and GPU errors preserved (host only)\n",checks);
+ // NVK's queue may have the runtime's context if it is one of the runtime's at all, and nobody has switched that off.
+ for(unsigned i=0;i<8;++i){
+  Adapter a;Caps caps{true};Device d{};d.adapter=&a;d.caps=&caps;d.interfaceVersion=1;d.hRTDevice.handle=&d;
+  const bool queue=i&1;d.nvk=i&2;requested=i&4;
+  d.kt={(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1};
+  context_result=S_OK;vk_result=VK_SUCCESS;contexts=0;shares=i!=7;
+  assert(initialize_graphics_device(&d,queue,true)==S_OK && contexts==1); // another driver than NVK has its own queue
+  assert(shares==(i==7) && d.shareContext==shares && !d.oneContext);delete d.runtimeQueue;++checks;
+ }
+ printf("PASS: %u production queue-admission/initialization controls; optional DDI11 fallback, complete shared ownership, mandatory callback and GPU errors preserved, one context only if it is wanted (host only)\n",checks);
 }
 '''
 with tempfile.TemporaryDirectory()as tmp:
- out=Path(tmp);c=out/'test.cpp';c.write_text('#include <initializer_list>\n'+shim+prepare+initialize+tests)
+ out=Path(tmp);c=out/'test.cpp';c.write_text('#include <initializer_list>\n#include <cwchar>\n'+shim+prepare+initialize+tests)
  subprocess.run(['c++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(c),'-o',str(out/'test')],check=True)
  subprocess.run([str(out/'test')],check=True)

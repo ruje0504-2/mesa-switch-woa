@@ -9,9 +9,11 @@
  * are the best pass and vary by some percent. The time is only indicative.
  * Unavailable hardware counters are reported as n/a.
  * --calls lists the calls into NVK per operation instead, those of Vulkan and
- * of its interfaces for tgd3d, their sum, how many bytes went into mapped GPU
- * memory and how many were read back from it: that memory is write-combined on
- * Windows, where reading it is very slow, but ordinary cached memory here. No GPU runs anything, so none of this says
+ * of its interfaces for tgd3d, their sum, and those of the runtime for the
+ * GPU's contexts: submissions, signals and waits, and waits of the CPU. Also
+ * how many bytes went into mapped GPU memory and how many were read back from
+ * it: that memory is write-combined on Windows, where reading it is very slow,
+ * but ordinary cached memory here. No GPU runs anything, so none of this says
  * anything about frame rates.
  *
  * With TGD3D_BENCH_WORK=n the application has something else to do after each
@@ -142,6 +144,7 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
          if (pass == 2) {
             reset_call_counts();
             memory_counters = {};
+            kernel_counters = {};
          }
          const uint64_t t0 = Counter::nanoseconds(), c0 = cycles.value(), i0 = instructions.value();
          const uint64_t w0 = Counter::nanoseconds(CLOCK_MONOTONIC);
@@ -168,6 +171,9 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
          uint64_t all = 0;
          for (unsigned n = 0; n < entries; n++) all += calls[n].calls;
          printf(" all %.2f", double(all) / c.ops);
+         const KernelCounters &k = kernel_counters;
+         printf(" runtime %.2f: submit %.2f signal %.2f wait %.2f cpu %.2f;", double(k.submits + k.signals + k.gates + k.cpu_waits) / c.ops,
+                double(k.submits) / c.ops, double(k.signals) / c.ops, double(k.gates) / c.ops, double(k.cpu_waits) / c.ops);
          for (unsigned n = 0; n < entries; n++)
             if (calls[n].calls * 20 >= c.ops) printf(" %s %.2f", calls[n].name, double(calls[n].calls) / c.ops);
          printf("\n");

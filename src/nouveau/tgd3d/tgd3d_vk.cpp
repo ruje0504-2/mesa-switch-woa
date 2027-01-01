@@ -599,16 +599,7 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    }
    nvk_tgd3d_gm20b_shader_api shader_api = {};
    nvk_tgd3d_gm20b_shader_query shader_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_SHADER_QUERY_MESA};
-   /* Every process asks for all of these paths, and NVK grants them for the
-    * chips whose commands and shaders they consist of. Each can be left out for
-    * comparisons: any value but 1 does that. A variable with nothing in it
-    * is like none. */
-   auto request_gm20b = [](const wchar_t *name) {
-      wchar_t setting[2] = {};
-      const DWORD length = GetEnvironmentVariableW(name, setting, 2);
-      return !length || (length == 1 && setting[0] == L'1');
-   };
-   if (nvk && request_gm20b(L"TGD3D_GM20B_UAM")) {
+   if (nvk && gm20b_requested(L"TGD3D_GM20B_UAM")) {
       shader_api.version = NVK_TGD3D_GM20B_SHADER_VERSION;
       shader_api.size = sizeof(shader_api);
       shader_api.program_size = sizeof(tgd3d_gm20b_program);
@@ -629,7 +620,7 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    }
    nvk_tgd3d_gm20b_draw_api gm20b = {};
    nvk_tgd3d_gm20b_draw_query draw_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_GM20B_DRAW_QUERY_MESA};
-   if (nvk && request_gm20b(L"TGD3D_GM20B_DRAW")) {
+   if (nvk && gm20b_requested(L"TGD3D_GM20B_DRAW")) {
       gm20b.version = NVK_TGD3D_GM20B_DRAW_VERSION;
       gm20b.size = sizeof(gm20b);
       draw_query.api = &gm20b;
@@ -638,7 +629,7 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    }
    nvk_tgd3d_native_api native = {};
    nvk_tgd3d_native_query native_query = {VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA};
-   if (nvk && request_gm20b(L"TGD3D_GM20B_STATE")) {
+   if (nvk && gm20b_requested(L"TGD3D_GM20B_STATE")) {
       native.version = NVK_TGD3D_NATIVE_VERSION;
       native.size = sizeof(native);
       native.macros = NVK_MME_COUNT;
@@ -722,11 +713,11 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
        native.get_queue && native.prepare &&
        api->Gm20bDraw.owner == *device && api->Binding.owner == *device) {
       api->Native = native;
-      api->NativeBatch = request_gm20b(L"TGD3D_GM20B_BATCH");
-      api->NativeCommands = request_gm20b(L"TGD3D_GM20B_COMMANDS");
-      api->NativeCopies = request_gm20b(L"TGD3D_GM20B_COPIES");
-      api->NativeMemory = request_gm20b(L"TGD3D_GM20B_MEMORY");
-      api->NativeSubmit = request_gm20b(L"TGD3D_GM20B_SUBMIT");
+      api->NativeBatch = gm20b_requested(L"TGD3D_GM20B_BATCH");
+      api->NativeCommands = gm20b_requested(L"TGD3D_GM20B_COMMANDS");
+      api->NativeCopies = gm20b_requested(L"TGD3D_GM20B_COPIES");
+      api->NativeMemory = gm20b_requested(L"TGD3D_GM20B_MEMORY");
+      api->NativeSubmit = gm20b_requested(L"TGD3D_GM20B_SUBMIT");
    }
    return VK_SUCCESS;
 }

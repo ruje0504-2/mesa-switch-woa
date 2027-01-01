@@ -152,6 +152,93 @@ static void final_queue_owner(FinalQueueState state)
    delete dev;
 }
 
+/* The queue which draws gets the context which presents, if it may have it.
+ * From then on that is the queue's, until the end of both. */
+static void shared_context()
+{
+   constexpr UINT EVERYTHING = WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COMPUTE | WSI_WIN32_RUNTIME_COPY;
+   static const HANDLE SHARED = reinterpret_cast<HANDLE>(0x3000);
+   static UINT destroyed, commands, signals;
+   static D3DDDI_DEVICECALLBACKS others;
+   enum class End { Destroyed, Quiesced, CloseFailed, NotTaken, Last };
+   for (UINT end = 0; end < UINT(End::Last); ++end) {
+      Device dev; callbacks(&dev, 0);
+      dev.shareContext = true;
+      destroyed = commands = signals = 0;
+      others = dev.kt;
+      dev.kt.pfnDestroyContextCb = [](HANDLE h, const D3DDDICB_DESTROYCONTEXT *a) APIENTRY -> HRESULT {
+         if (a->hContext != SHARED) return others.pfnDestroyContextCb(h, a);
+         CHECK(h == reinterpret_cast<HANDLE>(0x1000) && !destroyed);
+         if (failClose) return D3DDDIERR_DEVICEREMOVED;
+         ++destroyed; return S_OK;
+      };
+      dev.kt.pfnSubmitCommandCb = [](HANDLE, const D3DDDICB_SUBMITCOMMAND *a) APIENTRY -> HRESULT {
+         CHECK(a->BroadcastContextCount == 1 && a->BroadcastContext[0] == SHARED && a->RenderCBSequence == ++commands); return S_OK;
+      };
+      dev.kt.pfnSignalSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *a) APIENTRY -> HRESULT {
+         CHECK(a->hContext == SHARED && a->ObjectCount == 1); ++signals; return S_OK;
+      };
+      wsi_win32_runtime a = {};
+      CHECK(runtime_queue_prepare(&dev, &a) == S_OK);
+      void *copy = nullptr, *graphics = nullptr, *second = nullptr, *none = nullptr;
+      CHECK(a.create_context(a.context, WSI_WIN32_RUNTIME_COPY, &copy) == VK_SUCCESS && liveContexts == 1 && !dev.oneContext);
+      if (End(end) != End::NotTaken) {
+         CHECK(a.create_context(a.context, EVERYTHING, &graphics) == VK_SUCCESS && graphics && graphics != copy);
+         CHECK(liveContexts == 1 && dev.oneContext && dev.hContext == SHARED);
+         /* There is only one of it. */
+         CHECK(a.create_context(a.context, WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COPY, &second) == VK_SUCCESS && second != graphics);
+         CHECK(liveContexts == 2 && dev.oneContext && dev.hContext == SHARED);
+         reuseOriginal = true;
+         CHECK(a.create_context(a.context, WSI_WIN32_RUNTIME_COPY, &none) == VK_ERROR_INITIALIZATION_FAILED && !none);
+         reuseOriginal = false;
+         const UINT words[] = {1, 2};
+         wsi_win32_runtime_fence fence = {};
+         CHECK(a.create_fence(a.context, 0, &fence) == VK_SUCCESS);
+         const uint64_t value = 1;
+         for (UINT i = 1; i < 4; ++i) {
+            CHECK(a.submit(a.context, graphics, 0x20000, words, sizeof(words), 0, nullptr) == VK_SUCCESS && commands == i);
+            CHECK(a.gpu_sync(a.context, graphics, true, 1, &fence.handle, &value) == VK_SUCCESS && signals == i);
+         }
+         a.release_fence(a.context, fence.token);
+      }
+      const auto destroy = [&](void *token) { return !token || a.destroy_context(a.context, token) == VK_SUCCESS; };
+      const auto gone = [&] { return destroyed == 1 && !dev.hContext && !dev.oneContext; };
+      switch (End(end)) {
+      case End::Destroyed: /* As when the device cannot be created after all. */
+         CHECK(destroy(graphics) && gone() && destroy(second));
+         /* Another one is not the runtime's. */
+         CHECK(a.create_context(a.context, WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COPY, &graphics) == VK_SUCCESS && !dev.oneContext);
+         CHECK(liveContexts == 2 && destroy(graphics) && destroy(copy));
+         break;
+      case End::Quiesced:
+         CHECK(runtime_queue_quiesce(&dev) == S_OK && gone() && !liveContexts);
+         CHECK(destroy(graphics) && destroy(second) && destroy(copy));
+         break;
+      case End::CloseFailed:
+         failClose = true;
+         CHECK(runtime_queue_quiesce(&dev) == D3DDDIERR_DEVICEREMOVED && !destroyed && dev.hContext == SHARED && dev.oneContext);
+         CHECK(!destroy(graphics) && !destroy(second) && !destroy(copy));
+         CHECK(runtime_queue_finish(&dev) == D3DDDIERR_DEVICEREMOVED && dev.runtimeQueue && dev.hContext == SHARED);
+         failClose = false;
+         break;
+      default:
+         CHECK(destroy(copy) && dev.hContext == SHARED && !dev.oneContext && !destroyed);
+      }
+      CHECK(runtime_queue_finish(&dev) == S_OK && !liveContexts && !liveFences);
+      CHECK(End(end) == End::NotTaken ? dev.hContext == SHARED : gone());
+      runtime_device_destroy(&dev);
+      CHECK(gone()); // Once, whoever had it.
+   }
+   /* Nobody asks for that. */
+   Device dev; callbacks(&dev, 0);
+   wsi_win32_runtime a = {};
+   void *graphics = nullptr;
+   CHECK(runtime_queue_prepare(&dev, &a) == S_OK);
+   CHECK(a.create_context(a.context, WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COPY, &graphics) == VK_SUCCESS && liveContexts == 1);
+   CHECK(!dev.oneContext && dev.hContext == SHARED && a.destroy_context(a.context, graphics) == VK_SUCCESS && !liveContexts);
+   CHECK(runtime_queue_finish(&dev) == S_OK && dev.hContext == SHARED);
+}
+
 void runtime_queue_contracts()
 {
    callerThread = GetCurrentThreadId();
@@ -337,6 +424,8 @@ void runtime_queue_contracts()
    for (auto state : {FinalQueueState::Drained, FinalQueueState::TokenHeld,
                       FinalQueueState::CloseFailed, FinalQueueState::CloseRecovered})
       final_queue_owner(state);
+   shared_context();
    std::puts("PASS: D3D11 DestroyDevice retains the queue owner on incomplete finish and releases a drained queue");
+   std::puts("PASS: the queue takes over the context which presents, if it may, and destroys it once (CPU callbacks; no GPU)");
    std::puts("PASS: runtime-owned WDDM2 and 11.1 contexts, Win7 D3D10 consumer, command payload/WrittenPrimaries, unchanged v2 indirect payload, per-context sequences, same-device GPU fences, retained import lifetime, bounded CPU waits, quiescence before release and partial/failed cleanup (CPU callbacks; no GPU)");
 }

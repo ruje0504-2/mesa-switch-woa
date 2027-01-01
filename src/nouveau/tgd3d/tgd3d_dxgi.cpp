@@ -338,7 +338,8 @@ static HRESULT APIENTRY PresentMultiplaneOverlay1(DXGI_DDI_ARG_PRESENTMULTIPLANE
    present.pDXGIContext = args->pDXGIContext;
    present.PresentPlaneCount = 1;
    present.ppPresentPlanes = planes;
-   /* Submit -> runtime GPU wait -> same-thread callback. Neither the shared
+   /* Submit -> runtime GPU wait -> same-thread callback. There is nothing to
+    * wait for if the submission is in that context too. Neither the shared
     * allocation nor its rendering fence is retired by accepting the Present.
     * Keep the context even for a disabled plane: runtime needs it to submit
     * the disable operation when no enabled allocation supplies a context. */

@@ -175,8 +175,9 @@ Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
 to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
 the macro, `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
 buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
-`TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers, and
-`TGD3D_GM20B_SUBMIT=0` has `vkQueueSubmit2` submit everything.
+`TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers,
+`TGD3D_GM20B_SUBMIT=0` has `vkQueueSubmit2` submit everything, and
+`TGD3D_GM20B_CONTEXT=0` gives its queue a context of its own.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -209,6 +210,12 @@ buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
   descriptors, more memory for local variables, and waiting for uploads. The
   fence is the runtime's, and it is read and waited for without NVK. This takes
   the runtime's contexts and fences. A queue of NVK's own has none of them.
+* That context is also the one with which the runtime presents, and with which
+  it signals and waits for applications. Then the GPU does all of it in the
+  order in which it was asked for. No submission has to wait for the runtime's
+  context to get there, and that one has nothing to wait for before Present.
+  `create_context()` in `../tgd3d_runtime_queue.cpp` hands it over to the
+  queue, which destroys it in the end.
 * With memory of its own tgd3d also counts samples and asks for the time.
   The GPU writes a `NativeReport` for each into a buffer of tgd3d's, which
   the CPU reads behind the fence of the submission. Its time is never zero

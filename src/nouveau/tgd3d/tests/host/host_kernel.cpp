@@ -35,9 +35,9 @@ void set(Fence *f, uint64_t value) { __atomic_store_n(&f->value, value, __ATOMIC
 /* Contexts                                                             */
 
 struct Step {
-   enum Kind { Wait, Signal, Work } kind;
+   enum Kind { Wait, Signal, Work, Runtime } kind;
    Fence *fence;
-   uint64_t value; /* the number of a submission for Work */
+   uint64_t value; /* the number of a submission for Work, and of the last one before it for Runtime */
 };
 struct Context {
    HANDLE device; /* null: not one of the runtime's */
@@ -54,6 +54,27 @@ Context &context(HANDLE h)
    const auto known = contexts.find(h);
    HOST_CHECK(known != contexts.end());
    return known->second;
+}
+
+/* The first submission which is not done yet. */
+uint64_t oldest_work()
+{
+   uint64_t oldest = submissions + 1;
+   for (const auto &c : contexts)
+      for (const Step &s : c.second.steps)
+         if (s.kind == Step::Work) { oldest = std::min(oldest, s.value); break; }
+   return oldest;
+}
+
+/* The last submission before the first thing which the runtime has asked for
+ * and not got yet. */
+uint64_t before_runtime()
+{
+   uint64_t first = UINT64_MAX;
+   for (const auto &c : contexts)
+      for (const Step &s : c.second.steps)
+         if (s.kind == Step::Runtime) { first = std::min(first, s.value); break; }
+   return first;
 }
 
 /* ------------------------------------------------------------------ */
@@ -114,10 +135,7 @@ void refresh(const Allocation &a)
 void take_offered()
 {
    if (offered.empty()) return;
-   uint64_t oldest = submissions + 1;
-   for (const auto &c : contexts)
-      for (const Step &s : c.second.steps)
-         if (s.kind == Step::Work) { oldest = std::min(oldest, s.value); break; }
+   const uint64_t oldest = oldest_work();
    offered.erase(std::remove_if(offered.begin(), offered.end(), [&](D3DKMT_HANDLE handle) {
       const auto a = allocations.find(handle);
       if (a == allocations.end() || !a->second.offered) return true;
@@ -247,13 +265,19 @@ void context_work(HANDLE h)
    ++outstanding;
    if (hooks.accepted) hooks.accepted(submissions);
 }
+void context_runtime(HANDLE h)
+{
+   context(h).steps.push_back({Step::Runtime, nullptr, submissions});
+   context(h).working = false;
+   complete_submissions(outstanding);
+}
 
 void complete_submissions(size_t owed)
 {
    const auto ready = [owed](const Step &s) {
       if (s.kind == Step::Work) return outstanding > owed;
       if (s.kind == Step::Wait && !reached(s.fence, s.value) && s.fence->wanted) s.fence->wanted(s.value);
-      return s.kind == Step::Signal || reached(s.fence, s.value);
+      return s.kind != Step::Wait || reached(s.fence, s.value);
    };
    for (bool more = true; more;) {
       more = false;
@@ -264,7 +288,9 @@ void complete_submissions(size_t owed)
             steps.pop_front();
             more = true;
             if (s.kind == Step::Signal) set(s.fence, s.value);
+            if (s.kind == Step::Runtime) HOST_CHECK(oldest_work() > s.value);
             if (s.kind != Step::Work) continue;
+            HOST_CHECK(s.value <= before_runtime()); /* and not the other way round either */
             if (hooks.completing) hooks.completing(s.value);
             --outstanding;
             take_offered();
@@ -394,6 +420,7 @@ HRESULT APIENTRY create_context(HANDLE h, D3DDDICB_CREATECONTEXTVIRTUAL *args)
    const FromDriver call(h);
    HOST_CHECK(!args->NodeOrdinal && args->EngineAffinity == 1);
    args->hContext = context_create(h);
+   ++kernel_counters.contexts;
    return S_OK;
 }
 HRESULT APIENTRY destroy_context(HANDLE h, const D3DDDICB_DESTROYCONTEXT *args)

@@ -83,6 +83,9 @@ template<typename Device> auto native_submits(const Device *dev, int) -> decltyp
    return dev->nativeQueue.context != nullptr;
 }
 template<typename Device> bool native_submits(const Device *, long) { return false; }
+/* Does the GPU work for it in the context with which the runtime presents? */
+template<typename Device> auto one_context(const Device *dev, int) -> decltype(bool(dev->oneContext)) { return dev->oneContext; }
+template<typename Device> bool one_context(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -179,6 +182,7 @@ protected:
       native_.copies |= native_copies(dev, 0);
       native_.maps |= native_maps(dev, 0);
       native_.submits |= native_submits(dev, 0);
+      native_.one_context |= one_context(dev, 0);
       native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
@@ -263,7 +267,7 @@ private:
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
    /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
-   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps, submits; } native_ = {};
+   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps, submits, one_context; } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;
