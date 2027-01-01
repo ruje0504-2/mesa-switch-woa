@@ -644,18 +644,18 @@ static void buffer_rename_contracts()
    auto *view = reinterpret_cast<View *>(viewBytes);
    create_buffer_srv11(&dev, a, view, 0, 32, DXGI_FORMAT_R32_UINT, 0);
    CHECK(!s.errors && a->views == view);
-   const VkBuffer original = a->slice.buffer();
+   const VkBuffer original = slice_buffer(&dev, a->slice);
    const uint64_t address = a->slice.address();
    uint32_t first = 0;
    CHECK(view_get_handle(view, 0, &first));
    CHECK(first && !a->slice.offset);
    a->sliceLastUse = ++dev.submitted;
-   CHECK(map(a, true) && a->slice.buffer() != original);
+   CHECK(map(a, true) && slice_buffer(&dev, a->slice) != original);
    s.render = dev.submitted; retire(&dev);
    CHECK(!s.buffers.count(uintptr_t(original)));
    s.nextBuffer = UINT(uintptr_t(original)) - 1;
    a->sliceLastUse = ++dev.submitted;
-   CHECK(map(a, true) && a->slice.buffer() == original && !a->slice.offset);
+   CHECK(map(a, true) && slice_buffer(&dev, a->slice) == original && !a->slice.offset);
    CHECK(a->slice.address() != address);
    uint32_t second = 0;
    CHECK(view_get_handle(view, 0, &second));
@@ -1180,7 +1180,7 @@ static void constants_replace_contract()
    stage.cbDirty |= 1 << 2; dev.submitted = 4;
    CHECK(replace(a, 0, 4096, 5) == S_OK && !dev.dirty && stage.cbDirty == (1 << 1 | 1 << 2) && a->sliceLastUse == 5);
    CHECK(bound.size() == 1 && bound[0].address == a->slice.address() && bound[0].size == 4096 && bound[0].slot == STAGE_VS * dev.caps->cbSlots);
-   CHECK(a->slice.address() == (uint64_t(uintptr_t(a->slice.buffer())) << 32) + a->slice.offset && !(a->slice.offset & 255));
+   CHECK(a->slice.address() == (uint64_t(uintptr_t(slice_buffer(&dev, a->slice))) << 32) + a->slice.offset && !(a->slice.offset & 255));
    stage.shader = nullptr; stage.cbDirty = 0;
    // The chunk learns of the last use with the next slice it gets back.
    CHECK(replace(a, 0, 32, 6) == S_OK && !dev.dirty && stage.cbDirty == 1 << 0 && bound.size() == 1);

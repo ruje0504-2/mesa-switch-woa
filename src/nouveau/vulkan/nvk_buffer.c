@@ -172,6 +172,9 @@ nvk_DestroyBuffer(VkDevice device,
    if (buffer->va != NULL)
       nvkmd_va_free(buffer->va);
 
+   if (buffer->foreign_mem != NULL)
+      nvkmd_mem_unref(buffer->foreign_mem);
+
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
 

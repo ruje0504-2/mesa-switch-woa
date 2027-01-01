@@ -23,6 +23,9 @@ typedef void (*nvk_stream_exec_fn)(void *data, uint32_t channel,
 void nvk_stream_set_exec(nvk_stream_exec_fn exec, void *data);
 void *nvk_stream_map(uint64_t va, uint64_t bytes);
 bool nvk_stream_mapped(uint64_t va, uint64_t end);
+/* Memory which somebody else than the driver has given an address.  Without
+ * one for the CPU there is nothing there any more. */
+void nvk_stream_bind(uint64_t va, uint64_t bytes, void *cpu);
 uint32_t nvk_stream_failures(void);
 
 #ifdef __cplusplus

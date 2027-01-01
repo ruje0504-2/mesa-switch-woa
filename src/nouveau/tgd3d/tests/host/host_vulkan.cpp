@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: MIT
  *
  * The layer between tgd3d and the NVK library of the same tree. Everything
- * passes straight through except what Windows provides around the driver: the
- * adapter LUID, the win32 semaphore extension and the monitored fences.
- * Submissions reach the real driver at once; when the fences signal is up to
- * the program, which makes work in flight reproducible.
+ * passes straight through except what NVK does with Windows around it: the
+ * adapter LUID, the win32 semaphore extension, memory of the runtime's and a
+ * context which comes from tgd3d. Submissions reach the real driver at once;
+ * when their context gets to them is up to the program, which makes work in
+ * flight reproducible.
  */
 #include "host_support.h"
+#include "vulkan/util/vk_internal_exts.h"
+#include "vulkan/util/vk_wsi_win32_memory.h"
 
-#include <deque>
 #include <dlfcn.h>
 #include <map>
 #include <mutex>
@@ -18,7 +20,7 @@
 
 namespace host {
 
-uint64_t submissions, counter_queries, counter_waits;
+uint64_t counter_queries, counter_waits, driver_allocations;
 Hooks hooks;
 MemoryCounters memory_counters;
 /* host_memory.cpp knows better where it is linked in. */
@@ -34,13 +36,15 @@ PFN_vkGetDeviceProcAddr driver_gdpa;
 PFN_vkQueueSubmit2 driver_submit;
 
 /* ------------------------------------------------------------------ */
-/* Fences                                                               */
+/* The context which the submissions go to                               */
 
-std::vector<Fence *> fences;
+HANDLE own_context; /* of NVK's, unless the runtime's device has one for it */
+wsi_win32_runtime transport;
+void *transport_context;
+HANDLE runtime_context;
 
-struct RenderWork {
+struct Batch {
    std::vector<std::pair<Fence *, uint64_t>> waits, signals;
-   uint64_t number = 0;
 
    bool can_signal(Fence *f, uint64_t value) const
    {
@@ -50,20 +54,19 @@ struct RenderWork {
       return value > f->queued;
    }
 };
-struct RuntimeWork { Fence *fence; uint64_t value; bool wait; };
-std::deque<RenderWork> render_queue;
-std::deque<RuntimeWork> runtime_queue;
 
-bool reached(const Fence *f, uint64_t value) { return f->value >= value; }
-
-void run_runtime_queue()
+/* As nvkmd_windows_queue.c has it done on a context of the runtime's. */
+void through_runtime(bool signal, const std::vector<std::pair<Fence *, uint64_t>> &list)
 {
-   while (!runtime_queue.empty()) {
-      const RuntimeWork &w = runtime_queue.front();
-      if (w.wait && !reached(w.fence, w.value)) return;
-      if (!w.wait) __atomic_store_n(&w.fence->value, w.value, __ATOMIC_RELEASE);
-      runtime_queue.pop_front();
+   if (list.empty()) return;
+   std::vector<uint32_t> handles;
+   std::vector<uint64_t> values;
+   for (const auto &l : list) {
+      handles.push_back(l.first->handle);
+      values.push_back(l.second);
    }
+   HOST_CHECK(transport.gpu_sync(transport.context, transport_context, signal, handles.size(), handles.data(),
+                                 values.data()) == VK_SUCCESS);
 }
 
 /* ------------------------------------------------------------------ */
@@ -119,38 +122,28 @@ VkResult VKAPI_PTR wait_semaphores(VkDevice, const VkSemaphoreWaitInfo *info, ui
 {
    ++counter_waits;
    HOST_CHECK(info->semaphoreCount == 1);
-   const Fence *fence = S(info->pSemaphores[0])->fence;
-   while (!reached(fence, info->pValues[0])) {
-      const size_t before = render_queue.size();
-      if (before) complete_submissions(before - 1);
-      if (!before || render_queue.size() == before) return VK_TIMEOUT;
-   }
-   return VK_SUCCESS;
+   Fence *fence = S(info->pSemaphores[0])->fence;
+   return fence_wait(fence, info->pValues[0]) ? VK_SUCCESS : VK_TIMEOUT;
 }
 VkResult VKAPI_PTR signal_semaphore(VkDevice, const VkSemaphoreSignalInfo *info)
 {
-   Fence *f = S(info->semaphore)->fence;
-   f->queued = std::max(f->queued, info->value);
-   __atomic_store_n(&f->value, info->value, __ATOMIC_RELEASE);
-   run_runtime_queue();
+   fence_signal(S(info->semaphore)->fence, info->value);
    return VK_SUCCESS;
 }
 VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *info, VkFence fence)
 {
    HOST_CHECK(count == 1 && !fence);
    if (take(Fault::SubmitLost)) return VK_ERROR_DEVICE_LOST;
-   RenderWork work;
+   Batch batch;
    for (uint32_t i = 0; i < info->waitSemaphoreInfoCount; i++) {
       const auto &w = info->pWaitSemaphoreInfos[i];
-      Fence *f = S(w.semaphore)->fence;
-      HOST_CHECK(w.value <= f->queued); /* or this queue would never run again */
-      work.waits.push_back({f, w.value});
+      batch.waits.push_back({S(w.semaphore)->fence, w.value});
    }
    for (uint32_t i = 0; i < info->signalSemaphoreInfoCount; i++) {
       const auto &s = info->pSignalSemaphoreInfos[i];
       Fence *f = S(s.semaphore)->fence;
-      HOST_CHECK(work.can_signal(f, s.value));
-      work.signals.push_back({f, s.value});
+      HOST_CHECK(batch.can_signal(f, s.value));
+      batch.signals.push_back({f, s.value});
    }
    VkSubmitInfo2 plain = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
    plain.commandBufferInfoCount = info->commandBufferInfoCount;
@@ -158,10 +151,16 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
    if (hooks.submitting && info->commandBufferInfoCount) hooks.submitting(info->pCommandBufferInfos[0].commandBuffer);
    const VkResult result = driver_submit(queue, 1, &plain, VK_NULL_HANDLE);
    if (result != VK_SUCCESS) return result;
-   for (const auto &signal : work.signals) signal.first->queued = signal.second;
-   work.number = ++submissions;
-   render_queue.push_back(std::move(work));
-   if (hooks.accepted) hooks.accepted(submissions);
+   if (runtime_context) {
+      through_runtime(false, batch.waits);
+      context_work(runtime_context);
+      through_runtime(true, batch.signals);
+   } else {
+      if (!own_context) own_context = context_create(nullptr);
+      for (const auto &w : batch.waits) context_wait(own_context, w.first, w.second);
+      context_work(own_context);
+      for (const auto &s : batch.signals) context_signal(own_context, s.first, s.second);
+   }
    complete_submissions(config.latency);
    return VK_SUCCESS;
 }
@@ -175,12 +174,31 @@ int64_t living_memory;
 PFN_vkAllocateMemory driver_allocate;
 PFN_vkFreeMemory driver_free;
 PFN_vkMapMemory driver_map;
+/* What NVK would import has the size of an allocation of the runtime's, which
+ * nobody but the GPU looks into. There is another one in its place here. */
+std::unordered_map<VkDeviceMemory, const wsi_win32_memory *> imports;
 VkResult VKAPI_PTR allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
    if (take(Fault::OutOfMemory)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   const VkResult result = driver_allocate(device, info, a, out);
+   VkMemoryAllocateInfo plain = *info;
+   const auto *owner = static_cast<const wsi_memory_allocate_info *>(info->pNext);
+   const bool import = owner && owner->sType == VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA && owner->win32_memory;
+   VkMemoryAllocateFlagsInfo address = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+   if (import) {
+      HOST_CHECK(owner->win32_memory->version == WSI_WIN32_MEMORY_VERSION && !owner->pNext &&
+                 info->allocationSize <= owner->win32_memory->size && backing(owner->win32_memory->allocation) == Backing::Usable);
+      address.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+      plain.pNext = &address;
+   }
+   const VkResult result = driver_allocate(device, &plain, a, out);
    if (config.count && result == VK_SUCCESS) memories[*out] = {info->allocationSize, 0};
    living_memory += result == VK_SUCCESS;
+   driver_allocations += result == VK_SUCCESS;
+   if (import && result == VK_SUCCESS) {
+      owner->win32_memory->retain(owner->win32_memory->context);
+      imports[*out] = owner->win32_memory;
+      *owner->win32_imported = true;
+   }
    return result;
 }
 void VKAPI_PTR free_memory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *a)
@@ -192,6 +210,11 @@ void VKAPI_PTR free_memory(VkDevice device, VkDeviceMemory memory, const VkAlloc
    }
    living_memory -= memory != VK_NULL_HANDLE;
    driver_free(device, memory, a);
+   if (const auto import = imports.find(memory); import != imports.end()) {
+      const wsi_win32_memory *owner = import->second;
+      imports.erase(import);
+      owner->release(owner->context);
+   }
 }
 VkResult VKAPI_PTR map_memory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **out)
 {
@@ -427,6 +450,26 @@ void VKAPI_PTR destroy_device(VkDevice device, const VkAllocationCallbacks *a)
    HOST_CHECK(!config.objects || !living_memory);
    destroy_marker(device);
    driver_destroy_device(device, a);
+   if (runtime_context)
+      HOST_CHECK(transport.destroy_context(transport.context, transport_context) == VK_SUCCESS);
+   runtime_context = nullptr;
+}
+
+/* A device which asks for it runs in a context of the runtime's, as on Windows. */
+VkResult accept_transport(const VkDeviceCreateInfo *info)
+{
+   for (auto *s = static_cast<const VkBaseInStructure *>(info->pNext); s; s = s->pNext) {
+      if (s->sType != VK_STRUCTURE_TYPE_WSI_WIN32_RUNTIME_DEVICE_INFO_MESA) continue;
+      const auto *offer = reinterpret_cast<const wsi_win32_runtime_device_info *>(s);
+      HOST_CHECK(!runtime_context && offer->runtime->version == WSI_WIN32_RUNTIME_VERSION);
+      transport = *offer->runtime;
+      const VkResult result = transport.create_context(transport.context,
+         WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COMPUTE | WSI_WIN32_RUNTIME_COPY, &transport_context);
+      if (result != VK_SUCCESS) return result;
+      runtime_context = newest_context();
+      *offer->accepted = true;
+   }
+   return VK_SUCCESS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -564,6 +607,13 @@ VkResult VKAPI_PTR create_device(VkPhysicalDevice physical, const VkDeviceCreate
       driver_submit = reinterpret_cast<PFN_vkQueueSubmit2>(driver_gdpa(*out, "vkQueueSubmit2"));
       if (hooks.transfer) create_marker(physical, *out);
       count_programs(info);
+      const VkResult accepted = accept_transport(info);
+      if (accepted != VK_SUCCESS) {
+         destroy_marker(*out);
+         reinterpret_cast<PFN_vkDestroyDevice>(driver_gdpa(*out, "vkDestroyDevice"))(*out, a);
+         *out = VK_NULL_HANDLE;
+      }
+      return accepted;
    }
    return result;
 }
@@ -630,65 +680,6 @@ bool mapped_gpu_memory(const void *address)
 
 const CallCount *call_counts(unsigned *count) { *count = CALLS; return counts; }
 void reset_call_counts() { for (auto &c : counts) c.calls = 0; }
-
-Fence *fence_create()
-{
-   auto *f = new Fence;
-   for (size_t i = 0; i < fences.size(); i++) {
-      if (!fences[i]) { fences[i] = f; f->handle = 0x40000000u + i; return f; }
-   }
-   f->handle = 0x40000000u + fences.size();
-   fences.push_back(f);
-   return f;
-}
-Fence *fence_from_handle(uint32_t handle)
-{
-   const uint32_t i = handle - 0x40000000u;
-   return i < fences.size() ? fences[i] : nullptr;
-}
-void fence_destroy(uint32_t handle)
-{
-   Fence *f = fence_from_handle(handle);
-   HOST_CHECK(f);
-   for (const auto &w : render_queue) {
-      for (const auto &p : w.waits) HOST_CHECK(p.first != f);
-      for (const auto &p : w.signals) HOST_CHECK(p.first != f);
-   }
-   for (const auto &w : runtime_queue) HOST_CHECK(w.fence != f);
-   fences[handle - 0x40000000u] = nullptr;
-   delete f;
-}
-void runtime_signal(uint32_t handle, uint64_t value)
-{
-   Fence *f = fence_from_handle(handle);
-   HOST_CHECK(f && value > f->queued);
-   f->queued = value;
-   runtime_queue.push_back({f, value, false});
-   run_runtime_queue();
-}
-void runtime_wait(uint32_t handle, uint64_t value)
-{
-   Fence *f = fence_from_handle(handle);
-   HOST_CHECK(f && value <= f->queued);
-   runtime_queue.push_back({f, value, true});
-   run_runtime_queue();
-}
-
-void complete_submissions(size_t owed)
-{
-   run_runtime_queue();
-   while (render_queue.size() > owed) {
-      const RenderWork &w = render_queue.front();
-      for (const auto &p : w.waits)
-         if (!reached(p.first, p.second)) return;
-      if (hooks.completing) hooks.completing(w.number);
-      for (const auto &p : w.signals)
-         __atomic_store_n(&p.first->value, p.second, __ATOMIC_RELEASE);
-      render_queue.pop_front();
-      run_runtime_queue();
-   }
-}
-size_t outstanding_submissions() { return render_queue.size(); }
 
 void inject(Fault kind, const char *entry, unsigned after)
 {

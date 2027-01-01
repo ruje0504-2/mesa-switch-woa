@@ -32,6 +32,7 @@ StreamCheck::StreamCheck(const char *log_path, StreamFault fault) : fault_(fault
          execute(n);
    };
    hooks.completing = [this](uint64_t n) { execute(n); };
+   hooks.mapped = nvk_stream_bind;
 }
 
 StreamCheck::~StreamCheck()
@@ -115,7 +116,7 @@ void
 StreamCheck::check_residency()
 {
    for (const Use &u : used_) {
-      switch (runtime_backing(u.runtime)) {
+      switch (backing(u.allocation)) {
       case Backing::Usable: break;
       case Backing::Evicted: error("the submission uses an evicted allocation of %s", u.what); break;
       case Backing::Offered: error("the submission uses an offered allocation of %s", u.what); break;
@@ -794,6 +795,7 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    streams_ = 0;
    late_ = false;
    set_latency(0);
+   kernel_config.reuse = seed % 2;
    references_ = module_references;
    by_threads_ = compiled[1];
    /* Now and then the runtime forbids threads, or the system has none or one. */
@@ -815,8 +817,8 @@ StreamCheck::end_pass()
             thread_handles.load(), module_references - references_);
    if (!failed() && !threads_allowed_ && !with_worker_ && compiled[1] != by_threads_)
       error("a device which may not have threads has used some");
-   if (!failed() && runtime_counters.allocations != runtime_counters.destroyed)
-      error("%" PRIu64 " runtime allocations leaked", runtime_counters.allocations - runtime_counters.destroyed);
+   if (!failed() && kernel_counters.allocations != kernel_counters.destroyed)
+      error("%" PRIu64 " allocations leaked", kernel_counters.allocations - kernel_counters.destroyed);
    if (flushing_)
       return;
    const StreamCounters &c = model_->counters;
@@ -931,6 +933,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    const auto &gpu = check->gpu_;
    if (!check->failed() && (native.copies ? gpu.transfers >= 1000 && !gpu.launches : gpu.launches != 0))
       check->error("%" PRIu64 " launches of the copy engine, and %" PRIu64 " transfers by NVK", gpu.launches, gpu.transfers);
+   if (!check->failed() && native.maps != (kernel_counters.maps != 0))
+      check->error("the driver has mapped memory %" PRIu64 " times", kernel_counters.maps);
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
@@ -939,6 +943,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
           "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
    printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
    printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
+   printf("allocations %" PRIu64 ", mapped without NVK %" PRIu64 "; allocated by NVK %" PRIu64 "\n", kernel_counters.allocations,
+          kernel_counters.maps, driver_allocations);
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
           compiled[1].load());
    check->report();

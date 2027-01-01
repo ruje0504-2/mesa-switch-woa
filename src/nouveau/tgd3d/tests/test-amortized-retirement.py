@@ -34,6 +34,7 @@ h_scope_slice = slice_between(tgd3d_h, "struct AmortizedToken {", "static inline
 h_deferred_slice = slice_between(tgd3d_h, "enum class DeferredType : uint8_t {", "/* Trim notifications can enter from a runtime worker")
 h_reserve_scope = slice_between(tgd3d_h, "struct DeferredReserveScope {", "void defer(")
 h_textures_changed = slice_between(tgd3d_h, "static inline void textures_changed(", "\n}\n", include_end=True)
+h_slice_buffer = slice_between(tgd3d_h, "VkBuffer chunk_buffer(Device *dev, Chunk *chunk);", "\n}\n", include_end=True)
 
 dev_flush = slice_between(device_cpp, "static void APIENTRY Flush(", "static void APIENTRY RelocateDeviceFuncs(")
 dev_amortized = slice_between(device_cpp, "void mark_amortized_processing(", "static void APIENTRY DestroyDevice(")
@@ -62,7 +63,7 @@ cmd_wait_sequence = slice_between(cmd_cpp, "HRESULT wait_sequence(Device *dev, u
 
 upload_funcs = upload_cpp[upload_cpp.index("enum : VkDeviceSize {"):upload_cpp.rindex("\n}")]
 
-res_image_storage = slice_between(resource_cpp, "HRESULT image_create(Device *dev, Resource *res)\n{", "/* ------------------------------------------------------------------ */\n/* Texel transfer helpers")
+res_image_storage = slice_between(resource_cpp, "static HRESULT place_image(", "/* ------------------------------------------------------------------ */\n/* Texel transfer helpers")
 res_retire_image = slice_between(resource_cpp, "static void retire_resource_image(", "static void resource_fail(")
 res_view_get = "\n".join((
     slice_between(draw_cpp, "bool srv_matches(", "\n}", include_end=True),
@@ -164,6 +165,7 @@ struct RECT { LONG left, top, right, bottom; };
 struct wchar_stub { wchar_stub(const wchar_t *) {} };
 
 constexpr HRESULT S_OK = 0;
+constexpr HRESULT S_FALSE = 1;
 constexpr HRESULT E_FAIL = (int32_t)0x80004005u;
 constexpr HRESULT E_INVALIDARG = (int32_t)0x80070057u;
 constexpr HRESULT E_OUTOFMEMORY = (int32_t)0x8007000Eu;
@@ -228,6 +230,7 @@ constexpr VkDeviceSize TG_GPU_MEMORY_BUDGET_BYTES = UINT64_C(256) * 1024 * 1024;
 constexpr UINT D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS = 0x10, D3D11_DDI_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS = 0x20,
                D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED = 0x40;
 using VkFlags = uint32_t;
+using VkBool32 = uint32_t;
 using VkBuffer = uintptr_t;
 using VkDeviceMemory = uintptr_t;
 using VkImage = uintptr_t;
@@ -462,10 +465,11 @@ enum {
    TGD3D_TRACE_RESOURCE_PHASE, TGD3D_TRACE_RESOURCE_SLICE_CACHE, TGD3D_TRACE_SUBMIT,
    TGD3D_TRACE_SUBMIT_PHASE, TGD3D_TRACE_CPU_WAIT_BEGIN,
    TGD3D_TRACE_CPU_WAIT, TGD3D_TRACE_COMPLETION_DEVICE, TGD3D_TRACE_COMPLETION_QUERY,
-   TGD3D_TRACE_TIMING_PRESENT, TGD3D_TRACE_PRESENT1_BATCH, TGD3D_TRACE_PRESENT1
+   TGD3D_TRACE_TIMING_PRESENT, TGD3D_TRACE_PRESENT1_BATCH, TGD3D_TRACE_PRESENT1, TGD3D_TRACE_RUNTIME_MEMORY
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_MEMORY 65
 #define TGD3D_TRACE_GM20B_COPIES 64
 #define TGD3D_TRACE_GM20B_COMMANDS 63
 #define TGD3D_TRACE_GM20B_BATCH 62
@@ -501,6 +505,7 @@ struct ImageStorage {
    uint32_t writtenAllocation = 0;
    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
    VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
+   Slice slice;
    bool win32ColorTarget = false;
    bool layoutReady = false;
    bool preinitialized = false;
@@ -555,7 +560,7 @@ struct View {
    Entry cache[4]{};
    VkImageViewCreateInfo info{};
    VkBufferView bufferView = VK_NULL_HANDLE;
-   VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
+   const Chunk *bufferViewChunk = nullptr;
    uint32_t bufferHandle = 0;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 64;
    VkFormat bufferFormat = VK_FORMAT_R8G8B8A8_UNORM;
@@ -572,13 +577,21 @@ struct Adapter {
    SRWLOCK teardownLock;
    Device *undrainedDevices = nullptr;
 };
-constexpr uint32_t NVK_TGD3D_NATIVE_HEADER = 1, NVK_TGD3D_NATIVE_ALONE = 2; /* as in vk_internal_exts.h */
+/* As in vk_internal_exts.h. */
+constexpr uint32_t NVK_TGD3D_NATIVE_HEADER = 1, NVK_TGD3D_NATIVE_ALONE = 2;
+struct nvk_tgd3d_native_memory { uint64_t size, alignment; uint32_t kind; };
 namespace gm20b {
 enum : uint32_t { WAIT_FOR_WRITES = 0x100, WAIT_FOR_ENGINES };
 constexpr uint32_t COPIES_DONE[4] = {0x200, 0x201, 0x202, 0x203};
 }
 struct VkDeviceApi {
-   struct { void (*append)(VkCommandBuffer, uint32_t *, uint32_t, uint32_t) = nullptr; } Native;
+   struct {
+      void (*append)(VkCommandBuffer, uint32_t *, uint32_t, uint32_t) = nullptr;
+      VkBool32 (*get_memory)(VkImage, nvk_tgd3d_native_memory *) = nullptr;
+      void (*place_image)(VkImage, uint64_t) = nullptr;
+      VkResult (*place_buffer)(VkBuffer, uint64_t) = nullptr;
+   } Native;
+   bool NativeMemory = false;
    struct { bool upload = false; } GmShader;
    struct {
       VkDevice owner = VK_NULL_HANDLE;
@@ -675,7 +688,7 @@ struct Device : DeviceSlot {
    bool barrierDedup = true;
    FrameCounters frame;
    uint64_t *runtimeFenceValue = nullptr;
-   bool runtimeQueueAccepted = false;
+   bool runtimeQueueAccepted = false, ownMemory = false;
    UINT writtenCount = 0;
    uint32_t writtenAllocations[16]{};
    uint64_t firstCommandQpc = 0;
@@ -723,8 +736,8 @@ struct Device : DeviceSlot {
    uint64_t completed();
 };
 
-static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8];
-static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount;
+static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8], memoryEvents[8];
+static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount, memoryEventCount;
 static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
    if (kind == TGD3D_TRACE_GM20B_NATIVE)
       nativeEvents[nativeEventCount++ % 8] = arg1;
@@ -734,6 +747,8 @@ static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0)
       commandEvents[commandEventCount++ % 8] = arg1;
    else if (kind == TGD3D_TRACE_GM20B_COPIES)
       copyEvents[copyEventCount++ % 8] = arg1;
+   else if (kind == TGD3D_TRACE_GM20B_MEMORY)
+      memoryEvents[memoryEventCount++ % 8] = arg1;
 }
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
@@ -770,7 +785,7 @@ void slices_retire(Device *dev, uint64_t done);
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT slice_map(Device *dev, Slice slice);
 HRESULT flush(Device *dev, bool waitForSpace);
-
+''' + h_slice_buffer + r'''
 static HRESULT resource_result(VkResult r) {
    return r == VK_SUCCESS ? S_OK : r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : DXGI_ERROR_DEVICE_REMOVED;
 }
@@ -801,6 +816,10 @@ static HRESULT runtime_destroy(RuntimeResource *r) {
 static HRESULT runtime_private_create(Device *, D3D10DDI_HRTRESOURCE, VkDeviceSize, RuntimeResource **out) {
    *out = new RuntimeResource(); (*out)->device_owned = true; return S_OK;
 }
+/* All of the memory is NVK's here, memory_contracts.cpp has the other kind. */
+static HRESULT runtime_memory_create(Device *, uint64_t, uint64_t, uint32_t, RuntimeResource **) { return S_FALSE; }
+static HRESULT runtime_memory_map(RuntimeResource *, uint8_t **) { std::abort(); }
+static uint64_t runtime_memory_address(const RuntimeResource *) { std::abort(); }
 static HRESULT runtime_bind_buffer(Device *, RuntimeResource *, VkBuffer, VkDeviceMemory *m) { *m = 0x900; return S_OK; }
 static HRESULT runtime_bind_image(Device *, RuntimeResource *, VkImage, VkDeviceMemory *m, uint32_t *w) {
    if (g_fail_runtime_bind) return E_OUTOFMEMORY;
@@ -1257,6 +1276,8 @@ int main() {
             dev.stats.nativeJoined = 2 * i;
             dev.native.copies = i != 0;
             dev.stats.nativeCopies = 8; dev.stats.otherCopies = 9;
+            dev.vk.NativeMemory = i != 0;
+            dev.stats.nativeMemories = 10; dev.stats.otherMemories = 11;
             if (!i) CHECK(flush(&dev, false) == S_OK);
          }
          CHECK(Present(&present) == S_OK);
@@ -1282,8 +1303,11 @@ int main() {
          /* Who recorded copies, if they need not be NVK's. Nothing runs on at the end. */
          CHECK(copyEventCount == unsigned(enabled) && (!enabled || copyEvents[0] == ((8ull << 32) | 9)));
          CHECK(!dev.native.copying && !dev.stats.nativeCopies && !dev.stats.otherCopies);
+         /* And who allocated memory, if it can be of another than NVK. */
+         CHECK(memoryEventCount == unsigned(enabled) && (!enabled || memoryEvents[0] == ((10ull << 32) | 11)));
+         CHECK(!dev.stats.nativeMemories && !dev.stats.otherMemories);
          dev.commands.destroy();
-         nativeEventCount = batchEventCount = commandEventCount = copyEventCount = 0;
+         nativeEventCount = batchEventCount = commandEventCount = copyEventCount = memoryEventCount = 0;
       }
       timingEnabled = false;
       CHECK(dev.chunks.size() == 1 && dev.idleDedicatedBytes);
@@ -1305,7 +1329,7 @@ int main() {
       dev.vk.Binding.owner = dev.vkdev;
       dev.vk.Binding.get_buffer_address = [](VkBuffer b) { return uint64_t(b) << 32; };
       CHECK(slice_alloc(&dev, 17u<<20, 16, &a) == S_OK && a.chunk->size == (20u<<20));
-      CHECK(a.chunk->address == uint64_t(a.buffer()) << 32);
+      CHECK(a.chunk->address == uint64_t(slice_buffer(&dev, a)) << 32);
       CHECK(slice_alloc(&dev, 32u<<20, 16, &b) == S_OK && b.chunk != a.chunk);
       slice_release(&dev, a, 1); // Current recording still owns it.
       slice_release(&dev, b, 0);

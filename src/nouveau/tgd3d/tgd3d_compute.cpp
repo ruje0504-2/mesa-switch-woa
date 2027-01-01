@@ -110,7 +110,7 @@ static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBindi
       const VkDeviceSize offset = stage.cbOffset[b.slot];
       data.buffer.range = VK_WHOLE_SIZE;
       if (res && res->slice && offset < res->size && stage.cbBytes[b.slot]) {
-         data.buffer = {res->slice.buffer(), res->slice.offset + offset,
+         data.buffer = {slice_buffer(dev, res->slice), res->slice.offset + offset,
                         std::min(stage.cbBytes[b.slot], res->size - offset)};
          buffer_use(dev, res);
       }
@@ -121,7 +121,7 @@ static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBindi
       w.pImageInfo = &data.image;
    } else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
       const View *view = uavs[b.slot];
-      data.buffer = view && view->counter ? VkDescriptorBufferInfo{view->counter.buffer(),view->counter.offset,4} :
+      data.buffer = view && view->counter ? VkDescriptorBufferInfo{slice_buffer(dev, view->counter),view->counter.offset,4} :
                                            VkDescriptorBufferInfo{VK_NULL_HANDLE,0,VK_WHOLE_SIZE};
       w.pBufferInfo = &data.buffer;
    } else {
@@ -270,7 +270,9 @@ void APIENTRY DispatchIndirect11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, 
          queries_dispatch(dev, true);
       }
       if (FAILED(dev->lost)) return;
-      dev->vk.CmdDispatchIndirect(cmd, args->slice.buffer(), args->slice.offset + offset);
+      const VkBuffer buffer = slice_buffer(dev, args->slice);
+      if (!buffer) return;
+      dev->vk.CmdDispatchIndirect(cmd, buffer, args->slice.offset + offset);
       buffer_written(dev); // Also marks work after the argument capture barrier.
       if (!capture) queries_dispatch(dev, false);
       buffer_use(dev, args);

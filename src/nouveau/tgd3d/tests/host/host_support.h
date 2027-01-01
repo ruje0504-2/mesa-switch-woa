@@ -83,23 +83,8 @@ struct MemoryCounters {
 extern MemoryCounters memory_counters;
 bool mapped_gpu_memory(const void *address);
 
-/* A monitored fence as the runtime hands it out: the CPU sees `value`. */
-struct Fence {
-   volatile uint64_t value = 0;
-   uint64_t queued = 0; /* last value something has promised to signal */
-   uint32_t handle = 0;
-};
-Fence *fence_create();
-Fence *fence_from_handle(uint32_t handle);
-void fence_destroy(uint32_t handle);
-/* The runtime's own queue. Operations take effect in order. */
-void runtime_signal(uint32_t handle, uint64_t value);
-void runtime_wait(uint32_t handle, uint64_t value);
-
-/* Completes everything but the newest `owed` submissions. */
-void complete_submissions(size_t owed);
-size_t outstanding_submissions();
-extern uint64_t submissions, counter_queries, counter_waits;
+extern uint64_t counter_queries, counter_waits;
+extern uint64_t driver_allocations; /* times NVK has allocated memory for the driver */
 
 /* A transfer tgd3d records. NVK runs those from memory to memory or to an
  * image as one compute dispatch each. What it does for the others is up to it,
@@ -126,6 +111,9 @@ struct Hooks {
    /* The fences of a submission are about to signal. Everything it uses has
     * to stay intact until then, so a program may run it as late as this. */
    std::function<void(uint64_t)> completing;
+   /* Memory of the driver's own which the GPU can reach from now on, or not
+    * any more if there is no address for the CPU. */
+   std::function<void(uint64_t address, uint64_t bytes, void *cpu)> mapped;
 };
 extern Hooks hooks;
 /* Whether one of the images which there are is what somebody looks for. This
@@ -137,7 +125,55 @@ enum class Fault { None, SubmitLost, CounterError, CounterRemoved, OutOfMemory }
 void inject(Fault fault, const char *entry = nullptr, unsigned after = 0);
 
 /* ------------------------------------------------------------------ */
-/* host_runtime.cpp                                                     */
+/* host_kernel.cpp                                                      */
+
+/* A monitored fence as the runtime hands it out: the CPU sees `value`. */
+struct Fence {
+   volatile uint64_t value = 0;
+   uint64_t queued = 0; /* last value something has promised to signal */
+   uint32_t handle = 0;
+   HANDLE device = nullptr; /* the runtime's, if it is one of its own */
+   std::function<void(uint64_t)> wanted; /* somebody waits for this value */
+};
+Fence *fence_create();
+Fence *fence_from_handle(uint32_t handle);
+void fence_destroy(uint32_t handle);
+void fence_signal(Fence *fence, uint64_t value); /* by the CPU */
+/* Has as much work done as it takes. False if nobody will signal that. */
+bool fence_wait(Fence *fence, uint64_t value);
+
+/* The GPU's contexts, for a device of the runtime or none. Each does one thing
+ * after the other. Work is a submission: the next one gets the next number. */
+HANDLE context_create(HANDLE device);
+HANDLE newest_context();
+void context_destroy(HANDLE context); /* when it is through with everything */
+void context_wait(HANDLE context, Fence *fence, uint64_t value);
+void context_signal(HANDLE context, Fence *fence, uint64_t value);
+void context_work(HANDLE context);
+extern uint64_t submissions;
+/* Completes everything but the newest `owed` submissions. */
+void complete_submissions(size_t owed);
+size_t outstanding_submissions();
+
+/* Set before a device is created, or while the driver is not at work. */
+enum class KernelCall { Allocate, MakeResident, Reserve, Map, Lock };
+struct KernelConfig {
+   bool reuse = false;    /* addresses which are free are the first to be used again */
+   uint64_t budget = 0;   /* more bytes than this are not resident without the driver having tried to do with less */
+   std::function<bool(KernelCall)> fail; /* true: there is no memory for this one */
+};
+extern KernelConfig kernel_config;
+struct KernelCounters {
+   uint64_t allocations = 0, destroyed = 0, residency = 0, over_budget = 0, evictions = 0, offers = 0;
+   uint64_t reservations = 0, maps = 0, frees = 0, paging = 0, cpu_waits = 0, gates = 0, signals = 0;
+};
+extern KernelCounters kernel_counters;
+/* What the GPU may do with an allocation right now. None at all belongs to the
+ * driver, and is always usable. */
+enum class Backing { Usable, Evicted, Offered, Destroyed };
+Backing backing(uint32_t allocation);
+/* Stops the program if there still is something of this device's. */
+void kernel_check_device(HANDLE device);
 
 /* Callback table of the kernel-mode thunks. */
 void fill_callbacks(D3DDDI_DEVICECALLBACKS *callbacks);
@@ -162,14 +198,9 @@ private:
    std::atomic<bool> m_allowed{false};
    std::atomic<int> m_inside{0};
 };
-struct RuntimeCounters {
-   uint64_t allocations = 0, destroyed = 0, residency_checks = 0, gates = 0, signals = 0;
-};
-extern RuntimeCounters runtime_counters;
-/* What the GPU may do with a runtime allocation right now. Allocations which
- * belong to the driver instead are null and always usable. */
-enum class Backing { Usable, Evicted, Offered, Destroyed };
-Backing runtime_backing(const tgd3d::RuntimeResource *resource);
+
+/* ------------------------------------------------------------------ */
+/* host_runtime.cpp                                                     */
 
 /* The GPU of a benchmark does nothing, but the results of queries have to be
  * there. One which the driver reads without Vulkan is if it has a time. To be

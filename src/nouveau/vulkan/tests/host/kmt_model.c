@@ -1668,6 +1668,45 @@ nvk_kmt_gpu_view(void *cpu)
    return cpu;
 }
 
+EXPORT bool
+nvk_kmt_create_foreign(uint64_t size, struct nvk_kmt_foreign *memory)
+{
+   struct tg_kmt_device device = {.budget = size};
+   struct tg_kmt_allocation allocation;
+   struct tg_kmt_va va;
+   *memory = (struct nvk_kmt_foreign) {0};
+   if (tg_kmt_allocate(&device, size, true, &allocation) < 0)
+      return false;
+   if (tg_kmt_reserve(&device, allocation.size, TG_KMT_PAGE_SIZE, 0, &va) < 0) {
+      tg_kmt_free(&device, &allocation);
+      return false;
+   }
+   if (tg_kmt_map(&device, &va, 0, &allocation, 0, allocation.size, 0, false) < 0 ||
+       tg_kmt_lock(&device, &allocation, &memory->cpu) < 0) {
+      tg_kmt_free_va(&device, &va);
+      tg_kmt_free(&device, &allocation);
+      return false;
+   }
+   memory->address = va.address;
+   memory->size = allocation.size;
+   memory->allocation = allocation.handle;
+   return true;
+}
+
+EXPORT void
+nvk_kmt_destroy_foreign(struct nvk_kmt_foreign *memory)
+{
+   struct tg_kmt_device device = {.allocated = memory->size};
+   struct tg_kmt_allocation allocation = {.handle = memory->allocation, .size = memory->size};
+   struct tg_kmt_va va = {
+      .address = memory->address, .size = memory->size, .reserved_base = memory->address, .reserved_size = memory->size,
+   };
+   tg_kmt_unlock(&device, &allocation);
+   tg_kmt_free_va(&device, &va);
+   tg_kmt_free(&device, &allocation);
+   *memory = (struct nvk_kmt_foreign) {0};
+}
+
 EXPORT uint32_t
 nvk_kmt_live_objects(void)
 {

@@ -138,13 +138,19 @@ enum class ChunkKind : uint8_t {
    Linear,    /* filled once, starts over when every slice is back */
    Dedicated, /* one slice */
    Slab,      /* slots of one size, each reused on its own */
-   Process,   /* one slice of ordinary memory, without a buffer; only the CPU reaches it */
+   Image,     /* one image, and the CPU does not reach it */
+   Process,   /* one slice of ordinary memory; only the CPU reaches it */
 };
 
+/* It has `memory` from NVK, along with `buffer`. Or it is an allocation of
+ * tgd3d's own, and then there is a buffer only once NVK needs one, see
+ * slice_buffer(). That allocation is `runtime` if the chunk belongs to one
+ * resource of the application, which can offer it, and otherwise `backing`. */
 struct Chunk {
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceMemory memory = VK_NULL_HANDLE;
    RuntimeResource *runtime = nullptr; // dedicated application backing, modern DDI only
+   RuntimeResource *backing = nullptr;
    uint8_t *cpu = nullptr;
    uint64_t address = 0;       /* on the GPU, with direct bindings only */
    VkDeviceSize size = 0;
@@ -182,7 +188,6 @@ struct Slice {
    VkDeviceSize size = 0;
    explicit operator bool() const { return chunk != nullptr; }
    uint8_t *cpu() const { return chunk->cpu + offset; }
-   VkBuffer buffer() const { return chunk->buffer; }
    uint64_t address() const { return chunk->address + offset; }
 };
 
@@ -199,7 +204,7 @@ enum class ResKind : uint8_t {
  * subresource of an image. */
 struct CopyRange {
    static constexpr uint64_t ANYTHING = ~uint64_t(0);
-   uint64_t object = 0; /* VkBuffer or VkImage */
+   uint64_t object = 0; /* Chunk or VkImage */
    uint32_t sub = 0;
    uint32_t begin[3] = {}, end[3] = {};
 };
@@ -207,8 +212,9 @@ struct CopyRange {
 /* Everything that DXGI identity rotation moves between two resources. */
 struct ImageStorage {
    VkImage image = VK_NULL_HANDLE;
-   VkDeviceMemory memory = VK_NULL_HANDLE;
+   VkDeviceMemory memory = VK_NULL_HANDLE; /* what NVK has mapped, and otherwise the image is placed */
    RuntimeResource *runtime = nullptr;   /* runtime-owned WDDM allocation */
+   Slice slice;                          /* or memory of nobody but the driver */
    uint32_t writtenAllocation = 0;      /* same backing, NVK submitting device's handle */
    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_COLOR_BIT;
    VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -315,7 +321,7 @@ struct View {
    /* Buffer SRV. Recreated when the buffer is renamed. */
    Slice counter;                    /* structured UAV's optional append/consume counter */
    VkBufferView bufferView = VK_NULL_HANDLE;
-   VkBuffer bufferViewBuffer = VK_NULL_HANDLE;
+   const Chunk *bufferViewChunk = nullptr;
    uint32_t bufferHandle = 0;
    VkDeviceSize bufferViewOffset = 0, bufferOffset = 0, bufferRange = 0;
    VkFormat bufferFormat = VK_FORMAT_UNDEFINED;
@@ -929,6 +935,7 @@ struct FrameStats {
     * between. */
    uint32_t commandWords = 0, commandGaps = 0;
    uint32_t nativeCopies = 0, otherCopies = 0; /* by the copy engine with words from here, and by NVK; also fills */
+   uint32_t nativeMemories = 0, otherMemories = 0; /* allocated and mapped from here, and by NVK; also its buffers */
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -1050,8 +1057,9 @@ struct Device : DeviceSlot {
     * and image_use(). `usedAbsent` lists the ones the recording uses. */
    bool residencyChanged = false;
    RuntimeResource *usedAbsent = nullptr;
+   bool ownMemory = false; /* runtime_memory_create() does it */
 
-   /* Host-visible storage */
+   /* Host-visible storage, and images of the driver's own */
    std::vector<Chunk *> chunks;
    Chunk *currentChunk = nullptr;       // transient and driver-internal uploads
    Chunk *currentStaticChunk = nullptr; // DEFAULT/IMMUTABLE buffer storage
@@ -1354,6 +1362,8 @@ HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slic
 HRESULT slice_alloc_lasting(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
 HRESULT process_slice_alloc(Device *dev, VkDeviceSize size, Slice *slice);
+/* For an image which needs this much. S_FALSE if NVK has to allocate it. */
+HRESULT image_slice_alloc(Device *dev, const nvk_tgd3d_native_memory &need, Slice *slice);
 bool slab_exchange(Device *dev, Slice *slice, uint64_t lastUse);
 HRESULT slice_map(Device *dev, Slice slice);
 void slice_unmap(Device *dev, Slice slice);
@@ -1362,6 +1372,13 @@ void slice_release(Device *dev, Slice slice, uint64_t lastUse);
 void slices_retire(Device *dev, uint64_t done);
 void upload_destroy(Device *dev);
 void upload_trim(Device *dev);
+/* What NVK calls the memory of a slice, for those of its commands which want a
+ * buffer. Null if there cannot be one: then the device is lost. */
+VkBuffer chunk_buffer(Device *dev, Chunk *chunk);
+static inline VkBuffer slice_buffer(Device *dev, const Slice &slice)
+{
+   return slice.chunk->buffer ? slice.chunk->buffer : chunk_buffer(dev, slice.chunk);
+}
 
 /* tgd3d_resource.cpp */
 HRESULT resource_result(VkResult result);
@@ -1543,6 +1560,14 @@ void runtime_copy_callbacks(D3DDDI_DEVICECALLBACKS *out, const D3DDDI_DEVICECALL
 void runtime_device_destroy(Device *dev);
 HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource,
                                 uint64_t bytes, RuntimeResource **out);
+/* An allocation at an address of its own, resident, for page table entries of
+ * this kind. NVK has nothing to do with it. S_FALSE if it is to do that
+ * instead: always if runtime_memory_usable() was false for Device::ownMemory,
+ * and from the first time on that the system refuses to do it like this. */
+bool runtime_memory_usable(const Device *dev);
+HRESULT runtime_memory_create(Device *dev, uint64_t bytes, uint64_t alignment, uint32_t kind, RuntimeResource **out);
+uint64_t runtime_memory_address(const RuntimeResource *resource);
+HRESULT runtime_memory_map(RuntimeResource *resource, uint8_t **cpu);
 bool runtime_requires_resource_lifetime(const RuntimeResource *resource);
 bool runtime_is_offered(const RuntimeResource *resource);
 HRESULT runtime_make_resident(Device *dev, RuntimeResource *resource);

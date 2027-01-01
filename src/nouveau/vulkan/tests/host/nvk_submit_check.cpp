@@ -7,6 +7,8 @@
  *  - Exactly the recorded commands arrive, in their order and not before what
  *    they wait for, and the KMD's own code admits them.
  *  - They don't take more submissions than necessary.
+ *  - Indirect calls also read what they need from memory which tgd3d has
+ *    mapped by itself, but only as long as the driver knows about it.
  *  - A kernel call which fails makes the Vulkan call fail, later ones don't
  *    get stuck, and nothing is left once the device is gone.
  *
@@ -16,6 +18,8 @@
 #include "kmt_model.h"
 #include "nvk_probe.h"
 #include "stream_shim.h"
+#include "nouveau/vulkan/nvk_mme_slots.h"
+#include "vulkan/util/vk_internal_exts.h"
 #include "vulkan/util/vk_wsi_win32_runtime.h"
 
 #define _Static_assert static_assert
@@ -222,6 +226,7 @@ public:
    }
 
    void shapes();
+   void foreign_memory();
    void recording_failures();
    void submission_failures();
    void device_failures();
@@ -241,13 +246,17 @@ private:
       return result;
    }
 
-   void set_arguments()
+   /* What indirect calls are going to read from now on: 64 times STEP bytes */
+   void set_arguments(VkBuffer buffer, uint32_t offset, void *map)
    {
+      arguments_ = buffer;
+      first_argument_ = offset;
       for (unsigned i = 0; i < 64; i++) {
          const uint32_t arguments[5] = {36, 1, 36 * i, 0, 0};
-         memcpy((char *)s_.geometry.map + ARGUMENTS + i * STEP, arguments, sizeof(arguments));
+         memcpy((char *)map + offset + i * STEP, arguments, sizeof(arguments));
       }
    }
+   void set_arguments() { set_arguments(s_.geometry.handle, ARGUMENTS, s_.geometry.map); }
 
    void begin(VkCommandBuffer cmd, VkCommandBufferUsageFlags usage = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
    {
@@ -291,7 +300,7 @@ private:
          if (i < direct)
             vk_.CmdDraw(cmd, 36, 1, 36 * i, 0);
          if (i < indirect)
-            vk_.CmdDrawIndirect(cmd, s_.geometry.handle, ARGUMENTS + i % 64 * STEP, 1, STEP);
+            vk_.CmdDrawIndirect(cmd, arguments_, first_argument_ + i % 64 * STEP, 1, STEP);
       }
       vk_.CmdEndRendering(cmd);
    }
@@ -304,7 +313,7 @@ private:
          if (i < direct)
             vk_.CmdDispatch(cmd, 8, 8, 1);
          if (i < indirect)
-            vk_.CmdDispatchIndirect(cmd, s_.geometry.handle, ARGUMENTS + i % 64 * STEP);
+            vk_.CmdDispatchIndirect(cmd, arguments_, first_argument_ + i % 64 * STEP);
       }
    }
 
@@ -380,6 +389,8 @@ private:
    wsi_win32_runtime_device_info info_ = {};
    const void *next_ = nullptr;
    scene s_ = {};
+   VkBuffer arguments_ = VK_NULL_HANDLE;
+   uint32_t first_argument_ = 0;
    Batch recorded_;
    Arrivals arrivals_;
    bool first_ = true;
@@ -529,6 +540,62 @@ Check::shapes()
    scene_destroy(&s_);
    NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device));
    nvk_host_destroy_device(&vk_);
+}
+
+/* A buffer of tgd3d's own, with arguments */
+void
+Check::foreign_memory()
+{
+   const uint32_t live = nvk_kmt_live_objects();
+   nvk_tgd3d_native_api native = {};
+   native.version = NVK_TGD3D_NATIVE_VERSION;
+   native.size = sizeof(native);
+   native.macros = NVK_MME_COUNT;
+   native.scratches = NVK_MME_NUM_SCRATCH;
+   const nvk_tgd3d_native_query query = {VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA, nullptr, &native};
+   info_.pNext = &query;
+   NVK_HOST_VK(create_device());
+   info_.pNext = nullptr;
+   NVK_HOST_CHECK(native.owner == vk_.device);
+   scene_create(&s_, &vk_, spirv_);
+   first_ = true;
+
+   VkBufferCreateInfo info = {};
+   info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+   info.size = 64 * STEP;
+   info.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+   VkBuffer buffer;
+   NVK_HOST_VK(vk_.CreateBuffer(vk_.device, &info, nullptr, &buffer));
+   for (const uint64_t address : {UINT64_C(4096), native.first_address - 4096, native.end_address - 2048,
+                                  native.end_address, UINT64_MAX - 4095}) {
+      if (native.place_buffer(buffer, address) != VK_ERROR_INVALID_EXTERNAL_HANDLE)
+         error("a buffer is at %" PRIx64 ", where the GPU has nothing", address);
+   }
+   nvk_kmt_foreign memory;
+   NVK_HOST_CHECK(nvk_kmt_create_foreign(info.size, &memory));
+   NVK_HOST_VK(native.place_buffer(buffer, memory.address));
+   set_arguments(buffer, 0, memory.cpu);
+   shape("8 indirect draws, tgd3d's memory", {record(1, [&](VkCommandBuffer cmd) { draws(cmd, 64, 8); })});
+   shape("8 indirect dispatches, the same", {record(1, [&](VkCommandBuffer cmd) { dispatches(cmd, 0, 8); })});
+
+   /* Nobody says that it still is there once the buffer is not. */
+   const Batch late = record(1, [&](VkCommandBuffer cmd) { draws(cmd, 0, 1); });
+   vk_.DestroyBuffer(vk_.device, buffer, nullptr);
+   arrivals_.clear();
+   const VkResult result = submit({late}, {}, VK_NULL_HANDLE);
+   if (result != VK_ERROR_DEVICE_LOST)
+      error("vkQueueSubmit2 returned %d for arguments in a buffer which is gone", result);
+   for (const auto &[context, got] : arrivals_.contexts) {
+      if (!got.arguments.empty())
+         error("the GPU gets arguments from a buffer which is gone");
+   }
+
+   discard();
+   scene_destroy(&s_);
+   nvk_host_destroy_device(&vk_);
+   nvk_kmt_destroy_foreign(&memory);
+   if (nvk_kmt_live_objects() != live)
+      error("%u kernel objects are left after memory of tgd3d's", nvk_kmt_live_objects() - live);
 }
 
 /* The memory for commands comes from the application's allocator. */
@@ -700,6 +767,8 @@ main(int argc, char **argv)
       check.shapes();
       if (counts)
          continue;
+      if (runtime)
+         check.foreign_memory();
       check.recording_failures();
       check.submission_failures();
       check.device_failures();

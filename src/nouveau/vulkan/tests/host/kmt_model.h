@@ -91,6 +91,15 @@ void *nvk_kmt_gpu_view(void *cpu);
 uint32_t nvk_kmt_live_objects(void);
 /* Contexts and fences as tgd3d supplies them from the D3D runtime. */
 const struct wsi_win32_runtime *nvk_kmt_runtime(void);
+/* Memory of the runtime's device, which tgd3d has allocated and mapped for the
+ * GPU without the driver.  False if there is not enough. */
+struct nvk_kmt_foreign {
+   uint64_t address, size;
+   void *cpu;
+   uint32_t allocation;
+};
+bool nvk_kmt_create_foreign(uint64_t size, struct nvk_kmt_foreign *memory);
+void nvk_kmt_destroy_foreign(struct nvk_kmt_foreign *memory);
 
 #ifdef __cplusplus
 }

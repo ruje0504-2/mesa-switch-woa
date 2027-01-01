@@ -1410,6 +1410,7 @@ static void retirement_oom_contract()
       dev.vk.DestroyBuffer = [](VkDevice, VkBuffer, const VkAllocationCallbacks *) VKAPI_CALL { ++buffersDestroyed; };
       Chunk *chunk = new Chunk();
       chunk->kind = ChunkKind::Dedicated;
+      chunk->buffer = handle<VkBuffer>(0x77);
       chunk->live = 2;
       dev.chunks.push_back(chunk);
       dev.submitted = 5;
@@ -3219,7 +3220,7 @@ static void direct_binding_contract()
       srv(0, &views[0]); CHECK(draw() && wrote({{first + 16, {0x1080}}}));
       shader(&more); CHECK(draw() && wrote({{first + 16, {0x80}}})); shader(&ps); CHECK(only(another) && draw() && wrote({}));
       /* A buffer can get other storage while no shader reads it. */
-      Chunk texelChunk; Resource texelBuffer; View texelView; texelBuffer.dev = texelView.dev = &dev;
+      Chunk texelChunk; Resource texelBuffer; View texelView; texelBuffer.dev = texelView.dev = &dev; texelChunk.buffer = handle<VkBuffer>(0x77);
       texelBuffer.kind = ResKind::Buffer; texelBuffer.size = 256; texelBuffer.slice = {&texelChunk, 0x100, 256}; texelView.res = &texelBuffer;
       texels.srvMask[0] = 1 << 4 | 1 << 0; texels.srvBufferMask[0] = 1 << 4; texels.srvKind[0] = 5; texels.usesTexelBuffers = true;
       texels.srvs_known(); CHECK(texels.srvWords == 1 && texels.srvFlat[0] == 1);
@@ -3833,6 +3834,10 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
          if (missing != 4) api->reserve = [](VkCommandBuffer, uint32_t) VKAPI_CALL {};
          if (missing != 5) api->append = [](VkCommandBuffer, uint32_t *, uint32_t, uint32_t) VKAPI_CALL {};
          if (missing != 6) api->get_level = [](VkImage, uint32_t, nvk_tgd3d_native_level *) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
+         if (missing != 8) api->get_memory = [](VkImage, nvk_tgd3d_native_memory *) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
+         if (missing != 9) api->place_image = [](VkImage, uint64_t) VKAPI_CALL {};
+         if (missing != 10) api->place_buffer = [](VkBuffer, uint64_t) VKAPI_CALL { return VK_ERROR_UNKNOWN; };
+         if (missing != 11) api->end_address = uint64_t(1) << 38; // or there is no room for anything
          break;
       }
       case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The other two depend on it.
@@ -3874,10 +3879,18 @@ public:
    void set(const wchar_t *value) const { CHECK(SetEnvironmentVariableW(name, value) || !value); }
 };
 
+/* What can be left out, and last what most of it depends on. */
+static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_GM20B_BATCH",
+                                           L"TGD3D_GM20B_COMMANDS", L"TGD3D_GM20B_COPIES", L"TGD3D_GM20B_MEMORY", L"TGD3D_DIRECT_BINDINGS"};
+constexpr int NAMES = int(std::size(names)), PATHS = NAMES - 1;
+struct Settings {
+   const Setting all[NAMES] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]),
+                               Setting(names[4]), Setting(names[5]), Setting(names[6]), Setting(names[7])};
+};
+
 static void switches()
 {
-   const Setting draw(L"TGD3D_GM20B_DRAW"), shader(L"TGD3D_GM20B_UAM"), state(L"TGD3D_GM20B_STATE"), batch(L"TGD3D_GM20B_BATCH"),
-                 commands(L"TGD3D_GM20B_COMMANDS"), copies(L"TGD3D_GM20B_COPIES"), bindings(L"TGD3D_DIRECT_BINDINGS");
+   const Settings settings;
    VulkanAdapter adapter;
    adapter.nvk = true;
    adapter.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
@@ -3893,15 +3906,20 @@ static void switches()
       VkQueue queue;
       CHECK(adapter.createDevice(&made, &api, &queue) == VK_SUCCESS && made == device);
    };
-   auto set = [&](const wchar_t *d, const wchar_t *s, const wchar_t *n, const wchar_t *p, const wchar_t *c, const wchar_t *e, const wchar_t *b) {
-      draw.set(d); shader.set(s); state.set(n); batch.set(p); commands.set(c); copies.set(e); bindings.set(b);
+   const auto set = [&](const wchar_t *const (&value)[PATHS], const wchar_t *bindings) {
+      for (int i = 0; i < PATHS; i++) settings.all[i].set(value[i]);
+      settings.all[PATHS].set(bindings);
+   };
+   // Only of what tgd3d records itself, and NVK need not know: draws of one word, memory for the commands, copies, and memory for anything else.
+   const auto parts = [](const VkDeviceApi &api) {
+      return std::array<bool, 4>{api.NativeBatch, api.NativeCommands, api.NativeCopies, api.NativeMemory};
    };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
-      for (int without = 0; without < 1 + 6 * 4; without++) { // Nothing, or one of the six in each way.
-         const wchar_t *value[6] = {on, on, on, on, on, on};
+      for (int without = 0; without < 1 + PATHS * 4; without++) { // Nothing, or one of them in each way.
+         const wchar_t *value[PATHS] = {on, on, on, on, on, on, on};
          if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
-         set(value[0], value[1], value[2], value[3], value[4], value[5], nullptr);
+         set(value, nullptr);
          for (int match = 0; match < 2; match++) {
             granted = match != 0;
             VkDeviceApi api;
@@ -3910,55 +3928,48 @@ static void switches()
             CHECK((api.Gm20bDraw.bind != nullptr) == (granted && asked[0]));
             CHECK((api.GmShader.upload != nullptr) == (granted && asked[1]));
             CHECK((api.Native.owner != nullptr) == (granted && asked[2] && asked[0])); // It writes where the draws do.
-            CHECK(api.NativeBatch == (api.Native.owner && value[3] == on)); // Only of these draws, and NVK need not know.
-            CHECK(api.NativeCommands == (api.Native.owner && value[4] == on)); // The same for where they are recorded,
-            CHECK(api.NativeCopies == (api.Native.owner && value[5] == on));   // and for who records copies there.
+            for (int i = 0; i < 4; i++) CHECK(parts(api)[i] == (api.Native.owner && value[3 + i] == on));
          }
       }
    }
    granted = true;
-   set(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, L"0"); // No buffers for the shaders.
+   constexpr std::array<bool, 4> nothing{};
+   set({}, L"0"); // No buffers for the shaders.
    VkDeviceApi unbound;
    open(unbound);
-   CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner && !unbound.NativeBatch &&
-         !unbound.NativeCommands && !unbound.NativeCopies);
-   set(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-   for (missing = 0; missing < 8; missing++) {
+   CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner && parts(unbound) == nothing);
+   set({}, nullptr);
+   for (missing = 0; missing < 12; missing++) {
       VkDeviceApi incomplete;
       open(incomplete);
-      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && !incomplete.NativeBatch && !incomplete.NativeCommands &&
-            !incomplete.NativeCopies);
+      CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && parts(incomplete) == nothing);
    }
    missing = -1;
    adapter.nvk = false; // Another driver is not asked.
    VkDeviceApi other;
    open(other);
-   CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner && !other.NativeBatch &&
-         !other.NativeCommands && !other.NativeCopies);
+   CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner && parts(other) == nothing);
 }
 
 /* The same whatever was set for this run, and that is still there after it. */
 static void contract()
 {
-   static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_GM20B_BATCH",
-                                              L"TGD3D_GM20B_COMMANDS", L"TGD3D_GM20B_COPIES", L"TGD3D_DIRECT_BINDINGS"};
-   const Variable outside[] = {variable(names[0]), variable(names[1]), variable(names[2]), variable(names[3]), variable(names[4]),
-                               variable(names[5]), variable(names[6])};
+   Variable outside[NAMES];
+   for (int i = 0; i < NAMES; i++) outside[i] = variable(names[i]);
    {
-      const Setting settings[] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]), Setting(names[4]),
-                                  Setting(names[5]), Setting(names[6])};
+      const Settings settings;
       const std::wstring much(1000, L'1');
       const wchar_t *const presets[] = {nullptr, L"", L"0", L"1", L"something else", much.c_str()};
       for (int first = 0; first < 6; first++) for (int step = 0; step < 3; step++) { // All alike or all different.
          const auto preset = [&](int i) { return presets[(first + i * step) % 6]; };
-         for (int i = 0; i < 7; i++) settings[i].set(preset(i));
+         for (int i = 0; i < NAMES; i++) settings.all[i].set(preset(i));
          switches();
-         for (int i = 0; i < 7; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
+         for (int i = 0; i < NAMES; i++) CHECK(variable(names[i]) == (preset(i) ? Variable(preset(i)) : Variable()));
       }
    }
-   for (int i = 0; i < 7; i++) CHECK(variable(names[i]) == outside[i]);
+   for (int i = 0; i < NAMES; i++) CHECK(variable(names[i]) == outside[i]);
    std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off, and packed draws, memory of their own "
-             "and copies in these; bindings, other drivers, refusals, incomplete interfaces and presets (CPU control)");
+             "and copies in these, and memory for what they use; bindings, other drivers, refusals, incomplete interfaces and presets (CPU control)");
 }
 }
 
@@ -4385,13 +4396,13 @@ static void input_buffers_contract()
          const auto stream = [&](UINT slot) -> Stream {
             const auto &b = bound[slot];
             if (!b.buffer || !b.buffer->slice || b.offset >= 256) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE, b.stride};
-            return {b.buffer->slice.buffer(), b.buffer->slice.offset + b.offset, 256 - b.offset, b.stride};
+            return {slice_buffer(&dev, b.buffer->slice), b.buffer->slice.offset + b.offset, 256 - b.offset, b.stride};
          };
          const bool indexed = pick(2), ready = dev.passReady && buffersOnly;
          bool changed = false;
          for (uint32_t mask = read[layout]; mask; mask &= mask - 1) changed |= !(streams[__builtin_ctz(mask)] == stream(__builtin_ctz(mask)));
          const bool possible = !indexed || (index.buffer && index.buffer->slice);
-         const Indices wanted = indexed && possible ? Indices{index.buffer->slice.buffer(), index.buffer->slice.offset + index.offset,
+         const Indices wanted = indexed && possible ? Indices{slice_buffer(&dev, index.buffer->slice), index.buffer->slice.offset + index.offset,
             index.wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16} : indices;
          const bool otherIndices = !(indices == wanted);
          commands.clear();
@@ -5178,6 +5189,8 @@ static void msaa_draw_resolve_contract()
    std::puts("PASS: MSAA draw/center/Forced1 state transitions and full output mask, typed resolve subresources, mismatches, map rejection and real completion-owned retirement (CPU substitutes)");
 }
 
+static void missing_draw_buffer_contract();
+
 static void indirect_draw_contract()
 {
    D3DWDDM1_3DDI_DEVICEFUNCS t; device_fill_table13(&t);
@@ -5233,7 +5246,48 @@ static void indirect_draw_contract()
       t.pfnDrawInstancedIndirect({&dev}, {&args}, 0);
       CHECK(setErrorCalls == 1 && !cpuWaits);
    }
+   missing_draw_buffer_contract();
    std::puts("PASS: indirect draw uses GPU-only arguments with bounds/flags/features checked, write ordering and completion-based retirement; no CPU readback (CPU control)");
+}
+
+/* NVK gets buffers for what it draws from and captures into, made when it
+ * first needs them. Without one there is no draw, and the device is lost. */
+static void missing_draw_buffer_contract()
+{
+   D3DWDDM1_3DDI_DEVICEFUNCS t; device_fill_table13(&t);
+   enum { Arguments, IndexedArguments, Automatic, Target, Counter, Cases };
+   for (unsigned what = 0; what < Cases; ++what) for (const bool missing : {false, true}) {
+      reset(); Adapter adapter; Device dev; init_device(dev, &adapter);
+      adapter.vk.caps.transformFeedback = true;
+#define X(n) if (!std::strncmp(#n, "Cmd", 3)) dev.vk.n = Recorded<PFN_vk##n, command_names::n>::call;
+      TGD3D_VK_DEVICE_FUNCS(X)
+      TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+      Shader vs, gs; Resource target; View view; draw_fixture(dev, vs, target, view);
+      Chunk named, other; named.buffer = handle<VkBuffer>(500);
+      if (!missing) other.buffer = handle<VkBuffer>(501); // Nor is there any memory which one could be for.
+      Resource indices, data; indices.dev = data.dev = &dev; indices.size = data.size = 64; indices.slice = {&named, 128, 64};
+      data.misc = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS; data.soVertexStride = 16;
+      data.slice = {what == Automatic || what == Counter ? &named : &other, 0, 64};
+      data.soCounter = {what == Target ? &named : &other, 64, 4};
+      gs.dev = &dev; gs.stage = STAGE_GS; gs.variants.push_back({0, handle<VkShaderEXT>(603)});
+      gs.so = std::make_shared<StreamOutput>(StreamOutput{{}, 16, false});
+      commands.clear();
+      switch (what) {
+      case Arguments: t.pfnDrawInstancedIndirect({&dev}, {&data}, 0); break;
+      case IndexedArguments: dev.indexBuffer = &indices; t.pfnDrawIndexedInstancedIndirect({&dev}, {&data}, 0); break;
+      case Automatic: dev.vb[0] = {&data, 0, 16}; t.pfnDrawAuto({&dev}); break;
+      default: dev.stage[STAGE_GS].shader = &gs; dev.soTargets[0] = &data; t.pfnDraw({&dev}, 3, 0); break;
+      }
+      const auto recorded = [&](const char *part) {
+         return std::count_if(commands.begin(), commands.end(), [&](const std::string &name) { return name.find(part) != name.npos; });
+      };
+      CHECK(recorded("CmdBeginRendering") == 1 && recorded("CmdDraw") == !missing);
+      CHECK(recorded("TransformFeedback") == (what < Target || missing ? 0 : 3) && !other.buffer == missing);
+      CHECK(setErrorCalls == missing && FAILED(dev.lost) == missing && (!missing || lastError == D3DDDIERR_DEVICEREMOVED));
+      dev.stage[STAGE_GS].shader = nullptr; gs.variants.clear(); cmd_destroy(&dev);
+   }
+   std::puts("PASS: indirect draws, DrawAuto and stream output without a buffer of NVK's draw nothing and remove the device (CPU control)");
 }
 
 /* Shaders may read the depth target while no draw writes it. Only what
@@ -5866,6 +5920,18 @@ static void query_recording_contract(bool direct = false)
       data.CSInvocations = 0; table.pfnQueryGetData({&dev}, {storage[Statistics]}, &data, sizeof(data), 0);
       CHECK(!setErrorCalls && data.CSInvocations == 8 * (2 * 3 + 2 * 5 + 2 * 3 * 4) && statistics.indirectInvocations.empty());
    }
+
+   // NVK has no buffer with the arguments, and it does not matter who counts.
+   chunk.buffer = VK_NULL_HANDLE;
+   for (const bool counts : {false, true}) {
+      if (counts) begin(Statistics);
+      commands.clear(); table11.pfnDispatchIndirect({&dev}, {&arguments}, 16);
+      CHECK(!recorded("CmdDispatchIndirect") && !recorded("CmdCopyBuffer"));
+      CHECK(setErrorCalls == 1 && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost));
+      dev.lost = lastError = S_OK; setErrorCalls = 0;
+      if (counts) end(Statistics);
+   }
+   chunk.buffer = handle<VkBuffer>(500);
 
    // A draw which its query cannot count must not happen, whatever the way it takes.
    CHECK(draw().back() == "CmdDraw" && draw() == one);
@@ -6961,6 +7027,7 @@ void legacy9_shader_ddi_contracts();
 void native_contracts();
 void overlap_contracts();
 void offer_contracts();
+void memory_contracts();
 void video_contracts();
 void frame_pacing_contracts();
 void call_queue_contracts();
@@ -7046,6 +7113,7 @@ int main(int argc, char **argv)
    runtime_queue_contracts();
    resource_creation_contracts();
    offer_contracts();
+   memory_contracts();
    shader_cache_contracts(false);
    shader_program_contracts();
    std::puts("CPU controls passed; no GPU execution, WDDM runtime or physical display tested.");

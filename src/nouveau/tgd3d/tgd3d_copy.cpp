@@ -20,7 +20,7 @@ using namespace gm20b;
 CopyRange bytes_of(const Slice &slice, VkDeviceSize begin, VkDeviceSize bytes)
 {
    begin += slice.offset;
-   return {(uint64_t)slice.buffer(), 0, {uint32_t(begin), 0, 0}, {uint32_t(begin + bytes), 1, 1}};
+   return {(uint64_t)(uintptr_t)slice.chunk, 0, {uint32_t(begin), 0, 0}, {uint32_t(begin + bytes), 1, 1}};
 }
 
 CopyRange texels_of(const Resource *res, UINT sub, const VkOffset3D &at, const VkExtent3D &size)
@@ -110,7 +110,10 @@ bool copy_bytes(Device *dev, const Slice &to, VkDeviceSize at, const Slice &from
       return false;
    if (!here) {
       const VkBufferCopy region = {from.offset + source, to.offset + at, bytes};
-      dev->vk.CmdCopyBuffer(dev->cmd, from.buffer(), to.buffer(), 1, &region);
+      const VkBuffer reads = slice_buffer(dev, from), writes = slice_buffer(dev, to);
+      if (!reads || !writes)
+         return false;
+      dev->vk.CmdCopyBuffer(dev->cmd, reads, writes, 1, &region);
       return true;
    }
    launch(dev, CopyBytes{to.address() + at, from.address() + source, bytes}, order);
@@ -124,8 +127,10 @@ bool fill_bytes(Device *dev, const Slice &slice, VkDeviceSize at, VkDeviceSize b
    if (!order)
       return false;
    if (!here) {
-      dev->vk.CmdFillBuffer(dev->cmd, slice.buffer(), slice.offset + at, bytes, value);
-      return true;
+      const VkBuffer buffer = slice_buffer(dev, slice);
+      if (buffer)
+         dev->vk.CmdFillBuffer(dev->cmd, buffer, slice.offset + at, bytes, value);
+      return buffer != VK_NULL_HANDLE;
    }
    launch(dev, FillWords{slice.address() + at, bytes / 4, value}, order);
    return true;
@@ -160,8 +165,10 @@ bool copy_to_image(Device *dev, ImageStorage &image, const Slice &slice, const V
    if (!order)
       return false;
    if (!here) {
-      dev->vk.CmdCopyBufferToImage(dev->cmd, slice.buffer(), image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-      return true;
+      const VkBuffer buffer = slice_buffer(dev, slice);
+      if (buffer)
+         dev->vk.CmdCopyBufferToImage(dev->cmd, buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+      return buffer != VK_NULL_HANDLE;
    }
    launch(dev, copy_rows(level, slice.chunk->address, region, true), order);
    return true;
@@ -178,8 +185,10 @@ bool copy_from_image(Device *dev, const Slice &slice, ImageStorage &image, const
    if (!order || FAILED(dev->lost))
       return false;
    if (!here) {
-      dev->vk.CmdCopyImageToBuffer(dev->cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, slice.buffer(), 1, &region);
-      return true;
+      const VkBuffer buffer = slice_buffer(dev, slice);
+      if (buffer)
+         dev->vk.CmdCopyImageToBuffer(dev->cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
+      return buffer != VK_NULL_HANDLE;
    }
    launch(dev, copy_rows(level, slice.chunk->address, region, false), order);
    return true;

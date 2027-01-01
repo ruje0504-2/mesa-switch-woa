@@ -212,7 +212,16 @@ fake_import_host(struct nvkmd_dev *dev, struct vk_object_base *log,
    return fake_alloc(dev, log, size, 4096, flags, out);
 }
 
+static VkResult
+fake_import_va(struct nvkmd_dev *dev, struct vk_object_base *log,
+               uint64_t address, uint64_t size, struct nvkmd_mem **out)
+{
+   CHECK(address == fake_dev(dev)->alloc_address);
+   return fake_alloc(dev, log, size, 4096, 0, out);
+}
+
 #define FAKE_ALLOC_OPS \
+   .import_va = fake_import_va, \
    .alloc_mem = fake_alloc, \
    .alloc_tiled_mem = fake_alloc_tiled, \
    .import_win32_handle = fake_import_win32, \
@@ -472,7 +481,7 @@ registry_overlap(enum registry_mode mode)
 }
 
 enum allocation_path { ALLOC_NORMAL, ALLOC_TILED, IMPORT_WIN32, IMPORT_WSI,
-                       IMPORT_DMA_BUF, IMPORT_HOST, ALLOC_PATHS };
+                       IMPORT_DMA_BUF, IMPORT_HOST, IMPORT_VA, ALLOC_PATHS };
 
 static VkResult
 allocate_path(struct fake_dev *dev, enum allocation_path path, struct nvkmd_mem **out)
@@ -494,6 +503,8 @@ allocate_path(struct fake_dev *dev, enum allocation_path path, struct nvkmd_mem 
    case IMPORT_HOST:
       return nvkmd_dev_import_host_ptr(&dev->base, NULL, dev, 4096,
                                        NVKMD_MEM_CAN_MAP, out);
+   case IMPORT_VA:
+      return nvkmd_dev_import_va(&dev->base, NULL, dev->alloc_address, 4096, out);
    case ALLOC_PATHS:
       break;
    }
@@ -550,6 +561,16 @@ allocation_failures(enum registry_mode mode)
       check_empty(&dev);
    }
 
+   /* A backend need not know about memory of others. */
+   const struct nvkmd_dev_ops *const ops = dev.base.ops;
+   struct nvkmd_dev_ops without = *ops;
+   without.import_va = NULL;
+   dev.base.ops = &without;
+   struct nvkmd_mem *foreign = sentinel;
+   CHECK(nvkmd_dev_import_va(&dev.base, NULL, 0x100000, 4096, &foreign) == VK_SUCCESS && !foreign);
+   dev.base.ops = ops;
+   check_empty(&dev);
+
    const uint32_t maps_before = p_atomic_read(&dev.maps);
    const uint32_t unmaps_before = p_atomic_read(&dev.unmaps);
    mem = alloc_at(&dev, 0x100000, 4096, true);
@@ -562,7 +583,7 @@ allocation_failures(enum registry_mode mode)
    nvkmd_mem_unref(mem);
    CHECK(p_atomic_read(&dev.unmaps) == unmaps_before + 1);
    finish_dev(&dev);
-   printf("PASS: mode=%s six real allocation/import wrappers, failure non-publication, "
+   printf("PASS: mode=%s seven real allocation/import wrappers, failure non-publication, "
           "map-failure cleanup and persistent-map borrowing (backend fake)\n", mode_name(mode));
 }
 

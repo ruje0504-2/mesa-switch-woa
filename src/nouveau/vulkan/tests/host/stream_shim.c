@@ -143,6 +143,16 @@ nvk_stream_mapped(uint64_t va, uint64_t end)
 }
 
 PUBLIC void
+nvk_stream_bind(uint64_t va, uint64_t bytes, void *cpu)
+{
+   mtx_lock(&stream.lock);
+   remove_range(va, va + bytes);
+   if (cpu)
+      insert_map(va, va + bytes, cpu);
+   mtx_unlock(&stream.lock);
+}
+
+PUBLIC void
 nvk_stream_set_exec(nvk_stream_exec_fn exec, void *data)
 {
    mtx_lock(&stream.lock);

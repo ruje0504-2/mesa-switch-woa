@@ -242,7 +242,7 @@ void decoder_input_buffers()
       /* The driver reads what the application puts in there, the GPU does
        * not: memory of the process, which stays where it is. */
       const Slice slice = reinterpret_cast<Resource *>(storage)->slice;
-      CHECK(slice.chunk->kind == ChunkKind::Process && !slice.buffer() && slice.size == info.Size && dev.chunks.size() == 1);
+      CHECK(slice.chunk->kind == ChunkKind::Process && !slice.chunk->buffer && slice.size == info.Size && dev.chunks.size() == 1);
       for (UINT frame = 0; frame < 3; ++frame) {
          D3D10DDI_MAPPED_SUBRESOURCE mapped = {};
          ddi.pfnDynamicResourceMapDiscard({&dev}, h, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mapped);
