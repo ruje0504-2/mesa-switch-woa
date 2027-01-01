@@ -419,7 +419,7 @@ static UINT payload_command_bytes(const void *payload, uint32_t payload_bytes)
 /* NVK sends all its commands with the same private payload on runtime-owned
  * contexts as on its own KMT queue, linear ones as well as indirect draws,
  * DrawAuto, stream-output resume and DispatchIndirect.
- * The runtime copies it during the callback, so NVK's buffer is used as-is. */
+ * The runtime copies it during the callback, so the caller's buffer is used as-is. */
 static VkResult submit_payload(void *opaque, void *token, uint64_t address, const void *payload,
                                uint32_t payload_bytes, uint32_t count, const uint32_t *written)
 {
@@ -476,6 +476,19 @@ static VkResult quiesce(void *opaque)
 HRESULT runtime_queue_quiesce(Device *dev)
 {
    return !dev->runtimeQueue || quiesce(dev->runtimeQueue) == VK_SUCCESS ? S_OK : D3DDDIERR_DEVICEREMOVED;
+}
+
+/* The words of tgd3d's own lie behind room for the request, see gm20b/commands.h. */
+VkResult runtime_queue_submit(Device *dev, uint32_t *words, uint32_t count)
+{
+   const UINT bytes = count * sizeof(*words);
+   auto *request = reinterpret_cast<tg_gpu_submit_request *>(words) - 1;
+   *request = {};
+   request->version = TG_GPU_SUBMIT_ABI;
+   request->size = sizeof(*request) + bytes;
+   request->command_bytes = bytes;
+   return submit_payload(dev->runtimeQueue, dev->nativeQueue.context, dev->nativeQueue.address, request, request->size,
+                         dev->writtenCount, dev->writtenAllocations);
 }
 
 HRESULT runtime_queue_prepare(Device *dev, wsi_win32_runtime *out)

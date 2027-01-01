@@ -3838,6 +3838,8 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
          if (missing != 9) api->place_image = [](VkImage, uint64_t) VKAPI_CALL {};
          if (missing != 10) api->place_buffer = [](VkBuffer, uint64_t) VKAPI_CALL { return VK_ERROR_UNKNOWN; };
          if (missing != 11) api->end_address = uint64_t(1) << 38; // or there is no room for anything
+         if (missing != 12) api->get_queue = [](VkQueue, nvk_tgd3d_native_queue *) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
+         if (missing != 13) api->prepare = [](VkQueue) VKAPI_CALL { return VK_ERROR_UNKNOWN; };
          break;
       }
       case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The other two depend on it.
@@ -3881,11 +3883,12 @@ public:
 
 /* What can be left out, and last what most of it depends on. */
 static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_GM20B_BATCH",
-                                           L"TGD3D_GM20B_COMMANDS", L"TGD3D_GM20B_COPIES", L"TGD3D_GM20B_MEMORY", L"TGD3D_DIRECT_BINDINGS"};
+                                           L"TGD3D_GM20B_COMMANDS", L"TGD3D_GM20B_COPIES", L"TGD3D_GM20B_MEMORY",
+                                           L"TGD3D_GM20B_SUBMIT", L"TGD3D_DIRECT_BINDINGS"};
 constexpr int NAMES = int(std::size(names)), PATHS = NAMES - 1;
 struct Settings {
-   const Setting all[NAMES] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]),
-                               Setting(names[4]), Setting(names[5]), Setting(names[6]), Setting(names[7])};
+   const Setting all[NAMES] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]), Setting(names[4]),
+                               Setting(names[5]), Setting(names[6]), Setting(names[7]), Setting(names[8])};
 };
 
 static void switches()
@@ -3910,14 +3913,16 @@ static void switches()
       for (int i = 0; i < PATHS; i++) settings.all[i].set(value[i]);
       settings.all[PATHS].set(bindings);
    };
-   // Only of what tgd3d records itself, and NVK need not know: draws of one word, memory for the commands, copies, and memory for anything else.
+   // Only of what tgd3d records itself, and NVK need not know: draws of one word, memory for the commands, copies, memory for
+   // anything else, and submissions.
+   constexpr int PARTS = PATHS - 3;
    const auto parts = [](const VkDeviceApi &api) {
-      return std::array<bool, 4>{api.NativeBatch, api.NativeCommands, api.NativeCopies, api.NativeMemory};
+      return std::array<bool, PARTS>{api.NativeBatch, api.NativeCommands, api.NativeCopies, api.NativeMemory, api.NativeSubmit};
    };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
       for (int without = 0; without < 1 + PATHS * 4; without++) { // Nothing, or one of them in each way.
-         const wchar_t *value[PATHS] = {on, on, on, on, on, on, on};
+         const wchar_t *value[PATHS] = {on, on, on, on, on, on, on, on};
          if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
          set(value, nullptr);
          for (int match = 0; match < 2; match++) {
@@ -3928,18 +3933,18 @@ static void switches()
             CHECK((api.Gm20bDraw.bind != nullptr) == (granted && asked[0]));
             CHECK((api.GmShader.upload != nullptr) == (granted && asked[1]));
             CHECK((api.Native.owner != nullptr) == (granted && asked[2] && asked[0])); // It writes where the draws do.
-            for (int i = 0; i < 4; i++) CHECK(parts(api)[i] == (api.Native.owner && value[3 + i] == on));
+            for (int i = 0; i < PARTS; i++) CHECK(parts(api)[i] == (api.Native.owner && value[3 + i] == on));
          }
       }
    }
    granted = true;
-   constexpr std::array<bool, 4> nothing{};
+   constexpr std::array<bool, PARTS> nothing{};
    set({}, L"0"); // No buffers for the shaders.
    VkDeviceApi unbound;
    open(unbound);
    CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner && parts(unbound) == nothing);
    set({}, nullptr);
-   for (missing = 0; missing < 12; missing++) {
+   for (missing = 0; missing < 14; missing++) {
       VkDeviceApi incomplete;
       open(incomplete);
       CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && parts(incomplete) == nothing);
@@ -7028,6 +7033,7 @@ void native_contracts();
 void overlap_contracts();
 void offer_contracts();
 void memory_contracts();
+void submit_contracts();
 void video_contracts();
 void frame_pacing_contracts();
 void call_queue_contracts();
@@ -7114,6 +7120,7 @@ int main(int argc, char **argv)
    resource_creation_contracts();
    offer_contracts();
    memory_contracts();
+   submit_contracts();
    shader_cache_contracts(false);
    shader_program_contracts();
    std::puts("CPU controls passed; no GPU execution, WDDM runtime or physical display tested.");

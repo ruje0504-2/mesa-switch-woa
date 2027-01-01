@@ -49,7 +49,7 @@ static void submit_contract()
    VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
    info.signalSemaphoreInfoCount = 2;
    info.pSignalSemaphoreInfos = signals;
-   config.latency = 1;
+   kernel_config.latency = 1;
    HOST_CHECK(queue_submit2({}, 1, &info, {}) == VK_ERROR_OUT_OF_HOST_MEMORY);
    HOST_CHECK(f->value == 2 && f->queued == 2 && !g->value && !g->queued);
    HOST_CHECK(!submissions && !outstanding_submissions());

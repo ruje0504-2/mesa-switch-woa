@@ -936,6 +936,8 @@ struct FrameStats {
    uint32_t commandWords = 0, commandGaps = 0;
    uint32_t nativeCopies = 0, otherCopies = 0; /* by the copy engine with words from here, and by NVK; also fills */
    uint32_t nativeMemories = 0, otherMemories = 0; /* allocated and mapped from here, and by NVK; also its buffers */
+   uint32_t parts = 0, submission = 0; /* submitted without a command buffer, and what NVK did about it */
+   enum : uint32_t { NVK = 1, PREPARED = 2 };
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -1007,6 +1009,10 @@ struct Device : DeviceSlot {
    nvk_tgd3d_gm20b_writer gmWriter = {};
    NativeState native;
    CommandMemory commands; /* of what NVK does not record, if there is any */
+   /* Where that goes if NVK has not recorded anything. Without a context it
+    * still does so with a command buffer, by vkQueueSubmit2(). */
+   nvk_tgd3d_native_queue nativeQueue = {};
+   uint64_t queueWork = 0; /* what NVK has done for the last such submission */
    bool cmdHasWork = false;
    bool barrierDedup = true;
    bool workSinceBarrier = true; // Preserve the first dependency in each recording.
@@ -1038,7 +1044,7 @@ struct Device : DeviceSlot {
    VkPipelineLayout blitPipelineLayout = VK_NULL_HANDLE;
    VkSampler blitPointSampler = VK_NULL_HANDLE;
 
-   /* Queue fence. `submitted` is the value the last vkQueueSubmit2 signals;
+   /* Queue fence. `submitted` is the value the last submission signals;
     * `gated` is the last value queued as a GPU wait on the runtime context. */
    VkSemaphore fence = VK_NULL_HANDLE;
    VkSemaphore ingress = VK_NULL_HANDLE;
@@ -1046,7 +1052,7 @@ struct Device : DeviceSlot {
    uint64_t submitted = 0, completedCache = 0;
    uint64_t presentSeq[4]{};
    unsigned presentCursor = 0, presentLatency = 2;
-   bool uncertainSubmit = false; /* a failed QueueSubmit2 may have issued work */
+   bool uncertainSubmit = false; /* a failed submission may have issued work */
    uint64_t gated = 0;
    D3DKMT_HANDLE runtimeFence = 0;
    const volatile UINT64 *runtimeFenceValue = nullptr;
@@ -1603,6 +1609,9 @@ void release_parked_images(Device *dev);
 void seal_runtime_owners(Device *dev);
 HRESULT runtime_queue_prepare(Device *dev, wsi_win32_runtime *transport);
 HRESULT runtime_queue_quiesce(Device *dev);
+/* Words from Device::commands with room in front of them, as one submission to
+ * the queue. They may change again when this has returned. */
+VkResult runtime_queue_submit(Device *dev, uint32_t *words, uint32_t count);
 HRESULT runtime_queue_finish(Device *dev);
 HRESULT runtime_set_display_mode(RuntimeResource *resource, Device *dev, UINT subresource);
 bool runtime_is_primary(const RuntimeResource *resource);

@@ -16,6 +16,7 @@
 #include <mutex>
 #include <set>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace host {
@@ -161,9 +162,47 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
       context_work(own_context);
       for (const auto &s : batch.signals) context_signal(own_context, s.first, s.second);
    }
-   complete_submissions(config.latency);
+   complete_submissions(kernel_config.latency);
    return VK_SUCCESS;
 }
+
+#if NVK_TGD3D_NATIVE_VERSION >= 6
+/* The queue has no context of the runtime's on this system, so tgd3d is told
+ * the one which stands for it. */
+constexpr uint64_t COMMAND_WINDOW = 0x300000;
+decltype(nvk_tgd3d_native_api::get_queue) driver_get_queue;
+decltype(nvk_tgd3d_native_api::prepare) driver_prepare;
+VkBool32 VKAPI_PTR get_queue(VkQueue queue, nvk_tgd3d_native_queue *out)
+{
+   if (!driver_get_queue(queue, out)) return VK_FALSE;
+   HOST_CHECK(out->work && !out->context && !out->address);
+   if (runtime_context) {
+      out->context = transport_context;
+      out->address = COMMAND_WINDOW;
+   }
+   return VK_TRUE;
+}
+VkResult VKAPI_PTR prepare(VkQueue queue)
+{
+   const VkResult result = driver_prepare(queue);
+   if (result != VK_SUCCESS) return result;
+   /* Here it would keep what it has to do until it has something to submit. */
+   const VkSubmitInfo2 nothing = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+   return driver_submit(queue, 1, &nothing, VK_NULL_HANDLE);
+}
+void follow_native(const VkDeviceCreateInfo *info)
+{
+   for (auto *s = static_cast<const VkBaseInStructure *>(info->pNext); s; s = s->pNext) {
+      if (s->sType != VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA) continue;
+      auto *api = reinterpret_cast<const nvk_tgd3d_native_query *>(s)->api;
+      if (!api->get_queue || !api->prepare) continue;
+      driver_get_queue = std::exchange(api->get_queue, get_queue);
+      driver_prepare = std::exchange(api->prepare, prepare);
+   }
+}
+#else
+void follow_native(const VkDeviceCreateInfo *) {}
+#endif
 
 /* Mapped memory, known only while counting. */
 struct Memory { VkDeviceSize size; uintptr_t mapping; };
@@ -475,10 +514,30 @@ VkResult accept_transport(const VkDeviceCreateInfo *info)
 /* ------------------------------------------------------------------ */
 /* Counting                                                             */
 
+/* What NVK has for nobody but tgd3d is called just like the rest. */
+#ifdef NVK_TGD3D_BINDING_VERSION
+#define HOST_BINDING(X) \
+   X(set_constant_buffers) X(set_handles) X(get_buffer_address) X(get_image_handle) X(get_texel_buffer_handle) X(get_sampler_handle)
+#else
+#define HOST_BINDING(X)
+#endif
+#if NVK_TGD3D_NATIVE_VERSION >= 6
+#define HOST_NATIVE(X) \
+   X(get_shader) X(get_target) X(get_vertex_format) X(get_level) X(get_memory) X(place_image) X(place_buffer) X(take) X(reserve) \
+   X(append) X(get_queue) X(prepare)
+#else
+#define HOST_NATIVE(X)
+#endif
 enum : unsigned {
 #define X(n) CALL_##n,
    TGD3D_VK_DEVICE_FUNCS(X)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+#undef X
+#define X(n) CALL_binding_##n,
+   HOST_BINDING(X)
+#undef X
+#define X(n) CALL_native_##n,
+   HOST_NATIVE(X)
 #undef X
    CALLS
 };
@@ -486,6 +545,8 @@ CallCount counts[CALLS] = {
 #define X(n) {#n, 0},
    TGD3D_VK_DEVICE_FUNCS(X)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
+   HOST_BINDING(X)
+   HOST_NATIVE(X)
 #undef X
 };
 PFN_vkVoidFunction targets[CALLS];
@@ -511,6 +572,34 @@ PFN_vkVoidFunction counted(const char *name, PFN_vkVoidFunction target)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
 #undef X
    return target;
+}
+
+template<unsigned index, typename F> void count_private(F &function)
+{
+   if (!config.count || !function) return;
+   targets[index] = reinterpret_cast<PFN_vkVoidFunction>(function);
+   function = &Counted<F>::template call<index>;
+}
+void count_interfaces(const VkDeviceCreateInfo *info)
+{
+   for (auto *s = static_cast<const VkBaseInStructure *>(info->pNext); s; s = s->pNext) {
+#ifdef NVK_TGD3D_BINDING_VERSION
+      if (s->sType == VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA) {
+         [[maybe_unused]] auto *api = reinterpret_cast<const nvk_tgd3d_binding_query *>(s)->api;
+#define X(n) count_private<CALL_binding_##n>(api->n);
+         HOST_BINDING(X)
+#undef X
+      }
+#endif
+#ifdef NVK_TGD3D_NATIVE_VERSION
+      if (s->sType == VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA) {
+         [[maybe_unused]] auto *api = reinterpret_cast<const nvk_tgd3d_native_query *>(s)->api;
+#define X(n) count_private<CALL_native_##n>(api->n);
+         HOST_NATIVE(X)
+#undef X
+      }
+#endif
+   }
 }
 
 /* ------------------------------------------------------------------ */
@@ -607,6 +696,8 @@ VkResult VKAPI_PTR create_device(VkPhysicalDevice physical, const VkDeviceCreate
       driver_submit = reinterpret_cast<PFN_vkQueueSubmit2>(driver_gdpa(*out, "vkQueueSubmit2"));
       if (hooks.transfer) create_marker(physical, *out);
       count_programs(info);
+      follow_native(info);
+      count_interfaces(info);
       const VkResult accepted = accept_transport(info);
       if (accepted != VK_SUCCESS) {
          destroy_marker(*out);
@@ -633,6 +724,7 @@ VkResult VKAPI_PTR create_instance(const VkInstanceCreateInfo *info, const VkAll
 void vulkan_configure(const VulkanConfig &value)
 {
    config = value;
+   vulkan_latency(config.latency);
    if (library) return;
    library = dlopen(config.library, RTLD_NOW | RTLD_LOCAL);
    if (!library) {
@@ -643,7 +735,7 @@ void vulkan_configure(const VulkanConfig &value)
    HOST_CHECK(driver_gipa);
 }
 
-void vulkan_latency(unsigned submissions) { config.latency = submissions; }
+void vulkan_latency(unsigned submissions) { kernel_config.latency = submissions; }
 std::atomic<uint64_t> compiled[2];
 bool compiled_by_uam(VkShaderEXT shader)
 {

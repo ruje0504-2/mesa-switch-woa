@@ -11,6 +11,7 @@
 #include "host_support.h"
 
 #include "nouveau/vulkan/nvkmd/windows/allocation_abi.h"
+#include "nouveau/vulkan/nvkmd/windows/submit_abi.h"
 
 #include <algorithm>
 #include <deque>
@@ -41,6 +42,7 @@ struct Step {
 struct Context {
    HANDLE device; /* null: not one of the runtime's */
    std::deque<Step> steps;
+   bool working = false; /* the last thing which it got was work, whether that is done or not */
 };
 std::map<HANDLE, Context> contexts; /* the oldest one first */
 HANDLE newest;
@@ -229,16 +231,19 @@ void context_wait(HANDLE h, Fence *f, uint64_t value)
 {
    HOST_CHECK(f && value <= f->queued); /* or this context would never go on */
    context(h).steps.push_back({Step::Wait, f, value});
+   context(h).working = false;
 }
 void context_signal(HANDLE h, Fence *f, uint64_t value)
 {
    HOST_CHECK(f && value > f->queued);
    f->queued = value;
    context(h).steps.push_back({Step::Signal, f, value});
+   context(h).working = false;
 }
 void context_work(HANDLE h)
 {
    context(h).steps.push_back({Step::Work, nullptr, ++submissions});
+   context(h).working = true;
    ++outstanding;
    if (hooks.accepted) hooks.accepted(submissions);
 }
@@ -435,6 +440,27 @@ HRESULT APIENTRY gpu_signal(HANDLE h, const D3DDDICB_SIGNALSYNCHRONIZATIONOBJECT
    for (UINT i = 0; i < args->ObjectCount; i++)
       context_signal(args->hContext, fence_from_handle(args->ObjectHandleArray[i]), args->MonitoredFenceValueArray[i]);
    complete_submissions(outstanding);
+   return S_OK;
+}
+/* What tgd3d has recorded without NVK, whose own submissions are in
+ * queue_submit2() in host_vulkan.cpp. */
+HRESULT APIENTRY submit(HANDLE h, const D3DDDICB_SUBMITCOMMAND *args)
+{
+   const FromDriver call(h);
+   HOST_CHECK(args->BroadcastContextCount == 1 && context(args->BroadcastContext[0]).device == h);
+   HOST_CHECK(args->Commands && args->CommandLength && !((args->Commands | args->CommandLength) & 3) &&
+              args->CommandLength <= TG_GPU_SUBMIT_MAX_BYTES && args->NumPrimaries <= D3DDDI_MAX_WRITTEN_PRIMARIES);
+   const auto *request = static_cast<const tg_gpu_submit_request *>(args->pPrivateDriverData);
+   HOST_CHECK(args->PrivateDriverDataSize == sizeof(*request) + args->CommandLength);
+   HOST_CHECK(request->version == TG_GPU_SUBMIT_ABI && request->size == args->PrivateDriverDataSize &&
+              request->command_bytes == args->CommandLength && !request->reserved);
+   if (kernel_config.fail && kernel_config.fail(KernelCall::Submit)) return E_OUTOFMEMORY;
+   ++kernel_counters.submits;
+   if (hooks.words)
+      hooks.words(args->Commands, reinterpret_cast<const uint32_t *>(request + 1), args->CommandLength / 4,
+                  context(args->BroadcastContext[0]).working);
+   context_work(args->BroadcastContext[0]);
+   complete_submissions(kernel_config.latency);
    return S_OK;
 }
 HRESULT APIENTRY cpu_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *args)
@@ -716,9 +742,7 @@ void fill_callbacks(D3DDDI_DEVICECALLBACKS *c)
    c->pfnReserveGpuVirtualAddressCb = reserve_address;
    c->pfnMapGpuVirtualAddressCb = map_address;
    c->pfnFreeGpuVirtualAddressCb = free_address;
-   /* The driver only looks whether there is one: NVK's stand-in has its own
-    * way to the GPU, see queue_submit2() in host_vulkan.cpp. */
-   c->pfnSubmitCommandCb = [](HANDLE, const D3DDDICB_SUBMITCOMMAND *) APIENTRY -> HRESULT { return E_NOTIMPL; };
+   c->pfnSubmitCommandCb = submit;
 }
 
 }

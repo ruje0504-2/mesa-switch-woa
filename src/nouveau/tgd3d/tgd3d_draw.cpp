@@ -126,6 +126,13 @@ HRESULT device_layouts_create(Device *dev)
    if (dev->native.enabled && dev->vk.NativeCommands)
       dev->native.copies = dev->commands.create() && dev->vk.NativeCopies;
    dev->ownMemory = runtime_memory_usable(dev);
+   /* The queue has a context which has been created here, and fences of the
+    * runtime's say when anything on it is over. */
+   nvk_tgd3d_native_queue queue = {};
+   if (dev->commands.usable() && dev->vk.NativeSubmit && dev->runtimeQueueAccepted &&
+       dev->runtimeFenceOwners[0].token && dev->runtimeIngress &&
+       dev->vk.Native.get_queue(dev->queue, &queue) && queue.context && queue.address && queue.work)
+      dev->nativeQueue = queue;
    return S_OK;
 }
 

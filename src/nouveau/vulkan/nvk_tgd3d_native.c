@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
- * What the tgd3d frontend needs for commands which it records itself, and for
- * objects in memory of its own, see struct nvk_tgd3d_native_api.
+ * What the tgd3d frontend needs for commands which it records and submits
+ * itself, and for objects in memory of its own, see struct nvk_tgd3d_native_api.
  */
 #include "nvk_tgd3d_binding.h"
 
@@ -14,8 +14,12 @@
 #include "nvk_image_view.h"
 #include "nvk_mme.h"
 #include "nvk_physical_device.h"
+#include "nvk_queue.h"
 #include "nvk_shader.h"
 #include "nvkmd/nvkmd.h"
+#ifdef _WIN32
+#include "nvkmd/windows/nvkmd_windows.h"
+#endif
 
 #include "nv_push_cl9097.h"
 #include "nv_push_clb197.h"
@@ -261,6 +265,35 @@ nvk_tgd3d_place_buffer(VkBuffer handle, uint64_t address)
 }
 
 static VkBool32 VKAPI_CALL
+nvk_tgd3d_get_native_queue(VkQueue handle, struct nvk_tgd3d_native_queue *info)
+{
+   VK_FROM_HANDLE(vk_queue, vk, handle);
+   struct nvk_queue *queue = container_of(vk, struct nvk_queue, vk);
+   if (!(queue->engines & NVKMD_ENGINE_3D) || !(queue->engines & NVKMD_ENGINE_COPY))
+      return false;
+
+   *info = (struct nvk_tgd3d_native_queue) {
+      .work = &nvk_queue_device(queue)->queue_work,
+   };
+#ifdef _WIN32
+   info->context = nvkmd_windows_ctx_runtime(queue->exec_ctx, &info->address);
+#endif
+   return true;
+}
+
+static VkResult VKAPI_CALL
+nvk_tgd3d_prepare(VkQueue handle)
+{
+   VK_FROM_HANDLE(vk_queue, queue, handle);
+   if (vk_queue_is_lost(queue))
+      return VK_ERROR_DEVICE_LOST;
+
+   const VkResult result = nvk_queue_prepare(container_of(queue, struct nvk_queue, vk));
+   return result == VK_SUCCESS ? result :
+      vk_queue_set_lost(queue, "Nothing can be submitted without NVK");
+}
+
+static VkBool32 VKAPI_CALL
 nvk_tgd3d_take_graphics(VkCommandBuffer command)
 {
    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, command);
@@ -324,5 +357,7 @@ nvk_tgd3d_negotiate_native(struct nvk_device *dev,
    query->api->take = nvk_tgd3d_take_graphics;
    query->api->reserve = nvk_tgd3d_reserve;
    query->api->append = nvk_tgd3d_append;
+   query->api->get_queue = nvk_tgd3d_get_native_queue;
+   query->api->prepare = nvk_tgd3d_prepare;
    query->api->owner = nvk_device_to_handle(dev);
 }

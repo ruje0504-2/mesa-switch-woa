@@ -6,6 +6,8 @@
  * imported monitored fences bracket every submission: runtime signal ->
  * Vulkan wait/render/signal -> runtime wait. A separate wait on the prior
  * Vulkan completion value supplies memory ordering across submissions.
+ * What NVK has no part in goes to its context as well, but not through its
+ * queue: see submit_words(). The fences are the same.
  * Polling/DO_NOT_WAIT submissions never apply CPU backpressure; ordinary
  * Flush limits outstanding submissions and Present limits outstanding frames.
  */
@@ -62,7 +64,11 @@ uint64_t Device::completed()
     * application semaphore. WDDM can unblock monitored fences with all bits
     * set on device removal. A successful counter query does not make that
     * value GPU completion: accepting it would retire every in-flight object. */
-   const VkResult status = vk.GetSemaphoreCounterValue(vkdev, fence, &value);
+   VkResult status = VK_SUCCESS;
+   if (nativeQueue.context)
+      value = __atomic_load_n(runtimeFenceValue, __ATOMIC_ACQUIRE);
+   else
+      status = vk.GetSemaphoreCounterValue(vkdev, fence, &value);
    if (status != VK_SUCCESS || value == UINT64_MAX) {
       trace(TGD3D_TRACE_COMPLETION_DEVICE, static_cast<HRESULT>(status),
             reinterpret_cast<uintptr_t>(this), (uint64_t)fence);
@@ -822,7 +828,8 @@ static HRESULT wait_cpu(Device *dev, uint64_t seq, tgd3d_wait_reason reason)
     * fails the device; it does not establish GPU completion or permit
     * in-flight resources to be retired. */
    for (int second = 0; second < 30 && result == VK_TIMEOUT; second++)
-      result = dev->vk.WaitSemaphores(dev->vkdev, &wait, UINT64_C(1000000000));
+      result = !dev->nativeQueue.context ? dev->vk.WaitSemaphores(dev->vkdev, &wait, UINT64_C(1000000000)) :
+         dev->runtimeTransport.wait_cpu(dev->runtimeTransport.context, dev->runtimeFenceOwners[0].token, seq, 1000);
    const uint64_t end = qpc_now();
    if (reason == TGD3D_WAIT_BACKPRESSURE)
       dev->stats.backpressureNs += qpc_nanoseconds(end - begin);
@@ -899,6 +906,76 @@ static HRESULT gate_runtime(Device *dev)
    return S_OK;
 }
 
+/* Everything that is recorded, in a command buffer of NVK's. */
+static VkResult submit_commands(Device *dev, VkCommandBuffer cmd, uint64_t value)
+{
+   VkSemaphoreSubmitInfo waits[2] = {};
+   uint32_t waitCount = 0;
+   if (dev->submitted) {
+      auto &wait = waits[waitCount++];
+      wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+      wait.semaphore = dev->fence;
+      wait.value = dev->submitted;
+      wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   }
+   if (dev->runtimeIngress) {
+      auto &wait = waits[waitCount++];
+      wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+      wait.semaphore = dev->ingress;
+      wait.value = value;
+      wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   }
+   VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+   signal.semaphore = dev->fence;
+   signal.value = value;
+   signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   VkCommandBufferSubmitInfo buffer = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+   buffer.commandBuffer = cmd;
+   VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+   wsi_win32_written_primaries written = {VK_STRUCTURE_TYPE_WSI_WIN32_WRITTEN_PRIMARIES_MESA};
+   written.version = 1; written.count = dev->writtenCount;
+   memcpy(written.allocations, dev->writtenAllocations, written.count * sizeof(uint32_t));
+   if (written.count) submit.pNext = &written;
+   submit.waitSemaphoreInfoCount = waitCount;
+   submit.pWaitSemaphoreInfos = waits;
+   submit.commandBufferInfoCount = 1;
+   submit.pCommandBufferInfos = &buffer;
+   submit.signalSemaphoreInfoCount = 1;
+   submit.pSignalSemaphoreInfos = &signal;
+   return dev->vk.QueueSubmit2(dev->queue, 1, &submit, VK_NULL_HANDLE);
+}
+
+/* The same without NVK, which has recorded nothing of it and is not asked for
+ * anything, unless it still has to do something with the objects which the
+ * words use. The context gets to one submission after the other, so none has
+ * to wait for those before it. */
+static VkResult submit_words(Device *dev, uint64_t value)
+{
+   const nvk_tgd3d_native_queue &queue = dev->nativeQueue;
+   const wsi_win32_runtime &runtime = dev->runtimeTransport;
+   VkResult result = VK_SUCCESS;
+   const uint64_t work = __atomic_load_n(queue.work, __ATOMIC_ACQUIRE);
+   if (work != dev->queueWork) {
+      dev->stats.submission |= FrameStats::PREPARED;
+      result = dev->vk.Native.prepare(dev->queue);
+      if (result != VK_SUCCESS)
+         return result;
+      dev->queueWork = work;
+   }
+   result = runtime.gpu_sync(runtime.context, queue.context, false, 1, &dev->runtimeIngress, &value);
+   dev->commands.hand_over([&](uint32_t *words, uint32_t count, bool header) {
+#ifdef TGD3D_NATIVE_CHECKS
+      if (!header) /* Somebody else has a part of this recording. */
+         __builtin_trap();
+#endif
+      if (result == VK_SUCCESS && header)
+         result = runtime_queue_submit(dev, words, count);
+      dev->stats.commandWords += count;
+      ++dev->stats.parts;
+   });
+   return result == VK_SUCCESS ? runtime.gpu_sync(runtime.context, queue.context, true, 1, &dev->runtimeFence, &value) : result;
+}
+
 static HRESULT flush_recorded(Device *dev, bool waitForSpace)
 {
    if (FAILED(dev->lost))
@@ -958,36 +1035,32 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          dev->vk.CmdPipelineBarrier2(dev->cmd, &dependency);
       }
       const uint64_t submit_begin = timing ? qpc_now() : 0;
-      const VkCommandBuffer cmd = hand_over(dev, true);
-      /* No borrowed writer may outlive a recording, even on a failed End. */
-      dev->gmWriter = {};
-      if (!cmd)
-         return dev->lost;
-      if (dev->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
-         TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
-         return dev->lost;
-      }
-      /* Allocate a detached ownership record before either queue callback.
-       * Once QueueSubmit2 succeeds, publishing the command and its pools must
-       * not allocate or throw. Keep this record invisible to retire() until
-       * submission succeeds; early returns leave framePools owned by dev. */
+      /* A command buffer is only needed if NVK has recorded something. */
+      const bool native = dev->nativeQueue.context && !dev->cmd;
+      VkCommandBuffer cmd = VK_NULL_HANDLE;
       std::list<SubmittedCommands> pending;
-      try {
-         pending.emplace_back();
-      } catch (const std::bad_alloc &) {
-         TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
-         return dev->lost;
+      if (!native) {
+         cmd = hand_over(dev, true);
+         /* No borrowed writer may outlive a recording, even on a failed End. */
+         dev->gmWriter = {};
+         if (!cmd)
+            return dev->lost;
+         if (dev->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
+            TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+            return dev->lost;
+         }
+         /* Allocate a detached ownership record before either queue callback.
+          * Once QueueSubmit2 succeeds, publishing the command and its pools must
+          * not allocate or throw. Keep this record invisible to retire() until
+          * submission succeeds; early returns leave framePools owned by dev. */
+         try {
+            pending.emplace_back();
+         } catch (const std::bad_alloc &) {
+            TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+            return dev->lost;
+         }
       }
       const uint64_t value = dev->submitted + 1;
-      VkSemaphoreSubmitInfo waits[2] = {};
-      uint32_t waitCount = 0;
-      if (dev->submitted) {
-         auto &wait = waits[waitCount++];
-         wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-         wait.semaphore = dev->fence;
-         wait.value = dev->submitted;
-         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-      }
       if (dev->runtimeIngress) {
          D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU prepare = {};
          prepare.hContext = dev->hContext;
@@ -1002,31 +1075,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
             TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
             return dev->lost;
          }
-         auto &wait = waits[waitCount++];
-         wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-         wait.semaphore = dev->ingress;
-         wait.value = value;
-         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
       }
-      VkSemaphoreSubmitInfo signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-      signal.semaphore = dev->fence;
-      signal.value = value;
-      signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-      VkCommandBufferSubmitInfo buffer = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-      buffer.commandBuffer = cmd;
-      VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-      wsi_win32_written_primaries written = {VK_STRUCTURE_TYPE_WSI_WIN32_WRITTEN_PRIMARIES_MESA};
-      written.version = 1; written.count = dev->writtenCount;
-      memcpy(written.allocations, dev->writtenAllocations, written.count * sizeof(uint32_t));
-      if (written.count) submit.pNext = &written;
-      submit.waitSemaphoreInfoCount = waitCount;
-      submit.pWaitSemaphoreInfos = waits;
-      submit.commandBufferInfoCount = 1;
-      submit.pCommandBufferInfos = &buffer;
-      submit.signalSemaphoreInfoCount = 1;
-      submit.pSignalSemaphoreInfos = &signal;
       trace(TGD3D_TRACE_SUBMIT_PHASE, E_PENDING, 2, value);
-      VkResult result = dev->vk.QueueSubmit2(dev->queue, 1, &submit, VK_NULL_HANDLE);
+      const VkResult result = native ? submit_words(dev, value) : submit_commands(dev, cmd, value);
       trace(TGD3D_TRACE_SUBMIT_PHASE, result == VK_SUCCESS ? S_OK : E_FAIL, 2, value);
       if (timing) {
          const uint64_t qpc[4] = {restoreBegin, restoreEnd, 0, 0};
@@ -1042,13 +1093,15 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
          return dev->lost;
       }
-      SubmittedCommands &done = pending.front();
-      done.cmd = cmd;
-      done.seq = value;
       dev->sharedImages.clear();
       dev->writtenCount = 0;
-      done.pools.swap(dev->framePools);
-      dev->submittedCommands.splice(dev->submittedCommands.end(), pending);
+      if (!native) {
+         SubmittedCommands &done = pending.front();
+         done.cmd = cmd;
+         done.seq = value;
+         done.pools.swap(dev->framePools);
+         dev->submittedCommands.splice(dev->submittedCommands.end(), pending);
+      }
       dev->cmd = VK_NULL_HANDLE;
       dev->commands.finish();
       dev->cmdHasWork = false;
@@ -1089,6 +1142,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->vk.NativeMemory && (dev->stats.nativeMemories || dev->stats.otherMemories))
             trace(TGD3D_TRACE_GM20B_MEMORY, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativeMemories) << 32) | dev->stats.otherMemories);
+         if (dev->nativeQueue.context)
+            trace(TGD3D_TRACE_GM20B_SUBMIT, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.parts) << 32) | (native ? dev->stats.submission : FrameStats::NVK));
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
@@ -1098,6 +1154,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       dev->stats.commandWords = dev->stats.commandGaps = 0;
       dev->stats.nativeCopies = dev->stats.otherCopies = 0;
       dev->stats.nativeMemories = dev->stats.otherMemories = 0;
+      dev->stats.parts = dev->stats.submission = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

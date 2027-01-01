@@ -50,6 +50,7 @@ cmd_completed = slice_between(cmd_cpp, "Device::Device()", "/* -----------------
 cmd_completed = "static unsigned completionCalls;\n" + cmd_completed.replace(
     "uint64_t Device::completed()\n{", "uint64_t Device::completed()\n{\n   ++completionCalls;", 1)
 cmd_defer_wait = slice_between(cmd_cpp, "static void destroy_deferred(", "bool cleanup_idle(")
+cmd_submit = slice_between(cmd_cpp, "static VkResult submit_commands(", "static HRESULT flush_recorded(")
 cmd_flush = cmd_cpp[cmd_cpp.index("static HRESULT flush_recorded(Device *dev, bool waitForSpace)\n{"):cmd_cpp.rindex("\n}")]
 cmd_hand_over = (slice_between(cmd_cpp, "void native_finish_copies(", "\n}\n", include_end=True) +
                  slice_between(cmd_cpp, "static VkCommandBuffer hand_over(", "\n}\n", include_end=True))
@@ -469,6 +470,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_SUBMIT 66
 #define TGD3D_TRACE_GM20B_MEMORY 65
 #define TGD3D_TRACE_GM20B_COPIES 64
 #define TGD3D_TRACE_GM20B_COMMANDS 63
@@ -580,6 +582,13 @@ struct Adapter {
 /* As in vk_internal_exts.h. */
 constexpr uint32_t NVK_TGD3D_NATIVE_HEADER = 1, NVK_TGD3D_NATIVE_ALONE = 2;
 struct nvk_tgd3d_native_memory { uint64_t size, alignment; uint32_t kind; };
+struct nvk_tgd3d_native_queue { void *context; uint64_t address; const uint64_t *work; };
+struct wsi_win32_runtime_fence { void *token; };
+struct wsi_win32_runtime {
+   void *context;
+   VkResult (*gpu_sync)(void *, void *, bool, uint32_t, const VkSemaphore *, const uint64_t *);
+   VkResult (*wait_cpu)(void *, void *, uint64_t, uint32_t);
+};
 namespace gm20b {
 enum : uint32_t { WAIT_FOR_WRITES = 0x100, WAIT_FOR_ENGINES };
 constexpr uint32_t COPIES_DONE[4] = {0x200, 0x201, 0x202, 0x203};
@@ -590,6 +599,7 @@ struct VkDeviceApi {
       VkBool32 (*get_memory)(VkImage, nvk_tgd3d_native_memory *) = nullptr;
       void (*place_image)(VkImage, uint64_t) = nullptr;
       VkResult (*place_buffer)(VkBuffer, uint64_t) = nullptr;
+      VkResult (*prepare)(VkQueue) = nullptr;
    } Native;
    bool NativeMemory = false;
    struct { bool upload = false; } GmShader;
@@ -725,6 +735,10 @@ struct Device : DeviceSlot {
    struct {} gmWriter;
    struct { bool enabled = false, batch = false, copies = false, copying = false; } native;
    CommandMemory commands;
+   nvk_tgd3d_native_queue nativeQueue{};
+   uint64_t queueWork = 0;
+   wsi_win32_runtime runtimeTransport{};
+   wsi_win32_runtime_fence runtimeFenceOwners[2]{};
    uint64_t workSinceBarrier = 0;
    bool allowTeardown = true;
    bool forceGateFail = false;
@@ -736,8 +750,8 @@ struct Device : DeviceSlot {
    uint64_t completed();
 };
 
-static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8], memoryEvents[8];
-static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount, memoryEventCount;
+static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8], memoryEvents[8], submitEvents[8];
+static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount, memoryEventCount, submitEventCount;
 static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
    if (kind == TGD3D_TRACE_GM20B_NATIVE)
       nativeEvents[nativeEventCount++ % 8] = arg1;
@@ -749,6 +763,8 @@ static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0)
       copyEvents[copyEventCount++ % 8] = arg1;
    else if (kind == TGD3D_TRACE_GM20B_MEMORY)
       memoryEvents[memoryEventCount++ % 8] = arg1;
+   else if (kind == TGD3D_TRACE_GM20B_SUBMIT)
+      submitEvents[submitEventCount++ % 8] = arg1;
 }
 static inline void trace_error(HRESULT, const char *, unsigned) {}
 static inline void trace_message(const char *) {}
@@ -843,9 +859,11 @@ static void retire_shader_programs(Device *, uint64_t) {}
 static VkResult reset_descriptor_pool_noop(VkDevice, VkDescriptorPool, uint32_t) { return VK_SUCCESS; }
 static bool open_recording(Device *dev, bool) { return SUCCEEDED(dev->lost) && dev->recording(); }
 static bool begin_nvk(Device *dev) { dev->cmd = 0x20; return true; }
-static void native_grow(Device *) { std::abort(); }
+static void native_grow(Device *dev) { CHECK(dev->commands.grow()); }
+static std::vector<uint32_t> g_parts;
+static VkResult runtime_queue_submit(Device *, uint32_t *, uint32_t count) { g_parts.push_back(count); return VK_SUCCESS; }
 ''' + native_words + cmd_hand_over + cmd_records_here + r'''
-''' + h_scope_slice + "\n" + h_reserve_scope + "\n" + dev_amortized + "\n" + dev_flush + "\n" + cmd_completed + "\n" + cmd_defer_wait + "\n" + cmd_wait_sequence + "\n" + upload_funcs + "\n" + cmd_flush + "\n" + res_image_storage + "\n" + rt_lifetime + "\n" + rt_park + "\n" + res_retire_image + "\n" + res_view_get + "\n" + res_view_destroy + "\n" + dxgi_present + "\n" + dxgi_present1 + "\n" + shader_layout + r'''
+''' + h_scope_slice + "\n" + h_reserve_scope + "\n" + dev_amortized + "\n" + dev_flush + "\n" + cmd_completed + "\n" + cmd_defer_wait + "\n" + cmd_wait_sequence + "\n" + upload_funcs + "\n" + cmd_submit + cmd_flush + "\n" + res_image_storage + "\n" + rt_lifetime + "\n" + rt_park + "\n" + res_retire_image + "\n" + res_view_get + "\n" + res_view_destroy + "\n" + dxgi_present + "\n" + dxgi_present1 + "\n" + shader_layout + r'''
 
 static void negotiate_callbacks(Device *dev, const D3D10DDIARG_CREATEDEVICE *args, bool modern, bool ddi11) {
 ''' + dev_cb_select + r'''
@@ -1306,6 +1324,7 @@ int main() {
          /* And who allocated memory, if it can be of another than NVK. */
          CHECK(memoryEventCount == unsigned(enabled) && (!enabled || memoryEvents[0] == ((10ull << 32) | 11)));
          CHECK(!dev.stats.nativeMemories && !dev.stats.otherMemories);
+         CHECK(!submitEventCount); /* Nobody but NVK could have submitted them. */
          dev.commands.destroy();
          nativeEventCount = batchEventCount = commandEventCount = copyEventCount = memoryEventCount = 0;
       }
@@ -1314,6 +1333,62 @@ int main() {
       upload_trim(&dev);
       CHECK(dev.chunks.empty() && !dev.idleDedicatedBytes);
       upload_destroy(&dev);
+   }
+
+   /* Submissions without NVK's queue say how many parts they have and whether
+    * NVK had to prepare something, and all others that they are NVK's. None of
+    * the first ones leaves a command buffer behind. */
+   {
+      Device dev; setup_device(dev, adapter);
+      static uint64_t work = 1;
+      uint64_t done = 0;
+      static std::vector<std::pair<bool, uint64_t>> syncs;
+      static unsigned prepared;
+      dev.runtimeFenceValue = &done;
+      dev.nativeQueue = {&dev, 0x1000, &work};
+      dev.runtimeTransport.context = &done;
+      dev.runtimeTransport.gpu_sync = [](void *, void *, bool signal, uint32_t count, const VkSemaphore *, const uint64_t *value) {
+         CHECK(count == 1); syncs.push_back({signal, *value}); return VK_SUCCESS;
+      };
+      dev.vk.Native.prepare = [](VkQueue) { ++prepared; return VK_SUCCESS; };
+      dev.vk.Native.append = [](VkCommandBuffer, uint32_t *, uint32_t, uint32_t) { };
+      CHECK(dev.commands.create());
+      uint64_t value = 0;
+      for (bool enabled : {false, true}) {
+         timingEnabled = enabled;
+         prepared = submitEventCount = commandEventCount = 0;
+         const auto submit = [&](unsigned words, std::vector<uint32_t> parts) {
+            dev.commands.begin(); dev.cmdHasWork = true;
+            while (words--) native_words(&dev, 7u);
+            syncs.clear(); g_parts.clear(); ++value;
+            const bool own = !parts.empty();
+            CHECK(flush(&dev, false) == S_OK && dev.submitted == value && g_parts == parts && !dev.recording());
+            CHECK(syncs == (own ? std::vector<std::pair<bool, uint64_t>>{{false, value}, {true, value}} : decltype(syncs){}));
+            CHECK(dev.submittedCommands.size() == !own && !dev.stats.parts && !dev.stats.submission);
+            done = value; retire(&dev);
+            CHECK(dev.submittedCommands.empty());
+         };
+         ++work;
+         submit(3, {5}); CHECK(prepared == 1);
+         submit(3, {5}); CHECK(prepared == 1);
+         const uint32_t length = CommandMemory::PIECE_WORDS - CommandMemory::LAST_WORDS;
+         submit(length + 1, {length, 3});
+         dev.cmd = 0x10;
+         submit(3, {});
+         ++work;
+         submit(length, {length, 2}); CHECK(prepared == 2);
+         CHECK(submitEventCount == (enabled ? 5u : 0u) && commandEventCount == submitEventCount);
+         /* Each says how many words are tgd3d's own, in all of its parts. */
+         const uint64_t words[5] = {5, 5, length + 3, 5, length + 2};
+         for (unsigned i = 0; enabled && i < 5; ++i) CHECK(commandEvents[i] == words[i] << 32);
+         if (enabled) {
+            const uint64_t want[5] = {1ull << 32 | 2, 1ull << 32, 2ull << 32, 1, 2ull << 32 | 2};
+            CHECK(std::equal(std::begin(want), std::end(want), submitEvents));
+         }
+      }
+      timingEnabled = false;
+      submitEventCount = commandEventCount = 0;
+      dev.commands.destroy();
    }
 
    {

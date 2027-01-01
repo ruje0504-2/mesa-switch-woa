@@ -132,6 +132,7 @@ nvk_slm_area_ensure(struct nvk_device *dev,
       area->mem = mem;
       area->bytes_per_warp = bytes_per_warp;
       area->bytes_per_tpc = bytes_per_tpc;
+      nvk_device_add_queue_work(dev);
    }
    simple_mtx_unlock(&area->mutex);
 

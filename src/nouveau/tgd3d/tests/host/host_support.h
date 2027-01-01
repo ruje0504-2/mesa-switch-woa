@@ -107,6 +107,9 @@ struct Hooks {
    std::function<void(VkCommandBuffer)> begin;                  /* recording starts anew */
    std::function<void(VkCommandBuffer, const Transfer &)> transfer;
    std::function<void(VkCommandBuffer)> submitting;             /* before the driver sees it */
+   /* Or words which the driver submits by itself, behind the last ones if
+    * nothing else has got into their context since. */
+   std::function<void(uint64_t address, const uint32_t *words, uint32_t count, bool continues)> words;
    std::function<void(uint64_t)> accepted;                      /* it has the number `submissions` */
    /* The fences of a submission are about to signal. Everything it uses has
     * to stay intact until then, so a program may run it as late as this. */
@@ -156,8 +159,9 @@ void complete_submissions(size_t owed);
 size_t outstanding_submissions();
 
 /* Set before a device is created, or while the driver is not at work. */
-enum class KernelCall { Allocate, MakeResident, Reserve, Map, Lock };
+enum class KernelCall { Allocate, MakeResident, Reserve, Map, Lock, Submit };
 struct KernelConfig {
+   unsigned latency = 0;  /* submissions the GPU still owes when a new one arrives, see VulkanConfig */
    bool reuse = false;    /* addresses which are free are the first to be used again */
    uint64_t budget = 0;   /* more bytes than this are not resident without the driver having tried to do with less */
    std::function<bool(KernelCall)> fail; /* true: there is no memory for this one */
@@ -165,7 +169,7 @@ struct KernelConfig {
 extern KernelConfig kernel_config;
 struct KernelCounters {
    uint64_t allocations = 0, destroyed = 0, residency = 0, over_budget = 0, evictions = 0, offers = 0;
-   uint64_t reservations = 0, maps = 0, frees = 0, paging = 0, cpu_waits = 0, gates = 0, signals = 0;
+   uint64_t reservations = 0, maps = 0, frees = 0, paging = 0, cpu_waits = 0, gates = 0, signals = 0, submits = 0;
 };
 extern KernelCounters kernel_counters;
 /* What the GPU may do with an allocation right now. None at all belongs to the

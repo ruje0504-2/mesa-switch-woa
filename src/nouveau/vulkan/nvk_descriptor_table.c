@@ -49,6 +49,7 @@ nvk_descriptor_table_grow_locked(struct nvk_device *dev,
    table->free_table = new_free_table;
 
    table->alloc = new_alloc;
+   nvk_device_add_queue_work(dev);
 
    return VK_SUCCESS;
 }

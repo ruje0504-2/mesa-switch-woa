@@ -429,6 +429,14 @@ command_address(struct nvkmd_dev *dev)
    return nvkmd_windows_dev(dev)->command_window->va->addr;
 }
 
+void *
+nvkmd_windows_ctx_runtime(const struct nvkmd_ctx *base, uint64_t *address)
+{
+   const struct windows_ctx *ctx = container_of(base, const struct windows_ctx, base);
+   *address = command_address(base->dev);
+   return ctx->runtime_context;
+}
+
 /* Checks the push at the head of execs.  If it ends in an indirect call, the
  * packet covers the arguments and the continuation of the call as well.
  */

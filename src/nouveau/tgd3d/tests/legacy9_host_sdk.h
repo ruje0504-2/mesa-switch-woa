@@ -443,3 +443,4 @@ struct nvk_tgd3d_gm20b_writer {};
 struct nvk_tgd3d_native_api { VkDevice owner; void *opaque; };
 struct nvk_tgd3d_native_level { void *opaque; };
 struct nvk_tgd3d_native_memory;
+struct nvk_tgd3d_native_queue { void *opaque; };

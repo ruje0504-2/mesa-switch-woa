@@ -8,10 +8,10 @@
  * single instruction can do, like clearing an array. The cycles show that; they
  * are the best pass and vary by some percent. The time is only indicative.
  * Unavailable hardware counters are reported as n/a.
- * --calls lists the Vulkan calls per operation instead, how many
- * bytes went into mapped GPU memory and how many were read back from it: that
- * memory is write-combined on Windows, where reading it is very slow, but
- * ordinary cached memory here. No GPU runs anything, so none of this says
+ * --calls lists the calls into NVK per operation instead, those of Vulkan and
+ * of its interfaces for tgd3d, their sum, how many bytes went into mapped GPU
+ * memory and how many were read back from it: that memory is write-combined on
+ * Windows, where reading it is very slow, but ordinary cached memory here. No GPU runs anything, so none of this says
  * anything about frame rates.
  *
  * With TGD3D_BENCH_WORK=n the application has something else to do after each
@@ -165,6 +165,9 @@ void bench_run(Scene &scene, const BenchCase<Scene> (&cases)[count], const Bench
             printf(" written %.0f read %.0f", double(memory_counters.written) / c.ops, double(memory_counters.read) / c.ops);
          unsigned entries;
          const CallCount *calls = call_counts(&entries);
+         uint64_t all = 0;
+         for (unsigned n = 0; n < entries; n++) all += calls[n].calls;
+         printf(" all %.2f", double(all) / c.ops);
          for (unsigned n = 0; n < entries; n++)
             if (calls[n].calls * 20 >= c.ops) printf(" %s %.2f", calls[n].name, double(calls[n].calls) / c.ops);
          printf("\n");

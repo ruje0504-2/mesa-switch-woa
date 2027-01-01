@@ -9,6 +9,8 @@
  *  - They don't take more submissions than necessary.
  *  - Indirect calls also read what they need from memory which tgd3d has
  *    mapped by itself, but only as long as the driver knows about it.
+ *  - What tgd3d submits to the driver's queue by itself arrives in its place
+ *    among the driver's submissions, and behind what the queue needs first.
  *  - A kernel call which fails makes the Vulkan call fail, later ones don't
  *    get stuck, and nothing is left once the device is gone.
  *
@@ -227,12 +229,29 @@ public:
 
    void shapes();
    void foreign_memory();
+   void own_submissions();
    void recording_failures();
    void submission_failures();
    void device_failures();
 
 private:
    using Batch = std::vector<VkCommandBuffer>;
+
+   /* A device of tgd3d's, which also gets the interface for its own commands */
+   nvk_tgd3d_native_api create_native_device()
+   {
+      nvk_tgd3d_native_api native = {};
+      native.version = NVK_TGD3D_NATIVE_VERSION;
+      native.size = sizeof(native);
+      native.macros = NVK_MME_COUNT;
+      native.scratches = NVK_MME_NUM_SCRATCH;
+      const nvk_tgd3d_native_query query = {VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA, nullptr, &native};
+      info_.pNext = &query;
+      NVK_HOST_VK(create_device());
+      info_.pNext = nullptr;
+      NVK_HOST_CHECK(native.owner == vk_.device);
+      return native;
+   }
 
    VkResult create_device()
    {
@@ -547,16 +566,7 @@ void
 Check::foreign_memory()
 {
    const uint32_t live = nvk_kmt_live_objects();
-   nvk_tgd3d_native_api native = {};
-   native.version = NVK_TGD3D_NATIVE_VERSION;
-   native.size = sizeof(native);
-   native.macros = NVK_MME_COUNT;
-   native.scratches = NVK_MME_NUM_SCRATCH;
-   const nvk_tgd3d_native_query query = {VK_STRUCTURE_TYPE_NVK_TGD3D_NATIVE_QUERY_MESA, nullptr, &native};
-   info_.pNext = &query;
-   NVK_HOST_VK(create_device());
-   info_.pNext = nullptr;
-   NVK_HOST_CHECK(native.owner == vk_.device);
+   const nvk_tgd3d_native_api native = create_native_device();
    scene_create(&s_, &vk_, spirv_);
    first_ = true;
 
@@ -596,6 +606,159 @@ Check::foreign_memory()
    nvk_kmt_destroy_foreign(&memory);
    if (nvk_kmt_live_objects() != live)
       error("%u kernel objects are left after memory of tgd3d's", nvk_kmt_live_objects() - live);
+}
+
+/* tgd3d records commands in memory of its own, and sends them to the context
+ * of the driver's queue.  Here they are copies of a command buffer. */
+void
+Check::own_submissions()
+{
+   const uint32_t live = nvk_kmt_live_objects();
+   const nvk_tgd3d_native_api native = create_native_device();
+   const wsi_win32_runtime &runtime = *info_.runtime;
+   scene_create(&s_, &vk_, spirv_);
+   set_arguments();
+   nvk_tgd3d_native_queue queue = {};
+   NVK_HOST_CHECK(native.get_queue(vk_.queue, &queue) && queue.context && queue.address && queue.work);
+
+   const auto some = [&](VkCommandBuffer cmd) { draws(cmd, 64, 0); };
+   const auto send = [&](VkCommandBuffer cmd) {
+      std::vector<nvk_probe_push> pushes(nvk_probe_pushes(cmd, nullptr, 0));
+      nvk_probe_pushes(cmd, pushes.data(), pushes.size());
+      for (const nvk_probe_push &p : pushes) {
+         const uint32_t size = sizeof(tg_gpu_submit_request) + p.bytes;
+         const tg_gpu_submit_request request = {TG_GPU_SUBMIT_ABI, size, p.bytes, 0};
+         std::vector<uint8_t> payload(size);
+         memcpy(payload.data(), &request, sizeof(request));
+         memcpy(payload.data() + sizeof(request), p.words, p.bytes);
+         NVK_HOST_VK(runtime.submit_payload(runtime.context, queue.context, queue.address, payload.data(), size, 0,
+                                            nullptr));
+      }
+   };
+   /* Exactly these, and in front of them as many words as the queue needs */
+   const auto arrived = [&](const char *name, const Batch &batch, bool first) {
+      Recording recording;
+      for (VkCommandBuffer cmd : batch)
+         recording.add(cmd);
+      const std::vector<uint32_t> &want = recording.commands.words;
+      if (arrivals_.contexts.size() != 1) {
+         error("%s: %zu contexts have run", name, arrivals_.contexts.size());
+         return;
+      }
+      const std::vector<uint32_t> &got = arrivals_.contexts.begin()->second.words;
+      if (got.size() < want.size() || !std::equal(want.rbegin(), want.rend(), got.rbegin()))
+         error("%s: what arrived is not what was sent", name);
+      else if ((got.size() > want.size()) != first)
+         error("%s: %zu words of the queue's own", name, got.size() - want.size());
+   };
+   const auto calls = [] {
+      const nvk_kmt_counts c = nvk_kmt_get_counts();
+      return c.submissions + c.gpu_waits + c.gpu_signals + c.cpu_waits;
+   };
+
+   /* Nobody has submitted anything yet: the tables are new.  The driver also
+    * sets up its copy engine, in another context. */
+   uint64_t work = *queue.work;
+   if (!work)
+      error("nothing to do before the first submission");
+   Batch batch = {record(some)};
+   NVK_HOST_VK(native.prepare(vk_.queue));
+   const nvk_kmt_counts first = nvk_kmt_get_counts();
+   NVK_HOST_VK(native.prepare(vk_.queue));
+   if (calls() != first.submissions + first.gpu_waits + first.gpu_signals + first.cpu_waits)
+      error("the queue is prepared twice");
+   arrivals_.clear();
+   send(batch[0]);
+   arrived("the first submission", batch, false);
+
+   /* Each one follows the one before, also if nothing has run yet. */
+   nvk_tgd3d_native_queue same = {};
+   if (!native.get_queue(vk_.queue, &same) || same.context != queue.context || *queue.work != work)
+      error("the queue has changed");
+   for (const unsigned backlog : {0, 64}) {
+      nvk_kmt_set_backlog(backlog);
+      batch = record(5, some);
+      batch.push_back(record([&](VkCommandBuffer cmd) { dispatches(cmd, 3, 0); }));
+      arrivals_.clear();
+      for (size_t i = 0; i < batch.size(); i++) {
+         if (i == 0 || i == 3)
+            NVK_HOST_VK(submit({{batch[i]}}, {}, VK_NULL_HANDLE));
+         else
+            send(batch[i]);
+      }
+      if (arrivals_.contexts.empty() != !!backlog)
+         error("the model did not keep %u operations back", backlog);
+      NVK_HOST_VK(vk_.DeviceWaitIdle(vk_.device)); /* for what the driver does not know about as well */
+      arrived("between submissions of the driver", batch, false);
+   }
+
+   /* tgd3d's own fence */
+   wsi_win32_runtime_fence own = {};
+   NVK_HOST_VK(runtime.create_fence(runtime.context, 0, &own));
+   batch = {record(some)};
+   const uint64_t one = 1;
+   arrivals_.clear();
+   send(batch[0]);
+   NVK_HOST_VK(runtime.gpu_sync(runtime.context, queue.context, true, 1, &own.handle, &one));
+   if (*own.value || !arrivals_.contexts.empty())
+      error("the model did not keep a submission back");
+   NVK_HOST_VK(runtime.wait_cpu(runtime.context, own.token, one, INFINITE));
+   arrived("with a fence", batch, false);
+   runtime.release_fence(runtime.context, own.token);
+   nvk_kmt_set_backlog(0);
+
+   /* The counter tells when there is something for the driver to do. */
+   work = *queue.work;
+   nvk_host_image image = nvk_host_image_create(&vk_, VK_FORMAT_R8G8B8A8_UNORM, 16, 16, VK_SAMPLE_COUNT_1_BIT,
+                                                VK_IMAGE_USAGE_SAMPLED_BIT);
+   std::vector<VkImageView> views;
+   const auto grow = [&] {
+      VkImageViewCreateInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+      info.image = image.handle;
+      info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      info.format = image.format;
+      info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      do {
+         views.emplace_back();
+         NVK_HOST_VK(vk_.CreateImageView(vk_.device, &info, nullptr, &views.back()));
+      } while (*queue.work == work && views.size() < 4096);
+   };
+   grow();
+   if (*queue.work == work)
+      error("%zu views, and nothing to do for the queue", views.size());
+   batch = {record(some)};
+   arrivals_.clear();
+   NVK_HOST_VK(native.prepare(vk_.queue));
+   send(batch[0]);
+   arrived("after a table has grown", batch, true);
+
+   /* If that fails nobody must submit anything. */
+   work = *queue.work;
+   grow();
+   batch = {record(some)};
+   arrivals_.clear();
+   nvk_kmt_fail(NVK_KMT_SUBMIT, 0, REMOVED);
+   VkResult result = native.prepare(vk_.queue);
+   if (result != VK_ERROR_DEVICE_LOST || !nvk_kmt_failed(NVK_KMT_SUBMIT))
+      error("prepare() returned %d after a failed submission", result);
+   const uint64_t before = calls();
+   result = native.prepare(vk_.queue);
+   if (result != VK_ERROR_DEVICE_LOST || calls() != before)
+      error("prepare() returned %d on a lost device", result);
+   result = submit({batch}, {}, VK_NULL_HANDLE);
+   if (result != VK_ERROR_DEVICE_LOST || !arrivals_.contexts.empty())
+      error("vkQueueSubmit2 returned %d after prepare() had failed", result);
+
+   for (VkImageView view : views)
+      vk_.DestroyImageView(vk_.device, view, nullptr);
+   nvk_host_image_finish(&vk_, &image);
+   discard();
+   scene_destroy(&s_);
+   nvk_host_destroy_device(&vk_);
+   if (nvk_kmt_live_objects() != live)
+      error("%u kernel objects are left after submissions of tgd3d's", nvk_kmt_live_objects() - live);
+   printf("   submissions of tgd3d's own, %zu views\n", views.size());
 }
 
 /* The memory for commands comes from the application's allocator. */
@@ -767,8 +930,10 @@ main(int argc, char **argv)
       check.shapes();
       if (counts)
          continue;
-      if (runtime)
+      if (runtime) {
          check.foreign_memory();
+         check.own_submissions();
+      }
       check.recording_failures();
       check.submission_failures();
       check.device_failures();
