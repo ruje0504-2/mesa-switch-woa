@@ -435,6 +435,12 @@ HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slic
    return allocate_slice(dev, size, alignment, out, dev->currentChunk);
 }
 
+/* For what is held long. Among uploads it would keep their chunk from starting over. */
+HRESULT slice_alloc_lasting(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *out)
+{
+   return allocate_slice(dev, size, alignment, out, dev->currentStaticChunk);
+}
+
 HRESULT resource_slice_alloc(Resource *res, Slice *out)
 {
    Device *dev = res->dev;

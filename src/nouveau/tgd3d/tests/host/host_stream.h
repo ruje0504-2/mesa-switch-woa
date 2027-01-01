@@ -163,6 +163,7 @@ protected:
       native_.able += native_able(dev, 0);
       native_.batch |= native_batch(dev, 0);
       native_.memory |= native_memory(dev, 0);
+      native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
    void use(const tgd3d::RuntimeResource *runtime, const char *what) { used_.push_back({runtime, what}); }
@@ -171,6 +172,7 @@ protected:
    std::unique_ptr<StreamModel> model_;
    std::unique_ptr<StreamBindings> bindings_;
    bool with_queries_ = true;
+   bool needs_nvk_ = false;          /* is there something in every command buffer which only NVK records? */
    bool threads_allowed_ = true;     /* to the driver, for this device */
    static inline bool with_worker_ = false; /* a thread which draws may also compile */
    int references_ = 0;              /* to the module before there is the device */
@@ -228,7 +230,8 @@ private:
    StreamFault fault_;
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
-   struct { uint64_t draws, able; bool batch, memory; } native_ = {}; /* without NVK, and those which could be */
+   /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
+   struct { uint64_t draws, able, alone; bool batch, memory; } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;

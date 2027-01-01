@@ -434,6 +434,16 @@ void Device9::seen_by_driver()
 }
 #endif
 
+tgd3d::Device *Device9::state() const
+{
+   auto *device = static_cast<tgd3d::legacy9::LegacyDevice *>(handle);
+#ifdef HOST_DRIVER_QUEUE
+   const char *const worker = getenv("TGD3D_D3D9_WORKER");
+   if (worker && worker[0] == '1') device = static_cast<tgd3d::legacy9::QueuedDevice *>(handle)->device;
+#endif
+   return device->slot.state;
+}
+
 void Device9::watch(const Watch &how)
 {
 #ifdef HOST_DRIVER_QUEUE

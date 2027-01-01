@@ -264,6 +264,10 @@ struct Scene : D3D {
    }
    void prepare(const char *name)
    {
+      if (!strcmp(name, "query"))
+         hooks.accepted = [this](uint64_t) { answer_queries(dev.state(), 0); };
+      else
+         hooks.accepted = nullptr;
       if (!strcmp(name, "flush_2000") && idle.empty())
          for (unsigned i = 0; i < 2000; i++) idle.push_back(buffer(256, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_DEFAULT));
       if (!strcmp(name, "new_texture_2000") && idleTextures.empty())

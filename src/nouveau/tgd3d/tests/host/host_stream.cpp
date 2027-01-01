@@ -825,8 +825,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("NVK has recorded all of %" PRIu64 " draws", native.able);
    if (!check->failed() && native.batch && native.draws >= 1000 && !t.packed_draws)
       check->error("no draw is a packed one, of %" PRIu64 " which are recorded without NVK", native.draws);
-   /* The queries which are always open begin again in each of them, for which there still is NVK. */
-   if (!check->failed() && (native.memory ? !queries && native.draws >= 1000 && !t.alone : t.alone != 0))
+   if (!check->failed() && (native.memory ? native.alone >= 1000 && t.command_buffers >= 200 && !t.alone : t.alone != 0))
       check->error("%" PRIu64 " of %" PRIu64 " command buffers have nothing from NVK", t.alone, t.command_buffers);
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64

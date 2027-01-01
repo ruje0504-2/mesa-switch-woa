@@ -296,6 +296,42 @@ void native_end(Device *dev)
    dev->native.next = dev->native.end = nullptr;
 }
 
+/* ---- Queries ---- */
+
+/* Behind everything so far. Draws of a pass of NVK's do not ask what is waiting
+ * here. */
+template<typename... Words> static void insert(Device *dev, Words... words)
+{
+   if (!dev->native.next) {
+      native_words(dev, words...);
+      if (dev->rendering)
+         cmd_nvk(dev);
+      return;
+   }
+   uint32_t *p = native_room(dev, sizeof...(words));
+   ((*p++ = words), ...);
+   dev->native.next = p;
+}
+
+void native_count(Device *dev)
+{
+   insert(dev, COUNT_FROM_ZERO, count_samples(true));
+}
+
+void native_counted(Device *dev, uint64_t address)
+{
+   insert(dev, increasing(NVB197_SET_REPORT_SEMAPHORE_A, 4), uint32_t(address >> 32), uint32_t(address), 0u, REPORT_SAMPLES,
+          PUSH_WRITES, count_samples(false));
+}
+
+void native_time(Device *dev, uint64_t address)
+{
+   insert(dev, PUSH_WRITES,
+          increasing(NVB197_SET_REPORT_SEMAPHORE_A, 4), uint32_t(address >> 32), uint32_t(address), 1u, REPORT_TIME);
+}
+
+/* ---- Clears ---- */
+
 void native_clear(Device *dev, const NativeClear &clear)
 {
    uint32_t *p = native_room(dev, 128);

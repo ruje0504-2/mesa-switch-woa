@@ -190,7 +190,7 @@ buffer at once.
 * At most 512 words are written at a time. A function asks for all it may
   need when nothing is known about the hardware. The tests are built with
   `TGD3D_NATIVE_CHECKS` and stop when one writes more than that.
-* Before NVK records anything, also a query in an open pass, its command
+* Before NVK records anything, also statistics in an open pass, its command
   buffer takes over what is there so far: `cmd_nvk()` calls `append`, which
   on Windows only notes where the words are. A recording for which that never
   happens has nothing from NVK in it, and begins and ends with the words in
@@ -198,6 +198,12 @@ buffer at once.
   words as well. Behind commands of NVK's they are its own, since the engine
   which had the last ones matters. The first barrier of a depth buffer always
   is, because only NVK knows about the memory for depth tiles.
+* With memory of its own tgd3d also counts samples and asks for the time.
+  The GPU writes a `NativeReport` for each into a buffer of tgd3d's, which
+  the CPU reads behind the fence of the submission. Its time is never zero
+  then. These words may come at any place in a pass. One of NVK's takes them
+  over at once. Statistics stay with NVK, since it counts what compute
+  shaders do.
 * If anybody writes behind the end, moves NVK's cursor while a pass uses it,
   or there is no memory for another piece, the device is lost, and the
   commands are not submitted.

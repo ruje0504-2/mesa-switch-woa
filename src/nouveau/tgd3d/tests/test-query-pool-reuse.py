@@ -8,8 +8,10 @@ open queries of a type, one which is open where a render pass ends, a slot used
 again without a reset, and a host reset, a destroy or a read of a slot which
 the GPU has not finished with. Random programs of overlapping Direct3D queries
 of all types must get the counts of exactly the draws and dispatches between
-their Begin and End. Then every allocation fails once. The numbers of pools and
-resets are CPU-side controls, not GPU time or FPS.
+their Begin and End. Then every allocation fails once. All of this is done
+again with samples and time from reports which tgd3d has the GPU write itself,
+for which the same rules hold. The numbers of pools and resets are CPU-side
+controls, not GPU time or FPS.
 """
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 header = (root / "tgd3d.h").read_text()
+native_h = (root / "gm20b/native.h").read_text()
 query_cpp = (root / "tgd3d_query.cpp").read_text()
 cmd_cpp = (root / "tgd3d_cmd.cpp").read_text()
 offer_cpp = (root / "tgd3d_offer.cpp").read_text()
@@ -29,6 +32,7 @@ def slice_between(text, start, end):
     return text[i:text.index(end, i + len(start))]
 
 
+h_report = slice_between(native_h, "struct NativeReport {", "static_assert(sizeof(NativeReport)")
 h_query = slice_between(header, "enum class QueryState : uint8_t", "/* Shaders")
 h_reserve = slice_between(header, "struct DeferredReserveScope {", "void defer(")
 queries = slice_between(query_cpp, "static inline Query *Q(", "static void APIENTRY CheckCounterInfo(")
@@ -122,8 +126,10 @@ struct VkBufferCopy { VkDeviceSize srcOffset, dstOffset, size; };
 struct Device;
 struct Slice {
    VkDeviceSize offset = 0;
+   uint64_t pool = 0; /* in the model, for reports */
    VkBuffer buffer() const { return 0; }
-   const void *cpu() const { static const uint32_t zero[3] = {}; return zero; }
+   uint8_t *cpu() const;
+   uint64_t address() const { return pool << 20; }
 };
 struct Resource { Slice slice; };
 
@@ -143,7 +149,7 @@ struct VkDeviceApi {
    void (*CmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
    VkResult (*GetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkQueryResultFlags);
 };
-''' + h_query + r'''
+''' + h_report + h_query + r'''
 static uint64_t g_completed;             /* modeled GPU completion */
 static bool g_completion_fails;          /* the fence query reports removal */
 enum : uint32_t { DIRTY_QUERIES = 1u << 10 };
@@ -158,7 +164,8 @@ struct Device {
    std::vector<VkCommandBuffer> freeCommands;
    uintptr_t cmdPool = 1;
    VkCommandBuffer cmd = 0;
-   bool cmdHasWork = false;
+   struct { bool own = false; bool usable() const { return own; } } commands; /* are there reports? */
+   bool cmdHasWork = false, rendering = false;
    uint64_t submitted = 0, completedCache = 0;
    size_t deferredReserved = 0;
    struct { void (*pfnSetErrorCb)(D3D10DDI_HRTCORELAYER, HRESULT) = nullptr; } um;
@@ -194,30 +201,46 @@ static unsigned g_creates, g_destroys, g_resets, g_fail_create_at, g_errors;
 static HRESULT g_error;                  /* the last one, other than "still drawing" */
 /* A new pool has to be reset before use as well. */
 struct SlotModel { bool recorded = true, written = false; uint64_t samples = 0, groups = 0; };
-struct PoolModel { VkQueryType type; VkFlags statistics; std::vector<SlotModel> slots; uint64_t lastUse = 0; bool live = true; };
+struct PoolModel {
+   VkQueryType type; VkFlags statistics; std::vector<SlotModel> slots; uint64_t lastUse = 0; bool live = true;
+   std::vector<NativeReport> reports{}; /* instead of what Vulkan has */
+};
 static std::map<VkQueryPool, PoolModel> g_pools;
 static VkQueryPool g_next_pool = 0x100;
 struct DeferredPool { VkQueryPool pool; uint64_t seq; };
 static std::vector<DeferredPool> g_deferred;
-struct Command { enum { Begin, End, Timestamp, Draw, Dispatch } what; VkQueryPool pool; uint32_t slot; uint64_t count, seq; };
+struct Command {
+   enum Kind { Begin, End, Timestamp, Draw, Dispatch } what;
+   VkQueryPool pool; uint32_t slot; uint64_t count = 0, seq = 0;
+};
 static std::vector<Command> g_commands;  /* which the GPU has yet to execute */
 struct Open { VkQueryPool pool = 0; uint32_t slot = 0; uint64_t samples = 0, groups = 0; };
 static Open g_open[2], g_running[2];     /* by type: while recording, on the GPU */
-static bool g_pass;                      /* a render pass is open */
 static uint64_t g_time;
+static bool g_own;                       /* without Vulkan where that is possible */
+constexpr VkQueryPool COUNTING = ~VkQueryPool(0); /* where the result goes is only known in the end */
 
 static void record(Command c) {
    NoFailure model;
    /* cmd_begin and the draws mark the open command buffer first, so lastSeq() covers it. */
    CHECK(g_dev->cmd && g_dev->cmdHasWork && SUCCEEDED(g_dev->lost));
    c.seq = g_dev->recordingSeq();
-   if (c.pool) g_pools.at(c.pool).lastUse = c.seq;
+   if (c.pool && c.pool != COUNTING) g_pools.at(c.pool).lastUse = c.seq;
    g_commands.push_back(c);
 }
 static SlotModel &slot_model(VkQueryPool pool, uint32_t slot) {
    auto it = g_pools.find(pool);
    CHECK(it != g_pools.end() && it->second.live && slot < it->second.slots.size());
    return it->second.slots[slot];
+}
+static void write_report(PoolModel &pool, uint32_t slot, uint64_t value) {
+   NativeReport &report = pool.reports.at(slot);
+   CHECK(!report.value && !report.time); /* nobody has touched it since the command */
+   report = {value, ++g_time};
+}
+uint8_t *Slice::cpu() const {
+   static uint32_t zero[3];
+   return reinterpret_cast<uint8_t *>(pool ? static_cast<void *>(g_pools.at(pool).reports.data()) : zero);
 }
 /* The GPU executes everything up to a submission. */
 static void complete(uint64_t seq) {
@@ -227,16 +250,24 @@ static void complete(uint64_t seq) {
    for (; n < g_commands.size() && g_commands[n].seq <= seq; ++n) {
       const Command &c = g_commands[n];
       switch (c.what) {
-      case Command::Begin: g_running[g_pools.at(c.pool).type] = {c.pool, c.slot}; break;
+      case Command::Begin: g_running[c.pool == COUNTING ? VK_QUERY_TYPE_OCCLUSION : g_pools.at(c.pool).type] = {c.pool, c.slot}; break;
       case Command::End: {
-         Open &open = g_running[g_pools.at(c.pool).type];
+         PoolModel &pool = g_pools.at(c.pool);
+         Open &open = g_running[pool.type];
          SlotModel &slot = slot_model(c.pool, c.slot);
-         CHECK(open.pool == c.pool && open.slot == c.slot && !slot.written);
+         CHECK((pool.reports.empty() ? open.pool == c.pool && open.slot == c.slot : open.pool == COUNTING) && !slot.written);
          slot = {true, true, open.samples, open.groups};
+         if (!pool.reports.empty()) write_report(pool, c.slot, open.samples);
          open = {};
          break;
       }
-      case Command::Timestamp: slot_model(c.pool, c.slot) = {true, true, ++g_time}; break;
+      case Command::Timestamp: {
+         PoolModel &pool = g_pools.at(c.pool);
+         if (!pool.reports.empty()) write_report(pool, c.slot, 1);
+         else ++g_time;
+         slot_model(c.pool, c.slot) = {true, true, g_time};
+         break;
+      }
       case Command::Draw: for (Open &open : g_running) open.samples += c.count; break;
       case Command::Dispatch: g_running[VK_QUERY_TYPE_PIPELINE_STATISTICS].groups += c.count; break;
       }
@@ -286,6 +317,7 @@ static void destroy_pool(VkQueryPool handle) {
    for (const Command &c : g_commands) CHECK(c.pool != handle);
    CHECK(pool.live && pool.lastUse <= g_completed);
    pool.live = false; ++g_destroys;
+   std::vector<NativeReport>().swap(pool.reports); /* nobody may look there any more */
 }
 /* tgd3d retire() for query pools: nothing while lost unless forced, then
  * destroy each record whose sequence has completed. */
@@ -300,15 +332,17 @@ static void retire_pools(Device *dev, bool force = false) {
 ''' + sequence_done + r'''
 void queries_stop(Device *);
 static void end_rendering(Device *dev) {
-   if (!g_pass) return;
+   if (!dev->rendering) return;
    queries_stop(dev);
    CHECK(!g_open[0].pool && !g_open[1].pool);
-   g_pass = false;
+   dev->rendering = false;
 }
 static void flush_pending_clears(Device *, const void *) {}
 static VkCommandBuffer cmd_begin(Device *dev) { end_rendering(dev); dev->cmd = 1; dev->cmdHasWork = true; return dev->cmd; }
 /* For queries which begin and end in a render pass: there is a recording. */
 static VkCommandBuffer cmd_nvk(Device *dev) { CHECK(dev->cmd); return dev->cmd; }
+struct NativeGap { explicit NativeGap(Device *) {} ~NativeGap() {} };
+static bool cmd_mark(Device *dev) { if (FAILED(dev->lost)) return false; dev->cmd = 1; return dev->cmdHasWork = true; }
 static HRESULT flush(Device *dev, bool) {
    end_rendering(dev);
    if (dev->cmd && dev->cmdHasWork) { ++dev->submitted; dev->cmdHasWork = false; dev->cmd = 0; }
@@ -316,8 +350,58 @@ static HRESULT flush(Device *dev, bool) {
    return S_OK;
 }
 static HRESULT slice_alloc(Device *, VkDeviceSize, VkDeviceSize, Slice *out) { *out = {}; return S_OK; }
-static void slice_release(Device *, Slice, uint64_t) {}
 static HRESULT slice_map(Device *, Slice) { return S_OK; }
+
+/* ---- Reports, which take the place of Vulkan's pools ---- */
+static bool pool_creation_fails() {
+   if (++g_creates == g_fail_create_at) return true;
+   /* No memory at first can also lead to a trim, after which it works. */
+   if (g_trim_on_completion) { g_trim_on_completion = false; CHECK(trim_memory(g_dev) == S_OK); }
+   return false;
+}
+static HRESULT slice_alloc_lasting(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *out) {
+   NoFailure model;
+   CHECK(dev->commands.own && alignment >= sizeof(NativeReport) && size % sizeof(NativeReport) == 0);
+   if (pool_creation_fails()) return E_OUTOFMEMORY;
+   const size_t count = size / sizeof(NativeReport);
+   *out = {0, ++g_next_pool};
+   PoolModel &pool = g_pools[out->pool];
+   pool.type = count == query_pool_size[QUERY_OCCLUSION] ? VK_QUERY_TYPE_OCCLUSION : VK_QUERY_TYPE_TIMESTAMP;
+   pool.slots.assign(count, SlotModel{false});
+   pool.reports.assign(count, {0xcdcdcdcd, 0xcdcdcdcd}); /* memory which has had another use */
+   return S_OK;
+}
+static void slice_release(Device *dev, Slice slice, uint64_t lastUse) {
+   if (!slice.pool) return;
+   NoFailure model;
+   CHECK(!lastUse || lastUse >= g_pools.at(slice.pool).lastUse);
+   if (lastUse && (FAILED(dev->lost) || lastUse > g_completed)) g_deferred.push_back({VkQueryPool(slice.pool), lastUse});
+   else destroy_pool(slice.pool);
+}
+/* The last use of the slot is over, its result is gone, and nobody else is about to write there. */
+static void record_report(Command::Kind what, uint64_t address, VkQueryType type) {
+   const VkQueryPool pool = address >> 20;
+   const uint32_t slot = (address & 0xfffff) / sizeof(NativeReport);
+   SlotModel &model = slot_model(pool, slot);
+   const NativeReport &report = g_pools.at(pool).reports.at(slot);
+   CHECK(address % sizeof(NativeReport) == 0 && g_pools.at(pool).type == type);
+   CHECK((!model.recorded || model.written) && !report.value && !report.time);
+   model = {true, false};
+   record({what, pool, slot});
+}
+static void native_count(Device *dev) {
+   Open &open = g_open[VK_QUERY_TYPE_OCCLUSION];
+   CHECK(dev->rendering && !open.pool && !dev->queries[QUERY_OCCLUSION].active.empty());
+   open = {COUNTING, 0};
+   record({Command::Begin, COUNTING, 0});
+}
+static void native_counted(Device *, uint64_t address) {
+   Open &open = g_open[VK_QUERY_TYPE_OCCLUSION];
+   CHECK(open.pool == COUNTING);
+   open = {};
+   record_report(Command::End, address, VK_QUERY_TYPE_OCCLUSION);
+}
+static void native_time(Device *, uint64_t address) { record_report(Command::Timestamp, address, VK_QUERY_TYPE_TIMESTAMP); }
 static void buffer_written(Device *) {}
 static void command_barrier(Device *) {}
 ''' + queries + r'''
@@ -331,19 +415,18 @@ static void retire(Device *dev) { retire_pools(dev); }
 static void reset_model() {
    g_creates = g_destroys = g_resets = g_fail_create_at = g_errors = g_fail_allocation = 0;
    g_error = S_OK;
-   g_completed = g_time = 0; g_completion_fails = g_trim_on_completion = g_pass = false;
+   g_completed = g_time = 0; g_completion_fails = g_trim_on_completion = false;
    g_pools.clear(); g_deferred.clear(); g_commands.clear();
    for (unsigned i = 0; i < 2; ++i) g_open[i] = g_running[i] = {};
 }
 
 static void install(Device &dev) {
    g_dev = &dev;
+   dev.commands.own = g_own;
    dev.vk.CreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo *info, const VkAllocationCallbacks *, VkQueryPool *out) VKAPI_CALL {
       NoFailure model;
-      ++g_creates;
-      if (g_creates == g_fail_create_at) { *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
-      /* No memory at first can also lead to a trim, after which it works. */
-      if (g_trim_on_completion) { g_trim_on_completion = false; CHECK(trim_memory(g_dev) == S_OK); }
+      CHECK(!g_own || info->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS);
+      if (pool_creation_fails()) { *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
       *out = ++g_next_pool;
       g_pools[*out] = {info->queryType, info->pipelineStatistics, std::vector<SlotModel>(info->queryCount)};
       return VK_SUCCESS;
@@ -408,7 +491,7 @@ static void install(Device &dev) {
 static void draw(Device &dev, uint64_t samples) {
    if (FAILED(dev.lost)) return;
    dev.cmd = 1; dev.cmdHasWork = true;
-   g_pass = true;
+   dev.rendering = true;
    if (dev.dirty & DIRTY_QUERIES) queries_update(&dev);
    if (FAILED(dev.lost)) return;
    dev.dirty &= ~DIRTY_QUERIES;
@@ -444,9 +527,15 @@ struct World {
    explicit World(size_t count) : objects(count) { reset_model(); dev.caps = &caps; install(dev); }
    size_t pools() const { size_t n = 0; for (const auto &c : dev.queries) n += c.pools.size(); return n; }
    void consistent() {
-      CHECK(dev.deferredReserved == pools());
-      for (const auto &c : dev.queries)
-         for (const QueryPool *pool : c.pools) CHECK(g_pools.at(pool->pool).live);
+      size_t vulkan = 0;
+      for (const auto &c : dev.queries) {
+         for (const QueryPool *pool : c.pools) {
+            CHECK(!pool->pool == !!pool->reports.pool);
+            CHECK(g_pools.at(pool->pool ? pool->pool : VkQueryPool(pool->reports.pool)).live);
+            vulkan += pool->pool != 0;
+         }
+      }
+      CHECK(dev.deferredReserved == vulkan);
    }
    bool create(Object &o, D3D10DDI_QUERY type) {
       D3D10DDIARG_CREATEQUERY desc{type, 0};
@@ -651,8 +740,8 @@ static void frames(const char *name, D3D10DDI_QUERY type, unsigned count, unsign
                name, count, frames, latency, passes, creates, resets);
 }
 
-int main() {
-   std::setvbuf(stdout, nullptr, _IONBF, 0);
+static void all() {
+   std::printf("CONTROL %s\n", g_own ? "samples and time without Vulkan" : "everything with Vulkan");
    Totals totals;
    for (unsigned seed = 1; seed <= 300; ++seed) random_program(seed, 3000, totals);
    CHECK(totals.results > 20000);
@@ -735,6 +824,14 @@ int main() {
       CHECK(g_destroys == 1);
       std::puts("CONTROL completion-removal: no pool is created after the fence query removes the device");
    }
+}
+
+int main() {
+   std::setvbuf(stdout, nullptr, _IONBF, 0);
+   for (const bool own : {false, true}) {
+      g_own = own;
+      all();
+   }
    std::puts("PASS query pool reuse: overlapping queries count exactly their draws; no host reset/destroy/read before modeled GPU completion; failures keep ownership and never give a wrong result; reservations balance");
    return 0;
 }
@@ -746,4 +843,4 @@ with tempfile.TemporaryDirectory(prefix="tgd3d-query-pool-reuse-") as temp:
     cpp.write_text(program)
     subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-fsanitize=address,undefined", "-O1",
                     str(cpp), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=60)
+    subprocess.run([str(exe)], check=True, timeout=120)

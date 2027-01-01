@@ -3,9 +3,10 @@
  * Queries. Results become available when the queue fence passes the
  * submission that recorded the query; polling them never blocks.
  */
-#include "tgd3d.h"
+#include "gm20b/native.h"
 
 #include <algorithm>
+#include <atomic>
 #include <string.h>
 
 namespace tgd3d {
@@ -75,9 +76,24 @@ static bool query_usable(Query *q)
 /* ------------------------------------------------------------------ */
 /* Pools                                                               */
 
-static HRESULT pool_create(Device *dev, QueryType type, QueryPool **out)
+/* Are those of this type recorded without Vulkan? Statistics also have what
+ * compute shaders do, and NVK launches those. */
+static bool native_queries(const Device *dev, QueryType type)
 {
-   QueryCounter &counter = dev->queries[type];
+   return type != QUERY_STATISTICS && dev->commands.usable();
+}
+
+/* So many queries from the start have no result any more. */
+static void pool_reset(Device *dev, QueryPool *pool, uint32_t count)
+{
+   if (pool->pool)
+      dev->vk.ResetQueryPool(dev->vkdev, pool->pool, 0, count);
+   else
+      memset(pool->reports.cpu(), 0, count * sizeof(NativeReport));
+}
+
+static HRESULT vulkan_pool_create(Device *dev, QueryType type, QueryPool *pool)
+{
    VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
    info.queryCount = query_pool_size[type];
    if (type == QUERY_OCCLUSION) {
@@ -88,20 +104,34 @@ static HRESULT pool_create(Device *dev, QueryType type, QueryPool **out)
    } else {
       info.queryType = VK_QUERY_TYPE_TIMESTAMP;
    }
-   std::unique_ptr<QueryPool> pool(new (std::nothrow) QueryPool);
    DeferredReserveScope deferredReserve(dev, 1); /* for pools_trim() */
-   if (!pool || !deferredReserve.ok())
+   if (!deferredReserve.ok())
+      return E_OUTOFMEMORY;
+   const VkResult result = dev->vk.CreateQueryPool(dev->vkdev, &info, nullptr, &pool->pool);
+   if (result != VK_SUCCESS)
+      return resource_result(result);
+   deferredReserve.commit();
+   return S_OK;
+}
+
+static HRESULT pool_create(Device *dev, QueryType type, QueryPool **out)
+{
+   QueryCounter &counter = dev->queries[type];
+   std::unique_ptr<QueryPool> pool(new (std::nothrow) QueryPool);
+   if (!pool)
       return E_OUTOFMEMORY;
    try {
       counter.pools.reserve(counter.pools.size() + 1);
    } catch (const std::bad_alloc &) {
       return E_OUTOFMEMORY;
    }
-   const VkResult result = dev->vk.CreateQueryPool(dev->vkdev, &info, nullptr, &pool->pool);
-   if (result != VK_SUCCESS)
-      return resource_result(result);
-   deferredReserve.commit();
-   dev->vk.ResetQueryPool(dev->vkdev, pool->pool, 0, info.queryCount);
+   const uint32_t count = query_pool_size[type];
+   const HRESULT hr = native_queries(dev, type) ?
+      slice_alloc_lasting(dev, count * sizeof(NativeReport), sizeof(NativeReport), &pool->reports) :
+      vulkan_pool_create(dev, type, pool.get());
+   if (FAILED(hr))
+      return hr;
+   pool_reset(dev, pool.get(), count);
    counter.pools.push_back(pool.get());
    *out = pool.release();
    return S_OK;
@@ -122,7 +152,7 @@ static HRESULT query_take(Device *dev, QueryType type)
       if (next && sequence_done(dev, next->lastUse) &&
           std::find(counter.pools.begin(), counter.pools.end(), next) != counter.pools.end()) {
          if (next->used)
-            dev->vk.ResetQueryPool(dev->vkdev, next->pool, 0, next->used);
+            pool_reset(dev, next, next->used);
          next->used = 0;
       } else {
          if (FAILED(dev->lost))
@@ -156,7 +186,10 @@ static void pools_trim(Device *dev, QueryType type, uint32_t keep)
       }
       counter.pools.erase(counter.pools.begin() + i);
       --unused;
-      defer(dev, DeferredType::QueryPool, (uint64_t)pool->pool, pool->lastUse);
+      if (pool->pool)
+         defer(dev, DeferredType::QueryPool, (uint64_t)pool->pool, pool->lastUse);
+      else
+         slice_release(dev, pool->reports, pool->lastUse);
       delete pool;
    }
 }
@@ -172,11 +205,15 @@ void queries_destroy(Device *dev)
 {
    for (QueryCounter &counter : dev->queries) {
       for (QueryPool *pool : counter.pools) {
-         dev->vk.DestroyQueryPool(dev->vkdev, pool->pool, nullptr);
+         if (pool->pool) {
+            /* This bypasses defer(), which consumes the pool's reservation. */
+            dev->vk.DestroyQueryPool(dev->vkdev, pool->pool, nullptr);
+            unreserve_deferred(dev, 1);
+         } else {
+            slice_release(dev, pool->reports, 0);
+         }
          delete pool;
       }
-      /* Direct destruction bypasses defer(), which consumes one reservation per pool. */
-      unreserve_deferred(dev, counter.pools.size());
       counter = {};
    }
 }
@@ -206,12 +243,16 @@ static bool query_add(QueryCounter &counter, Query *q)
    return true;
 }
 
+/* Where the GPU writes the result of a query without Vulkan: the last one of
+ * `current`. */
+static uint64_t report_address(const QueryCounter &counter)
+{
+   return counter.current->reports.address() + (counter.current->used - 1) * sizeof(NativeReport);
+}
+
 static void counting_starts(Device *dev, QueryType type)
 {
    QueryCounter &counter = dev->queries[type];
-   const VkCommandBuffer cmd = cmd_nvk(dev);
-   if (!cmd)
-      return;
    const HRESULT hr = query_take(dev, type);
    if (FAILED(hr)) {
       query_error(counter.active.front(), hr);
@@ -224,15 +265,26 @@ static void counting_starts(Device *dev, QueryType type)
       if (q->type == D3D10DDI_QUERY_OCCLUSION && dev->caps->occlusionQueryPrecise)
          flags = VK_QUERY_CONTROL_PRECISE_BIT;
    }
-   dev->vk.CmdBeginQuery(cmd, counter.current->pool, counter.current->used - 1, flags);
+   if (counter.current->pool) {
+      NativeGap gap(dev);
+      if (const VkCommandBuffer cmd = cmd_nvk(dev))
+         dev->vk.CmdBeginQuery(cmd, counter.current->pool, counter.current->used - 1, flags);
+   } else {
+      native_count(dev);
+   }
    counter.counting = true;
    counter.changed = false;
 }
 
 static void counting_ends(Device *dev, QueryCounter &counter)
 {
-   if (const VkCommandBuffer cmd = cmd_nvk(dev))
-      dev->vk.CmdEndQuery(cmd, counter.current->pool, counter.current->used - 1);
+   if (counter.current->pool) {
+      NativeGap gap(dev);
+      if (const VkCommandBuffer cmd = cmd_nvk(dev))
+         dev->vk.CmdEndQuery(cmd, counter.current->pool, counter.current->used - 1);
+   } else {
+      native_counted(dev, report_address(counter));
+   }
    counter.counting = false;
 }
 
@@ -449,8 +501,11 @@ static void APIENTRY QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
       else
          query_restart(dev, q);
    } else if (type == QUERY_TIMESTAMP) {
-      VkCommandBuffer cmd = cmd_begin(dev);
-      if (!cmd)
+      const bool own = native_queries(dev, type);
+      if (own && !dev->rendering) /* A pass has begun behind such a barrier. */
+         command_barrier(dev);
+      const VkCommandBuffer cmd = own ? VK_NULL_HANDLE : cmd_begin(dev);
+      if (own ? !cmd_mark(dev) : !cmd)
          return;
       release_ranges(q);
       q->sums[0] = 0;
@@ -462,23 +517,43 @@ static void APIENTRY QueryEnd(D3D10DDI_HDEVICE hDevice, D3D10DDI_HQUERY handle)
       QueryCounter &counter = dev->queries[type];
       if (!query_add(counter, q))
          return;
-      dev->vk.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, counter.current->pool, counter.current->used - 1);
+      if (own)
+         native_time(dev, report_address(counter));
+      else
+         dev->vk.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, counter.current->pool, counter.current->used - 1);
    }
    /* Ready once everything recorded so far has executed. */
    q->seq = dev->recording() && dev->cmdHasWork ? dev->recordingSeq() : dev->submitted;
    q->state = QueryState::Ended;
 }
 
-/* Reads the Vulkan queries of the result, for which the GPU is done, and has
- * no use for them any more. */
+static VkResult range_read(Device *dev, const QueryRange &range, QueryType type, uint32_t values, uint64_t *results)
+{
+   const QueryPool *pool = range.pool;
+   if (pool->pool)
+      return dev->vk.GetQueryPoolResults(dev->vkdev, pool->pool, range.first, range.count,
+         size_t(range.count) * values * sizeof(uint64_t), results, values * sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+   /* They have been written before the fence, and are not read before it. */
+   std::atomic_thread_fence(std::memory_order_acquire);
+   const auto *report = reinterpret_cast<const volatile NativeReport *>(pool->reports.cpu()) + range.first;
+   for (uint32_t i = 0; i < range.count; ++i) {
+      const uint64_t time = report[i].time;
+      if (!time)
+         return VK_NOT_READY;
+      results[i] = type == QUERY_TIMESTAMP ? time : report[i].value;
+   }
+   return VK_SUCCESS;
+}
+
+/* Reads the queries which make up the result and for which the GPU is done, and
+ * has no use for them any more. */
 static VkResult query_read(Device *dev, Query *q, QueryType type)
 {
    const uint32_t values = counters(dev, type);
    uint64_t sums[QUERY_COUNTERS] = {};
    for (const QueryRange &range : q->ranges) {
       uint64_t results[std::max(query_pool_size[QUERY_OCCLUSION], query_pool_size[QUERY_STATISTICS] * QUERY_COUNTERS)];
-      const VkResult result = dev->vk.GetQueryPoolResults(dev->vkdev, range.pool->pool, range.first, range.count,
-         size_t(range.count) * values * sizeof(uint64_t), results, values * sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+      const VkResult result = range_read(dev, range, type, values, results);
       if (result != VK_SUCCESS)
          return result;
       for (uint32_t i = 0; i < range.count * values; i++)
