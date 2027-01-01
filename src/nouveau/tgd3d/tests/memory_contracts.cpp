@@ -400,9 +400,12 @@ void gone_contract()
       CHECK(create(true) == D3DDDIERR_DEVICEREMOVED && !p && s.take() == (alignment > 4096 ? "ARVM" : "ARM") + std::string(ends));
       CHECK(s.blocks.empty() && s.ranges.empty() && dev.ownMemory && !dev.pagingWanted);
 
-      // Or it goes later. Then nobody gets any further with what there is.
+      // Or it goes later. Then nobody gets any further with what there is, and
+      // no submission either, whether there is anything to wait for or not.
       CHECK(create(false) == S_OK); s.take(); s.paging = UINT64_MAX;
+      CHECK(!dev.pagingWanted == (!gpu || !std::strcmp(atOnce, "RM")));
       for (unsigned i = 0; i < 2; ++i) {
+         CHECK(gate_paging(&dev) == D3DDDIERR_DEVICEREMOVED && s.take().empty());
          CHECK(runtime_memory_map(p, &cpu) == D3DDDIERR_DEVICEREMOVED && !cpu);
          CHECK(runtime_evict(p, &bytes) == D3DDDIERR_DEVICEREMOVED && !bytes);
          CHECK(runtime_offer(&dev, &p, 1, D3DDDI_OFFER_PRIORITY_NORMAL) == D3DDDIERR_DEVICEREMOVED && s.take().empty());
@@ -423,8 +426,9 @@ void gone_contract()
       CHECK(runtime_memory_create(&dev, 70000, 4096, KIND, &p) == D3DDDIERR_DEVICEREMOVED && !p && s.lastPaging == UINT64_MAX);
       CHECK(s.take() == "ARMD" && s.blocks.empty() && !dev.pagingWanted);
    }
-   CHECK(!s.errors && SUCCEEDED(dev.lost));
+   CHECK(!s.errors && SUCCEEDED(dev.lost) && dev.pagingFenceValue);
    dev.vkdev = VK_NULL_HANDLE; runtime_device_destroy(&dev);
+   CHECK(!dev.pagingQueue && !dev.pagingFenceValue); // One goes with the other.
 }
 
 /* The GPU waits for the paging queue instead of the CPU: once for everything

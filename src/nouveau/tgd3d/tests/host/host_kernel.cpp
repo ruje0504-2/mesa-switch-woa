@@ -86,29 +86,44 @@ uint64_t before_runtime(HANDLE device)
    return first;
 }
 
-/* Visits what the newest submission waits for and has not got yet, also by way
- * of other contexts: each step which is in front of it, once. */
-template<typename Visit> void in_front(const Visit &visit)
+/* How far a paging queue has to get before the newest submission can run,
+ * whatever else happens. The contexts go on as far as they can while it stays
+ * where it is. Then it moves to the next value which one of them waits for.
+ * Several of them may signal a fence: whoever waits for that goes on with the
+ * first signal, and not only when all have done what is in front of theirs. */
+uint64_t needed(const Fence *paged)
 {
+   uint64_t have = __atomic_load_n(&paged->value, __ATOMIC_ACQUIRE);
    const auto last = contexts.find(accepted_in);
-   if (last == contexts.end()) return;
-   std::map<HANDLE, size_t> seen;
-   std::vector<std::pair<HANDLE, size_t>> todo = {{last->first, last->second.steps.size()}};
-   while (!todo.empty()) {
-      const auto [h, end] = todo.back();
-      todo.pop_back();
-      for (size_t &i = seen[h]; i < end; i++) {
-         const Step s = contexts.at(h).steps[i];
-         if (s.kind != Step::Wait || reached(s.fence, s.value)) continue;
-         visit(s);
-         for (const auto &other : contexts) {
-            const auto &steps = other.second.steps;
-            const auto signal = std::find_if(steps.begin(), steps.end(), [&](const Step &o) {
-               return o.kind == Step::Signal && o.fence == s.fence && o.value >= s.value;
-            });
-            if (signal != steps.end()) todo.push_back({other.first, size_t(signal - steps.begin())});
+   if (last == contexts.end()) return have;
+   const auto &own = last->second.steps;
+   const auto newest_work = std::find_if(own.begin(), own.end(), [](const Step &s) { return s.kind == Step::Work && s.value == submissions; });
+   if (newest_work == own.end()) return have; /* it is done */
+
+   std::map<const Fence *, uint64_t> signaled;
+   std::map<HANDLE, size_t> at;
+   const auto waits = [&](const Step &s) {
+      if (s.kind != Step::Wait || reached(s.fence, s.value)) return false;
+      if (s.fence == paged) return s.value > have;
+      return !s.fence->wanted && signaled[s.fence] < s.value; /* any other paging queue may be as far as it likes */
+   };
+   for (;;) {
+      uint64_t next = UINT64_MAX;
+      for (bool more = true; more;) {
+         more = false;
+         next = UINT64_MAX;
+         for (const auto &c : contexts) {
+            const auto &steps = c.second.steps;
+            size_t &i = at[c.first];
+            for (; i < steps.size() && !waits(steps[i]); i++, more = true) {
+               if (&steps[i] == &*newest_work) return have;
+               if (steps[i].kind == Step::Signal) signaled[steps[i].fence] = std::max(signaled[steps[i].fence], steps[i].value);
+            }
+            if (i < steps.size() && steps[i].fence == paged) next = std::min(next, steps[i].value);
          }
       }
+      HOST_CHECK(next != UINT64_MAX); /* or it would never run */
+      have = next;
    }
 }
 
@@ -347,17 +362,17 @@ void complete_submissions(size_t owed)
 size_t outstanding_submissions() { return outstanding; }
 void page_ahead()
 {
-   in_front([](const Step &s) { if (s.fence->wanted) s.fence->wanted(s.value); });
+   for (auto &q : paging)
+      if (const uint64_t value = needed(q.second.fence); !reached(q.second.fence, value)) finish_paging(q.second, value);
 }
 size_t not_paged()
 {
    const auto c = contexts.find(accepted_in);
    const auto q = c == contexts.end() ? paging.end() : paging.find(c->second.device);
    if (q == paging.end()) return 0;
-   uint64_t waited = 0;
-   in_front([&](const Step &s) { if (s.fence == q->second.fence) waited = std::max(waited, s.value); });
+   const uint64_t there = needed(q->second.fence);
    const auto &pending = q->second.pending;
-   return std::count_if(pending.begin(), pending.end(), [waited](const Paging &p) { return p.value > waited; });
+   return std::count_if(pending.begin(), pending.end(), [there](const Paging &p) { return p.value > there; });
 }
 
 Fence *fence_create()

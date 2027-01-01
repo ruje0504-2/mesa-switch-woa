@@ -1015,6 +1015,10 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          /* That is one thing here: all writes are in memory. */
          native_finish_copies(dev);
          native_words(dev, gm20b::WAIT_FOR_WRITES, gm20b::WAIT_FOR_ENGINES);
+         /* There may have been no room for that and no memory for more. Then
+          * what is there now must not run, see CommandMemory::grow(). */
+         if (FAILED(dev->lost))
+            return dev->lost;
       } else {
          for (VkImage image : dev->sharedImages) {
             VkImageMemoryBarrier2 release = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};

@@ -148,10 +148,11 @@ static HRESULT page_in(Device *dev, RuntimeResource *p, bool cpu)
 HRESULT gate_paging(Device *dev)
 {
    const UINT64 value = dev->pagingWanted;
-   if (!value) return S_OK;
    const UINT64 done = dev->pagingFenceValue ? *dev->pagingFenceValue : 0;
-   /* A device which is gone releases whoever waits, but nothing is there. */
+   /* A device which is gone releases whoever waits, but nothing is there. That
+    * is the same if there is nothing to wait for. */
    if (done == UINT64_MAX || value == UINT64_MAX) return D3DDDIERR_DEVICEREMOVED;
+   if (!value) return S_OK;
    HRESULT hr = S_OK;
    if (done < value) {
       D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {};
@@ -605,6 +606,7 @@ void runtime_device_destroy(Device *dev)
       queue.hPagingQueue = dev->pagingQueue;
       dev->kt.pfnDestroyPagingQueueCb(dev->hRTDevice.handle, &queue);
       dev->pagingQueue = 0;
+      dev->pagingFenceValue = nullptr; /* goes with it */
    }
    if (dev->hContext) {
       D3DDDICB_DESTROYCONTEXT context = {};
