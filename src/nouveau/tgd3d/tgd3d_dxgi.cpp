@@ -19,7 +19,7 @@ static HRESULT present_result(Device *dev, HRESULT hr)
 {
    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == D3DDDIERR_DEVICEREMOVED ||
        hr == DXGI_ERROR_DEVICE_RESET)
-      dev->lost = hr;
+      dev->lost = D3DDDIERR_DEVICEREMOVED; /* as setError() */
    return hr;
 }
 

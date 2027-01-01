@@ -3363,7 +3363,7 @@ void failures()
             else f.table.pfnDraw(f.h, 3, i);
          }
          program_fail_new_after(-1);
-         CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && f.piece() == 0 && f.place() <= 8);
+         CHECK(f.dev.lost == D3DDDIERR_DEVICEREMOVED && f.piece() == 0 && f.place() <= 8);
          f.table.pfnDraw(f.h, 3, 0);
          CHECK(FAILED(flush(&f.dev, false)) && !submitted && !f.dev.cmd);
       }
@@ -3405,7 +3405,7 @@ void failures()
          f.nvk.limit = ++f.nvk.cursor;
       const uint32_t *const cursor = f.nvk.cursor, *const limit = f.nvk.limit, *const last = f.nvk.last, *const own = f.dev.commands.next;
       end_rendering(&f.dev);
-      CHECK(f.dev.lost == DXGI_ERROR_DEVICE_REMOVED && !f.dev.native.next && !f.dev.native.end && f.dev.commands.next == own);
+      CHECK(f.dev.lost == D3DDDIERR_DEVICEREMOVED && !f.dev.native.next && !f.dev.native.end && f.dev.commands.next == own);
       CHECK(f.nvk.cursor == cursor && f.nvk.limit == limit && f.nvk.last == last);
       f.table.pfnDraw(f.h, 3, 0);
       CHECK(f.nvk.cursor == cursor && FAILED(flush(&f.dev, false)) && submitted == 1);

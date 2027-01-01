@@ -3,6 +3,7 @@
  * Does the GPU see what Direct3D asked for?
  *
  * Usage: tgd3d-stream-check <libvulkan_nouveau.so> <log> [seeds] [operations]
+ *                           [with-removal[:N]] [with-shortage[:N]]
  *                           [bind:N|constant:N|state:N]
  *
  * Runs randomized but reproducible Direct3D 11 workloads through the device
@@ -28,6 +29,11 @@
  * <log>.flushed; for two trees which should behave alike the logs have to be
  * identical. Lines starting with '~' hold values which may legitimately change
  * with the compiler.
+ *
+ * With removal the GPU goes away in the middle of the same workload first, N
+ * times for each seed. The driver has to say so and nothing else, whatever it is
+ * asked for afterwards, and to give everything back; the runs which follow in
+ * the same process have to leave the same logs as without.
  *
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.
@@ -149,6 +155,13 @@ public:
    void report() const override;
 
 private:
+   void pass(host::Adapter &adapter, unsigned seed, unsigned ops);
+   void work(unsigned seed, unsigned ops);
+   void afterwards();
+   bool told() const override { return device_ && device_->removed; }
+   bool denied() const override { return device_ && device_->denied; }
+   const Device *driver() const override { return device_ ? device_->state() : nullptr; }
+
    /* ---------------------------------------------------------------- */
    /* Observation                                                        */
 
@@ -169,6 +182,7 @@ private:
    std::unique_ptr<LayoutRef> new_layout();
    void create();
    void destroy();
+   void destroy(TextureRef &t);
    void forget();
    void step();
    void draw(bool again = false);
@@ -209,11 +223,31 @@ private:
    void use(const TextureRef *t, const char *what) { if (t) StreamCheck::use(resource_runtime(R(t->object.handle)), what); }
    /* Of the storage which commands recorded now have to use. */
    static uint64_t address(const TextureRef *t) { return nvk_probe_image_address(R(t->object.handle)->storage.image); }
+   void flush()
+   {
+      fill_piece(device_->state(), 0);
+      device_->flush();
+   }
    void healthy(const char *what)
    {
       if (device_->errors)
          error("%s reported 0x%08x", what, (unsigned)device_->error);
+      else
+         memory_over();
       device_->errors = 0;
+   }
+   /* Of a function which returns its errors. */
+   HRESULT heard(HRESULT hr)
+   {
+      device_->removed |= trouble() && removal(hr);
+      device_->denied |= memory_recent() && hr == E_OUTOFMEMORY;
+      return hr;
+   }
+   /* The memory of an object belongs to the runtime again when it is destroyed. */
+   template<typename Handle> void drop(void (APIENTRY *destroy)(D3D10DDI_HDEVICE, Handle), Object<Handle> &object)
+   {
+      if (object) destroy(d3d_->h, object.handle);
+      object = {};
    }
 
    struct {
@@ -235,6 +269,8 @@ private:
    std::vector<TextureRef *> offered_textures_;
    std::vector<std::unique_ptr<BufferViewRef>> views_;
    std::vector<std::unique_ptr<TextureRef>> textures_, colors_, zetas_, stagings_;
+   std::unique_ptr<TextureRef> half_; /* one of which the views are still to come */
+   bool whole_ = false;               /* is there everything that the operations use? */
    std::vector<std::unique_ptr<SamplerRef>> samplers_;
    std::vector<std::unique_ptr<ShaderRef>> shaders_[STAGES];
    std::vector<std::unique_ptr<LayoutRef>> layouts_;
@@ -630,7 +666,8 @@ Check::new_buffer(UINT bytes, UINT bind, UINT usage, bool initial, UINT misc)
 std::unique_ptr<TextureRef>
 Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT layers, int group, UINT misc)
 {
-   auto t = std::make_unique<TextureRef>();
+   half_ = std::make_unique<TextureRef>();
+   TextureRef *const t = half_.get();
    const uint32_t n = extents_++;
    t->desc = {40 + n % 64, 40 + n / 64, mips, layers, format, bind, usage, misc};
    t->contents.resize(mips * layers);
@@ -651,7 +688,7 @@ Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT la
       t->view = d3d_->srv(t->object, depth);
       for (UINT flags = 0; flags < (stencil ? 4u : 2u); flags++)
          t->zeta[flags] = d3d_->dsv(t->object, t->desc, flags);
-      return t;
+      return std::move(half_);
    }
    t->object = d3d_->texture(t->desc);
    if (group < 0 && usage == D3D10_DDI_USAGE_DEFAULT) {
@@ -666,7 +703,7 @@ Check::new_texture(DXGI_FORMAT format, UINT bind, UINT usage, UINT mips, UINT la
    }
    if (bind & D3D10_DDI_BIND_RENDER_TARGET)
       t->target = d3d_->rtv(t->object, t->desc);
-   return t;
+   return std::move(half_);
 }
 
 std::unique_ptr<BufferViewRef>
@@ -830,6 +867,18 @@ Check::create()
             queries_.push_back(new_query(type));
    }
    healthy("creation");
+   whole_ = true;
+}
+
+void
+Check::destroy(TextureRef &t)
+{
+   auto &ddi = d3d_->ddi;
+   drop(ddi.pfnDestroyShaderResourceView, t.view);
+   drop(ddi.pfnDestroyShaderResourceView, t.part);
+   drop(ddi.pfnDestroyRenderTargetView, t.target);
+   for (auto &v : t.zeta) drop(ddi.pfnDestroyDepthStencilView, v);
+   drop(ddi.pfnDestroyResource, t.object);
 }
 
 /* The runtime usually destroys every object before the device, but a driver
@@ -838,30 +887,22 @@ void
 Check::destroy()
 {
    auto &ddi = d3d_->ddi;
-   const D3D10DDI_HDEVICE h = d3d_->h;
-   ddi.pfnDestroyQuery(h, event_->object.handle);
-   for (auto &q : queries_) ddi.pfnDestroyQuery(h, q->object.handle);
-   for (auto &v : views_) ddi.pfnDestroyShaderResourceView(h, v->object.handle);
-   for (auto *list : {&textures_, &colors_, &zetas_, &stagings_}) {
-      for (auto &t : *list) {
-         if (t->view) ddi.pfnDestroyShaderResourceView(h, t->view.handle);
-         if (t->part) ddi.pfnDestroyShaderResourceView(h, t->part.handle);
-         if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
-         for (auto &v : t->zeta)
-            if (v) ddi.pfnDestroyDepthStencilView(h, v.handle);
-         ddi.pfnDestroyResource(h, t->object.handle);
-      }
-   }
+   if (half_) destroy(*half_);
+   if (event_) drop(ddi.pfnDestroyQuery, event_->object);
+   for (auto &q : queries_) drop(ddi.pfnDestroyQuery, q->object);
+   for (auto &v : views_) drop(ddi.pfnDestroyShaderResourceView, v->object);
+   for (auto *list : {&textures_, &colors_, &zetas_, &stagings_})
+      for (auto &t : *list) destroy(*t);
    for (auto *list : {&constants_, &vertices_, &indices_, &tables_})
-      for (auto &b : *list) ddi.pfnDestroyResource(h, b->object.handle);
-   ddi.pfnDestroyResource(h, staging_.handle);
-   for (auto &s : samplers_) ddi.pfnDestroySampler(h, s->object.handle);
+      for (auto &b : *list) drop(ddi.pfnDestroyResource, b->object);
+   drop(ddi.pfnDestroyResource, staging_);
+   for (auto &s : samplers_) drop(ddi.pfnDestroySampler, s->object);
    for (auto &list : shaders_)
-      for (auto &s : list) ddi.pfnDestroyShader(h, s->object.handle);
-   for (auto &l : layouts_) ddi.pfnDestroyElementLayout(h, l->object.handle);
-   for (auto &o : blends_) ddi.pfnDestroyBlendState(h, o.handle);
-   for (auto &o : depths_) ddi.pfnDestroyDepthStencilState(h, o.handle);
-   for (auto &o : rasters_) ddi.pfnDestroyRasterizerState(h, o.handle);
+      for (auto &s : list) drop(ddi.pfnDestroyShader, s->object);
+   for (auto &l : layouts_) drop(ddi.pfnDestroyElementLayout, l->object);
+   for (auto &o : blends_) drop(ddi.pfnDestroyBlendState, o);
+   for (auto &o : depths_) drop(ddi.pfnDestroyDepthStencilState, o);
+   for (auto &o : rasters_) drop(ddi.pfnDestroyRasterizerState, o);
    healthy("destruction");
 }
 
@@ -870,6 +911,7 @@ Check::forget()
 {
    now_ = {};
    views_.clear();
+   half_ = {};
    for (auto *list : {&textures_, &colors_, &zetas_, &stagings_}) list->clear();
    for (auto *list : {&constants_, &vertices_, &indices_, &tables_}) list->clear();
    for (auto &list : shaders_) list.clear();
@@ -1533,8 +1575,10 @@ Check::query()
       q->ended = false;
       q->vertices = 0;
    } else {
-      ddi.pfnDestroyQuery(d3d_->h, q->object.handle);
+      whole_ = false;
+      drop(ddi.pfnDestroyQuery, q->object);
       q = new_query(q->type);
+      whole_ = true;
    }
    healthy("a query");
 }
@@ -1632,7 +1676,7 @@ Check::offer()
    }
    if (count) {
       DXGI_DDI_ARG_OFFERRESOURCES args = {DXGI_DDI_HDEVICE(d3d_->h.pDrvPrivate), handles, count, D3DDDI_OFFER_PRIORITY_NORMAL};
-      const HRESULT hr = device_->dxgi.pfnOfferResources(&args);
+      const HRESULT hr = heard(device_->dxgi.pfnOfferResources(&args));
       if (FAILED(hr)) {
          error("offer failed: 0x%08x", (unsigned)hr);
          return;
@@ -1655,7 +1699,7 @@ Check::reclaim()
       return;
    std::vector<BOOL> discarded(handles.size());
    DXGI_DDI_ARG_RECLAIMRESOURCES args = {DXGI_DDI_HDEVICE(d3d_->h.pDrvPrivate), handles.data(), discarded.data(), UINT(handles.size())};
-   const HRESULT hr = device_->dxgi.pfnReclaimResources(&args);
+   const HRESULT hr = heard(device_->dxgi.pfnReclaimResources(&args));
    if (FAILED(hr))
       error("reclaim failed: 0x%08x", (unsigned)hr);
    for (BOOL lost : discarded)
@@ -1673,6 +1717,7 @@ Check::recreate()
 {
    auto &ddi = d3d_->ddi;
    const D3D10DDI_HDEVICE h = d3d_->h;
+   whole_ = false;
    switch (pick(6)) {
    case 0: case 1: {
       auto &list = chance(60) ? constants_ : indices_;
@@ -1682,7 +1727,7 @@ Check::recreate()
       unbind(b.get());
       const UINT bytes = b->bytes, bind = b->bind, usage = b->usage;
       const bool append = b->append;
-      ddi.pfnDestroyResource(h, b->object.handle);
+      drop(ddi.pfnDestroyResource, b->object);
       b = new_buffer(bytes, bind, usage, usage == D3D10_DDI_USAGE_DEFAULT || chance(50));
       b->append = append;
       if (append && b->used)
@@ -1695,10 +1740,7 @@ Check::recreate()
          break;
       unbind(t.get());
       const TextureDesc d = t->desc;
-      ddi.pfnDestroyShaderResourceView(h, t->view.handle);
-      if (t->part) ddi.pfnDestroyShaderResourceView(h, t->part.handle);
-      if (t->target) ddi.pfnDestroyRenderTargetView(h, t->target.handle);
-      ddi.pfnDestroyResource(h, t->object.handle);
+      destroy(*t);
       t = new_texture(d.format, d.bind, d.usage, d.mips, d.layers, -1, d.misc);
       break;
    }
@@ -1707,7 +1749,7 @@ Check::recreate()
       auto &s = shaders_[stage][pick(shaders_[stage].size())];
       if (now_.stage[stage].shader == s.get())
          set_shader(stage, nullptr);
-      ddi.pfnDestroyShader(h, s->object.handle);
+      drop(ddi.pfnDestroyShader, s->object);
       s = new_shader(Stage(stage));
       break;
    }
@@ -1717,7 +1759,7 @@ Check::recreate()
       if (buffer->offered)
          break;
       unbind(buffer);
-      ddi.pfnDestroyShaderResourceView(h, v->object.handle);
+      drop(ddi.pfnDestroyShaderResourceView, v->object);
       v = new_view(buffer);
       break;
    }
@@ -1732,13 +1774,14 @@ Check::recreate()
             now_.stage[stage].sampler[i] = nullptr;
          }
       }
-      ddi.pfnDestroySampler(h, s->object.handle);
+      drop(ddi.pfnDestroySampler, s->object);
       s = std::make_unique<SamplerRef>();
       s->max_lod = 16 * (1 + sampler_lods_++ % 200);
       s->object = d3d_->sampler(s->max_lod / 256.0f);
       break;
    }
    }
+   whole_ = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1767,7 +1810,7 @@ variant(const ShaderRef &s, uint64_t key)
 {
    const auto *shader = static_cast<const Shader *>(s.object.handle.pDrvPrivate);
    for (const ShaderVariant &v : shader->variants)
-      if (v.key == key && !v.capture)
+      if (v.key == key && !v.capture && v.shader)
          return nvk_probe_shader_object(v.shader);
    return {};
 }
@@ -1921,7 +1964,7 @@ Check::draw(bool again)
    e.base = call_.base;
    e.start_instance = call_.start_instance;
    if (flushing_)
-      device_->flush();
+      flush();
    if (plain && indexed)
       ddi.pfnDrawIndexed(h, e.call.count, e.call.first, e.base);
    else if (plain)
@@ -2068,11 +2111,11 @@ Check::step()
          args.hDevice = DXGI_DDI_HDEVICE(h.pDrvPrivate);
          args.TrimFlags.TrimToBudget = 1;
          args.NumBytesToTrim = chance(50) ? UINT64_MAX : 1 << 20;
-         const HRESULT hr = TrimResidencySet(&args);
+         const HRESULT hr = heard(TrimResidencySet(&args));
          if (FAILED(hr)) error("trim failed: 0x%08x", (unsigned)hr);
       }
       break;
-   case 37: if (chance(30)) device_->flush(); break;
+   case 37: if (chance(30)) flush(); break;
    case 38:
       if (chance(20)) {
          set_latency(pick(4));
@@ -2085,62 +2128,115 @@ Check::step()
 }
 
 void
+Check::work(unsigned seed, unsigned ops)
+{
+   auto &ddi = d3d_->ddi;
+   create();
+   ddi.pfnIaSetTopology(d3d_->h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   set_shader(STAGE_VS, any(shaders_[STAGE_VS]));
+   set_shader(STAGE_PS, any(shaders_[STAGE_PS]));
+   now_.layout = any(layouts_);
+   ddi.pfnIaSetInputLayout(d3d_->h, now_.layout->object.handle);
+   set_targets();
+   set_viewports();
+   set_vertices();
+   set_indices();
+   for (unsigned i = 0; i < ops && !failed(); i++) {
+      for (unsigned n = pick(4); n; n--)
+         step();
+      if (chance(20))
+         query();
+      draw();
+      if (chance(6))
+         draws();
+   }
+   /* Every other run destroys its objects while the last commands are not even
+    * submitted. The GPU still needs all of them. */
+   if (!failed() && seed % 2) {
+      flush();
+      healthy("the last flush");
+      complete_submissions(0);
+      for (auto &q : queries_)
+         if (q->ended && !look_at(*q, false))
+            error("%s has no result, but the GPU is idle", query_name(q->type));
+   }
+}
+
+/* The GPU has gone, and the application knows that or not. Its other threads
+ * may still be about to call the driver. None of that does anything, but all of
+ * it has to return, and a Flush has to tell. */
+void
+Check::afterwards()
+{
+   for (unsigned n = pick(40); n && whole_ && !failed(); n--) {
+      device_->errors = 0;
+      try {
+         step();
+         draw();
+      } catch (const Gone &) {
+      }
+   }
+   for (unsigned n = 0; n < 2 && !failed(); n++) {
+      device_->errors = 0;
+      device_->flush();
+      if (!device_->errors || !removal(device_->error))
+         wrong("a flush does not say that it has gone: %u errors, the last one 0x%08x", device_->errors, (unsigned)device_->error);
+   }
+   device_->errors = 0;
+}
+
+/* One device with all its objects, whatever becomes of it. */
+void
+Check::pass(host::Adapter &adapter, unsigned seed, unsigned ops)
+{
+   hardware_clear_.clear();
+   serial_ = extents_ = sampler_lods_ = 0;
+   needs_nvk_ = with_queries_ && seed % 4 >= 2; /* queries for statistics */
+   draws_expected_ = 0;
+   now_ = {};
+   call_ = {};
+   whole_ = false;
+   try {
+      Device11 device(adapter, threads_allowed_);
+      D3D d3d(device);
+      device_ = &device;
+      d3d_ = &d3d;
+      made(device.state());
+      try {
+         work(seed, ops);
+      } catch (const Gone &) {
+         device.errors = 0;
+      }
+      if (kernel_gone() || told())
+         afterwards();
+      ended();
+      destroy();
+   } catch (const Gone &) { /* before there was a device, or as the last thing */
+   }
+   device_ = nullptr;
+   d3d_ = nullptr;
+   if (kernel_counters.refused - refused_ > 1)
+      wrong("the driver still submits something: %" PRIu64 " times", kernel_counters.refused - refused_);
+   if (adapter.state.undrainedDevices)
+      wrong("the device could not be taken apart");
+   if (!expected_.empty() && !failed() && !unfinished())
+      error("%zu draws never reached the GPU", expected_.size());
+   expected_.clear();
+   forget();
+   offered_buffers_.clear();
+   offered_textures_.clear();
+}
+
+void
 Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
 {
    set_pieces<tgd3d::Device>(seed, 0);
+   lose_passes(seed, [&] { pass(adapter, seed, ops); });
    for (const bool flushing : {false, true}) {
       if (failed())
          return;
       begin_pass(seed, flushing);
-      hardware_clear_.clear();
-      serial_ = extents_ = sampler_lods_ = 0;
-      needs_nvk_ = with_queries_ && seed % 4 >= 2; /* queries for statistics */
-      draws_expected_ = 0;
-      {
-         Device11 device(adapter, threads_allowed_);
-         D3D d3d(device);
-         device_ = &device;
-         d3d_ = &d3d;
-         made(device.state());
-         create();
-         now_ = {};
-         call_ = {};
-         d3d.ddi.pfnIaSetTopology(d3d.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-         set_shader(STAGE_VS, any(shaders_[STAGE_VS]));
-         set_shader(STAGE_PS, any(shaders_[STAGE_PS]));
-         now_.layout = any(layouts_);
-         d3d.ddi.pfnIaSetInputLayout(d3d.h, now_.layout->object.handle);
-         set_targets();
-         set_viewports();
-         set_vertices();
-         set_indices();
-         for (unsigned i = 0; i < ops && !failed(); i++) {
-            for (unsigned n = pick(4); n; n--)
-               step();
-            if (chance(20))
-               query();
-            draw();
-            if (chance(6))
-               draws();
-         }
-         /* Every other run destroys its objects while the last commands are
-          * not even submitted. The GPU still needs all of them. */
-         if (!failed() && seed % 2) {
-            device.flush();
-            healthy("the last flush");
-            complete_submissions(0);
-            for (auto &q : queries_)
-               if (q->ended && !look_at(*q, false))
-                  error("%s has no result, but the GPU is idle", query_name(q->type));
-         }
-         destroy();
-      }
-      if (!expected_.empty() && !failed())
-         error("%zu draws never reached the GPU", expected_.size());
-      expected_.clear();
-      forget();
-      offered_buffers_.clear();
-      offered_textures_.clear();
+      pass(adapter, seed, ops);
       end_pass();
    }
    compare_passes();

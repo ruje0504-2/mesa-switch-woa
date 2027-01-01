@@ -40,7 +40,7 @@ std::vector<UINT> assemble9_pixel(const Shader9Desc &desc);
 struct Vertex9 { float x, y, z; UINT color; float u, v; };
 
 /* Every call which fails ends the program, with the exception of those which
- * return an HRESULT. */
+ * return an HRESULT, or throws Gone if it says that the GPU has gone. */
 class Device9 {
 public:
    /* For programs which look at the driver itself: how soon its queue, if it
@@ -96,7 +96,12 @@ public:
     * is through with that. */
    void present();
    std::function<void()> showing;
-   void check(HRESULT hr, const char *what) const;
+   void check(HRESULT hr, const char *what);
+   void created(HRESULT hr, const char *what); /* see not_made() */
+   /* The same result, of which the application takes notice. */
+   HRESULT heard(HRESULT hr);
+   bool removed() const { return removed_; } /* does it know that the GPU is gone? */
+   bool denied() const { return denied_; } /* or that a call could not do anything as there was no memory? */
 
    /* What the runtime sets before the application gets the device. */
    void initialize();
@@ -133,8 +138,10 @@ private:
    static HRESULT APIENTRY presented(HANDLE h, D3DDDIARG_PRESENT1 *args);
    void watch(const Watch &how);
    void seen_by_driver();
+   void destroy();
    D3DDDI_DEVICECALLBACKS callbacks = {};
    unsigned presents_ = 0;
+   bool removed_ = false, denied_ = false;
 
    tgd3d::legacy9::LegacyDevice *driver_ = nullptr;
    tgd3d::legacy9::QueuedDevice *queue_ = nullptr;

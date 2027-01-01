@@ -3,7 +3,8 @@
  * Does the GPU see what Direct3D 9 asked for?
  *
  * Usage: tgd3d-stream-check9 <libvulkan_nouveau.so> <log> [seeds] [operations]
- *                            [with-worker] [bind:N|constant:N|state:N]
+ *                            [with-worker] [with-removal[:N]] [with-shortage[:N]]
+ *                            [bind:N|constant:N|state:N]
  *
  * Runs randomized but reproducible Direct3D 9 workloads through the device
  * function table of the shipped tgd3d sources and the NVK build of the same
@@ -30,6 +31,9 @@
  * gets to it. The log has to be the same as without. In some phases the
  * program does only what a queue has not to be emptied for.
  *
+ * With removal the GPU goes away in the middle of the same workload first, as
+ * in the check for Direct3D 11.
+ *
  * A pixel shader may follow its vertex shader as it was created or as a version
  * for that vertex shader. The check finds out whether the first is allowed and
  * whether NVK makes the same machine code of both.
@@ -52,6 +56,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <utility>
 
 using namespace host;
 using namespace tgd3d;
@@ -208,6 +213,18 @@ public:
    void report() const override;
 
 private:
+   void pass(host::Adapter &adapter, unsigned seed, unsigned operations);
+   void work(unsigned seed, unsigned operations);
+   void afterwards();
+   void flush()
+   {
+      if (!d3d_->queued()) fill_piece(state(), 0);
+      d3d_->flush();
+   }
+   bool told() const override { return d3d_ && d3d_->removed(); }
+   bool denied() const override { return d3d_ && d3d_->denied(); }
+   const Device *driver() const override { return d3d_ ? state() : nullptr; }
+
    /* Observation */
    void draw_seen(const StreamDraw &d) override;
    void clear_seen(uint32_t value) override;
@@ -240,6 +257,7 @@ private:
    std::unique_ptr<DeclarationRef> new_declaration(unsigned kind);
    void create();
    void replace();
+   void destroy();
    void forget();
 
    /* Workload */
@@ -300,6 +318,7 @@ private:
    unsigned emptied_ = 0;    /* times that one has told what a Present had to do before */
    uint64_t draws_expected_ = 0;
    std::deque<ExpectDraw> expected_;
+   bool whole_ = false;      /* is there everything that the operations use? */
    std::vector<std::unique_ptr<BufferRef>> vertices_, indices_;
    std::vector<std::unique_ptr<TextureRef>> textures_;
    std::vector<std::unique_ptr<ShaderRef>> shaders_[2];
@@ -620,7 +639,7 @@ Check9::new_texture(bool target)
       d.pSurfList = &info;
       d.SurfCount = d.MipLevels = 1;
       d.Flags.Texture = d.Flags.RenderTarget = 1;
-      d3d_->check(d3d_->ddi.pfnCreateResource2(d3d_->handle, &d), "CreateResource(texture target)");
+      d3d_->created(d3d_->ddi.pfnCreateResource2(d3d_->handle, &d), "CreateResource(texture target)");
       t->handle = d.hResource;
       t->levels.push_back(std::make_shared<Level>(Level{width, height, {}}));
       return t;
@@ -640,7 +659,7 @@ Check9::new_texture(bool target)
    d.pSurfList = info.data();
    d.SurfCount = d.MipLevels = levels;
    d.Flags.Texture = 1;
-   d3d_->check(d3d_->ddi.pfnCreateResource2(d3d_->handle, &d), "CreateResource(texture)");
+   d3d_->created(d3d_->ddi.pfnCreateResource2(d3d_->handle, &d), "CreateResource(texture)");
    t->handle = d.hResource;
    return t;
 }
@@ -708,7 +727,7 @@ Check9::new_declaration(unsigned kind)
    for (const auto &d : v) r->extent[d.Stream] = std::max(r->extent[d.Stream], d.Offset + bytes_of(d.Type));
    D3DDDIARG_CREATEVERTEXSHADERDECL args = {};
    args.NumVertexElements = v.size();
-   d3d_->check(d3d_->ddi.pfnCreateVertexShaderDecl(d3d_->handle, &args, v.data()), "CreateVertexShaderDecl");
+   d3d_->created(d3d_->ddi.pfnCreateVertexShaderDecl(d3d_->handle, &args, v.data()), "CreateVertexShaderDecl");
    r->handle = args.ShaderHandle;
    return r;
 }
@@ -740,13 +759,19 @@ Check9::create()
    }
    depth_ = d3d_->surface(DEPTH_WIDTH, DEPTH_HEIGHT, D3DDDIFMT_D24S8, false);
    for (unsigned i = 0; with_queries_ && i < 4; i++) queries_.push_back({d3d_->occlusion_query()});
+   whole_ = true;
 }
 
 /* Destroys an object, usually while the GPU still needs it. */
 void
 Check9::replace()
 {
-   const auto destroy = [this](HANDLE h) { d3d_->check(d3d_->ddi.pfnDestroyResource(d3d_->handle, h), "DestroyResource"); };
+   const auto destroy = [this](HANDLE &h) {
+      const HRESULT hr = d3d_->ddi.pfnDestroyResource(d3d_->handle, h);
+      h = nullptr;
+      d3d_->check(hr, "DestroyResource");
+   };
+   whole_ = false;
    switch (pick(6)) {
    case 0: case 1: {
       auto &b = vertices_[pick(vertices_.size())];
@@ -776,7 +801,9 @@ Check9::replace()
       auto &s = shaders_[pixel][pick(shaders_[pixel].size())];
       ShaderRef *&bound = pixel ? now_.pixel : now_.vertex;
       if (bound == s.get()) bound = nullptr;
-      d3d_->check((pixel ? d3d_->ddi.pfnDeletePixelShader : d3d_->ddi.pfnDeleteVertexShaderFunc)(d3d_->handle, s->handle), "DeleteShader");
+      const HRESULT hr = (pixel ? d3d_->ddi.pfnDeletePixelShader : d3d_->ddi.pfnDeleteVertexShaderFunc)(d3d_->handle, s->handle);
+      s->handle = nullptr;
+      d3d_->check(hr, "DeleteShader");
       s = new_shader(pixel);
       break;
    }
@@ -784,11 +811,36 @@ Check9::replace()
       const unsigned kind = pick(declarations_.size());
       auto &d = declarations_[kind];
       if (now_.declaration == d.get()) now_.declaration = nullptr;
-      d3d_->check(d3d_->ddi.pfnDeleteVertexShaderDecl(d3d_->handle, d->handle), "DeleteVertexShaderDecl");
+      const HRESULT hr = d3d_->ddi.pfnDeleteVertexShaderDecl(d3d_->handle, d->handle);
+      d->handle = nullptr;
+      d3d_->check(hr, "DeleteVertexShaderDecl");
       d = new_declaration(kind);
       break;
    }
    }
+   whole_ = true;
+}
+
+/* What an application gives back before it asks for another device. */
+void
+Check9::destroy()
+{
+   auto &ddi = d3d_->ddi;
+   const auto gone = [this](auto function, HANDLE &h, const char *what) {
+      if (h && FAILED(function(d3d_->handle, h)))
+         wrong("the driver does not take back %s", what);
+      h = nullptr;
+   };
+   for (QueryRef &q : queries_) gone(ddi.pfnDestroyQuery, q.handle, "a query");
+   for (auto &t : targets_)
+      if (!t->texture) gone(ddi.pfnDestroyResource, t->handle, "a target");
+   gone(ddi.pfnDestroyResource, depth_, "a depth buffer");
+   for (auto *list : {&vertices_, &indices_})
+      for (auto &b : *list) gone(ddi.pfnDestroyResource, b->handle, "a buffer");
+   for (auto &t : textures_) gone(ddi.pfnDestroyResource, t->handle, "a texture");
+   for (auto &s : shaders_[0]) gone(ddi.pfnDeleteVertexShaderFunc, s->handle, "a vertex shader");
+   for (auto &s : shaders_[1]) gone(ddi.pfnDeletePixelShader, s->handle, "a pixel shader");
+   for (auto &d : declarations_) gone(ddi.pfnDeleteVertexShaderDecl, d->handle, "a declaration");
 }
 
 void
@@ -801,6 +853,7 @@ Check9::forget()
    shaders_[1].clear();
    declarations_.clear();
    targets_.clear();
+   depth_ = nullptr;
    queries_.clear();
    expected_.clear();
    held_ = {};
@@ -812,8 +865,7 @@ Check9::forget()
 void
 Check9::release()
 {
-   if (held_.buffer) d3d_->unlock(held_.buffer->handle);
-   held_ = {};
+   if (const BufferRef *b = std::exchange(held_, {}).buffer) d3d_->unlock(b->handle);
 }
 
 void
@@ -1119,7 +1171,7 @@ Check9::look_at(const QueryRef &q)
 {
    DWORD samples = 0xcdcdcdcd;
    const D3DDDIARG_GETQUERYDATA args = {q.handle, &samples};
-   const HRESULT hr = d3d_->ddi.pfnGetQueryData(d3d_->handle, &args);
+   const HRESULT hr = d3d_->heard(d3d_->ddi.pfnGetQueryData(d3d_->handle, &args));
    if (hr != S_FALSE && (q.active || hr != S_OK))
       error("a query which %s reported 0x%08x", q.active ? "is active" : "has ended", unsigned(hr));
    if (hr != S_OK) return false;
@@ -1151,8 +1203,12 @@ Check9::query()
       d3d_->issue(q.handle, true);
       q = {q.handle, true};
    } else {
-      d3d_->check(d3d_->ddi.pfnDestroyQuery(d3d_->handle, q.handle), "DestroyQuery");
+      const HRESULT hr = d3d_->ddi.pfnDestroyQuery(d3d_->handle, q.handle);
+      q = {};
+      whole_ = false;
+      d3d_->check(hr, "DestroyQuery");
       q = {d3d_->occlusion_query()};
+      whole_ = true;
    }
 }
 
@@ -1165,13 +1221,22 @@ Check9::present()
    unsigned inside = 0;
    d3d_->showing = [&] {
       if (inside++ || !nested) return;
-      d3d_->state(D3DRS_LASTPIXEL, TRUE); /* as it is */
-      d3d_->flush();
-      d3d_->present();
+      try {
+         d3d_->state(D3DRS_LASTPIXEL, TRUE); /* as it is */
+         d3d_->flush();
+         d3d_->present();
+      } catch (const Gone &) { /* so does the other one */
+      }
    };
    emptied_ = 0;
+   if (!d3d_->queued()) fill_piece(state(), 0);
    const uint64_t uploads = d3d_->later();
-   d3d_->present();
+   try {
+      d3d_->present();
+   } catch (const Gone &) {
+      d3d_->showing = nullptr;
+      throw;
+   }
    d3d_->showing = nullptr;
    if (inside != 1u + nested) error("Present called the runtime %u times", inside);
    if (emptied_ != (traces_ && d3d_->queued())) error("%u events about the calls before a Present", emptied_);
@@ -1225,7 +1290,7 @@ Check9::step()
    case 19: write_texture(*textures_[pick(6)]); break;
    case 20: if (chance(40)) d3d_->clear(++serial_, false); break;
    case 21: if (chance(30)) replace(); break;
-   case 22: if (chance(60)) chance(50) ? d3d_->flush() : present(); break;
+   case 22: if (chance(60)) chance(50) ? flush() : present(); break;
    default:
       if (chance(25)) {
          const unsigned submissions = pick(4);
@@ -1355,6 +1420,7 @@ Check9::drawn(UINT count, const std::vector<uint32_t> &vertices, const Source &s
 void
 Check9::expect(const Drawn &d)
 {
+   if (failed()) return; /* answered() may have refused it, and then there are no shaders */
    Device *dev = state();
    recorded_by(dev);
    ExpectDraw e;
@@ -1452,6 +1518,7 @@ void
 Check9::answered(HRESULT hr, HRESULT expected, const char *what, unsigned kind)
 {
    const bool waits = d3d_->queued();
+   d3d_->heard(hr);
    if (waits && FAILED(d3d_->without_late(hr)))
       error("%s (%u) returned %08x, which is no answer to any draw", what, kind, unsigned(hr));
    d3d_->then([=] {
@@ -1703,7 +1770,7 @@ Check9::draw()
       d3d_->frequency(i, rates[i]);
       now_.rates[i] = rates[i];
    }
-   if (flushing_) d3d_->flush();
+   if (flushing_) flush();
    static const D3DPRIMITIVETYPE types[] = {D3DPT_TRIANGLELIST, D3DPT_TRIANGLELIST, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP,
                                             D3DPT_TRIANGLEFAN, D3DPT_LINELIST, D3DPT_LINESTRIP, D3DPT_POINTLIST};
    if (!again_ || chance(10)) type_ = types[chance(70) ? 0 : pick(8)];
@@ -1761,56 +1828,111 @@ Check9::series()
 }
 
 void
+Check9::work(unsigned seed, unsigned operations)
+{
+   create();
+   bind_target();
+   for (unsigned i = 0; i < 3; i++) bind_stream(i);
+   for (unsigned i = 0; i < operations && !failed(); i++) {
+      if (calm_) {
+         calm_--;
+      } else if (chance(2)) {
+         release();
+         calm_ = 10 + pick(150);
+      }
+      for (unsigned n = pick(4); n; n--) step();
+      if (chance(calm_ ? 4 : 20)) query();
+      draw();
+      if (chance(5)) pieces();
+      if (!calm_ && chance(1)) series();
+   }
+   release();
+   d3d_->finish();
+   seen.by_others += d3d_->drawn_by_others();
+   /* Every other run destroys the device while the last commands are not even
+    * submitted. */
+   if (!failed() && seed % 2) {
+      flush();
+      complete_submissions(0);
+      for (const QueryRef &q : queries_)
+         if (q.ended && !look_at(q)) error("a query has no result, but the GPU is idle");
+   }
+}
+
+/* The GPU has gone, and the application knows that or not. It may go on for a
+ * while. None of that does anything, but all of it has to return, and a Flush
+ * and a Present have to tell. */
+void
+Check9::afterwards()
+{
+   auto &ddi = d3d_->ddi;
+   again_ = false;
+   for (unsigned n = pick(40); n && whole_ && !failed(); n--) {
+      try {
+         step();
+         draw();
+      } catch (const Gone &) {
+      }
+   }
+   try {
+      release();
+   } catch (const Gone &) {
+   }
+   D3DDDIARG_PRESENT1 nothing = {};
+   nothing.Flags.ColorFill = 1;
+   for (unsigned n = 0; n < 2 && !failed(); n++) {
+      const HRESULT flushed = ddi.pfnFlush1(d3d_->handle, 0), presented = ddi.pfnPresent1(d3d_->handle, &nothing);
+      if (flushed != D3DDDIERR_DEVICEREMOVED || presented != D3DDDIERR_DEVICEREMOVED)
+         wrong("a flush returned 0x%08x and a Present 0x%08x", (unsigned)flushed, (unsigned)presented);
+   }
+   if (chance(70)) destroy();
+}
+
+/* One device with all its objects, whatever becomes of it. */
+void
+Check9::pass(host::Adapter &adapter, unsigned seed, unsigned operations)
+{
+   static const Device9::Watch paces[] = {{512, 4096, 30, 0}, {1, 1, 30, 0}, {64, 256, 0, 8}, {1, 64, 200, 40}};
+   serial_ = extents_ = 0;
+   draws_expected_ = 0;
+   now_ = {};
+   calm_ = 0;
+   base_ = 0;
+   type_ = D3DPT_TRIANGLELIST;
+   again_ = whole_ = false;
+   traces_ = seed % 3 == 1;
+   trace_control(traces_ ? 4 : 0, 1);
+   try {
+      Device9 device(adapter, threads_allowed_, &paces[seed / 2 % 4]);
+      d3d_ = &device;
+      made(device.state());
+      try {
+         work(seed, operations);
+      } catch (const Gone &) {
+      }
+      if (kernel_gone() || told()) afterwards();
+      ended();
+   } catch (const Gone &) { /* before there was a device */
+   }
+   d3d_ = nullptr;
+   if (kernel_counters.refused - refused_ > 1)
+      wrong("the driver still submits something: %" PRIu64 " times", kernel_counters.refused - refused_);
+   if (adapter.state.undrainedDevices)
+      wrong("the device could not be taken apart");
+   if (!expected_.empty() && !failed() && !unfinished())
+      error("%zu draws never reached the GPU", expected_.size());
+   forget();
+}
+
+void
 Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
 {
    set_pieces<tgd3d::Device>(seed, 0);
+   lose_passes(seed, [&] { pass(adapter, seed, operations); });
    for (const bool flushing : {false, true}) {
       if (failed()) return;
       begin_pass(seed, flushing);
-      serial_ = extents_ = 0;
-      draws_expected_ = 0;
-      {
-         static const Device9::Watch paces[] = {{512, 4096, 30, 0}, {1, 1, 30, 0}, {64, 256, 0, 8}, {1, 64, 200, 40}};
-         traces_ = seed % 3 == 1;
-         trace_control(traces_ ? 4 : 0, 1);
-         Device9 device(adapter, threads_allowed_, &paces[seed / 2 % 4]);
-         d3d_ = &device;
-         now_ = {};
-         made(device.state());
-         create();
-         bind_target();
-         for (unsigned i = 0; i < 3; i++) bind_stream(i);
-         calm_ = 0;
-         base_ = 0;
-         type_ = D3DPT_TRIANGLELIST;
-         for (unsigned i = 0; i < operations && !failed(); i++) {
-            if (calm_) {
-               calm_--;
-            } else if (chance(2)) {
-               release();
-               calm_ = 10 + pick(150);
-            }
-            for (unsigned n = pick(4); n; n--) step();
-            if (chance(calm_ ? 4 : 20)) query();
-            draw();
-            if (chance(5)) pieces();
-            if (!calm_ && chance(1)) series();
-         }
-         release();
-         device.finish();
-         seen.by_others += device.drawn_by_others();
-         /* Every other run destroys the device while the last commands are not
-          * even submitted. */
-         if (!failed() && seed % 2) {
-            device.flush();
-            complete_submissions(0);
-            for (const QueryRef &q : queries_)
-               if (q.ended && !look_at(q)) error("a query has no result, but the GPU is idle");
-         }
-      }
-      if (!expected_.empty() && !failed())
-         error("%zu draws never reached the GPU", expected_.size());
-      forget();
+      pass(adapter, seed, operations);
       end_pass();
    }
    compare_passes();

@@ -1203,7 +1203,7 @@ int main() {
          *v = ++reads == 1 ? 5 : UINT64_MAX;
          return VK_SUCCESS;
       };
-      CHECK(flush(&dev, true) == DXGI_ERROR_DEVICE_REMOVED && reads == 2 && waits == 1);
+      CHECK(flush(&dev, true) == D3DDDIERR_DEVICEREMOVED && reads == 2 && waits == 1);
       g_completed = 0;
    }
    // A successful empty Present polls in retire once. Both known callback loss
@@ -1228,13 +1228,15 @@ int main() {
       dev.dxgi = &cb; dev.submitted = mode + 1; g_completed = mode == 2 ? UINT64_MAX : dev.submitted;
       DXGI_DDI_ARG_PRESENT present{}; present.hDevice = &dev;
       present.hSurfaceToPresent = (DXGI_DDI_HRESOURCE)&surf; present.Flags.Blt = 1;
-      const HRESULT expected[] = {S_OK, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_REMOVED,
+      // The callback's own code is returned as it is; what the driver finds itself has the code of the DDI.
+      const HRESULT expected[] = {S_OK, DXGI_ERROR_DEVICE_REMOVED, D3DDDIERR_DEVICEREMOVED,
                                   DXGI_ERROR_DEVICE_RESET, D3DDDIERR_DEVICEREMOVED, S_OK};
-      CHECK(Present(&present) == expected[mode] && dev.lost == expected[mode]);
+      CHECK(Present(&present) == expected[mode]);
+      CHECK(dev.lost == (mode == 3 ? D3DDDIERR_DEVICEREMOVED : expected[mode]));
       CHECK(reads == 1 && callbacks == (mode != 2));
       if (!mode) CHECK(dev.completedCache == dev.submitted);
       if (mode == 5) {
-         CHECK(Present(&present) == DXGI_ERROR_DEVICE_REMOVED && reads == 2 && callbacks == 1);
+         CHECK(Present(&present) == D3DDDIERR_DEVICEREMOVED && reads == 2 && callbacks == 1);
       }
    }
    g_completed = 0;
@@ -1401,17 +1403,24 @@ int main() {
          submit(3, {});
          ++work;
          submit(length, {length, 2}); CHECK(prepared == 2);
-         CHECK(submitEventCount == (enabled ? 5u : 0u) && commandEventCount == submitEventCount);
+         /* Flushes without anything to submit have no event. Neither has the
+          * next submission waited for the memory which they wanted. */
+         for (unsigned i = 0; i < 3; ++i) {
+            g_paging = i < 2; g_parts.clear();
+            CHECK(flush(&dev, false) == S_OK && !g_paging && g_parts.empty() && dev.submitted == value);
+         }
+         submit(3, {5}); CHECK(prepared == 2);
+         CHECK(submitEventCount == (enabled ? 6u : 0u) && commandEventCount == submitEventCount);
          /* Each says how many words are tgd3d's own, in all of its parts. */
-         const uint64_t words[5] = {5, 5, length + 3, 5, length + 2};
-         for (unsigned i = 0; enabled && i < 5; ++i) CHECK(commandEvents[i] == words[i] << 32);
+         const uint64_t words[6] = {5, 5, length + 3, 5, length + 2, 5};
+         for (unsigned i = 0; enabled && i < 6; ++i) CHECK(commandEvents[i] == words[i] << 32);
          if (enabled) {
-            const uint64_t want[5] = {1ull << 32 | 2, 1ull << 32 | 8, 2ull << 32, 1 | 8, 2ull << 32 | 2};
-            for (unsigned i = 0; i < 5; ++i) CHECK(submitEvents[i] == (want[i] | (one ? 4 : 0)));
+            const uint64_t want[6] = {1ull << 32 | 2, 1ull << 32 | 8, 2ull << 32, 1 | 8, 2ull << 32 | 2, 1ull << 32};
+            for (unsigned i = 0; i < 6; ++i) CHECK(submitEvents[i] == (want[i] | (one ? 4 : 0)));
             /* If all of them are NVK's, they only say that there is one context. */
             dev.nativeQueue = {}; dev.cmd = 0x10;
             submit(3, {});
-            CHECK(submitEventCount == (one ? 6u : 5u) && (!one || submitEvents[5] == (1 | 4)));
+            CHECK(submitEventCount == (one ? 7u : 6u) && (!one || submitEvents[6] == (1 | 4)));
             /* Or that the GPU had to wait for memory. */
             dev.cmd = 0x10; g_paging = true; submitEventCount = 0;
             submit(3, {});
@@ -1590,7 +1599,7 @@ int main() {
 
          storage_destroy(&rt_dev, rt_img.storage, true);
          CHECK(rt_img.storage.runtime == nullptr && g_runtime_destroys == 1);
-         CHECK(rt_dev.lost == DXGI_ERROR_DEVICE_REMOVED && g_last_set_error == D3DDDIERR_DEVICEREMOVED);
+         CHECK(rt_dev.lost == D3DDDIERR_DEVICEREMOVED && g_last_set_error == D3DDDIERR_DEVICEREMOVED);
          CHECK(rt_dev.deferredReserved == 2);
          unreserve_deferred(&rt_dev, 2);
          g_fail_runtime_bind = false;
@@ -1627,7 +1636,7 @@ int main() {
       program_fail_new_after(0);
       defer(&dev, DeferredType::Image, (uint64_t)img, 0);
       program_fail_new_after(-1);
-      CHECK(dev.lost == DXGI_ERROR_DEVICE_REMOVED && dev.unqueuedDeferredHandles);
+      CHECK(dev.lost == D3DDDIERR_DEVICEREMOVED && dev.unqueuedDeferredHandles);
       CHECK(!g_images_destroyed && !g_views_destroyed && dev.deferred.size() == 1);
       retire(&dev, true);
       CHECK(g_views_destroyed == 1);
@@ -1684,14 +1693,14 @@ int main() {
       Device dev2; setup_device(dev2, adapter);
       dev2.submitted = 1;
       g_completed = UINT64_MAX;
-      CHECK(dev2.completed() == 0 && dev2.lost == DXGI_ERROR_DEVICE_REMOVED);
+      CHECK(dev2.completed() == 0 && dev2.lost == D3DDDIERR_DEVICEREMOVED);
 
       Device dev3; setup_device(dev3, adapter);
       dev3.submitted = 1;
       g_completed = 0;
       dev3.vk.WaitSemaphores = [](VkDevice, const VkSemaphoreWaitInfo *, uint64_t) -> VkResult { return VK_TIMEOUT; };
-      CHECK(wait_cpu(&dev3, 1, TGD3D_WAIT_SYNC_CONTROL) == DXGI_ERROR_DEVICE_REMOVED);
-      CHECK(dev3.lost == DXGI_ERROR_DEVICE_REMOVED);
+      CHECK(wait_cpu(&dev3, 1, TGD3D_WAIT_SYNC_CONTROL) == D3DDDIERR_DEVICEREMOVED);
+      CHECK(dev3.lost == D3DDDIERR_DEVICEREMOVED);
    }
 
    /* 6. retire() must not walk every chunk. DDI11.1 gives each buffer its own

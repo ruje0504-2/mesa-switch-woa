@@ -8,11 +8,14 @@
 #include "vulkan/util/vk_internal_exts.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -61,6 +64,7 @@ struct State {
    std::map<uintptr_t, uint64_t> buffers, images; /* and where they have been placed */
    uintptr_t lastObject = 0x700;
    unsigned memories = 0, bound = 0, unmapped = 0; /* which NVK has allocated */
+   VkResult refused = VK_SUCCESS, unmappable = VK_SUCCESS; /* what it says when it does not */
    unsigned named = 0; /* commands and views of NVK's which name a buffer */
    bool noBuffer = false, noPlace = false, unusual = false;
    uint64_t alignment = 65536;
@@ -233,10 +237,12 @@ void init(Device *dev, Adapter *adapter, UINT version)
    dev->vk.DestroyImage = [](VkDevice, VkImage i, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(s.images.erase((uintptr_t)i) == 1); };
    dev->vk.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo *a, const VkAllocationCallbacks *, VkDeviceMemory *out) VKAPI_CALL {
       CHECK(!a->pNext); // Nothing of the runtime's.
+      if (s.refused != VK_SUCCESS) return s.refused;
       static BYTE memory[1 << 20];
       *out = h<VkDeviceMemory>((uintptr_t)memory); ++s.memories; return VK_SUCCESS;
    };
    dev->vk.MapMemory = [](VkDevice, VkDeviceMemory m, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void **cpu) VKAPI_CALL {
+      if (s.unmappable != VK_SUCCESS) return s.unmappable;
       *cpu = (void *)(uintptr_t)m; return VK_SUCCESS;
    };
    dev->vk.FreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(s.memories--); };
@@ -431,6 +437,61 @@ void gone_contract()
    CHECK(!dev.pagingQueue && !dev.pagingFenceValue); // One goes with the other.
 }
 
+/* The kernel writes the value of the fence while the driver reads it. One half
+ * of a device which is gone and one of what was there before would look as if
+ * the paging queue had got much further: then nobody would wait, and nobody
+ * notice. Only 32-bit programs can read in halves. */
+void whole_contract()
+{
+   Adapter adapter; Device dev; init(&dev, &adapter, D3D11_1_DDI_INTERFACE_VERSION);
+   static unsigned waits;
+   waits = 0;
+   dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT {
+      ++waits; return S_OK;
+   };
+   alignas(8) UINT64 value = 4;
+   dev.pagingFenceValue = &value; dev.pagingOnGpu = true;
+   std::atomic<bool> stop{false};
+   std::thread kernel([&] {
+      while (!stop.load(std::memory_order_relaxed))
+         for (const UINT64 next : {UINT64_MAX, UINT64_C(4)}) __atomic_store_n(&value, next, __ATOMIC_RELEASE);
+   });
+   const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+   do {
+      for (unsigned i = 0; i < 1000; ++i) {
+         const unsigned before = waits;
+         dev.pagingWanted = 5;
+         const HRESULT hr = gate_paging(&dev);
+         if (hr == S_OK) CHECK(waits == before + 1 && !dev.pagingWanted);
+         else CHECK(hr == D3DDDIERR_DEVICEREMOVED && waits == before && dev.pagingWanted == 5);
+      }
+   } while (std::chrono::steady_clock::now() < end);
+   stop = true; kernel.join();
+   CHECK(!s.errors && SUCCEEDED(dev.lost));
+}
+
+/* An address which is not that of one value is not looked at. Then all goes by
+ * what the callbacks say. */
+void crooked_contract()
+{
+   Adapter adapter; Device dev; init(&dev, &adapter, D3D11_1_DDI_INTERFACE_VERSION);
+   runtime_device_destroy(&dev);
+   dev.kt.pfnCreatePagingQueueCb = [](HANDLE, D3DDDICB_CREATEPAGINGQUEUE *a) APIENTRY -> HRESULT {
+      static const UINT64 gone[2] = {UINT64_MAX, UINT64_MAX};
+      a->hPagingQueue = 0x40; a->hSyncObject = 0x41;
+      a->FenceValueCPUVirtualAddress = const_cast<BYTE *>(reinterpret_cast<const BYTE *>(gone) + 4);
+      return S_OK;
+   };
+   CHECK(runtime_device_create(&dev) == S_OK && dev.pagingQueue == 0x40 && dev.pagingFence == 0x41 && !dev.pagingFenceValue);
+   RuntimeResource *p = nullptr;
+   for (const bool gpu : {false, true}) {
+      dev.pagingOnGpu = gpu;
+      CHECK(runtime_memory_create(&dev, 70000, 4096, KIND, &p) == S_OK && s.take() == (gpu ? "ARM" : "ARMW"));
+      CHECK(gate_paging(&dev) == S_OK && s.take() == (gpu ? "G" : ""));
+      CHECK(runtime_destroy(p) == S_OK && s.take() == (gpu ? "WD" : "D"));
+   }
+}
+
 /* The GPU waits for the paging queue instead of the CPU: once for everything
  * there has been since the last submission. */
 void paging_contract()
@@ -553,6 +614,52 @@ void done(Device &dev)
    CHECK(!dev.unqueuedDeferredHandles && dev.deferred.empty());
    upload_destroy(&dev);
    runtime_device_destroy(&dev);
+}
+
+/* Memory of NVK's. Of a device which is gone, "out of memory" may be all that
+ * comes through. The fence says what it is, and is asked only then. */
+void refused_contract()
+{
+   for (const bool gone : {false, true})
+      for (const VkResult answer : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_MEMORY_MAP_FAILED, VK_ERROR_DEVICE_LOST}) {
+         Adapter adapter; Device dev; init(&dev, &adapter, D3D10_0_7_DDI_INTERFACE_VERSION);
+         dev.ownMemory = false;
+         D3D10DDI_DEVICEFUNCS table = {}; resource_fill_table(&table);
+         D3D10DDI_MIPINFO mip = {65, 17, 1, 65, 17, 1};
+         D3D10DDIARG_CREATERESOURCE desc = {};
+         desc.pMipInfoList = &mip; desc.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D; desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1; desc.Usage = D3D10_DDI_USAGE_DEFAULT;
+         desc.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+         alignas(Resource) BYTE storage[sizeof(Resource)];
+         const HRESULT expected = gone || answer == VK_ERROR_DEVICE_LOST ? D3DDDIERR_DEVICEREMOVED : E_OUTOFMEMORY;
+         const bool asks = gone && answer != VK_ERROR_DEVICE_LOST;
+         Slice slice, mapped;
+         CHECK(slice_alloc(&dev, 2 << 20, 256, &mapped) == S_OK && s.memories == 1 && s.buffers.size() == 1);
+         for (unsigned what = 0; what < 4; ++what) {
+            dev.lost = S_OK; s.errors = 0; s.render = gone ? UINT64_MAX : 0;
+            (what % 2 ? s.unmappable : s.refused) = answer;
+            switch (what) {
+            case 0: case 1: CHECK(slice_alloc(&dev, 2 << 20, 256, &slice) == expected && !slice); break;
+            case 2:
+               table.pfnCreateResource({&dev}, &desc, {storage}, {h<HANDLE>(1)});
+               CHECK(s.error == expected);
+               break;
+            case 3: {
+               uint8_t *const cpu = std::exchange(mapped.chunk->cpu, nullptr);
+               CHECK(slice_map(&dev, mapped) == expected && !mapped.chunk->cpu);
+               mapped.chunk->cpu = cpu;
+               break;
+            }
+            }
+            s.refused = s.unmappable = VK_SUCCESS;
+            CHECK(s.errors == unsigned(asks) + (what == 2)); // The DDI of a resource reports what it is told, others return it.
+            CHECK(FAILED(dev.lost) == (asks || (what == 2 && expected == D3DDDIERR_DEVICEREMOVED)));
+            CHECK(s.memories == 1 && s.buffers.size() == 1 && s.images.empty() && dev.chunks.size() == 1 && !dev.resources && s.take().empty());
+         }
+         dev.lost = S_OK; s.render = 0;
+         slice_release(&dev, mapped, 0);
+         done(dev);
+      }
 }
 
 void buffer_contract()
@@ -790,11 +897,15 @@ void memory_contracts()
    usable_contract();
    callback_contract();
    gone_contract();
+   whole_contract();
+   crooked_contract();
+   refused_contract();
    paging_contract();
    buffer_contract();
    missing_buffer_contract();
    image_contract();
    std::puts("PASS: buffers and images in memory of tgd3d's own: order and arguments of the callbacks, one wait of the CPU's or the GPU's, "
-             "every failure, a device which is gone, what NVK gets a name for and when, memory in use, and NVK's memory where that is needed "
+             "every failure, a device which is gone, what NVK gets a name for and when, memory in use, NVK's memory where that is needed and "
+             "what it says when there is none "
              "(CPU control)");
 }

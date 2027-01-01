@@ -203,12 +203,12 @@ static HRESULT chunk_memory(Device *dev, VkDeviceSize size, Chunk *chunk, D3D10D
       if (SUCCEEDED(hr)) hr = runtime_bind_buffer(dev, chunk->runtime, chunk->buffer, &chunk->memory);
    } else {
       hr = alloc.memoryTypeIndex == UINT32_MAX ? DXGI_ERROR_UNSUPPORTED :
-         resource_result(dev->vk.AllocateMemory(dev->vkdev, &alloc, nullptr, &chunk->memory));
+         memory_result(dev, dev->vk.AllocateMemory(dev->vkdev, &alloc, nullptr, &chunk->memory));
       if (SUCCEEDED(hr))
          hr = resource_result(dev->vk.BindBufferMemory(dev->vkdev, chunk->buffer, chunk->memory, 0));
    }
    if (SUCCEEDED(hr))
-      hr = resource_result(dev->vk.MapMemory(dev->vkdev, chunk->memory, 0, VK_WHOLE_SIZE, 0, &cpu));
+      hr = memory_result(dev, dev->vk.MapMemory(dev->vkdev, chunk->memory, 0, VK_WHOLE_SIZE, 0, &cpu));
    if (FAILED(hr)) {
       dev->vk.DestroyBuffer(dev->vkdev, chunk->buffer, nullptr);
       if (chunk->memory)
@@ -399,8 +399,8 @@ HRESULT slice_map(Device *dev, Slice slice)
    if (slice.chunk->cpu) return S_OK;
    if (RuntimeResource *own = own_memory(slice.chunk)) return runtime_memory_map(own, &slice.chunk->cpu);
    void *cpu = nullptr;
-   HRESULT hr = resource_result(dev->vk.MapMemory(dev->vkdev, slice.chunk->memory,
-                                                  0, VK_WHOLE_SIZE, 0, &cpu));
+   HRESULT hr = memory_result(dev, dev->vk.MapMemory(dev->vkdev, slice.chunk->memory,
+                                                     0, VK_WHOLE_SIZE, 0, &cpu));
    if (SUCCEEDED(hr) && !cpu) {
       dev->vk.UnmapMemory(dev->vkdev, slice.chunk->memory);
       return E_FAIL;

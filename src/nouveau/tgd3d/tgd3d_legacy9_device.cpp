@@ -895,7 +895,7 @@ static HRESULT present_single(HANDLE h, const D3DDDIARG_PRESENT *arg, UINT sourc
       Surface *presented = SUCCEEDED(hr) ? find_surface(dev, arg->hDstResource) : nullptr;
       if (presented) presented->shadowCurrent = false;
       if (hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-         device->lost = hr;
+         device->lost = D3DDDIERR_DEVICEREMOVED; // as setError()
       // A nested DDI may also have lost the device. A successful callback then
       // reports that loss, as the DXGI Present does, and here before any
       // pacing wait. The callback's own failure is returned unchanged.
@@ -1242,7 +1242,9 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
    auto *dev=static_cast<LegacyDevice *>(h);
    auto *res=find_surface(dev, resource);
    if (!res) return E_INVALIDARG;
-   dev->begin();
+   // An error says that the resource is not released. It always is, so the loss
+   // of the device matters only if it is this call which the runtime tells.
+   dev->error = S_OK;
    UINT removed = max_render_targets;
    for (UINT i = 0; i < max_render_targets; ++i)
       if (dev->targets[i] == res) { dev->targets[i] = nullptr; dev->targetSubresources[i] = 0; removed = std::min(removed, i); }

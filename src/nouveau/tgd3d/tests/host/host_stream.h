@@ -15,6 +15,7 @@
 #include "host_support.h"
 #include "nouveau/vulkan/tests/host/stream_bindings.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cinttypes>
@@ -104,9 +105,13 @@ public:
 
    /* The program around it. Usage:
     * <program> <driver> <log> [seeds] [operations] [without-queries] [with-threads] [with-worker]
-    *           [bind:N|constant:N|state:N]
+    *           [with-removal[:N]] [with-shortage[:N]] [bind:N|constant:N|state:N]
     * A driver may end a render pass for a query, or only for some. Drivers
-    * whose logs shall be compared have to run without queries. */
+    * whose logs shall be compared have to run without queries.
+    * With removal the GPU goes away so many times before the other runs of
+    * each seed, which must not notice: the log is the same as without. With
+    * shortage the CPU runs out of memory for the driver instead, each time for
+    * one of its allocations. */
    using Create = std::function<std::unique_ptr<StreamCheck>(const char *log, StreamFault fault)>;
    static int main(int argc, char **argv, const Create &create);
 
@@ -116,12 +121,26 @@ protected:
    /* Around each run of a workload. */
    void begin_pass(unsigned seed, bool flushing);
    void end_pass();
+   /* Runs it again and again, and each time the GPU goes away at another
+    * moment, or the memory. `pass` has to come back then without a device. */
+   void lose_passes(unsigned seed, const std::function<void()> &pass);
+   /* Has the driver told the application so? That does not look at anything
+    * the driver has done from then on. */
+   virtual bool told() const = 0;
+   /* Or has a call failed as there was no memory? The next one may not. */
+   virtual bool denied() const = 0;
+   /* When the application is about to leave a device which there still is. */
+   void ended();
+   /* May something which it has asked for never get to the GPU? */
+   bool unfinished() const { return kernel_gone() || given_up_ || memory_failed() != failed_in_time_; }
    /* Both runs have to leave the same state at every draw. */
    void compare_passes();
 
    /* What the check derived from this one does about each. */
    virtual void draw_seen(const StreamDraw &d) = 0;
    virtual void clear_seen(uint32_t value) = 0;
+   /* The device, as long as there is one. */
+   virtual const tgd3d::Device *driver() const = 0;
    /* Does this state have to be the same whenever Direct3D asks for the same? */
    virtual bool comparable(uint32_t) const { return true; }
 
@@ -136,7 +155,19 @@ protected:
       Memory::length = seed % 3 == 2 ? 512 + seed * 37 % 512 : Memory::PIECE_WORDS;
    }
    template<typename Device> static void set_pieces(unsigned, long) { }
+   /* When the application is about to ask for a flush: for one in four the piece
+    * is over by then, and what a submission ends with does not fit or just so. */
+   template<typename Device> auto fill_piece(Device *dev, int) -> decltype(void(dev->commands.end), void(dev->native.next))
+   {
+      auto &m = dev->commands;
+      if (!m.next || (seed_ + flushes_++) % 4) return;
+      m.end = std::min(m.end, (dev->native.next ? dev->native.next : m.next) + seed_ % 3);
+   }
+   template<typename Device> void fill_piece(Device *, long) { }
+   /* Throws Gone instead if the application knows that the GPU is gone, or that
+    * there was no memory, unless this is about what the GPU has got. */
    void error(const char *format, ...) __attribute__((format(printf, 2, 3)));
+   void wrong(const char *format, ...) __attribute__((format(printf, 2, 3))); /* in any case */
    void log(const char *format, ...) __attribute__((format(printf, 2, 3)));
    bool same(uint64_t address, const Bytes &want, const char *what, unsigned slot);
    /* Does a level of an image have the texels which are known? */
@@ -182,7 +213,7 @@ protected:
     * first run, without the additional flushes. */
    template<typename Device> void recorded_by(const Device *dev)
    {
-      if (flushing_)
+      if (flushing_ || losing_)
          return;
       native_.draws += native_pass(dev, 0);
       native_.able += native_able(dev, 0);
@@ -200,6 +231,8 @@ protected:
    static inline bool with_worker_ = false; /* a thread which draws may also compile */
    int references_ = 0;              /* to the module before there is the device */
    uint64_t by_threads_ = 0;         /* shaders compiled by then */
+   bool losing_ = false;             /* does the GPU go away? Nothing is logged or counted then */
+   uint64_t refused_ = 0;            /* submissions after that in earlier runs */
    bool late_ = false;               /* run submissions as late as possible */
    bool flushing_ = false;
    uint64_t clock_ = 1, idle_ = 1, constants_invalidated_ = 1, texels_invalidated_ = 1;
@@ -215,7 +248,8 @@ protected:
    struct { uint64_t late, transfers, launches, uploads, handles, descriptors, waits; } gpu_ = {};
    /* Shaders of draws with direct bindings, and those which have no handle: of
     * NAK and of UAM */
-   struct { uint64_t all, bare; } shaders_[2] = {};
+   struct Shaders { uint64_t all, bare; };
+   std::array<Shaders, 2> shaders_ = {};
 
 private:
    /* When and by whom memory is used. The copy engine runs beside the others.
@@ -263,7 +297,16 @@ private:
    uint32_t *texels(const Box &box, uint32_t rows);
    static bool overlap(const Box &a, const Box &b);
 
+   void found(const char *format, va_list args);
+
    FILE *log_[2];
+   unsigned removals_ = 0, shortages_ = 0; /* for each seed */
+   uint64_t removed_ = 0, early_ = 0; /* so many were, and so many before the first draw was made */
+   struct { uint64_t all, lost, denied; } shortage_ = {}; /* so many were, and so many of these which the driver has told in each way */
+   unsigned flushes_ = 0;            /* in this run */
+   bool given_up_ = false;           /* is the device lost while there is a GPU? */
+   bool failed_in_time_ = false;     /* had the memory been missing when the application left? */
+   static inline thread_local bool executing_ = false; /* is this about what the GPU has got? */
    std::atomic<bool> failed_{false};
    std::string error_, lost_;                    /* the first error, which any thread may have found */
    std::vector<uint32_t> handles_;               /* offsets in the root table, since slots_done() */

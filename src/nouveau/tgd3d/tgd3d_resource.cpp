@@ -307,7 +307,7 @@ HRESULT image_create(Device *dev, Resource *res)
             alloc.memoryTypeIndex = dev->adapter->vk.findMemoryType(req.memoryTypeBits, 0);
          trace(TGD3D_TRACE_RESOURCE_PHASE, E_PENDING, 2, (uintptr_t)res);
          hr = alloc.memoryTypeIndex == UINT32_MAX ? DXGI_ERROR_UNSUPPORTED :
-            resource_result(dev->vk.AllocateMemory(dev->vkdev, &alloc, nullptr, &res->storage.memory));
+            memory_result(dev, dev->vk.AllocateMemory(dev->vkdev, &alloc, nullptr, &res->storage.memory));
          trace(TGD3D_TRACE_RESOURCE_PHASE, hr, 2, (uintptr_t)res);
          if (SUCCEEDED(hr)) {
             trace(TGD3D_TRACE_RESOURCE_PHASE, E_PENDING, 3, (uintptr_t)res);

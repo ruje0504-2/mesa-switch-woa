@@ -1327,6 +1327,7 @@ void command_barrier(Device *dev);
 HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason);
 bool cleanup_idle(Device *dev);
 bool sequence_done(Device *dev, uint64_t seq);
+HRESULT memory_result(Device *dev, VkResult result); /* resource_result() for memory and mappings */
 void retire(Device *dev, bool force = false);
 HRESULT sync_create(Device *dev);
 void sync_destroy(Device *dev);

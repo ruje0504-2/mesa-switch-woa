@@ -188,6 +188,7 @@ struct KernelCounters {
    uint64_t allocations = 0, destroyed = 0, residency = 0, over_budget = 0, evictions = 0, offers = 0;
    uint64_t reservations = 0, maps = 0, frees = 0, paging = 0, cpu_waits = 0, gates = 0, signals = 0, submits = 0;
    uint64_t contexts = 0, page_gates = 0; /* the gates which are for a paging queue */
+   uint64_t refused = 0; /* submissions, signals and waits for a GPU which has gone */
 };
 extern KernelCounters kernel_counters;
 /* What the GPU may do with an allocation right now. None at all belongs to the
@@ -196,6 +197,41 @@ enum class Backing { Usable, Evicted, Offered, Destroyed };
 Backing backing(uint32_t allocation);
 /* Stops the program if there still is something of this device's. */
 void kernel_check_device(HANDLE device);
+
+/* The GPU goes away, as after a reset which ends all of its devices. That
+ * happens at one of the moments when the driver could notice, after so many
+ * others: whenever it calls the runtime, or the kernel through NVK, and when the
+ * program says so. Nothing the GPU has been given gets any further then, every
+ * fence has all its bits set, and the driver can only give things back. */
+void kernel_remove(uint64_t after);
+void kernel_moment();
+uint64_t kernel_moments(); /* since the last kernel_return() */
+bool kernel_gone();
+/* There is a GPU again, for the devices which are made from now on. */
+void kernel_return();
+/* The memory of the CPU has an end as well. One allocation of the driver's fails,
+ * after so many others: of those with std::nothrow, in a program where these ask
+ * for it, see host_stream.cpp. The driver may do without, have the call fail or
+ * give up the device. But whatever it does goes for all of it, and the GPU, which
+ * is still there, never gets only a part of something. */
+void memory_fail(uint64_t after);
+bool memory_moment();      /* is it this one? */
+uint64_t memory_moments(); /* since the last kernel_return() too, after which there is enough again */
+bool memory_failed();
+/* Only the call in which that happens may say so. A program tells this whenever
+ * calls of its have succeeded. */
+bool memory_recent();
+void memory_over();
+/* Is there a reason for which a call may fail that is right? */
+inline bool trouble() { return kernel_gone() || memory_failed(); }
+/* What a program throws to leave alone what it was doing with such a device. */
+struct Gone {};
+/* What a driver says about it. The codes of DXGI's interface are for what an
+ * application calls. */
+constexpr bool removal(HRESULT hr) { return hr == D3DDDIERR_DEVICEREMOVED; }
+/* Of a function which creates something, and for that asks NVK. Most of Vulkan
+ * has no other word for it than that there is no memory. */
+constexpr bool not_made(HRESULT hr) { return removal(hr) || hr == E_OUTOFMEMORY; }
 
 /* Callback table of the kernel-mode thunks. */
 void fill_callbacks(D3DDDI_DEVICECALLBACKS *callbacks);
@@ -244,7 +280,8 @@ struct Adapter {
    ~Adapter();
 };
 
-/* A Direct3D 11.1 device over the shipped DDI table. */
+/* A Direct3D 11.1 device over the shipped DDI table. Gone is thrown if there
+ * is none because the GPU has gone, or there is no memory. */
 struct Device11 {
    explicit Device11(Adapter &adapter, bool threads = true); /* may the driver have some? */
    ~Device11();
@@ -256,6 +293,8 @@ struct Device11 {
    D3D10DDI_HDEVICE handle = {};
    HRESULT error = S_OK; /* last SetErrorCb */
    unsigned errors = 0, amortized = 0;
+   bool removed = false; /* the driver has said that the GPU is gone */
+   bool denied = false;  /* or that something is not possible as there is no memory */
 
 private:
    tgd3d::DeviceSlot slot = {};

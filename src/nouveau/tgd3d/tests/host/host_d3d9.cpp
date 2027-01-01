@@ -81,11 +81,24 @@ std::vector<UINT> assemble9_pixel(const Shader9Desc &d)
 
 /* ------------------------------------------------------------------ */
 
-void Device9::check(HRESULT hr, const char *what) const
+HRESULT Device9::heard(HRESULT hr)
 {
-   if (SUCCEEDED(hr)) return;
+   removed_ |= trouble() && removal(hr);
+   denied_ |= (queue_ ? memory_failed() : memory_recent()) && hr == E_OUTOFMEMORY;
+   return hr;
+}
+void Device9::check(HRESULT hr, const char *what)
+{
+   if (SUCCEEDED(hr)) return memory_over();
+   heard(hr);
+   if (kernel_gone() ? removal(hr) : removed_ || denied_) throw Gone{};
    fprintf(stderr, "Direct3D 9 %s: 0x%08x\n", what, (unsigned)hr);
    abort();
+}
+void Device9::created(HRESULT hr, const char *what)
+{
+   if (kernel_gone() && not_made(heard(hr))) throw Gone{};
+   check(hr, what);
 }
 
 Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
@@ -95,12 +108,13 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    callbacks.pfnPresentCb = [](HANDLE h, D3DDDICB_PRESENT *args) APIENTRY -> HRESULT {
       auto *const device = static_cast<Device9 *>(h);
       HOST_CHECK(args->hContext && !args->hSrcAllocation && !args->hDstAllocation);
+      kernel_moment();
       context_runtime(args->hContext);
       device->async.enter();
       device->async.leave();
       ++device->presents_;
-      if (device->showing) device->showing();
-      return S_OK;
+      if (device->showing && !kernel_gone()) device->showing();
+      return kernel_gone() ? D3DDDIERR_DEVICEREMOVED : S_OK;
    };
    D3DDDIARG_CREATEDEVICE args = {};
    args.hDevice = this;
@@ -109,14 +123,23 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    args.pCallbacks = &callbacks;
    args.pDeviceFuncs = &ddi;
    args.Flags.AllowMultithreading = threads;
-   check(tgd3d::legacy9_create_device(&adapter.state, &args), "CreateDevice");
+   const HRESULT hr = tgd3d::legacy9_create_device(&adapter.state, &args);
+   if (FAILED(hr)) kernel_check_device(this);
+   created(hr, "CreateDevice");
    handle = args.hDevice;
    if (how) watch(*how);
-   initialize();
+   try {
+      initialize();
+   } catch (const Gone &) {
+      destroy();
+      throw;
+   }
 }
-Device9::~Device9()
+Device9::~Device9() { destroy(); }
+void Device9::destroy()
 {
-   check(ddi.pfnDestroyDevice(handle), "DestroyDevice");
+   const HRESULT hr = ddi.pfnDestroyDevice(handle);
+   if (!trouble() || !removal(hr)) check(hr, "DestroyDevice");
    kernel_check_device(this);
 }
 
@@ -130,7 +153,7 @@ HANDLE Device9::surface(UINT width, UINT height, D3DDDIFORMAT format, bool targe
    d.SurfCount = d.MipLevels = 1;
    if (target) d.Flags.RenderTarget = 1;
    else d.Flags.ZBuffer = 1;
-   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(surface)");
+   created(ddi.pfnCreateResource2(handle, &d), "CreateResource(surface)");
    return d.hResource;
 }
 
@@ -147,7 +170,7 @@ HANDLE Device9::texture(UINT width, UINT height, UINT levels, D3DDDIFORMAT forma
    d.pSurfList = info.data();
    d.SurfCount = d.MipLevels = levels;
    d.Flags.Texture = 1;
-   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(texture)");
+   created(ddi.pfnCreateResource2(handle, &d), "CreateResource(texture)");
    return d.hResource;
 }
 
@@ -160,7 +183,7 @@ HANDLE Device9::target_texture(UINT width, UINT height, D3DDDIFORMAT format)
    d.pSurfList = &info;
    d.SurfCount = d.MipLevels = 1;
    d.Flags.Texture = d.Flags.RenderTarget = 1;
-   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(target texture)");
+   created(ddi.pfnCreateResource2(handle, &d), "CreateResource(target texture)");
    return d.hResource;
 }
 
@@ -179,7 +202,7 @@ HANDLE Device9::system_texture(UINT width, UINT height, UINT levels, D3DDDIFORMA
    d.pSurfList = info.data();
    d.SurfCount = d.MipLevels = levels;
    d.Flags.Texture = 1;
-   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(system texture)");
+   created(ddi.pfnCreateResource2(handle, &d), "CreateResource(system texture)");
    return d.hResource;
 }
 
@@ -196,7 +219,7 @@ HANDLE Device9::buffer(UINT bytes, bool dynamic, const void *data, UINT index_si
    d.Flags.Dynamic = dynamic;
    d.Flags.WriteOnly = 1;
    d.Flags.MightDrawFromLocked = locked;
-   check(ddi.pfnCreateResource2(handle, &d), "CreateResource(buffer)");
+   created(ddi.pfnCreateResource2(handle, &d), "CreateResource(buffer)");
    return d.hResource;
 }
 HANDLE Device9::vertex_buffer(UINT bytes, bool dynamic, const void *data, bool locked)
@@ -212,19 +235,19 @@ HANDLE Device9::declaration(std::initializer_list<D3DDDIVERTEXELEMENT> elements)
 {
    D3DDDIARG_CREATEVERTEXSHADERDECL d = {};
    d.NumVertexElements = elements.size();
-   check(ddi.pfnCreateVertexShaderDecl(handle, &d, elements.begin()), "CreateVertexShaderDecl");
+   created(ddi.pfnCreateVertexShaderDecl(handle, &d, elements.begin()), "CreateVertexShaderDecl");
    return d.ShaderHandle;
 }
 HANDLE Device9::vertex_shader(const std::vector<UINT> &code)
 {
    D3DDDIARG_CREATEVERTEXSHADERFUNC d = {UINT(code.size() * 4)};
-   check(ddi.pfnCreateVertexShaderFunc(handle, &d, code.data()), "CreateVertexShaderFunc");
+   created(ddi.pfnCreateVertexShaderFunc(handle, &d, code.data()), "CreateVertexShaderFunc");
    return d.ShaderHandle;
 }
 HANDLE Device9::pixel_shader(const std::vector<UINT> &code)
 {
    D3DDDIARG_CREATEPIXELSHADER d = {UINT(code.size() * 4)};
-   check(ddi.pfnCreatePixelShader(handle, &d, code.data()), "CreatePixelShader");
+   created(ddi.pfnCreatePixelShader(handle, &d, code.data()), "CreatePixelShader");
    return d.ShaderHandle;
 }
 
@@ -329,7 +352,7 @@ void *Device9::lock_texture(HANDLE texture, const RECT &rect, UINT *pitch)
 HANDLE Device9::occlusion_query()
 {
    D3DDDIARG_CREATEQUERY d = {D3DDDIQUERYTYPE_OCCLUSION};
-   check(ddi.pfnCreateQuery(handle, &d), "CreateQuery");
+   created(ddi.pfnCreateQuery(handle, &d), "CreateQuery");
    return d.hQuery;
 }
 void Device9::issue(HANDLE query, bool begin)

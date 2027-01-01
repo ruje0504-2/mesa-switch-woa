@@ -8,9 +8,34 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <utility>
 
+/* See memory_fail(). */
+void *operator new(size_t bytes, const std::nothrow_t &) noexcept
+{
+   if (host::memory_moment()) return nullptr;
+   try { return ::operator new(bytes); } catch (const std::bad_alloc &) { return nullptr; }
+}
+void *operator new[](size_t bytes, const std::nothrow_t &) noexcept
+{
+   if (host::memory_moment()) return nullptr;
+   try { return ::operator new[](bytes); } catch (const std::bad_alloc &) { return nullptr; }
+}
+
 namespace host {
+
+namespace {
+/* While this is there, it is not about the application. */
+class Executing {
+public:
+   explicit Executing(bool &flag) : flag_(flag), before_(std::exchange(flag, true)) { }
+   ~Executing() { flag_ = before_; }
+private:
+   bool &flag_;
+   const bool before_;
+};
+}
 
 StreamCheck::StreamCheck(const char *log_path, StreamFault fault) : fault_(fault)
 {
@@ -33,6 +58,11 @@ StreamCheck::StreamCheck(const char *log_path, StreamFault fault) : fault_(fault
       exec(std::move(e));
    };
    hooks.accepted = [this](uint64_t n) {
+      const Executing now(executing_);
+      /* If the driver gives up the device while the GPU is there, that is as
+       * something is missing. Nobody gets anything from it then. */
+      if (const tgd3d::Device *dev = driver(); dev && FAILED(dev->lost))
+         error("submission %" PRIu64 " by a device which is lost", n);
       /* The GPU may have to, or the CPU has: it makes no difference here. */
       if (const size_t missing = not_paged())
          error("submission %" PRIu64 " does not wait for %zu things which the paging queue has yet to do", n, missing);
@@ -61,23 +91,45 @@ StreamCheck::set_latency(unsigned submissions)
 }
 
 void
-StreamCheck::error(const char *format, ...)
+StreamCheck::found(const char *format, va_list args)
 {
    if (failed_.exchange(true))
       return;
    char text[500];
-   const int prefix = snprintf(text, sizeof(text), "seed %u%s, draw %" PRIu64 " (of %u recorded): ", seed_,
-                               flushing_ ? " flushing" : "", executed_.load(), draws_.load());
+   const int prefix = snprintf(text, sizeof(text), "seed %u%s%s, draw %" PRIu64 " (of %u recorded): ", seed_,
+                               flushing_ ? " flushing" : "", kernel_gone() ? " without a GPU" : "", executed_.load(),
+                               draws_.load());
+   vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
+   error_ = text;
+}
+
+void
+StreamCheck::error(const char *format, ...)
+{
+   if (kernel_gone() && driver_thread) /* the application will be told */
+      return;
+   if (trouble() && !driver_thread && !executing_ && (told() || denied()))
+      throw Gone{};
    va_list args;
    va_start(args, format);
-   vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
+   found(format, args);
    va_end(args);
-   error_ = text;
+}
+
+void
+StreamCheck::wrong(const char *format, ...)
+{
+   va_list args;
+   va_start(args, format);
+   found(format, args);
+   va_end(args);
 }
 
 void
 StreamCheck::log(const char *format, ...)
 {
+   if (losing_)
+      return;
    va_list args;
    va_start(args, format);
    vfprintf(log_[flushing_], format, args);
@@ -108,6 +160,7 @@ StreamCheck::exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t 
 void
 StreamCheck::exec(Exec &&e)
 {
+   const Executing now(executing_);
    e.submission = submissions + 1;
    /* What has been evicted may still be on its way back when the submission
     * is made, as long as that waits for it. */
@@ -124,6 +177,7 @@ StreamCheck::exec(Exec &&e)
 void
 StreamCheck::execute(uint64_t n)
 {
+   const Executing now(executing_);
    while (!pending_.empty() && pending_.front().submission <= n) {
       if (!failed()) {
          const Exec &e = pending_.front();
@@ -784,9 +838,9 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    model_ = std::make_unique<StreamModel>();
    bindings_ = std::make_unique<StreamBindings>(*model_);
    /* Only the first run loses something, so that the second can show it. */
-   model_->fault = flushing ? StreamFault{} : fault_;
+   model_->fault = flushing || losing_ ? StreamFault{} : fault_;
    for (unsigned k = 0; k < StreamFault::KINDS; k++)
-      model_->fault_points[k] = flushing ? 0 : fault_points_[k];
+      model_->fault_points[k] = flushing || losing_ ? 0 : fault_points_[k];
    model_->on_draw = [this](const StreamDraw &d) {
       if (failed() || inside_) return;
       // A draw reading constants after an invalidation is newer than it.
@@ -811,6 +865,8 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    inside_ = engine_ = false;
    cached_constants_.clear();
    executed_ = draws_ = 0;
+   flushes_ = 0;
+   given_up_ = failed_in_time_ = false;
    streams_ = 0;
    late_ = false;
    set_latency(0);
@@ -826,6 +882,18 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    /* Now and then the runtime forbids threads, or the system has none or one. */
    threads_allowed_ = seed % 8 != 5;
    thread_budget = seed % 4 ? INT_MAX : int(seed / 4 % 2);
+}
+
+void
+StreamCheck::ended()
+{
+   if (!memory_failed()) return;
+   failed_in_time_ = true;
+   given_up_ = told();
+   if (const tgd3d::Device *dev = driver(); !given_up_ && FAILED(dev->lost))
+      wrong("the device is lost, but no call has said so");
+   shortage_.lost += given_up_;
+   shortage_.denied += !given_up_ && denied();
 }
 
 void
@@ -845,6 +913,8 @@ StreamCheck::end_pass()
    const KernelCounters &k = kernel_counters;
    if (!failed() && k.allocations != k.destroyed)
       error("%" PRIu64 " allocations leaked", k.allocations - k.destroyed);
+   if (losing_)
+      return; /* perhaps before there was a device */
    /* Of this device. What it is able to do but never did is a question for
     * main(): there may have been no occasion. */
    const uint64_t maps = k.maps - before_.maps, submits = k.submits - before_.submits, pages = k.page_gates - before_.page_gates;
@@ -876,6 +946,54 @@ StreamCheck::end_pass()
    for (unsigned k = 0; k < StreamFault::KINDS; k++)
       fault_points_[k] = model_->fault_points[k];
    lost_ += model_->fault_text;
+}
+
+void
+StreamCheck::lose_passes(unsigned seed, const std::function<void()> &pass)
+{
+   const auto native = native_;
+   const auto gpu = gpu_;
+   const auto shaders = shaders_;
+   KernelCounters kernel = kernel_counters;
+   losing_ = true;
+   for (const bool flushing : {false, true}) {
+      uint64_t moments = 0, asked = 0;
+      const auto run = [&] {
+         begin_pass(seed, flushing);
+         refused_ = kernel_counters.refused;
+         pass();
+         if (kernel_gone()) {
+            removed_++;
+            early_ += !draws_;
+         }
+         shortage_.all += memory_failed();
+         moments = kernel_moments();
+         asked = memory_moments();
+         kernel_return();
+         end_pass();
+      };
+      const uint64_t removals = (uint64_t(removals_) + !flushing) / 2, shortages = (uint64_t(shortages_) + !flushing) / 2;
+      if (!(removals + shortages) || failed())
+         continue;
+      run(); /* there are as many as in this one, if nothing happens */
+      const auto again = [&](uint64_t runs, uint64_t all, void (*happens)(uint64_t after)) {
+         const uint64_t wanted = std::min(runs, all), step = wanted ? all / wanted : 1;
+         for (uint64_t i = 0; i < wanted && !failed(); i++) {
+            happens(i * all / wanted + seed * 7919 % step);
+            run();
+         }
+      };
+      const uint64_t allocations = asked;
+      again(removals, moments, kernel_remove);
+      again(shortages, allocations, memory_fail);
+   }
+   losing_ = false;
+   /* What main() demands at the end is meant for the other passes. */
+   kernel.refused = kernel_counters.refused;
+   kernel_counters = kernel;
+   native_ = native;
+   gpu_ = gpu;
+   shaders_ = shaders;
 }
 
 void
@@ -918,12 +1036,13 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    unsigned first = 1, last = 10, operations = 1000;
    if (argc < 3 || (argc > 3 && !positive(argv[3], last)) || (argc > 4 && !positive(argv[4], operations))) {
       fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [with-threads] "
-              "[with-worker] [bind:N|constant:N|state:N]\n",
+              "[with-worker] [with-removal[:N]] [with-shortage[:N]] [bind:N|constant:N|state:N]\n",
               argv[0]);
       return 2;
    }
    StreamFault fault;
    bool queries = true, have_first = false;
+   unsigned removals = 0, shortages = 0;
    for (int i = 5; i < argc; i++) {
       if (!strcmp(argv[i], "without-queries")) {
          queries = false;
@@ -933,6 +1052,12 @@ StreamCheck::main(int argc, char **argv, const Create &create)
          processors = 4;
          with_worker_ = true;
          setenv("TGD3D_D3D9_WORKER", "1", 1); /* only Direct3D 9 has one */
+      } else if (!strcmp(argv[i], "with-removal")) {
+         removals = 20;
+      } else if (!strncmp(argv[i], "with-removal:", 13) && positive(argv[i] + 13, removals)) {
+      } else if (!strcmp(argv[i], "with-shortage")) {
+         shortages = 20;
+      } else if (!strncmp(argv[i], "with-shortage:", 14) && positive(argv[i] + 14, shortages)) {
       } else if (!strncmp(argv[i], "from:", 5)) {
          if (have_first || !positive(argv[i] + 5, first) || first > last) {
             fprintf(stderr, "expected one starting seed in [1, %u], got %s\n", last, argv[i]);
@@ -952,6 +1077,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    Adapter adapter;
    const auto check = create(argv[2], fault);
    check->with_queries_ = queries;
+   check->removals_ = removals;
+   check->shortages_ = shortages;
    for (uint64_t seed = first; seed <= last && !check->failed(); seed++)
       check->run(adapter, unsigned(seed), operations);
 
@@ -992,6 +1119,12 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
           compiled[1].load());
    check->report();
+   if (removals)
+      printf("the GPU went away %" PRIu64 " times, before the first draw %" PRIu64 "; submissions to it after that %" PRIu64 "\n",
+             check->removed_, check->early_, kernel_counters.refused);
+   if (shortages)
+      printf("there was no memory for the driver %" PRIu64 " times: it gave up the device %" PRIu64 " times, and had a call fail %" PRIu64
+             " times\n", check->shortage_.all, check->shortage_.lost, check->shortage_.denied);
    printf("shaders of draws with direct bindings %" PRIu64 ", without a handle %" PRIu64 "; of UAM %" PRIu64 ", without a handle %" PRIu64
           "\n", check->shaders_[0].all, check->shaders_[0].bare, check->shaders_[1].all, check->shaders_[1].bare);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",

@@ -7011,6 +7011,37 @@ void native_system_surface_notifications()
    std::puts("PASS: preallocated SYSTEMMEM notify Lock/Unlock, readback padding, CPU write snapshot, owned rejection and loss cleanup");
 }
 
+/* Once the GPU has gone away every function says so with the code of this DDI, whatever the driver has met. An error of
+ * DestroyResource would say that the resource is still there, so it has none for what was known before. */
+void native_loss_codes()
+{
+   NativeFixture f; auto &t = f.table; const HANDLE d = &f.legacy;
+   std::array<BYTE, 48> pixels{};
+   D3DDDI_SURFACEINFO info{4, 3, 1, pixels.data(), 16, 48};
+   D3DDDIARG_CREATERESOURCE2 desc{}; desc.Format = D3DDDIFMT_A8R8G8B8;
+   desc.Pool = D3DDDIPOOL_VIDEOMEMORY; desc.pSurfList = &info; desc.SurfCount = desc.MipLevels = 1; desc.Flags.Texture = 1;
+   const auto report = std::exchange(f.device.um.pfnSetErrorCb,
+      [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { nativeIo->owner->error = hr; });
+   for (HRESULT met : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, D3DDDIERR_DEVICEREMOVED}) {
+      HANDLE made[2];
+      for (HANDLE &each : made) { desc.hResource = nullptr; CHECK(t.pfnCreateResource2(d, &desc) == S_OK); each = desc.hResource; }
+      TG_ERROR(&f.device, met);
+      CHECK(f.legacy.error == D3DDDIERR_DEVICEREMOVED);
+      desc.hResource = nullptr;
+      CHECK(t.pfnCreateResource2(d, &desc) == D3DDDIERR_DEVICEREMOVED);
+      D3DDDIARG_BLT copy{}; copy.hSrcResource = made[0]; copy.hDstResource = made[1];
+      copy.SrcRect = copy.DstRect = {0, 0, 4, 3}; copy.Flags.Point = 1;
+      CHECK(t.pfnBlt(d, &copy) == D3DDDIERR_DEVICEREMOVED);
+      D3DDDIARG_LOCK lock{}; lock.hResource = made[0]; lock.Flags.ReadOnly = 1;
+      CHECK(t.pfnLock(d, &lock) == D3DDDIERR_DEVICEREMOVED && !static_cast<Surface *>(made[0])->locked);
+      for (HANDLE each : made) CHECK(t.pfnDestroyResource(d, each) == S_OK && t.pfnDestroyResource(d, each) == E_INVALIDARG);
+      CHECK(!f.legacy.surfaces && f.io.images.empty());
+      f.device.lost = S_OK; // CPU fixture only.
+   }
+   f.device.um.pfnSetErrorCb = report;
+   std::puts("PASS: a lost device has one code in every function of Direct3D 9, and its resources are released without an error");
+}
+
 void native_color_formats()
 {
    for (const auto &format : color_formats) for (UINT dim = 0; dim < 3; ++dim) {
@@ -7962,6 +7993,7 @@ void legacy9_shader_ddi_contracts()
    native_mrt_outputs();
    native_color_formats();
    native_system_surface_notifications();
+   native_loss_codes();
    native_compressed_updates();
    CHECK(destroys == creates);
    std::printf("legacy9 shader DDI: %u CPU checks passed (counting backend, no pixels)\n", checks.load());

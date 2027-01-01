@@ -67,7 +67,8 @@ struct ShaderDesc {
 };
 std::vector<UINT> assemble(tgd3d::Stage stage, const ShaderDesc &desc);
 
-/* Creation. Every failure ends the program. */
+/* Creation. Every failure ends the program, but for one because the GPU has
+ * gone: that throws Gone, and there is no such object. */
 class D3D {
 public:
    explicit D3D(Device11 &device) : dev(device), ddi(device.ddi), h(device.handle) {}
@@ -99,7 +100,15 @@ public:
    D3D10DDI_HDEVICE h;
 
 private:
+   /* Before and after a function which creates an object in this memory. */
+   template<typename Handle> void begin(Object<Handle> &object, size_t bytes)
+   {
+      object.reset(bytes);
+      known_ = dev.errors;
+   }
    void check(const char *what) const;
+
+   unsigned known_ = 0; /* errors from before */
 };
 
 }

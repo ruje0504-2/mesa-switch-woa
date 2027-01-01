@@ -102,10 +102,19 @@ static VkResult vk_result(RuntimeResource *p, HRESULT hr)
    return VK_ERROR_UNKNOWN;
 }
 
+/* How far the paging queue has got, as its fence says. That may change just now:
+ * on 32 bits a plain read could take one half from before and the other one from
+ * after, and make of a device which is gone one that has nothing left to do. */
+static UINT64 paging_done(const volatile UINT64 *fence)
+{
+   static_assert(__atomic_always_lock_free(sizeof(*fence), 0));
+   return fence ? __atomic_load_n(fence, __ATOMIC_ACQUIRE) : 0;
+}
+
 static HRESULT wait_paging(const D3DDDI_DEVICECALLBACKS &cb, HANDLE device, D3DKMT_HANDLE fence,
                            const volatile UINT64 *current, UINT64 value)
 {
-   const uint64_t completed = current ? *current : 0;
+   const uint64_t completed = paging_done(current);
    /* Removal can release monitored-fence waiters with UINT64_MAX. Neither
     * the fast path nor a successful CPU wait may treat this as residency or
     * a completed GPU page-table update. Sample again after the blocking call. */
@@ -118,7 +127,7 @@ static HRESULT wait_paging(const D3DDDI_DEVICECALLBACKS &cb, HANDLE device, D3DK
    wait.ObjectHandleArray = &fence;
    wait.FenceValueArray = &value;
    HRESULT hr = cb.pfnWaitForSynchronizationObjectFromCpuCb(device, &wait);
-   if (SUCCEEDED(hr) && current && *current == UINT64_MAX)
+   if (SUCCEEDED(hr) && paging_done(current) == UINT64_MAX)
       return D3DDDIERR_DEVICEREMOVED;
    return hr;
 }
@@ -138,8 +147,7 @@ static HRESULT finish_paging(RuntimeResource *p)
  * on. With `cpu`, or if the GPU cannot wait for it, it is there right now. */
 static HRESULT page_in(Device *dev, RuntimeResource *p, bool cpu)
 {
-   const UINT64 done = dev->pagingFenceValue ? *dev->pagingFenceValue : 0;
-   const bool gone = done == UINT64_MAX || p->paging == UINT64_MAX; /* see wait_paging() */
+   const bool gone = paging_done(dev->pagingFenceValue) == UINT64_MAX || p->paging == UINT64_MAX; /* see wait_paging() */
    if (!dev->pagingOnGpu || cpu || gone) return finish_paging(p);
    if (p->paging > dev->pagingWanted) dev->pagingWanted = p->paging;
    return S_OK;
@@ -147,8 +155,7 @@ static HRESULT page_in(Device *dev, RuntimeResource *p, bool cpu)
 
 HRESULT gate_paging(Device *dev)
 {
-   const UINT64 value = dev->pagingWanted;
-   const UINT64 done = dev->pagingFenceValue ? *dev->pagingFenceValue : 0;
+   const UINT64 value = dev->pagingWanted, done = paging_done(dev->pagingFenceValue);
    /* A device which is gone releases whoever waits, but nothing is there. That
     * is the same if there is nothing to wait for. */
    if (done == UINT64_MAX || value == UINT64_MAX) return D3DDDIERR_DEVICEREMOVED;
@@ -590,7 +597,9 @@ HRESULT runtime_device_create(Device *dev)
        * even if the callback returned an incomplete success payload. */
       dev->pagingQueue = queue.hPagingQueue;
       dev->pagingFence = queue.hSyncObject;
-      dev->pagingFenceValue = static_cast<const volatile UINT64 *>(queue.FenceValueCPUVirtualAddress);
+      /* An address from which it cannot be read in one piece is as good as none. */
+      dev->pagingFenceValue = reinterpret_cast<uintptr_t>(queue.FenceValueCPUVirtualAddress) % sizeof(UINT64) ? nullptr :
+         static_cast<const volatile UINT64 *>(queue.FenceValueCPUVirtualAddress);
       if (!queue.hPagingQueue || !queue.hSyncObject) hr = E_FAIL;
    }
    trace(TGD3D_TRACE_RUNTIME_CONTEXT, hr, 2, queue.hPagingQueue);
@@ -1717,7 +1726,7 @@ static HRESULT allocate_import(Device *dev, RuntimeResource *p, const VkMemoryRe
    VkResult result = dev->vk.AllocateMemory(dev->vkdev, &alloc, nullptr, memory);
    if (result != VK_SUCCESS)
       return result == VK_ERROR_DEVICE_LOST ? D3DDDIERR_DEVICEREMOVED :
-         FAILED(p->error) ? p->error : resource_result(result);
+         FAILED(p->error) ? p->error : memory_result(dev, result);
    /* An ICD that ignored the owner structure would have allocated unrelated
     * memory: the image would render, and nobody else would ever see it. */
    const bool valid_write = p->memory.version == WSI_WIN32_MEMORY_RUNTIME_VERSION ?

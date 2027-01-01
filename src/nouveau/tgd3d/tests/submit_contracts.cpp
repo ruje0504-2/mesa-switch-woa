@@ -486,9 +486,10 @@ void paging()
       s.work_until(); CHECK(s.value[RENDER] == 4); s.value[PAGING] = 5; CHECK(s.ends() && s.value[RENDER] == 5);
 
       /* There is nothing to submit, but what comes in the same context could
-       * be Present. */
+       * be Present. That is not what the next submission has waited for. */
       s.nvk = true; // What it has submitted is over.
       dev.pagingWanted = 6; CHECK(flush_present(&dev, nullptr) == S_OK && s.take() == "m" && dev.submitted == 5 && !dev.pagingWanted);
+      CHECK(!dev.stats.submission);
       CHECK(flush_present(&dev, nullptr) == S_OK && s.take().empty() && s.resets == 1 && !s.ends());
       s.nvk = false; s.value[PAGING] = 6; CHECK(s.ends());
 
@@ -504,7 +505,7 @@ void paging()
       if (gone) s.value[PAGING] = UINT64_MAX;
       dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT { s.calls += 'm'; return E_FAIL; };
       s.failing = 'z';
-      CHECK(flush(&dev, false) == DXGI_ERROR_DEVICE_REMOVED && s.take() == (gone ? "" : "mz") && s.errors == 1 && FAILED(dev.lost));
+      CHECK(flush(&dev, false) == D3DDDIERR_DEVICEREMOVED && s.take() == (gone ? "" : "mz") && s.errors == 1 && FAILED(dev.lost));
       CHECK(!dev.submitted && !dev.uncertainSubmit && s.ends());
    }
 }
@@ -523,7 +524,7 @@ void failures()
          dev.framePools.push_back(h<VkDescriptorPool>(9));
          s.failing = c.call; s.after = c.after; s.failure = failure;
          const bool submitted = c.call == 'g';
-         CHECK(flush(&dev, false) == DXGI_ERROR_DEVICE_REMOVED && s.take() == expected(c.calls));
+         CHECK(flush(&dev, false) == D3DDDIERR_DEVICEREMOVED && s.take() == expected(c.calls));
          CHECK(s.errors == 1 && s.error == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && dev.uncertainSubmit == c.uncertain);
          CHECK(dev.submitted == submitted && !dev.gated && dev.framePools.size() == 1 && dev.submittedCommands.empty());
          CHECK(s.ends() && s.value[RENDER] == submitted);
