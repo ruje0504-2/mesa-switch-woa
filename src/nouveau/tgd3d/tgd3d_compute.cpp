@@ -97,6 +97,7 @@ static bool is_uav(const ShaderBinding &b)
    return b.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 }
 
+/* False if what is bound cannot have a name or a view. The set is not used then. */
 static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBinding &b, VkDescriptorSet set,
                              DescriptorData &data, VkWriteDescriptorSet &w)
 {
@@ -112,6 +113,7 @@ static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBindi
       if (res && res->slice && offset < res->size && stage.cbBytes[b.slot]) {
          data.buffer = {slice_buffer(dev, res->slice), res->slice.offset + offset,
                         std::min(stage.cbBytes[b.slot], res->size - offset)};
+         if (!data.buffer.buffer) return false;
          buffer_use(dev, res);
       }
       w.pBufferInfo = &data.buffer;
@@ -121,8 +123,11 @@ static bool write_descriptor(Device *dev, uint32_t stageIndex, const ShaderBindi
       w.pImageInfo = &data.image;
    } else if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
       const View *view = uavs[b.slot];
-      data.buffer = view && view->counter ? VkDescriptorBufferInfo{slice_buffer(dev, view->counter),view->counter.offset,4} :
-                                           VkDescriptorBufferInfo{VK_NULL_HANDLE,0,VK_WHOLE_SIZE};
+      data.buffer.range = VK_WHOLE_SIZE;
+      if (view && view->counter) {
+         data.buffer = {slice_buffer(dev, view->counter), view->counter.offset, 4};
+         if (!data.buffer.buffer) return false;
+      }
       w.pBufferInfo = &data.buffer;
    } else {
       const bool writable = is_uav(b);
@@ -262,6 +267,8 @@ void APIENTRY DispatchIndirect11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, 
        args->size < 12 || offset > args->size - 12) { TG_ERROR(dev, E_INVALIDARG); return; }
    RemovalOnlyErrorScope errors(dev);
    if (VkCommandBuffer cmd = prepare_compute(dev)) {
+      const VkBuffer buffer = slice_buffer(dev, args->slice);
+      if (!buffer) return;
       const bool capture = gm20b_statistics(dev);
       if (capture) {
          if (!capture_indirect_invocations(dev, cmd, args, offset, dev->stage[STAGE_CS].shader->groupSize))
@@ -270,8 +277,6 @@ void APIENTRY DispatchIndirect11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buffer, 
          queries_dispatch(dev, true);
       }
       if (FAILED(dev->lost)) return;
-      const VkBuffer buffer = slice_buffer(dev, args->slice);
-      if (!buffer) return;
       dev->vk.CmdDispatchIndirect(cmd, buffer, args->slice.offset + offset);
       buffer_written(dev); // Also marks work after the argument capture barrier.
       if (!capture) queries_dispatch(dev, false);
