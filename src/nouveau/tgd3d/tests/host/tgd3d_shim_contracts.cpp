@@ -10,6 +10,11 @@
 
 #include "nouveau/vulkan/nvkmd/windows/allocation_abi.h"
 
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 static VkResult VKAPI_CALL submit(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence)
 {
    static unsigned attempts;
@@ -92,6 +97,95 @@ static void context_contract()
    fence_destroy(g->handle);
    fence_destroy(f->handle);
    hooks.completing = nullptr;
+}
+
+/* Does it stop the program? That is tried with another one. */
+static bool refused(const std::function<void()> &what)
+{
+   fflush(nullptr);
+   const pid_t other = fork();
+   HOST_CHECK(other >= 0);
+   if (!other) {
+      const rlimit none = {};
+      if (setrlimit(RLIMIT_CORE, &none) || !freopen("/dev/null", "w", stderr)) _exit(1);
+      what();
+      _exit(0);
+   }
+   int status;
+   HOST_CHECK(waitpid(other, &status, 0) == other);
+   return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
+/* The runtime gets its turn in the order in which a device has been asked for
+ * things, or that is an error. Two devices have nothing to do with each other
+ * unless there is a fence between them. */
+static void device_contract()
+{
+   using namespace host;
+   int one, other;
+   const HANDLE a = context_create(&one), b = context_create(&other), c = context_create(&one);
+   HOST_CHECK(context_device(a) == &one && context_device(b) == &other && context_device(c) == &one);
+   Fence *f = fence_create(), *g = fence_create();
+   std::vector<uint64_t> done;
+   hooks.completing = [&](uint64_t number) { done.push_back(number); };
+
+   /* A Flush without anything to submit, while the other device is late. */
+   const uint64_t first = submissions + 1;
+   context_work(a);
+   context_runtime(b);
+   context_signal(b, g, 1);
+   complete_submissions(outstanding_submissions());
+   HOST_CHECK(g->value == 1 && done.empty() && outstanding_submissions() == 1);
+   /* One with something before it, which the other device overtakes. */
+   context_work(b);
+   context_runtime(b);
+   context_work(a);
+   complete_submissions(1);
+   HOST_CHECK(done == std::vector<uint64_t>({first, first + 2}));
+   complete_submissions(0);
+   HOST_CHECK(done.size() == 3 && done[2] == first + 1);
+   /* A fence between them counts. */
+   context_work(a);
+   context_signal(a, f, 1);
+   context_wait(b, f, 1);
+   context_runtime(b);
+   context_signal(b, g, 2);
+   complete_submissions(outstanding_submissions());
+   HOST_CHECK(g->value == 1 && outstanding_submissions() == 1);
+   complete_submissions(0);
+   HOST_CHECK(g->value == 2 && done.size() == 4);
+
+   /* Two contexts of one device need them. */
+   HOST_CHECK(refused([&] {
+      context_work(a);
+      context_runtime(c);
+   }));
+   HOST_CHECK(refused([&] {
+      context_work(b);
+      context_signal(b, f, 2);
+      context_wait(c, f, 2);
+      context_runtime(c);
+      context_work(a);
+      complete_submissions(0);
+   }));
+   context_work(a);
+   context_signal(a, f, 2);
+   context_wait(c, f, 2);
+   context_runtime(c);
+   context_signal(c, g, 3);
+   context_wait(a, g, 3);
+   context_work(a);
+   complete_submissions(0);
+   HOST_CHECK(g->value == 3 && done.size() == 6 && !outstanding_submissions());
+
+   hooks.completing = nullptr;
+   HOST_CHECK(newest_context() == c);
+   for (const HANDLE h : {c, b, a}) context_destroy(h);
+   HOST_CHECK(!newest_context());
+   fence_destroy(g->handle);
+   fence_destroy(f->handle);
+   kernel_check_device(&one);
+   kernel_check_device(&other);
 }
 
 /* A device of the runtime's without a driver. */
@@ -221,7 +315,7 @@ static void paging_contract()
    D3DDDICB_OFFERALLOCATIONS offer = {};
    offer.HandleList = &a;
    offer.NumAllocations = 1;
-   const HANDLE context = context_create(nullptr);
+   const HANDLE context = context_create(&r);
    std::vector<size_t> during;
    hooks.completing = [&](uint64_t) { during.push_back(r.reached.size()); };
    context_work(context);
@@ -240,7 +334,12 @@ static void paging_contract()
    HOST_CHECK(r.kt.pfnReclaimAllocations2Cb(&r, &reclaim) == E_PENDING && backing(a) == Backing::Offered);
    r.wait(reclaim.PagingFenceValue);
    HOST_CHECK(!discarded && backing(a) == Backing::Usable && r.reached.size() == 1);
-   HOST_CHECK(r.kt.pfnOfferAllocationsCb(&r, &offer) == S_OK && r.reached.empty()); /* nothing to wait for */
+   /* There is nothing to wait for, this is the work of another device. */
+   int other_device;
+   const HANDLE foreign = context_create(&other_device);
+   context_work(foreign);
+   HOST_CHECK(r.kt.pfnOfferAllocationsCb(&r, &offer) == S_OK && r.reached.empty() && outstanding_submissions() == 1);
+   context_destroy(foreign);
    HOST_CHECK(SUCCEEDED(r.kt.pfnReclaimAllocations2Cb(&r, &reclaim)) || reclaim.PagingFenceValue);
    r.wait(reclaim.PagingFenceValue);
    HOST_CHECK(backing(a) == Backing::Usable && r.reached.size() == 1);
@@ -448,6 +547,7 @@ int main()
 {
    submit_contract();
    context_contract();
+   device_contract();
    paging_contract();
    address_contract();
    residency_contract();

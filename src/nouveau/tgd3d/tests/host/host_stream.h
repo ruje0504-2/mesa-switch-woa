@@ -171,6 +171,13 @@ protected:
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
    bool chance(unsigned percent) { return pick(100) < percent; }
    template<typename T> T *any(std::vector<std::unique_ptr<T>> &v) { return v[pick(v.size())].get(); }
+   /* When there is a device, before it is used for anything. */
+   template<typename Device> void made(const Device *dev)
+   {
+      does_ = {native_batch(dev, 0), native_memory(dev, 0), native_copies(dev, 0), native_maps(dev, 0), native_submits(dev, 0),
+               one_context(dev, 0), pages(dev, 0)};
+      native_.add(does_);
+   }
    /* Whenever the driver has just made a draw. As total_ this is about the
     * first run, without the additional flushes. */
    template<typename Device> void recorded_by(const Device *dev)
@@ -179,13 +186,6 @@ protected:
          return;
       native_.draws += native_pass(dev, 0);
       native_.able += native_able(dev, 0);
-      native_.batch |= native_batch(dev, 0);
-      native_.memory |= native_memory(dev, 0);
-      native_.copies |= native_copies(dev, 0);
-      native_.maps |= native_maps(dev, 0);
-      native_.submits |= native_submits(dev, 0);
-      native_.one_context |= one_context(dev, 0);
-      native_.pages |= pages(dev, 0);
       native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
@@ -270,8 +270,22 @@ private:
    StreamFault fault_;
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
-   /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
-   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps, submits, one_context, pages; } native_ = {};
+   /* What the driver does by itself. */
+   struct Does { bool batch, memory, copies, maps, submits, one_context, pages; };
+   Does does_ = {};        /* for the device there is now */
+   KernelCounters before_; /* as they were without it */
+   uint64_t submissions_before_ = 0;
+   /* For any of them. Also draws without NVK, all which could be, and those
+    * where the whole command buffer could be. */
+   struct Native : Does {
+      uint64_t draws, able, alone;
+      void add(const Does &d)
+      {
+         for (const auto what : {&Does::batch, &Does::memory, &Does::copies, &Does::maps, &Does::submits, &Does::one_context,
+                                 &Does::pages})
+            this->*what |= d.*what;
+      }
+   } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;

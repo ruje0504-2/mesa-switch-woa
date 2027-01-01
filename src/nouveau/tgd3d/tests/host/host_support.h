@@ -147,10 +147,13 @@ bool fence_wait(Fence *fence, uint64_t value);
 
 /* The GPU's contexts, for a device of the runtime or none. Each does one thing
  * after the other. Work is a submission: the next one gets the next number.
- * What the runtime does in one, like a Present, needs all work up to now: that
- * has to be done when it gets its turn. */
+ * What the runtime does in one, like a Present, needs all work of the same
+ * device up to now, in whichever context: that has to be done when it gets its
+ * turn, and nothing that comes later. Of other devices that is not expected:
+ * there has to be a fence if one of them matters. */
 HANDLE context_create(HANDLE device);
-HANDLE newest_context();
+HANDLE newest_context(); /* null if it has been destroyed */
+HANDLE context_device(HANDLE context);
 void context_destroy(HANDLE context); /* when it is through with everything */
 void context_wait(HANDLE context, Fence *fence, uint64_t value);
 void context_signal(HANDLE context, Fence *fence, uint64_t value);
