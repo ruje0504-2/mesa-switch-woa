@@ -130,7 +130,7 @@ HRESULT device_layouts_create(Device *dev)
     * runtime's say when anything on it is over. */
    nvk_tgd3d_native_queue queue = {};
    if (dev->commands.usable() && dev->vk.NativeSubmit && dev->runtimeQueueAccepted &&
-       dev->runtimeFenceOwners[0].token && dev->runtimeIngress &&
+       dev->runtimeFenceOwners[0].token && (dev->runtimeIngress || dev->oneContext) &&
        dev->vk.Native.get_queue(dev->queue, &queue) && queue.context && queue.address && queue.work)
       dev->nativeQueue = queue;
    return S_OK;

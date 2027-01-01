@@ -110,7 +110,10 @@ HRESULT sync_create(Device *dev)
        !dev->kt.pfnWaitForSynchronizationObjectFromGpuCb ||
        !dev->kt.pfnSignalSynchronizationObjectFromGpuCb)
       return DXGI_ERROR_UNSUPPORTED;
-   if (dev->vk.CreateSemaphore(dev->vkdev, &info, nullptr, &dev->ingress) != VK_SUCCESS)
+   /* One says what the queue has done. The other one lets it begin when the
+    * runtime's context has got that far, if it has one of its own. */
+   const unsigned count = dev->oneContext ? 1 : 2;
+   if (count > 1 && dev->vk.CreateSemaphore(dev->vkdev, &info, nullptr, &dev->ingress) != VK_SUCCESS)
       return E_OUTOFMEMORY;
 
    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
@@ -118,7 +121,7 @@ HRESULT sync_create(Device *dev)
       reinterpret_cast<void *>(GetProcAddress(gdi, "D3DKMTShareObjects"))) : nullptr;
    if (!share)
       return DXGI_ERROR_UNSUPPORTED;
-   for (unsigned i = 0; i < 2; i++) {
+   for (unsigned i = 0; i < count; i++) {
       D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {};
       create.Info.Type = D3DDDI_MONITORED_FENCE;
       create.Info.Flags.Shared = 1;
@@ -888,7 +891,7 @@ HRESULT wait_sequence(Device *dev, uint64_t seq, tgd3d_wait_reason reason)
 
 static HRESULT gate_runtime(Device *dev)
 {
-   if (dev->gated >= dev->submitted || !dev->runtimeFence || !dev->hContext)
+   if (dev->oneContext || dev->gated >= dev->submitted || !dev->runtimeFence || !dev->hContext)
       return S_OK;
    /* Queued, not waited: the runtime context executes nothing after this
     * point until the render queue has signalled `submitted`. */
@@ -911,7 +914,7 @@ static VkResult submit_commands(Device *dev, VkCommandBuffer cmd, uint64_t value
 {
    VkSemaphoreSubmitInfo waits[2] = {};
    uint32_t waitCount = 0;
-   if (dev->submitted) {
+   if (dev->submitted && !dev->oneContext) {
       auto &wait = waits[waitCount++];
       wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
       wait.semaphore = dev->fence;
@@ -948,7 +951,8 @@ static VkResult submit_commands(Device *dev, VkCommandBuffer cmd, uint64_t value
 /* The same without NVK, which has recorded nothing of it and is not asked for
  * anything, unless it still has to do something with the objects which the
  * words use. The context gets to one submission after the other, so none has
- * to wait for those before it. */
+ * to wait for those before it. If the runtime has no other one either, there
+ * is nothing to wait for at all. */
 static VkResult submit_words(Device *dev, uint64_t value)
 {
    const nvk_tgd3d_native_queue &queue = dev->nativeQueue;
@@ -962,7 +966,8 @@ static VkResult submit_words(Device *dev, uint64_t value)
          return result;
       dev->queueWork = work;
    }
-   result = runtime.gpu_sync(runtime.context, queue.context, false, 1, &dev->runtimeIngress, &value);
+   if (dev->runtimeIngress)
+      result = runtime.gpu_sync(runtime.context, queue.context, false, 1, &dev->runtimeIngress, &value);
    dev->commands.hand_over([&](uint32_t *words, uint32_t count, bool header) {
 #ifdef TGD3D_NATIVE_CHECKS
       if (!header) /* Somebody else has a part of this recording. */
@@ -1142,9 +1147,10 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->vk.NativeMemory && (dev->stats.nativeMemories || dev->stats.otherMemories))
             trace(TGD3D_TRACE_GM20B_MEMORY, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativeMemories) << 32) | dev->stats.otherMemories);
-         if (dev->nativeQueue.context)
+         if (dev->nativeQueue.context || dev->oneContext)
             trace(TGD3D_TRACE_GM20B_SUBMIT, result == VK_SUCCESS ? S_OK : E_FAIL, value,
-                  (uint64_t(dev->stats.parts) << 32) | (native ? dev->stats.submission : FrameStats::NVK));
+                  (uint64_t(dev->stats.parts) << 32) | (native ? dev->stats.submission : FrameStats::NVK) |
+                  (dev->oneContext ? FrameStats::ONE_CONTEXT : 0u));
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;

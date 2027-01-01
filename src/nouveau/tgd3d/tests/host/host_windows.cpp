@@ -220,7 +220,10 @@ DWORD GetEnvironmentVariableW(LPCWSTR name, WCHAR *out, DWORD size)
       return 0;
    }
    const DWORD length = strlen(value);
-   if (length + 1 > size) return length + 1;
+   if (length + 1 > size) { /* What is in there then is undefined. */
+      for (DWORD i = 0; i < size; i++) out[i] = i + 1 < size ? value[i] : 0;
+      return length + 1;
+   }
    for (DWORD i = 0; i <= length; i++) out[i] = value[i];
    return length;
 }

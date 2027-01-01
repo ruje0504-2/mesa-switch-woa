@@ -675,6 +675,7 @@ struct Device : DeviceSlot {
    PFND3DWDDM2_0DDI_CREATECONTEXTVIRTUAL_CB createContextVirtual = nullptr;
    const DXGI_DDI_BASE_CALLBACKS *dxgi = nullptr;
    HANDLE hContext = nullptr;
+   bool oneContext = false;
    UINT interfaceVersion = 0;
    HRESULT lost = S_OK;
    FramePacerStub framePacer;
@@ -1337,13 +1338,24 @@ int main() {
 
    /* Submissions without NVK's queue say how many parts they have and whether
     * NVK had to prepare something, and all others that they are NVK's. None of
-    * the first ones leaves a command buffer behind. */
-   {
+    * the first ones leaves a command buffer behind. They wait for what the
+    * runtime has asked for before, unless that is in the same context. */
+   for (const bool one : {false, true}) {
       Device dev; setup_device(dev, adapter);
       static uint64_t work = 1;
       uint64_t done = 0;
       static std::vector<std::pair<bool, uint64_t>> syncs;
-      static unsigned prepared;
+      static unsigned prepared, waits;
+      static uint64_t asked; /* what the runtime's context tells the queue */
+      asked = 0;
+      dev.oneContext = one;
+      dev.runtimeIngress = one ? 0 : 1;
+      dev.kt.pfnSignalSynchronizationObjectFromGpuCb = [](HANDLE, D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU *args) -> HRESULT {
+         CHECK(args->ObjectCount == 1 && ++asked == *args->MonitoredFenceValueArray); return S_OK;
+      };
+      dev.vk.QueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2 *info, uintptr_t) -> VkResult {
+         waits = info->waitSemaphoreInfoCount; CHECK(info->signalSemaphoreInfoCount == 1); return VK_SUCCESS;
+      };
       dev.runtimeFenceValue = &done;
       dev.nativeQueue = {&dev, 0x1000, &work};
       dev.runtimeTransport.context = &done;
@@ -1360,12 +1372,17 @@ int main() {
          const auto submit = [&](unsigned words, std::vector<uint32_t> parts) {
             dev.commands.begin(); dev.cmdHasWork = true;
             while (words--) native_words(&dev, 7u);
-            syncs.clear(); g_parts.clear(); ++value;
+            syncs.clear(); g_parts.clear(); ++value; waits = ~0u;
             const bool own = !parts.empty();
             CHECK(flush(&dev, false) == S_OK && dev.submitted == value && g_parts == parts && !dev.recording());
-            CHECK(syncs == (own ? std::vector<std::pair<bool, uint64_t>>{{false, value}, {true, value}} : decltype(syncs){}));
+            CHECK(asked == (one ? 0 : value));
+            CHECK(waits == (own ? ~0u : one ? 0 : value > 1 ? 2 : 1)); /* for that, and for the one before */
+            decltype(syncs) expected;
+            if (own && !one) expected.push_back({false, value});
+            if (own) expected.push_back({true, value});
+            CHECK(syncs == expected);
             CHECK(dev.submittedCommands.size() == !own && !dev.stats.parts && !dev.stats.submission);
-            done = value; retire(&dev);
+            done = g_completed = value; retire(&dev); /* the runtime's fence, or the one of Vulkan */
             CHECK(dev.submittedCommands.empty());
          };
          ++work;
@@ -1383,11 +1400,15 @@ int main() {
          for (unsigned i = 0; enabled && i < 5; ++i) CHECK(commandEvents[i] == words[i] << 32);
          if (enabled) {
             const uint64_t want[5] = {1ull << 32 | 2, 1ull << 32, 2ull << 32, 1, 2ull << 32 | 2};
-            CHECK(std::equal(std::begin(want), std::end(want), submitEvents));
+            for (unsigned i = 0; i < 5; ++i) CHECK(submitEvents[i] == (want[i] | (one ? 4 : 0)));
+            /* If all of them are NVK's, they only say that there is one context. */
+            dev.nativeQueue = {}; dev.cmd = 0x10;
+            submit(3, {});
+            CHECK(submitEventCount == (one ? 6u : 5u) && (!one || submitEvents[5] == (1 | 4)));
          }
       }
       timingEnabled = false;
-      submitEventCount = commandEventCount = 0;
+      submitEventCount = commandEventCount = 0; g_completed = 0;
       dev.commands.destroy();
    }
 

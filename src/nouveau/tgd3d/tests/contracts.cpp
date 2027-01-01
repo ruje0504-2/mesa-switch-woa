@@ -3956,9 +3956,67 @@ static void switches()
    CHECK(!asked[0] && !asked[1] && !asked[2] && !other.Gm20bDraw.bind && !other.GmShader.upload && !other.Native.owner && parts(other) == nothing);
 }
 
+/* The runtime's context is also for what compute shaders do, if NVK's queue may
+ * have it. That is up to another variable. */
+static void contexts()
+{
+   const Setting setting(L"TGD3D_GM20B_CONTEXT");
+   static UINT types;
+   static bool destroyed;
+   for (const wchar_t *value : {static_cast<const wchar_t *>(nullptr), L"", L"1", L"0", L"2", L"yes", L"11"}) {
+      for (const bool nvk : {true, false}) for (const bool runtime_queue : {true, false}) {
+         setting.set(value);
+         Adapter adapter;
+         adapter.vk.vk.GetPhysicalDeviceFeatures2 = [](VkPhysicalDevice, VkPhysicalDeviceFeatures2 *) VKAPI_CALL {};
+         adapter.vk.vk.CreateDevice = [](VkPhysicalDevice, const VkDeviceCreateInfo *, const VkAllocationCallbacks *, VkDevice *) VKAPI_CALL {
+            return VK_ERROR_INITIALIZATION_FAILED; };
+         Device dev;
+         dev.adapter = &adapter;
+         dev.nvk = nvk;
+         dev.interfaceVersion = D3DWDDM2_0_DDI_INTERFACE_VERSION;
+         dev.createContextVirtual = [](D3D10DDI_HRTCORELAYER, D3DWDDM2_0DDICB_CREATECONTEXTVIRTUAL *args) APIENTRY -> HRESULT {
+            types = args->ContextTypeFlags;
+            args->hContext = handle<HANDLE>(0x400);
+            return S_OK;
+         };
+         auto &kt = dev.kt;
+         kt.pfnDestroyContextCb = [](HANDLE, const D3DDDICB_DESTROYCONTEXT *args) APIENTRY -> HRESULT {
+            CHECK(args->hContext == handle<HANDLE>(0x400) && !destroyed);
+            destroyed = true;
+            return S_OK;
+         };
+         kt.pfnCreatePagingQueueCb = [](HANDLE, D3DDDICB_CREATEPAGINGQUEUE *args) APIENTRY -> HRESULT {
+            static UINT64 paged;
+            args->hPagingQueue = 1; args->hSyncObject = 2; args->FenceValueCPUVirtualAddress = &paged;
+            return S_OK;
+         };
+         kt.pfnDestroyPagingQueueCb = [](HANDLE, const D3DDDI_DESTROYPAGINGQUEUE *) APIENTRY -> HRESULT { return S_OK; };
+         kt.pfnAllocateCb = [](HANDLE, D3DDDICB_ALLOCATE *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnDeallocateCb = [](HANDLE, const D3DDDICB_DEALLOCATE *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnMakeResidentCb = [](HANDLE, D3DDDI_MAKERESIDENT *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnMapGpuVirtualAddressCb = [](HANDLE, D3DDDI_MAPGPUVIRTUALADDRESS *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnFreeGpuVirtualAddressCb = [](HANDLE, const D3DDDICB_FREEGPUVIRTUALADDRESS *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnWaitForSynchronizationObjectFromCpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnLock2Cb = [](HANDLE, D3DDDICB_LOCK2 *) APIENTRY -> HRESULT { return E_FAIL; };
+         kt.pfnUnlock2Cb = [](HANDLE, const D3DDDICB_UNLOCK2 *) APIENTRY -> HRESULT { return E_FAIL; };
+         types = 0;
+         destroyed = false;
+         CHECK(FAILED(initialize_graphics_device(&dev, runtime_queue, true)) && !dev.vkdev);
+         const std::wstring chosen = value ? value : L"";
+         const bool wanted = nvk && runtime_queue && (chosen.empty() || chosen == L"1");
+         CHECK(dev.shareContext == wanted && !dev.oneContext);
+         CHECK(types == (D3DWDDM2_0DDI_CONTEXTTYPE_3D | D3DWDDM2_0DDI_CONTEXTTYPE_COPY | (wanted ? D3DWDDM2_0DDI_CONTEXTTYPE_COMPUTE : 0)));
+         CHECK(runtime_queue_finish(&dev) == S_OK);
+         runtime_device_destroy(&dev);
+         CHECK(destroyed);
+      }
+   }
+}
+
 /* The same whatever was set for this run, and that is still there after it. */
 static void contract()
 {
+   contexts();
    Variable outside[NAMES];
    for (int i = 0; i < NAMES; i++) outside[i] = variable(names[i]);
    {
@@ -3974,7 +4032,8 @@ static void contract()
    }
    for (int i = 0; i < NAMES; i++) CHECK(variable(names[i]) == outside[i]);
    std::puts("PASS: direct draws, native shaders and passes are asked for unless one is switched off, and packed draws, memory of their own "
-             "and copies in these, and memory for what they use; bindings, other drivers, refusals, incomplete interfaces and presets (CPU control)");
+             "and copies in these, and memory for what they use; one context for the queue and the runtime; bindings, other drivers, "
+             "refusals, incomplete interfaces and presets (CPU control)");
 }
 }
 

@@ -54,6 +54,11 @@ Device11::Device11(Adapter &adapter, bool threads)
    }
    handle.pDrvPrivate = &slot;
 }
+void Device11::flush()
+{
+   ddi.pfnFlush(handle, 0);
+   if (state()->hContext) context_runtime(state()->hContext);
+}
 Device11::~Device11()
 {
    ddi.pfnDestroyDevice(handle);

@@ -146,13 +146,16 @@ void fence_signal(Fence *fence, uint64_t value); /* by the CPU */
 bool fence_wait(Fence *fence, uint64_t value);
 
 /* The GPU's contexts, for a device of the runtime or none. Each does one thing
- * after the other. Work is a submission: the next one gets the next number. */
+ * after the other. Work is a submission: the next one gets the next number.
+ * What the runtime does in one, like a Present, needs all work up to now: that
+ * has to be done when it gets its turn. */
 HANDLE context_create(HANDLE device);
 HANDLE newest_context();
 void context_destroy(HANDLE context); /* when it is through with everything */
 void context_wait(HANDLE context, Fence *fence, uint64_t value);
 void context_signal(HANDLE context, Fence *fence, uint64_t value);
 void context_work(HANDLE context);
+void context_runtime(HANDLE context);
 extern uint64_t submissions;
 /* Completes everything but the newest `owed` submissions. */
 void complete_submissions(size_t owed);
@@ -170,6 +173,7 @@ extern KernelConfig kernel_config;
 struct KernelCounters {
    uint64_t allocations = 0, destroyed = 0, residency = 0, over_budget = 0, evictions = 0, offers = 0;
    uint64_t reservations = 0, maps = 0, frees = 0, paging = 0, cpu_waits = 0, gates = 0, signals = 0, submits = 0;
+   uint64_t contexts = 0;
 };
 extern KernelCounters kernel_counters;
 /* What the GPU may do with an allocation right now. None at all belongs to the
@@ -231,6 +235,7 @@ struct Device11 {
    explicit Device11(Adapter &adapter, bool threads = true); /* may the driver have some? */
    ~Device11();
    tgd3d::Device *state() const { return slot.state; }
+   void flush(); /* and what the runtime does behind that in its context */
 
    D3D11_1DDI_DEVICEFUNCS ddi = {};
    DXGI1_2_DDI_BASE_FUNCTIONS dxgi = {};

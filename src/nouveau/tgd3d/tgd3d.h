@@ -937,7 +937,7 @@ struct FrameStats {
    uint32_t nativeCopies = 0, otherCopies = 0; /* by the copy engine with words from here, and by NVK; also fills */
    uint32_t nativeMemories = 0, otherMemories = 0; /* allocated and mapped from here, and by NVK; also its buffers */
    uint32_t parts = 0, submission = 0; /* submitted without a command buffer, and what NVK did about it */
-   enum : uint32_t { NVK = 1, PREPARED = 2 };
+   enum : uint32_t { NVK = 1, PREPARED = 2, ONE_CONTEXT = 4 };
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -976,7 +976,12 @@ struct Device : DeviceSlot {
    PFND3D11DDI_PERFORM_AMORTIZED_PROCESSING_CB performAmortizedProcessing = nullptr;
    PFND3DWDDM2_0DDI_CREATECONTEXTVIRTUAL_CB createContextVirtual = nullptr;
    const DXGI_DDI_BASE_CALLBACKS *dxgi = nullptr;
-   HANDLE hContext = nullptr;           /* runtime-registered context: sync signals and Present */
+   /* The context with which the runtime presents and synchronizes. It can also
+    * be that of NVK's queue: then all that the GPU does for this device is in
+    * one order, which takes no fences, and runtimeQueue destroys it. */
+   HANDLE hContext = nullptr;
+   bool shareContext = false;           /* NVK's queue may have it, */
+   bool oneContext = false;             /* and does */
    UINT interfaceVersion = 0;
    HRESULT lost = S_OK;
    FramePacer framePacer;
@@ -1045,7 +1050,9 @@ struct Device : DeviceSlot {
    VkSampler blitPointSampler = VK_NULL_HANDLE;
 
    /* Queue fence. `submitted` is the value the last submission signals;
-    * `gated` is the last value queued as a GPU wait on the runtime context. */
+    * `gated` is the last value queued as a GPU wait on the runtime context.
+    * There is no such wait, and no `ingress` in the other direction, if that
+    * context is also the one which does the work. */
    VkSemaphore fence = VK_NULL_HANDLE;
    VkSemaphore ingress = VK_NULL_HANDLE;
    D3DKMT_HANDLE runtimeIngress = 0;

@@ -350,6 +350,7 @@ HRESULT initialize_graphics_device(Device *dev, bool use_runtime_queue, bool all
 {
    unsigned stage = 1;
    const uint64_t identity = (uintptr_t)dev;
+   dev->shareContext = dev->nvk && use_runtime_queue && gm20b_requested(L"TGD3D_GM20B_CONTEXT");
    trace(TGD3D_TRACE_DEVICE_STAGE, E_PENDING, stage, identity);
    HRESULT hr = runtime_device_create(dev);
    trace(TGD3D_TRACE_DEVICE_STAGE, hr, stage, identity);

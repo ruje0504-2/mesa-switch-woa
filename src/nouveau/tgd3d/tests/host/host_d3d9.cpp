@@ -95,6 +95,7 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    callbacks.pfnPresentCb = [](HANDLE h, D3DDDICB_PRESENT *args) APIENTRY -> HRESULT {
       auto *const device = static_cast<Device9 *>(h);
       HOST_CHECK(args->hContext && !args->hSrcAllocation && !args->hDstAllocation);
+      context_runtime(args->hContext);
       device->async.enter();
       device->async.leave();
       ++device->presents_;
@@ -377,7 +378,11 @@ void Device9::draw_indexed(INT base, UINT minimum, UINT vertices, UINT start, UI
    const D3DDDIARG_DRAWINDEXEDPRIMITIVE d = {D3DPT_TRIANGLELIST, base, minimum, vertices, start, triangles};
    check(without_late(ddi.pfnDrawIndexedPrimitive(handle, &d)), "DrawIndexedPrimitive");
 }
-void Device9::flush() { check(ddi.pfnFlush1(handle, 0), "Flush"); }
+void Device9::flush()
+{
+   check(ddi.pfnFlush1(handle, 0), "Flush");
+   if (const HANDLE context = state()->hContext) context_runtime(context);
+}
 void Device9::present()
 {
    D3DDDIARG_PRESENT1 d = {};
