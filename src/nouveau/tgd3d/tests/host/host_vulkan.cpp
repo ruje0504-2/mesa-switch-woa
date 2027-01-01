@@ -40,6 +40,7 @@ PFN_vkQueueSubmit2 driver_submit;
 /* The context which the submissions go to                               */
 
 HANDLE own_context; /* of NVK's, unless the runtime's device has one for it */
+HANDLE own_device;  /* of the runtime's, for which there is a driver now */
 wsi_win32_runtime transport;
 void *transport_context;
 HANDLE runtime_context;
@@ -157,7 +158,7 @@ VkResult VKAPI_PTR queue_submit2(VkQueue queue, uint32_t count, const VkSubmitIn
       context_work(runtime_context);
       through_runtime(true, batch.signals);
    } else {
-      if (!own_context) own_context = context_create(nullptr);
+      if (!own_context) own_context = context_create(own_device);
       for (const auto &w : batch.waits) context_wait(own_context, w.first, w.second);
       context_work(own_context);
       for (const auto &s : batch.signals) context_signal(own_context, s.first, s.second);
@@ -491,16 +492,20 @@ void VKAPI_PTR destroy_device(VkDevice device, const VkAllocationCallbacks *a)
    driver_destroy_device(device, a);
    if (runtime_context)
       HOST_CHECK(transport.destroy_context(transport.context, transport_context) == VK_SUCCESS);
-   runtime_context = nullptr;
+   if (own_context) context_destroy(own_context);
+   runtime_context = own_context = own_device = nullptr;
 }
 
 /* A device which asks for it runs in a context of the runtime's, as on Windows. */
 VkResult accept_transport(const VkDeviceCreateInfo *info)
 {
+   /* Before it asks for a driver a device makes the context for the runtime. */
+   HOST_CHECK(!runtime_context && !own_context);
+   own_device = newest_context() ? context_device(newest_context()) : nullptr;
    for (auto *s = static_cast<const VkBaseInStructure *>(info->pNext); s; s = s->pNext) {
       if (s->sType != VK_STRUCTURE_TYPE_WSI_WIN32_RUNTIME_DEVICE_INFO_MESA) continue;
       const auto *offer = reinterpret_cast<const wsi_win32_runtime_device_info *>(s);
-      HOST_CHECK(!runtime_context && offer->runtime->version == WSI_WIN32_RUNTIME_VERSION);
+      HOST_CHECK(offer->runtime->version == WSI_WIN32_RUNTIME_VERSION);
       transport = *offer->runtime;
       const VkResult result = transport.create_context(transport.context,
          WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COMPUTE | WSI_WIN32_RUNTIME_COPY, &transport_context);

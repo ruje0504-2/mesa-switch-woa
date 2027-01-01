@@ -1776,6 +1776,7 @@ Check9::run(host::Adapter &adapter, unsigned seed, unsigned operations)
          Device9 device(adapter, threads_allowed_, &paces[seed / 2 % 4]);
          d3d_ = &device;
          now_ = {};
+         made(device.state());
          create();
          bind_target();
          for (unsigned i = 0; i < 3; i++) bind_stream(i);

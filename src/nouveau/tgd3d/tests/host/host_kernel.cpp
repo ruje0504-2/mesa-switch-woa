@@ -40,7 +40,7 @@ struct Step {
    uint64_t value; /* the number of a submission for Work, and of the last one before it for Runtime */
 };
 struct Context {
-   HANDLE device; /* null: not one of the runtime's */
+   HANDLE device; /* of the runtime's, for which it works. Null: none */
    std::deque<Step> steps;
    bool working = false; /* the last thing which it got was work, whether that is done or not */
 };
@@ -56,24 +56,31 @@ Context &context(HANDLE h)
    return known->second;
 }
 
-/* The first submission which is not done yet. */
-uint64_t oldest_work()
+/* All contexts of a device have to do things in the order in which it has asked
+ * for them. Nothing but fences ties two devices together. */
+
+/* The first submission of this device which is not done yet. */
+uint64_t oldest_work(HANDLE device)
 {
    uint64_t oldest = submissions + 1;
-   for (const auto &c : contexts)
+   for (const auto &c : contexts) {
+      if (c.second.device != device) continue;
       for (const Step &s : c.second.steps)
          if (s.kind == Step::Work) { oldest = std::min(oldest, s.value); break; }
+   }
    return oldest;
 }
 
 /* The last submission before the first thing which the runtime has asked for
- * and not got yet. */
-uint64_t before_runtime()
+ * with this device and not got yet. */
+uint64_t before_runtime(HANDLE device)
 {
    uint64_t first = UINT64_MAX;
-   for (const auto &c : contexts)
+   for (const auto &c : contexts) {
+      if (c.second.device != device) continue;
       for (const Step &s : c.second.steps)
          if (s.kind == Step::Runtime) { first = std::min(first, s.value); break; }
+   }
    return first;
 }
 
@@ -134,12 +141,10 @@ void refresh(const Allocation &a)
 
 void take_offered()
 {
-   if (offered.empty()) return;
-   const uint64_t oldest = oldest_work();
    offered.erase(std::remove_if(offered.begin(), offered.end(), [&](D3DKMT_HANDLE handle) {
       const auto a = allocations.find(handle);
       if (a == allocations.end() || !a->second.offered) return true;
-      if (a->second.offered_after >= oldest) return false;
+      if (a->second.offered_after >= oldest_work(a->second.device)) return false;
       a->second.taken = true;
       refresh(a->second);
       return true;
@@ -239,11 +244,13 @@ HANDLE context_create(HANDLE device)
    return newest;
 }
 HANDLE newest_context() { return newest; }
+HANDLE context_device(HANDLE h) { return context(h).device; }
 void context_destroy(HANDLE h)
 {
    complete_submissions(0);
    HOST_CHECK(context(h).steps.empty()); /* or it would never be done */
    contexts.erase(h);
+   if (newest == h) newest = nullptr;
 }
 void context_wait(HANDLE h, Fence *f, uint64_t value)
 {
@@ -288,9 +295,9 @@ void complete_submissions(size_t owed)
             steps.pop_front();
             more = true;
             if (s.kind == Step::Signal) set(s.fence, s.value);
-            if (s.kind == Step::Runtime) HOST_CHECK(oldest_work() > s.value);
+            if (s.kind == Step::Runtime) HOST_CHECK(oldest_work(c.second.device) > s.value);
             if (s.kind != Step::Work) continue;
-            HOST_CHECK(s.value <= before_runtime()); /* and not the other way round either */
+            HOST_CHECK(s.value <= before_runtime(c.second.device)); /* and not the other way round either */
             if (hooks.completing) hooks.completing(s.value);
             --outstanding;
             take_offered();

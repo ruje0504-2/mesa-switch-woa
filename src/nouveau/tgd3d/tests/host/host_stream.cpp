@@ -813,6 +813,9 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    set_latency(0);
    kernel_config.reuse = seed % 2;
    references_ = module_references;
+   does_ = {};
+   before_ = kernel_counters;
+   submissions_before_ = submissions;
    by_threads_ = compiled[1];
    /* Now and then the runtime forbids threads, or the system has none or one. */
    threads_allowed_ = seed % 8 != 5;
@@ -833,8 +836,21 @@ StreamCheck::end_pass()
             thread_handles.load(), module_references - references_);
    if (!failed() && !threads_allowed_ && !with_worker_ && compiled[1] != by_threads_)
       error("a device which may not have threads has used some");
-   if (!failed() && kernel_counters.allocations != kernel_counters.destroyed)
-      error("%" PRIu64 " allocations leaked", kernel_counters.allocations - kernel_counters.destroyed);
+   const KernelCounters &k = kernel_counters;
+   if (!failed() && k.allocations != k.destroyed)
+      error("%" PRIu64 " allocations leaked", k.allocations - k.destroyed);
+   /* Of this device. What it is able to do but never did is a question for
+    * main(): there may have been no occasion. */
+   const uint64_t maps = k.maps - before_.maps, submits = k.submits - before_.submits, pages = k.page_gates - before_.page_gates;
+   const uint64_t gates = k.gates - before_.gates - pages;
+   if (!failed() && !does_.maps && maps)
+      error("the driver has mapped memory %" PRIu64 " times", maps);
+   if (!failed() && !does_.submits && submits)
+      error("%" PRIu64 " submissions without NVK", submits);
+   if (!failed() && !does_.pages && pages)
+      error("the GPU waits %" PRIu64 " times for memory", pages);
+   if (!failed() && submissions != submissions_before_ && does_.one_context != !gates)
+      error("the GPU has to wait %" PRIu64 " times with %s", gates, does_.one_context ? "one context" : "two contexts");
    if (flushing_)
       return;
    const StreamCounters &c = model_->counters;
@@ -949,15 +965,13 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    const auto &gpu = check->gpu_;
    if (!check->failed() && (native.copies ? gpu.transfers >= 1000 && !gpu.launches : gpu.launches != 0))
       check->error("%" PRIu64 " launches of the copy engine, and %" PRIu64 " transfers by NVK", gpu.launches, gpu.transfers);
-   if (!check->failed() && native.maps != (kernel_counters.maps != 0))
-      check->error("the driver has mapped memory %" PRIu64 " times", kernel_counters.maps);
-   if (!check->failed() && (native.submits ? t.alone && !kernel_counters.submits : kernel_counters.submits != 0))
-      check->error("%" PRIu64 " submissions without NVK", kernel_counters.submits);
-   const uint64_t gates = kernel_counters.gates - kernel_counters.page_gates;
-   if (!check->failed() && t.submissions && native.one_context != !gates)
-      check->error("the GPU has to wait %" PRIu64 " times with %s", gates, native.one_context ? "one context" : "two contexts");
-   if (!check->failed() && (native.pages ? kernel_counters.paging >= 1000 && !kernel_counters.page_gates : kernel_counters.page_gates != 0))
-      check->error("the GPU waits %" PRIu64 " times for memory", kernel_counters.page_gates);
+   if (!check->failed() && native.maps && !kernel_counters.maps)
+      check->error("the driver has not mapped any memory");
+   if (!check->failed() && native.submits && t.alone && !kernel_counters.submits)
+      check->error("NVK has submitted everything");
+   /* Most memory the CPU has already waited for when the GPU uses it. */
+   if (!check->failed() && native.pages && kernel_counters.paging >= 1000 && t.draws >= 10000 && !kernel_counters.page_gates)
+      check->error("the GPU never waits for memory");
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
@@ -967,7 +981,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
    printf("submissions of the driver's own %" PRIu64 "; contexts %" PRIu64 ", signals in them %" PRIu64 ", waits %" PRIu64
           ", and for memory %" PRIu64 "; waits of the CPU %" PRIu64 "\n", kernel_counters.submits, kernel_counters.contexts,
-          kernel_counters.signals, gates, kernel_counters.page_gates, kernel_counters.cpu_waits);
+          kernel_counters.signals, kernel_counters.gates - kernel_counters.page_gates, kernel_counters.page_gates,
+          kernel_counters.cpu_waits);
    printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
    printf("allocations %" PRIu64 ", mapped without NVK %" PRIu64 "; allocated by NVK %" PRIu64 "\n", kernel_counters.allocations,
           kernel_counters.maps, driver_allocations);

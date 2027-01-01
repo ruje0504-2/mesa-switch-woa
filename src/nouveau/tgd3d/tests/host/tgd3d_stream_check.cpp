@@ -2101,6 +2101,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
          D3D d3d(device);
          device_ = &device;
          d3d_ = &d3d;
+         made(device.state());
          create();
          now_ = {};
          call_ = {};
