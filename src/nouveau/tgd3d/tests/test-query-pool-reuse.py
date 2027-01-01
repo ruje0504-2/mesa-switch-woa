@@ -197,7 +197,7 @@ struct NoFailure { /* for what the model allocates itself */
 
 /* ---- Host GPU model ---------------------------------------------------- */
 static Device *g_dev;
-static unsigned g_creates, g_destroys, g_resets, g_fail_create_at, g_errors;
+static unsigned g_creates, g_destroys, g_resets, g_reads, g_waits, g_fail_create_at, g_errors;
 static HRESULT g_error;                  /* the last one, other than "still drawing" */
 /* A new pool has to be reset before use as well. */
 struct SlotModel { bool recorded = true, written = false; uint64_t samples = 0, groups = 0; };
@@ -413,7 +413,7 @@ static void retire(Device *dev) { retire_pools(dev); }
 
 /* ---- Harness ----------------------------------------------------------- */
 static void reset_model() {
-   g_creates = g_destroys = g_resets = g_fail_create_at = g_errors = g_fail_allocation = 0;
+   g_creates = g_destroys = g_resets = g_reads = g_waits = g_fail_create_at = g_errors = g_fail_allocation = 0;
    g_error = S_OK;
    g_completed = g_time = 0; g_completion_fails = g_trim_on_completion = false;
    g_pools.clear(); g_deferred.clear(); g_commands.clear();
@@ -468,6 +468,7 @@ static void install(Device &dev) {
    dev.vk.CmdCopyBuffer = [](VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *) VKAPI_CALL {};
    dev.vk.GetQueryPoolResults = [](VkDevice, VkQueryPool pool, uint32_t first, uint32_t count, size_t size, void *data,
                                    VkDeviceSize stride, VkQueryResultFlags) VKAPI_CALL {
+      ++g_reads;
       const VkFlags statistics = g_pools.at(pool).statistics;
       const uint32_t values = statistics ? __builtin_popcount(statistics) : 1;
       CHECK(stride == values * sizeof(uint64_t) && size == count * stride);
@@ -484,6 +485,7 @@ static void install(Device &dev) {
    };
    dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) {
       if (hr != DXGI_DDI_ERR_WASSTILLDRAWING) { ++g_errors; g_error = hr; }
+      else ++g_waits;
    };
 }
 
@@ -570,6 +572,13 @@ struct World {
       dispatch(dev, groups);
       for (Object &o : objects) if (o.active && is_statistics(o.type)) o.groups += groups;
    }
+   /* Whether there is a result, for somebody who does not want it yet. */
+   bool state(Object &o, UINT flags) {
+      const unsigned waits = g_waits, reads = g_reads;
+      QueryGetData({&dev}, o.handle(), nullptr, 0, flags);
+      CHECK(g_waits <= waits + 1 && g_reads == reads); /* Vulkan need not be asked for what the fence says */
+      return SUCCEEDED(dev.lost) && g_waits == waits;
+   }
    /* Whether there is a result, which has to be there exactly when the GPU is done, and to be right. */
    bool read(Object &o, UINT flags) {
       if (!(flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) && o.ended && o.seq > dev.submitted) flush(&dev, false);
@@ -648,7 +657,12 @@ static void random_program(unsigned seed, unsigned steps, Totals &totals) {
       else {
          ++totals.changes;
          const unsigned action = pick(20);
-         if (action < 7) w.read(o, pick(4) ? D3D10_DDI_GET_DATA_DO_NOT_FLUSH : 0);
+         if (action < 7) {
+            const UINT flags = pick(4) ? D3D10_DDI_GET_DATA_DO_NOT_FLUSH : 0;
+            const bool asks = pick(2), ready = asks && w.state(o, flags);
+            const bool there = w.read(o, flags);
+            CHECK((!asks || there == ready) && (!there || w.state(o, flags)));
+         }
          else if (action < 13) { if (o.active || o.type == D3D10DDI_QUERY_TIMESTAMP || action == 7) w.end(o); else w.begin(o); }
          else if (action < 18) { if (o.active) w.end(o); else w.begin(o); }
          else if (action == 18) w.begin(o);
@@ -740,8 +754,71 @@ static void frames(const char *name, D3D10DDI_QUERY type, unsigned count, unsign
                name, count, frames, latency, passes, creates, resets);
 }
 
+/* The fence has passed, but a report is not there. Then no answer says that
+ * there is a result, and afterwards all of them give the right one. */
+static void missing_reports() {
+   World w(5);
+   constexpr D3D10DDI_QUERY kinds[] = {D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSIONPREDICATE, D3D10DDI_QUERY_TIMESTAMP,
+      D3D11DDI_QUERY_PIPELINESTATS, D3D10DDI_QUERY_EVENT};
+   Object &samples = w.objects[0], &some = w.objects[1], &time = w.objects[2], &statistics = w.objects[3], &event = w.objects[4];
+   for (unsigned i = 0; i < 5; ++i) CHECK(w.create(w.objects[i], kinds[i]));
+   const auto &counts = w.dev.queries[QUERY_OCCLUSION].pools[0], &times = w.dev.queries[QUERY_TIMESTAMP].pools[0];
+   constexpr UINT WAITS_FOR_NOBODY = D3D10_DDI_GET_DATA_DO_NOT_FLUSH;
+   unsigned missed = 0;
+   for (unsigned frame = 0; frame < 3; ++frame) { /* in other places each time */
+      const auto states = [&](bool ready) { for (Object &o : w.objects) CHECK(w.state(o, WAITS_FOR_NOBODY) == ready); };
+      for (Object *o : {&samples, &some, &statistics}) w.begin(*o);
+      w.count_draw(40);
+      end_rendering(&w.dev);
+      w.count_draw(2);
+      for (Object &o : w.objects) w.end(o);
+      states(false);
+      flush(&w.dev, false);
+      states(false);
+      complete(w.dev.submitted);
+      if (g_own) {
+         const auto waits = [&](Object &o, NativeReport &report) {
+            const NativeReport written = report;
+            const auto before = Q(o.handle())->ranges.size();
+            report.time = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+               UINT64 value = 77;
+               CHECK(!w.state(o, WAITS_FOR_NOBODY));
+               const unsigned waits = g_waits;
+               QueryGetData({&w.dev}, o.handle(), &value, sizeof(value), WAITS_FOR_NOBODY);
+               CHECK(value == 77 && g_waits == waits + 1 && Q(o.handle())->ranges.size() == before && before);
+            }
+            report = written;
+            ++missed;
+         };
+         const auto report = [](Object &o, uint32_t n) -> NativeReport & {
+            const QueryRange &range = Q(o.handle())->ranges[0];
+            CHECK(Q(o.handle())->ranges.size() == 1 && n < range.count);
+            return reinterpret_cast<NativeReport *>(range.pool->reports.cpu())[range.first + n];
+         };
+         const uint32_t users[2] = {counts->users, times->users};
+         for (unsigned n = 0; n < 2; ++n) { waits(samples, report(samples, n)); waits(some, report(some, n)); }
+         waits(time, report(time, 0));
+         CHECK(users[0] == 2 && counts->users == 2 && users[1] == 1 && times->users == 1);
+         w.consistent();
+      }
+      if (frame != 1) states(true); /* or the numbers at once */
+      for (unsigned i = 0; i < 3; ++i) for (Object &o : w.objects) if (&o != &event) CHECK(w.read(o, WAITS_FOR_NOBODY));
+      states(true);
+      for (const auto &c : w.dev.queries) for (const QueryPool *pool : c.pools) CHECK(!pool->users);
+      CHECK(!g_errors && samples.samples == 42);
+   }
+   BOOL reached = FALSE;
+   QueryGetData({&w.dev}, event.handle(), &reached, sizeof(reached), WAITS_FOR_NOBODY);
+   CHECK(reached == TRUE);
+   w.destroy(event); /* finish() only knows those with numbers */
+   w.finish();
+   std::printf("CONTROL missing reports: %u times nobody is told that there is a result, and it is right when they come\n", missed);
+}
+
 static void all() {
    std::printf("CONTROL %s\n", g_own ? "samples and time without Vulkan" : "everything with Vulkan");
+   missing_reports();
    Totals totals;
    for (unsigned seed = 1; seed <= 300; ++seed) random_program(seed, 3000, totals);
    CHECK(totals.results > 20000);

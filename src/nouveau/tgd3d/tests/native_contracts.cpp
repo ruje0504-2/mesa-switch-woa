@@ -1636,6 +1636,8 @@ struct TestQuery {
       f.table.pfnQueryGetData(f.h, {storage}, &value, sizeof(value), 0);
       return value;
    }
+   /* Or only whether the GPU has. */
+   void state() { f.table.pfnQueryGetData(f.h, {storage}, nullptr, 0, 0); }
 };
 
 void counting(const Counting &c)
@@ -1744,38 +1746,53 @@ void results()
    });
    /* There is something in the memory before. */
    std::fill(std::begin(f.results), std::end(f.results), 77);
-   TestQuery samples(f, D3D10DDI_QUERY_OCCLUSION), when(f, D3D10DDI_QUERY_TIMESTAMP);
+   TestQuery samples(f, D3D10DDI_QUERY_OCCLUSION), some(f, D3D10DDI_QUERY_OCCLUSIONPREDICATE), when(f, D3D10DDI_QUERY_TIMESTAMP);
    const Slice counts = f.dev.queries[QUERY_OCCLUSION].pools[0]->reports, times = f.dev.queries[QUERY_TIMESTAMP].pools[0]->reports;
    auto *const count = reinterpret_cast<NativeReport *>(counts.cpu()), *const time = reinterpret_cast<NativeReport *>(times.cpu());
    CHECK(uint8_t(uintptr_t(count)) % 16 == 0 && counts.size == 256 * 16 && times.size == 64 * 16);
    CHECK(!count[0].time && !count[255].value && !count[255].time && !time[0].time && !time[63].time);
    samples.begin();
+   some.begin();
    f.draws();
    f.ends(); /* The second part of the result is from the next pass. */
    f.draws();
    samples.end();
+   some.end();
    when.end();
    CHECK(SUCCEEDED(flush(&f.dev, false)) && !f.dev.cmd);
-   auto waits = [&](TestQuery &q) {
+   const auto asks = [&](TestQuery &q) { error = S_OK; q.state(); return error; };
+   /* Who only asks whether there is a result must get the same answer. */
+   const auto waits = [&](TestQuery &q) {
+      const bool before = asks(q) == DXGI_DDI_ERR_WASSTILLDRAWING;
       error = S_OK;
-      const bool nothing = q.result() == ~UINT64_C(0);
-      return nothing && error == DXGI_DDI_ERR_WASSTILLDRAWING && SUCCEEDED(f.dev.lost);
+      const bool nothing = q.result() == ~UINT64_C(0) && error == DXGI_DDI_ERR_WASSTILLDRAWING;
+      return before && nothing && asks(q) == DXGI_DDI_ERR_WASSTILLDRAWING && SUCCEEDED(f.dev.lost);
    };
+   const QueryPool *const pool = f.dev.queries[QUERY_OCCLUSION].pools[0];
    count[0] = {40, 1};
    count[1] = {2, 2};
    time[0] = {1, 123456789012};
-   CHECK(waits(samples) && waits(when));
+   CHECK(waits(samples) && waits(some) && waits(when));
    done = f.dev.submitted;
    /* Something is wrong if that has come without a result. It never is zero. */
    for (NativeReport *missing : {&count[1], &count[0], &time[0]}) {
       const NativeReport written = std::exchange(*missing, NativeReport{});
-      CHECK(waits(missing == &time[0] ? when : samples));
+      CHECK(missing == &time[0] ? waits(when) : waits(samples) && waits(some));
+      CHECK(pool->users == 2); /* and nobody else gets the others meanwhile */
       *missing = written;
    }
-   error = S_OK;
-   CHECK(samples.result() == 42 && when.result() == 123456789012 && SUCCEEDED(error));
+   /* Once there is one it stays, whatever becomes of the memory, and is counted once. */
+   CHECK(asks(samples) == S_OK && asks(when) == S_OK && pool->users == 1);
+   const auto right = [&] {
+      error = S_OK;
+      return samples.result() == 42 && when.result() == 123456789012 && BOOL(some.result()) == TRUE && SUCCEEDED(error);
+   };
+   count[0].time = time[0].time = 0;
+   CHECK(waits(some) && pool->users == 1);
+   count[0].time = 1;
+   CHECK(right() && !pool->users);
    count[0] = count[1] = time[0] = {};
-   CHECK(samples.result() == 42 && when.result() == 123456789012 && SUCCEEDED(error));
+   CHECK(right() && asks(samples) == S_OK && asks(some) == S_OK && asks(when) == S_OK && right());
 }
 
 void queries()
