@@ -804,7 +804,7 @@ draw_images(struct target *const *list, const uint32_t *indices, uint32_t count,
    lock_display();
    for (uint32_t i = 0; i < count; i++) {
       const uint32_t frame = ++list[i]->presented, shown = display.shown[list[i] - targets];
-      if (display.idle)
+      if (display.idle || !list[i]->window)
          continue; /* Nobody looks. */
       CHECK(shown + 1 >= frame, "the present of frame %u returns when only %u has been shown", frame, shown);
       if (shown == frame)
@@ -832,7 +832,7 @@ draw_frame(struct target *const *list, uint32_t count, const struct load *load)
    return draw_images(list, indices, count, load);
 }
 
-/* Periods per frame between two frames of the first window */
+/* Periods per frame between two frames of the first window, if they have been seen */
 static double
 frame_periods(uint32_t first, uint32_t last)
 {
@@ -845,7 +845,7 @@ frame_periods(uint32_t first, uint32_t last)
          to = display.looks[0][i].generation;
    }
    unlock_display();
-   return (double)(to - from) / (last - first);
+   return from && to ? (double)(to - from) / (last - first) : NAN;
 }
 
 static void
@@ -916,13 +916,16 @@ case_changes(void)
    for (uint32_t i = 0; i < 3; i++) {
       draw_frames(t, 12, &heavy);
       memset(&presents, 0, sizeof(presents));
+      /* After a late composition, light frames overlap again for a while. */
+      const uint32_t missed = late_compositions();
       draw_frames(t, 30, &light);
       const uint32_t late = presents.overlapped;
       memset(&presents, 0, sizeof(presents));
-      const uint32_t missed = late_compositions();
       draw_frames(t, 8, &light);
-      printf("%u of 30 light frames after heavy ones overlap, %u of the next 8\n", late, presents.overlapped);
-      CHECK(presents.overlapped == 0 || late_compositions() != missed, "light frames still overlap");
+      const bool on_time = late_compositions() == missed;
+      printf("%u of 30 light frames after heavy ones overlap, %u of the next 8%s\n", late, presents.overlapped,
+             on_time ? "" : ", compositor late");
+      CHECK(presents.overlapped == 0 || !on_time, "light frames still overlap");
    }
    destroy_target(t, true);
 }
