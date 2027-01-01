@@ -23,6 +23,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 int program_fail_new_after(int count); /* contracts.cpp */
@@ -109,6 +110,12 @@ std::string packed(uint32_t method, const std::vector<uint32_t> &draws) { return
 std::string joined(uint32_t method, const std::vector<uint32_t> &draws) { return words("joined", method, draws); }
 
 bool is_command(const std::string &step) { return !step.compare(0, 3, "Cmd") || !step.compare(0, 4, "set_"); }
+
+Steps operator+(Steps steps, const Steps &more)
+{
+   steps.insert(steps.end(), more.begin(), more.end());
+   return steps;
+}
 
 /* Every difference is in a line of its own. */
 bool same(const Steps &got, const Steps &want)
@@ -235,10 +242,11 @@ struct Driver {
    }
 
    /* It takes over what tgd3d has in memory of its own. Some of this may have
-    * been executed there already. */
+    * been executed there already. In a pass of NVK's it is only for queries. */
    void append(uint32_t *words, uint32_t count, uint32_t flags)
    {
-      CHECK(own_memory && !dev->native.next && !rendering && count && count <= CommandMemory::length);
+      CHECK(own_memory && !dev->native.next && count && count <= CommandMemory::length);
+      CHECK(!rendering || only_queries(words, count));
       if (flags & NVK_TGD3D_NATIVE_ALONE)
          CHECK(names.empty() && appended.empty());
       CHECK(!(flags & ~(NVK_TGD3D_NATIVE_ALONE | NVK_TGD3D_NATIVE_HEADER)));
@@ -264,6 +272,18 @@ struct Driver {
       }
       limit = cursor += count;
       last = nullptr;
+   }
+
+   static bool only_queries(const uint32_t *p, uint32_t count)
+   {
+      for (const uint32_t *const end = p + count; p < end;) {
+         const uint32_t method = (*p & 0x1fff) << 2;
+         if (method != NVB197_CLEAR_REPORT_VALUE && method != NVB197_SET_ZPASS_PIXEL_COUNT &&
+             method != NVB197_SET_REPORT_SEMAPHORE_A && method != NVB197_FLUSH_PENDING_WRITES)
+            return false;
+         p += *p >> 29 == 4 ? 1 : 1 + (*p >> 16 & 0x1fff);
+      }
+      return true;
    }
 
    void run_packet(const uint32_t *&p, const uint32_t *end, Steps &steps);
@@ -423,7 +443,7 @@ struct Target {
 };
 
 constexpr uint32_t HANDLES = 0x400, SAMPLE_LOCATIONS = 0x20;
-constexpr uint64_t ZERO_PAGE = 0x12345000;
+constexpr uint64_t ZERO_PAGE = 0x12345000, REPORTS = UINT64_C(0x5'0000'0000);
 
 void provide(Device &dev)
 {
@@ -568,7 +588,8 @@ struct Fixture {
    Resource images[4];     /* two colors, depth, a texture */
    View views[4];
    Target targets[4];
-   Chunk chunk;
+   Chunk chunk, reports;
+   alignas(16) uint64_t results[1024] = {}; /* in `reports` */
    Resource buffers[3];
    RasterizerState raster{};
    ElementLayout layout{};
@@ -585,6 +606,9 @@ struct Fixture {
       caps.geometryShader = caps.drawIndirectFirstInstance = true;
       caps.maxViewports = 16;
       caps.maxFramebufferWidth = caps.maxFramebufferHeight = 1024;
+      caps.pipelineStatistics = true;
+      caps.timestampValidBits = 64;
+      caps.timestampPeriod = 1;
       dev.caps = &caps;
       dev.vkdev = handle<VkDevice>(1);
       dev.queue = handle<VkQueue>(2);
@@ -641,6 +665,11 @@ struct Fixture {
       chunk.buffer = handle<VkBuffer>(500);
       chunk.address = UINT64_C(0x3'0000'0000);
       chunk.size = 1 << 20;
+      reports.buffer = handle<VkBuffer>(501);
+      reports.address = REPORTS;
+      reports.size = sizeof(results);
+      reports.cpu = reinterpret_cast<uint8_t *>(results);
+      dev.currentStaticChunk = &reports;
       for (unsigned i = 0; i < 3; ++i) {
          buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 0x1000;
          buffers[i].slice = {&chunk, 0x1000 * (i + 1), 0x1000};
@@ -1561,36 +1590,215 @@ void clears()
    CHECK(same(f.draws(), {"CmdDraw"}));
 }
 
-/* NVK records queries, between the words from here. */
-void queries()
+/* The GPU writes number `n` of the results which are not in a pool of NVK's:
+ * what it has counted, or the time. */
+Steps report(uint32_t n, uint32_t value, uint32_t operation)
+{
+   const uint64_t address = REPORTS + 16 * n;
+   return {write(NVB197_SET_REPORT_SEMAPHORE_A, uint32_t(address >> 32)), write(NVB197_SET_REPORT_SEMAPHORE_B, uint32_t(address)),
+           write(NVB197_SET_REPORT_SEMAPHORE_C, value), write(NVB197_SET_REPORT_SEMAPHORE_D, operation)};
+}
+const std::string WRITES = write(NVB197_FLUSH_PENDING_WRITES, 0);
+/* The numbers behind these two are the words of NVK. */
+Steps counted(uint32_t n) { return report(n, 0, 0xa80f006) + Steps{WRITES, write(NVB197_SET_ZPASS_PIXEL_COUNT, 0)}; }
+Steps time(uint32_t n) { return Steps{WRITES} + report(n, 1, 0xf010); }
+
+/* A query between Begin and End. NVK records it between the words from here,
+ * or those for samples are from here if there is memory of tgd3d's own. */
+struct Counting {
+   D3D10DDI_QUERY type;
+   bool own() const { return own_memory && type == D3D10DDI_QUERY_OCCLUSION; }
+   Steps starts() const
+   {
+      return own() ? Steps{write(NVB197_CLEAR_REPORT_VALUE, 1), write(NVB197_SET_ZPASS_PIXEL_COUNT, 1)} : Steps{"CmdBeginQuery"};
+   }
+   Steps ends(uint32_t n) const { return own() ? counted(n) : Steps{"CmdEndQuery"}; }
+};
+
+struct TestQuery {
+   Fixture &f;
+   alignas(Query) BYTE storage[sizeof(Query)];
+   TestQuery(Fixture &fixture, D3D10DDI_QUERY type) : f(fixture)
+   {
+      D3D10DDIARG_CREATEQUERY desc = {};
+      desc.Query = type;
+      f.table.pfnCreateQuery(f.h, &desc, {storage}, {});
+      CHECK(SUCCEEDED(f.dev.lost));
+   }
+   ~TestQuery() { f.table.pfnDestroyQuery(f.h, {storage}); }
+   TestQuery(const TestQuery &) = delete;
+   void begin() { f.table.pfnQueryBegin(f.h, {storage}); }
+   void end() { f.table.pfnQueryEnd(f.h, {storage}); }
+   /* What an application asks for. That is wrong before the GPU has done it. */
+   UINT64 result()
+   {
+      UINT64 value = ~UINT64_C(0);
+      f.table.pfnQueryGetData(f.h, {storage}, &value, sizeof(value), 0);
+      return value;
+   }
+};
+
+void counting(const Counting &c)
 {
    Fixture f;
    auto &nvk = f.nvk;
-   alignas(Query) BYTE storage[sizeof(Query)];
-   D3D10DDIARG_CREATEQUERY desc = {};
-   desc.Query = D3D10DDI_QUERY_OCCLUSION;
-   f.table.pfnCreateQuery(f.h, &desc, {storage}, {});
+   TestQuery q(f, c.type);
+   uint32_t n = 0; /* results so far */
    f.draws();
-   f.table.pfnQueryBegin(f.h, {storage});
+   q.begin();
    CHECK(nvk.run().empty() && f.native());
-   CHECK(same(f.draws(), {"CmdBeginQuery", draw(3)}) && f.native() && same(f.draws(), {draw(3)}));
-   f.table.pfnQueryEnd(f.h, {storage});
-   CHECK(same(f.draws(), {"CmdEndQuery", draw(3)}) && same(f.draws(), {draw(3)}));
-   /* One which is still counting when the pass ends goes on in the next. */
-   f.table.pfnQueryBegin(f.h, {storage});
-   CHECK(same(f.draws(), {"CmdBeginQuery", draw(3)}) && same(f.ends(), {"CmdEndQuery"}));
-   CHECK(same(f.draws(), {"CmdPipelineBarrier2", "CmdBeginQuery", draw(3)}));
+   CHECK(same(f.draws(), c.starts() + Steps{draw(3)}) && f.native() && same(f.draws(), {draw(3)}));
+   q.end();
+   CHECK(same(f.draws(), c.ends(n++) + Steps{draw(3)}) && same(f.draws(), {draw(3)}));
+   /* One which is still counting when the pass ends goes on in the next. The
+    * barrier is for who has recorded last. */
+   const std::string next = c.own() ? BARRIER : "CmdPipelineBarrier2";
+   q.begin();
+   CHECK(same(f.draws(), c.starts() + Steps{draw(3)}) && same(f.ends(), c.ends(n++)));
+   CHECK(same(f.draws(), Steps{next} + c.starts() + Steps{draw(3)}));
    /* No matter how little room is left. */
    for (unsigned i = 0; i < 40; ++i) {
       nvk.room = 1 + i;
-      CHECK(f.ends().size() == 1);
+      CHECK(same(f.ends(), c.ends(n++)));
       f.leave(nvk.room);
       const Steps steps = f.draws();
-      CHECK(same(steps, {barrier(), "CmdBeginQuery", draw(3)}));
+      CHECK(same(steps, Steps{barrier()} + c.starts() + Steps{draw(3)}));
    }
-   f.table.pfnQueryEnd(f.h, {storage});
-   CHECK(f.ends().size() == 1);
-   f.table.pfnDestroyQuery(f.h, {storage});
+   q.end();
+   CHECK(same(f.ends(), c.ends(n++)));
+   CHECK(!!f.dev.cmd == !c.own() || !own_memory);
+
+   /* In a pass of NVK's, which does not end for them. */
+   f.programs[3].fits = false;
+   f.pixel_shader(&f.ps[2]);
+   CHECK(f.draws().back() == "CmdDraw" && f.ordinary());
+   q.begin();
+   CHECK(same(f.draws(), c.starts() + Steps{"CmdDraw"}) && f.ordinary() && same(f.draws(), {"CmdDraw"}));
+   q.end();
+   CHECK(same(f.draws(), c.ends(n++) + Steps{"CmdDraw"}) && f.ordinary());
+   q.begin();
+   CHECK(same(f.draws(), c.starts() + Steps{"CmdDraw"}));
+   CHECK(same(f.ends(), c.ends(n++) + Steps{"CmdEndRendering"}));
+}
+
+/* When it is, without a pass, in one, and in one of NVK's. */
+void timestamps()
+{
+   Fixture f;
+   auto &nvk = f.nvk;
+   TestQuery q(f, D3D10DDI_QUERY_TIMESTAMP);
+   auto &pools = f.dev.queries[QUERY_TIMESTAMP].pools;
+   if (!own_memory) { /* Only a Vulkan command buffer without a pass takes them. */
+      CHECK(pools.size() == 1 && pools[0]->pool && !pools[0]->reports);
+      f.draws();
+      q.end();
+      CHECK(same(nvk.run(), {"CmdPipelineBarrier2", "CmdWriteTimestamp"}) && !f.dev.rendering && !f.dev.native.next);
+      return;
+   }
+   CHECK(pools.size() == 1 && !pools[0]->pool && pools[0]->reports.address() == REPORTS);
+   uint32_t n = 0;
+   /* It may be the first of a recording. */
+   q.end();
+   CHECK(same(nvk.run(), Steps{BEGIN, BARRIER} + time(n++)) && !f.dev.cmd && f.dev.cmdHasWork);
+   Steps steps = f.draws();
+   CHECK(steps[0] == BARRIER && begins(steps, draw(3)));
+   /* The pass goes on, with a new packet behind that. */
+   q.end();
+   CHECK(same(nvk.run(), time(n++)) && f.native() && same(f.draws(), {draw(3)}));
+   CHECK(f.ends().empty());
+   q.end();
+   q.end();
+   CHECK(same(nvk.run(), Steps{BARRIER} + time(n) + Steps{BARRIER} + time(n + 1)) && !f.dev.cmd);
+   n += 2;
+   /* What an application wants to be cleared comes before it. */
+   const FLOAT color[4] = {1, 0, 0, 1};
+   f.table.pfnClearRenderTargetView(f.h, {&f.views[1]}, const_cast<FLOAT *>(color));
+   CHECK(nvk.run().empty());
+   q.end();
+   steps = nvk.run();
+   CHECK(steps.size() > 6 && contains(steps, call(NVK_MME_CLEAR, {clear_color(0), 1})) && f.dev.pendingClears.empty() && !f.dev.cmd);
+   CHECK(same(Steps(steps.end() - 6, steps.end()), Steps{BARRIER} + time(n++)));
+   /* A pass of NVK's goes on as well. */
+   f.programs[3].fits = false;
+   f.pixel_shader(&f.ps[2]);
+   CHECK(f.draws().back() == "CmdDraw" && f.ordinary() && f.dev.cmd);
+   q.end();
+   CHECK(same(nvk.run(), time(n++)) && f.ordinary() && same(f.draws(), {"CmdDraw"}));
+   /* Behind something of NVK's, which gets the barrier. */
+   CHECK(same(f.ends(), {"CmdEndRendering"}) && cmd_begin(&f.dev));
+   nvk.command("CmdDispatch");
+   nvk.run();
+   q.end();
+   CHECK(same(nvk.run(), Steps{"CmdPipelineBarrier2"} + time(n++)));
+}
+
+/* What the GPU has written is the result, but nothing before it has. */
+void results()
+{
+   static uint64_t done;
+   static HRESULT error;
+   done = 0;
+   Fixture f([](Device &dev) {
+      dev.vk.GetSemaphoreCounterValue = [](VkDevice, VkSemaphore, uint64_t *value) VKAPI_CALL { *value = done; return VK_SUCCESS; };
+      dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { error = hr; };
+   });
+   /* There is something in the memory before. */
+   std::fill(std::begin(f.results), std::end(f.results), 77);
+   TestQuery samples(f, D3D10DDI_QUERY_OCCLUSION), when(f, D3D10DDI_QUERY_TIMESTAMP);
+   const Slice counts = f.dev.queries[QUERY_OCCLUSION].pools[0]->reports, times = f.dev.queries[QUERY_TIMESTAMP].pools[0]->reports;
+   auto *const count = reinterpret_cast<NativeReport *>(counts.cpu()), *const time = reinterpret_cast<NativeReport *>(times.cpu());
+   CHECK(uint8_t(uintptr_t(count)) % 16 == 0 && counts.size == 256 * 16 && times.size == 64 * 16);
+   CHECK(!count[0].time && !count[255].value && !count[255].time && !time[0].time && !time[63].time);
+   samples.begin();
+   f.draws();
+   f.ends(); /* The second part of the result is from the next pass. */
+   f.draws();
+   samples.end();
+   when.end();
+   CHECK(SUCCEEDED(flush(&f.dev, false)) && !f.dev.cmd);
+   auto waits = [&](TestQuery &q) {
+      error = S_OK;
+      const bool nothing = q.result() == ~UINT64_C(0);
+      return nothing && error == DXGI_DDI_ERR_WASSTILLDRAWING && SUCCEEDED(f.dev.lost);
+   };
+   count[0] = {40, 1};
+   count[1] = {2, 2};
+   time[0] = {1, 123456789012};
+   CHECK(waits(samples) && waits(when));
+   done = f.dev.submitted;
+   /* Something is wrong if that has come without a result. It never is zero. */
+   for (NativeReport *missing : {&count[1], &count[0], &time[0]}) {
+      const NativeReport written = std::exchange(*missing, NativeReport{});
+      CHECK(waits(missing == &time[0] ? when : samples));
+      *missing = written;
+   }
+   error = S_OK;
+   CHECK(samples.result() == 42 && when.result() == 123456789012 && SUCCEEDED(error));
+   count[0] = count[1] = time[0] = {};
+   CHECK(samples.result() == 42 && when.result() == 123456789012 && SUCCEEDED(error));
+}
+
+void queries()
+{
+   counting({D3D10DDI_QUERY_OCCLUSION});
+   counting({D3D10DDI_QUERY_PIPELINESTATS});
+   timestamps();
+   if (own_memory)
+      results();
+   /* Both at a time, in this order. */
+   Fixture f;
+   const Counting samples{D3D10DDI_QUERY_OCCLUSION}, statistics{D3D10DDI_QUERY_PIPELINESTATS};
+   TestQuery a(f, samples.type), b(f, statistics.type);
+   f.draws();
+   b.begin();
+   a.begin();
+   CHECK(same(f.draws(), samples.starts() + statistics.starts() + Steps{draw(3)}) && f.native());
+   a.end();
+   CHECK(same(f.draws(), samples.ends(0) + Steps{draw(3)}) && f.native());
+   a.begin();
+   CHECK(same(f.draws(), samples.starts() + Steps{draw(3)}) && same(f.ends(), samples.ends(1) + statistics.ends(0)));
+   a.end();
+   CHECK(same(f.draws(), Steps{"CmdPipelineBarrier2"} + statistics.starts() + Steps{draw(3)}));
 }
 
 /* Makes the pieces of the memory shorter, wherever that is. */
@@ -1784,16 +1992,15 @@ void batches()
       Drawing f(on);
       auto &nvk = f.nvk;
       const auto one = [&](UINT start = 0) { return packed(VERTICES, {word(3, start)}); };
-      alignas(Query) BYTE storage[sizeof(Query)];
-      D3D10DDIARG_CREATEQUERY desc = {};
-      desc.Query = D3D10DDI_QUERY_OCCLUSION;
-      f.table.pfnCreateQuery(f.h, &desc, {storage}, {});
       f.draws();
       CHECK(same(f.draws(), {one()}));
-      f.table.pfnQueryBegin(f.h, {storage});
-      CHECK(same(f.draws(), {"CmdBeginQuery", one()}));
-      f.table.pfnQueryEnd(f.h, {storage});
-      CHECK(same(f.draws(), {"CmdEndQuery", one()}));
+      for (const Counting c : {Counting{D3D10DDI_QUERY_OCCLUSION}, Counting{D3D10DDI_QUERY_PIPELINESTATS}}) {
+         TestQuery q(f, c.type);
+         q.begin();
+         CHECK(same(f.draws(), c.starts() + Steps{one()}));
+         q.end();
+         CHECK(same(f.draws(), c.ends(0) + Steps{one()}));
+      }
       CHECK(f.ends().empty() && same(f.draws(), {barrier(), one()}));
       f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_LINELIST);
       CHECK(same(f.draws(), {write(NVB197_SET_PRIMITIVE_TOPOLOGY, NVB197_SET_PRIMITIVE_TOPOLOGY_V_LINELIST),
@@ -1810,7 +2017,6 @@ void batches()
       f.pixel_shader(&f.ps[2]);
       steps = f.draws();
       CHECK(steps.size() > 1 && steps.back() == one());
-      f.table.pfnDestroyQuery(f.h, {storage});
 
       /* Nobody knows the registers when NVK has used the 3D engine. */
       f.ends();
@@ -2108,6 +2314,9 @@ void reservations()
          native_constant_buffers(&dev);
       }},
       {"clear", [&] { native_clear(&dev, clear); }},
+      {"count", [&] { native_count(&dev); }},
+      {"counted", [&] { native_counted(&dev, REPORTS); }},
+      {"time", [&] { native_time(&dev, REPORTS); }},
       {"handles", [&] { native_handles(&dev, 0, NVK_TGD3D_MAX_HANDLES, handles); }},
       {"draw", [&] { native_draw<true>(&dev, 3, 1, 0, -5, 1); }},
       {"packed draw", [&] { draw_without_macro(3); }},

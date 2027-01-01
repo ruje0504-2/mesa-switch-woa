@@ -10,12 +10,13 @@
  * written.
  *
  * The words go to memory of tgd3d's own, see commands.h, and so do the barriers
- * next to such passes and what a recording begins and ends with. NVK tells what
- * it knows about its shaders and image views, see nvk_tgd3d_native_api, and
- * still records everything else: copies, compute shaders, blits, queries, and
- * the passes which native_fits() or native_begin() turn down. If a recording
- * has any of that, its command buffer takes over what comes before, see
- * cmd_nvk(). Without memory of its own tgd3d writes into NVK's from the start.
+ * next to such passes, what a recording begins and ends with, timestamps, and
+ * the counting of samples. NVK tells what it knows about its shaders and image
+ * views, see nvk_tgd3d_native_api, and still records everything else: copies,
+ * compute shaders, blits, other counters, and the passes which native_fits() or
+ * native_begin() turn down. If a recording has any of that, its command buffer
+ * takes over what comes before, see cmd_nvk(). Without memory of its own tgd3d
+ * writes into NVK's from the start.
  *
  * Neither side knows what the other one did to the 3D engine. NVK notices by
  * itself when it needs that again, and then sets everything anew. The next pass
@@ -101,7 +102,8 @@ struct NativeClear {
 };
 void native_clear(Device *dev, const NativeClear &clear);
 
-/* Lets NVK record a query in the open pass, which goes on afterwards. */
+/* Lets NVK record a query in the open pass, if that is one from here. It goes
+ * on afterwards. */
 class NativeGap {
 public:
    explicit NativeGap(Device *device) : dev(device->native.next ? device : nullptr)
@@ -122,6 +124,20 @@ private:
    void resume();
    Device *dev;
 };
+
+/* ---- Queries ----
+ *
+ * These also go into a pass of NVK's. There has to be memory for commands, see
+ * Device::commands. */
+
+/* What the GPU writes. The time is never zero. */
+struct NativeReport { uint64_t value, time; };
+static_assert(sizeof(NativeReport) == 16);
+/* Counts samples from here, starting with zero. */
+void native_count(Device *dev);
+/* Stops that and reports how many there were. */
+void native_counted(Device *dev, uint64_t address);
+void native_time(Device *dev, uint64_t address);
 
 /* ---- State ---- */
 

@@ -349,13 +349,11 @@ void end_rendering(Device *dev)
 {
    if (!dev->rendering)
       return;
-   if (dev->native.next) {
+   queries_stop(dev);
+   if (dev->native.next)
       native_end(dev);
-      queries_stop(dev);
-   } else {
-      queries_stop(dev);
+   else
       dev->vk.CmdEndRendering(dev->cmd);
-   }
    dev->workSinceBarrier = true;
    dev->rendering = dev->passReady = dev->depthSampled = false;
 }

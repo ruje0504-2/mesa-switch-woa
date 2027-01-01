@@ -425,7 +425,8 @@ enum class QueryState : uint8_t { Idle, Active, Ended };
  * from pass to pass and from submission to submission. So one Vulkan query
  * counts for all active Direct3D queries of its type, from a draw until others
  * are active at a draw or the pass ends, and the result of a Direct3D query is
- * the sum of the Vulkan queries which counted for it. */
+ * the sum of the Vulkan queries which counted for it. The hardware only has one
+ * counter, so it is the same where tgd3d records them without Vulkan. */
 enum QueryType : uint8_t { QUERY_OCCLUSION, QUERY_STATISTICS, QUERY_TIMESTAMP, QUERY_TYPES };
 
 /* Every pool is an allocation of its own, so the Direct3D queries of a type
@@ -434,6 +435,7 @@ enum QueryType : uint8_t { QUERY_OCCLUSION, QUERY_STATISTICS, QUERY_TIMESTAMP, Q
 constexpr uint32_t query_pool_size[QUERY_TYPES] = {256, 32, 64};
 struct QueryPool {
    VkQueryPool pool = VK_NULL_HANDLE;
+   Slice reports;        /* without Vulkan: a NativeReport for each query */
    uint32_t used = 0;    /* queries handed out since the last reset */
    uint32_t users = 0;   /* how many QueryRange refer to it */
    uint64_t lastUse = 0; /* sequence of the last query handed out */
@@ -1326,6 +1328,7 @@ void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10
 
 /* tgd3d_upload.cpp */
 HRESULT slice_alloc(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
+HRESULT slice_alloc_lasting(Device *dev, VkDeviceSize size, VkDeviceSize alignment, Slice *slice);
 HRESULT resource_slice_alloc(Resource *res, Slice *slice);
 HRESULT process_slice_alloc(Device *dev, VkDeviceSize size, Slice *slice);
 bool slab_exchange(Device *dev, Slice *slice, uint64_t lastUse);

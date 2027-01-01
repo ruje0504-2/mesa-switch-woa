@@ -176,6 +176,10 @@ struct Scene : Device9 {
    void end() { flush(); }
    void prepare(const char *name)
    {
+      if (!strcmp(name, "9_query"))
+         hooks.accepted = [this](uint64_t) { answer_queries(state(), 0); };
+      else
+         hooks.accepted = nullptr;
       if (!strcmp(name, "9_new_texture_2000") && level.empty())
          for (unsigned i = 0; i < 2000; i++) level.push_back(texture(4, 4, 1, D3DDDIFMT_A8R8G8B8, image.data()));
       if (!strncmp(name, "9_pool", 6) && !pool) {

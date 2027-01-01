@@ -118,6 +118,10 @@ public:
     * own one, as far as it is known then. */
    HRESULT without_late(HRESULT hr);
 
+   /* What the driver has of the device. It belongs to the thread which makes
+    * the calls. */
+   tgd3d::Device *state() const;
+
    D3DDDI_DEVICEFUNCS ddi = {};
    HANDLE handle = nullptr;
    AsyncCallbacks async{this};

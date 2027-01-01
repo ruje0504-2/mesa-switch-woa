@@ -1587,12 +1587,6 @@ static bool enter_pass(Device *dev, const DrawOutput &output)
    return cmd_mark(dev);
 }
 
-static void update_queries(Device *dev)
-{
-   NativeGap gap(dev);
-   queries_update(dev);
-}
-
 /* Does a shader read an image which the open pass writes? Every draw then
  * has to wait for the one before. */
 static bool reads_targets(const Device *dev)
@@ -1662,7 +1656,7 @@ static bool prepare_draw_once(Device *dev, bool indexed)
       }
    }
    if (dev->dirty & DIRTY_QUERIES)
-      update_queries(dev);
+      queries_update(dev);
    if (FAILED(dev->lost)) return false;
    dev->dirty &= DIRTY_INDEX_BUFFER;
    if (!dev->passReady)
@@ -1721,7 +1715,7 @@ static inline bool bind_changed_slots(Device *dev, uint32_t dirty)
    if (dirty & DIRTY_CONSTANTS)
       set_constant_buffers_direct(dev, dev->cmd);
    if (dirty & DIRTY_QUERIES) {
-      update_queries(dev);
+      queries_update(dev);
       if (FAILED(dev->lost)) return false;
    }
    dev->dirty &= ~dirty;

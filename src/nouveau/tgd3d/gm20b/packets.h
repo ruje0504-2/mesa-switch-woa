@@ -91,6 +91,29 @@ constexpr uint32_t DROP_HEADERS[3] = {
 };
 static_assert(NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI == NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI + 4);
 
+/* ---- Counters and time ----
+ *
+ * The four words of SET_REPORT_SEMAPHORE have the 3D engine write 16 bytes to
+ * an address: a counter, or a value from the packet, and the time. */
+
+constexpr uint32_t COUNT_FROM_ZERO =
+   immediate(NVB197_CLEAR_REPORT_VALUE, uint32_t(NVDEF(NVB197, CLEAR_REPORT_VALUE, TYPE, ZPASS_PIXEL_CNT)));
+constexpr uint32_t count_samples(bool enable) { return immediate(NVB197_SET_ZPASS_PIXEL_COUNT, enable); }
+/* The number of samples, as soon as all draws before it have counted. */
+constexpr uint32_t REPORT_SAMPLES =
+   uint32_t(NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, OPERATION, REPORT_ONLY) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, FLUSH_DISABLE, TRUE) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, PIPELINE_LOCATION, ALL) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, REPORT, ZPASS_PIXEL_CNT64) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE, FOUR_WORDS));
+/* The time when everything before it is done. */
+constexpr uint32_t REPORT_TIME =
+   uint32_t(NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, OPERATION, RELEASE) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, RELEASE, AFTER_ALL_PRECEEDING_WRITES_COMPLETE) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, PIPELINE_LOCATION, ALL) |
+            NVDEF(NVB197, SET_REPORT_SEMAPHORE_D, STRUCTURE_SIZE, FOUR_WORDS));
+constexpr uint32_t PUSH_WRITES = immediate(NVB197_FLUSH_PENDING_WRITES, 0);
+
 /* ---- Render targets ----
  *
  * NVK keeps ten words for each view which can be one. Most of them go to

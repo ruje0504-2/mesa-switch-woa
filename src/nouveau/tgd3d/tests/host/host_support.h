@@ -168,6 +168,20 @@ extern RuntimeCounters runtime_counters;
 enum class Backing { Usable, Evicted, Offered, Destroyed };
 Backing runtime_backing(const tgd3d::RuntimeResource *resource);
 
+/* The GPU of a benchmark does nothing, but the results of queries have to be
+ * there. One which the driver reads without Vulkan is if it has a time. To be
+ * called when something has been submitted. */
+template<typename Device> auto answer_queries(Device *dev, int) -> decltype(void(dev->queries[0].pools[0]->reports))
+{
+   for (auto &counter : dev->queries) {
+      for (auto *pool : counter.pools) {
+         auto *report = pool->reports ? reinterpret_cast<uint64_t *>(pool->reports.cpu()) : nullptr;
+         for (uint32_t i = 0; report && i < pool->used; i++) report[2 * i + 1] = 1;
+      }
+   }
+}
+template<typename Device> void answer_queries(Device *, long) { }
+
 struct Adapter {
    tgd3d::Adapter state;
    Adapter();

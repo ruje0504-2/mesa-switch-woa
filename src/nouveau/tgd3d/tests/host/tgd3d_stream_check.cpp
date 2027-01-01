@@ -823,9 +823,11 @@ Check::create()
    event_ = new_query(D3D10DDI_QUERY_EVENT);
    if (with_queries_) {
       for (D3D10DDI_QUERY type : {D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSION, D3D10DDI_QUERY_OCCLUSION,
-                                  D3D10DDI_QUERY_OCCLUSIONPREDICATE, D3D10DDI_QUERY_PIPELINESTATS,
-                                  D3D11DDI_QUERY_PIPELINESTATS, D3D11DDI_QUERY_PIPELINESTATS, D3D10DDI_QUERY_TIMESTAMP})
+                                  D3D10DDI_QUERY_OCCLUSIONPREDICATE, D3D10DDI_QUERY_TIMESTAMP})
          queries_.push_back(new_query(type));
+      if (needs_nvk_)
+         for (D3D10DDI_QUERY type : {D3D10DDI_QUERY_PIPELINESTATS, D3D11DDI_QUERY_PIPELINESTATS, D3D11DDI_QUERY_PIPELINESTATS})
+            queries_.push_back(new_query(type));
    }
    healthy("creation");
 }
@@ -2092,6 +2094,7 @@ Check::run(host::Adapter &adapter, unsigned seed, unsigned ops)
       begin_pass(seed, flushing);
       hardware_clear_.clear();
       serial_ = extents_ = sampler_lods_ = 0;
+      needs_nvk_ = with_queries_ && seed % 4 >= 2; /* queries for statistics */
       draws_expected_ = 0;
       {
          Device11 device(adapter, threads_allowed_);
