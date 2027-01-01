@@ -49,16 +49,17 @@ struct Callbacks {void *pfnCreateContextVirtualCb,*pfnDestroyContextCb,*pfnSubmi
  *pfnSignalSynchronizationObjectFromGpuCb,*pfnWaitForSynchronizationObjectFromCpuCb,*pfnSignalSynchronizationObjectFromCpuCb;};
 struct Caps{bool formatA8;};
 static unsigned vk_calls,late_calls;static bool adopted;static VkResult vk_result;static HRESULT context_result;
-static bool requested,shares;static unsigned contexts;
-static bool gm20b_requested(const wchar_t *variable){assert(!wcscmp(variable,L"TGD3D_GM20B_CONTEXT"));return requested;}
+static bool requested,shares,pages;static unsigned contexts,behind;
+static bool gm20b_requested(const wchar_t *variable){if(!wcscmp(variable,L"TGD3D_GM20B_PAGING"))return pages;
+ assert(!wcscmp(variable,L"TGD3D_GM20B_CONTEXT"));return requested;}
 struct Adapter{struct Vk {VkResult createDevice(void**,int*,void**,wsi_win32_runtime *p){++vk_calls;adopted=p!=nullptr;return vk_result;}}vk;};
 struct Device {Adapter *adapter;Callbacks kt;unsigned interfaceVersion;bool nvk;
  struct {void *handle;}hRTDevice,hRTCoreLayer;void *createContextVirtual;
  RuntimeQueueState *runtimeQueue{};wsi_win32_runtime runtimeTransport{};void *vkdev{},*queue{};int vk{};
- bool runtimeQueueAccepted{},hasA8{},shareContext{},oneContext{};Caps *caps;};
+ bool runtimeQueueAccepted{},hasA8{},shareContext{},oneContext{},pagingOnGpu{};unsigned runtimeIngress{};Caps *caps;};
 template<class... T>static void trace(T...){}
 static HRESULT runtime_device_create(Device *d){shares=d->shareContext;++contexts;return context_result;} // its context has to suit both
-static HRESULT sync_create(Device*){++late_calls;return S_OK;}
+static HRESULT sync_create(Device*d){++late_calls;d->runtimeIngress=behind&1;d->oneContext=behind&2;return S_OK;}
 static HRESULT cmd_create(Device*){++late_calls;return S_OK;}
 static HRESULT device_layouts_create(Device*){++late_calls;return S_OK;}
 '''
@@ -99,7 +100,14 @@ int main(){unsigned checks=0;
   assert(initialize_graphics_device(&d,queue,true)==S_OK && contexts==1); // another driver than NVK has its own queue
   assert(shares==(i==7) && d.shareContext==shares && !d.oneContext);delete d.runtimeQueue;++checks;
  }
- printf("PASS: %u production queue-admission/initialization controls; optional DDI11 fallback, complete shared ownership, mandatory callback and GPU errors preserved, one context only if it is wanted (host only)\n",checks);
+ // The runtime's context can only wait for memory in the name of a queue which comes behind it, or which it is itself.
+ for(unsigned i=0;i<8;++i){
+  Adapter a;Caps caps{true};Device d{};d.adapter=&a;d.caps=&caps;d.interfaceVersion=1;d.hRTDevice.handle=&d;d.nvk=true;
+  d.kt={(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1,(void*)1};
+  behind=i&3;pages=i&4;
+  assert(initialize_graphics_device(&d,true,true)==S_OK && d.pagingOnGpu==(behind && pages));delete d.runtimeQueue;++checks;
+ }
+ printf("PASS: %u production queue-admission/initialization controls; optional DDI11 fallback, complete shared ownership, mandatory callback and GPU errors preserved, one context only if it is wanted, waits for memory on the GPU only where they count (host only)\n",checks);
 }
 '''
 with tempfile.TemporaryDirectory()as tmp:

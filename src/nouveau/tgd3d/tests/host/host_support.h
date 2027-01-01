@@ -160,6 +160,9 @@ extern uint64_t submissions;
 /* Completes everything but the newest `owed` submissions. */
 void complete_submissions(size_t owed);
 size_t outstanding_submissions();
+/* For a program which has the GPU do its work as soon as it is accepted: lets
+ * the paging queues get as far as the contexts wait for them, and no further. */
+void page_ahead();
 
 /* Set before a device is created, or while the driver is not at work. */
 enum class KernelCall { Allocate, MakeResident, Reserve, Map, Lock, Submit };
@@ -173,7 +176,7 @@ extern KernelConfig kernel_config;
 struct KernelCounters {
    uint64_t allocations = 0, destroyed = 0, residency = 0, over_budget = 0, evictions = 0, offers = 0;
    uint64_t reservations = 0, maps = 0, frees = 0, paging = 0, cpu_waits = 0, gates = 0, signals = 0, submits = 0;
-   uint64_t contexts = 0;
+   uint64_t contexts = 0, page_gates = 0; /* the gates which are for a paging queue */
 };
 extern KernelCounters kernel_counters;
 /* What the GPU may do with an allocation right now. None at all belongs to the

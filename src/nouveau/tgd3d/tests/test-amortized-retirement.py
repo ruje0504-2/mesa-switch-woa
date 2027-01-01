@@ -855,6 +855,11 @@ static void end_rendering(Device *) {}
 static void flush_pending_clears(Device *, const View *) {}
 struct ResidencyRestore { uint64_t allocations = 0, ticks = 0; };
 static HRESULT prepare_resource_residency(Device *, ResidencyRestore *) { return S_OK; }
+static bool g_paging; /* the GPU has to wait for memory first */
+static HRESULT gate_paging(Device *dev) {
+   if (std::exchange(g_paging, false)) dev->stats.submission |= FrameStats::PAGING;
+   return S_OK;
+}
 static HRESULT gate_runtime(Device *dev) { return dev->forceGateFail ? DXGI_ERROR_DEVICE_REMOVED : S_OK; }
 static void retire_shader_programs(Device *, uint64_t) {}
 static VkResult reset_descriptor_pool_noop(VkDevice, VkDescriptorPool, uint32_t) { return VK_SUCCESS; }
@@ -1337,7 +1342,8 @@ int main() {
    }
 
    /* Submissions without NVK's queue say how many parts they have and whether
-    * NVK had to prepare something, and all others that they are NVK's. None of
+    * NVK had to prepare something, and all others that they are NVK's. Both say
+    * if the GPU had to wait for memory before. None of
     * the first ones leaves a command buffer behind. They wait for what the
     * runtime has asked for before, unless that is in the same context. */
    for (const bool one : {false, true}) {
@@ -1387,10 +1393,11 @@ int main() {
          };
          ++work;
          submit(3, {5}); CHECK(prepared == 1);
+         g_paging = true;
          submit(3, {5}); CHECK(prepared == 1);
          const uint32_t length = CommandMemory::PIECE_WORDS - CommandMemory::LAST_WORDS;
          submit(length + 1, {length, 3});
-         dev.cmd = 0x10;
+         dev.cmd = 0x10; g_paging = true;
          submit(3, {});
          ++work;
          submit(length, {length, 2}); CHECK(prepared == 2);
@@ -1399,12 +1406,16 @@ int main() {
          const uint64_t words[5] = {5, 5, length + 3, 5, length + 2};
          for (unsigned i = 0; enabled && i < 5; ++i) CHECK(commandEvents[i] == words[i] << 32);
          if (enabled) {
-            const uint64_t want[5] = {1ull << 32 | 2, 1ull << 32, 2ull << 32, 1, 2ull << 32 | 2};
+            const uint64_t want[5] = {1ull << 32 | 2, 1ull << 32 | 8, 2ull << 32, 1 | 8, 2ull << 32 | 2};
             for (unsigned i = 0; i < 5; ++i) CHECK(submitEvents[i] == (want[i] | (one ? 4 : 0)));
             /* If all of them are NVK's, they only say that there is one context. */
             dev.nativeQueue = {}; dev.cmd = 0x10;
             submit(3, {});
             CHECK(submitEventCount == (one ? 6u : 5u) && (!one || submitEvents[5] == (1 | 4)));
+            /* Or that the GPU had to wait for memory. */
+            dev.cmd = 0x10; g_paging = true; submitEventCount = 0;
+            submit(3, {});
+            CHECK(submitEventCount == 1 && submitEvents[0] == (1 | 8 | (one ? 4 : 0)));
          }
       }
       timingEnabled = false;

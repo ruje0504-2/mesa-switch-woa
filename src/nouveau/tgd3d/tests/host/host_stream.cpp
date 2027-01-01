@@ -33,10 +33,12 @@ StreamCheck::StreamCheck(const char *log_path, StreamFault fault) : fault_(fault
       exec(std::move(e));
    };
    hooks.accepted = [this](uint64_t n) {
-      if (late_)
+      if (late_) {
          gpu_.late++;
-      else
+      } else {
+         page_ahead();
          execute(n);
+      }
    };
    hooks.completing = [this](uint64_t n) { execute(n); };
    hooks.mapped = nvk_stream_bind;
@@ -104,8 +106,16 @@ void
 StreamCheck::exec(Exec &&e)
 {
    e.submission = submissions + 1;
+   /* What has been evicted may still be on its way back when the submission
+    * is made, as long as that waits for it. */
+   for (const Use &u : used_) {
+      const Backing b = backing(u.allocation);
+      if (b == Backing::Offered || b == Backing::Destroyed)
+         error("the submission uses %s allocation of %s", b == Backing::Offered ? "an offered" : "a destroyed", u.what);
+   }
+   e.used = std::move(used_);
+   used_.clear();
    pending_.push_back(std::move(e));
-   check_residency();
 }
 
 void
@@ -114,6 +124,12 @@ StreamCheck::execute(uint64_t n)
    while (!pending_.empty() && pending_.front().submission <= n) {
       if (!failed()) {
          const Exec &e = pending_.front();
+         /* By now it has to be there, and nobody may have taken it away. */
+         for (const Use &u : e.used) {
+            const Backing b = backing(u.allocation);
+            if (b == Backing::Evicted || b == Backing::Destroyed)
+               error("the GPU gets to %s allocation of %s", b == Backing::Evicted ? "an evicted" : "a destroyed", u.what);
+         }
          model_->exec(e.pushes.data(), e.pushes.size(), e.continues);
          if (!model_->error.empty())
             error("%s", model_->error.c_str());
@@ -124,20 +140,6 @@ StreamCheck::execute(uint64_t n)
       }
       pending_.pop_front();
    }
-}
-
-void
-StreamCheck::check_residency()
-{
-   for (const Use &u : used_) {
-      switch (backing(u.allocation)) {
-      case Backing::Usable: break;
-      case Backing::Evicted: error("the submission uses an evicted allocation of %s", u.what); break;
-      case Backing::Offered: error("the submission uses an offered allocation of %s", u.what); break;
-      case Backing::Destroyed: error("the submission uses a destroyed allocation of %s", u.what); break;
-      }
-   }
-   used_.clear();
 }
 
 void
@@ -951,8 +953,11 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("the driver has mapped memory %" PRIu64 " times", kernel_counters.maps);
    if (!check->failed() && (native.submits ? t.alone && !kernel_counters.submits : kernel_counters.submits != 0))
       check->error("%" PRIu64 " submissions without NVK", kernel_counters.submits);
-   if (!check->failed() && t.submissions && native.one_context != !kernel_counters.gates)
-      check->error("the GPU has to wait %" PRIu64 " times with %s", kernel_counters.gates, native.one_context ? "one context" : "two contexts");
+   const uint64_t gates = kernel_counters.gates - kernel_counters.page_gates;
+   if (!check->failed() && t.submissions && native.one_context != !gates)
+      check->error("the GPU has to wait %" PRIu64 " times with %s", gates, native.one_context ? "one context" : "two contexts");
+   if (!check->failed() && (native.pages ? kernel_counters.paging >= 1000 && !kernel_counters.page_gates : kernel_counters.page_gates != 0))
+      check->error("the GPU waits %" PRIu64 " times for memory", kernel_counters.page_gates);
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
@@ -960,8 +965,9 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("draws recorded without NVK %" PRIu64 "; draws of one word %" PRIu64 " in %" PRIu64 " packets, others without a macro %" PRIu64
           "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
    printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
-   printf("submissions of the driver's own %" PRIu64 "; contexts %" PRIu64 ", signals in them %" PRIu64 ", waits %" PRIu64 "\n",
-          kernel_counters.submits, kernel_counters.contexts, kernel_counters.signals, kernel_counters.gates);
+   printf("submissions of the driver's own %" PRIu64 "; contexts %" PRIu64 ", signals in them %" PRIu64 ", waits %" PRIu64
+          ", and for memory %" PRIu64 "; waits of the CPU %" PRIu64 "\n", kernel_counters.submits, kernel_counters.contexts,
+          kernel_counters.signals, gates, kernel_counters.page_gates, kernel_counters.cpu_waits);
    printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
    printf("allocations %" PRIu64 ", mapped without NVK %" PRIu64 "; allocated by NVK %" PRIu64 "\n", kernel_counters.allocations,
           kernel_counters.maps, driver_allocations);

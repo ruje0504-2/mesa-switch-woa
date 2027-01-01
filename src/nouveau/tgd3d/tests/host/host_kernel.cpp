@@ -299,6 +299,12 @@ void complete_submissions(size_t owed)
    }
 }
 size_t outstanding_submissions() { return outstanding; }
+void page_ahead()
+{
+   for (const auto &c : contexts)
+      for (const Step &s : c.second.steps)
+         if (s.kind == Step::Wait && s.fence->wanted) s.fence->wanted(s.value);
+}
 
 Fence *fence_create()
 {
@@ -454,8 +460,11 @@ HRESULT APIENTRY gpu_wait(HANDLE h, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTF
    const FromDriver call(h);
    HOST_CHECK(context(args->hContext).device == h);
    ++kernel_counters.gates;
-   for (UINT i = 0; i < args->ObjectCount; i++)
-      context_wait(args->hContext, fence_from_handle(args->ObjectHandleArray[i]), args->MonitoredFenceValueArray[i]);
+   for (UINT i = 0; i < args->ObjectCount; i++) {
+      Fence *f = fence_from_handle(args->ObjectHandleArray[i]);
+      kernel_counters.page_gates += f && f->wanted;
+      context_wait(args->hContext, f, args->MonitoredFenceValueArray[i]);
+   }
    complete_submissions(outstanding);
    return S_OK;
 }

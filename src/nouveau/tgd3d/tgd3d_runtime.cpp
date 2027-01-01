@@ -59,8 +59,8 @@ struct RuntimeResource {
    bool cpu_locked, dead, associated, primary;
    bool device_owned, offered, reclaim_pending, discarded;
    bool tiled_shared;
-   bool residency_requested, resident;
-   uint64_t residency_fence;
+   bool residency_requested, resident; /* the second one for the GPU, see page_in() */
+   uint64_t paging; /* what the paging queue may still have to do with it, or zero */
    SharedTiledMetadata tiled_layout;
    uint64_t reclaim_fence;
    tg_gpu_primary_allocation_request primary_layout;
@@ -116,6 +116,48 @@ static HRESULT wait_paging(const D3DDDI_DEVICECALLBACKS &cb, HANDLE device, D3DK
    HRESULT hr = cb.pfnWaitForSynchronizationObjectFromCpuCb(device, &wait);
    if (SUCCEEDED(hr) && current && *current == UINT64_MAX)
       return D3DDDIERR_DEVICEREMOVED;
+   return hr;
+}
+
+/* Waits until the paging queue is through with the allocation. That is for the
+ * CPU, and for what ends its use; the GPU can wait by itself. */
+static HRESULT finish_paging(RuntimeResource *p)
+{
+   if (!p->paging) return S_OK;
+   const HRESULT hr = rt_trace(p, 3, wait_paging(p->callbacks, p->device, p->fence, p->fence_value, p->paging), p->paging);
+   if (SUCCEEDED(hr)) p->paging = 0;
+   return hr;
+}
+
+/* The allocation is there when the GPU gets to whatever is submitted from now
+ * on. With `cpu`, or if the GPU cannot wait for it, it is there right now. */
+static HRESULT page_in(Device *dev, RuntimeResource *p, bool cpu)
+{
+   if (!dev->pagingOnGpu || cpu) return finish_paging(p);
+   if (p->paging > dev->pagingWanted) dev->pagingWanted = p->paging;
+   return S_OK;
+}
+
+HRESULT gate_paging(Device *dev)
+{
+   const UINT64 value = dev->pagingWanted;
+   if (!value) return S_OK;
+   const UINT64 done = dev->pagingFenceValue ? *dev->pagingFenceValue : 0;
+   /* A device which is gone releases whoever waits, but nothing is there. */
+   if (done == UINT64_MAX || value == UINT64_MAX) return D3DDDIERR_DEVICEREMOVED;
+   HRESULT hr = S_OK;
+   if (done < value) {
+      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {};
+      wait.hContext = dev->hContext;
+      wait.ObjectCount = 1;
+      wait.ObjectHandleArray = &dev->pagingFence;
+      wait.MonitoredFenceValueArray = &value;
+      hr = dev->kt.pfnWaitForSynchronizationObjectFromGpuCb(dev->hRTDevice.handle, &wait);
+      trace(TGD3D_TRACE_RUNTIME_MEMORY, hr, UINT64_C(17) << 32, value);
+      if (SUCCEEDED(hr)) dev->stats.submission |= FrameStats::PAGING;
+      else hr = wait_paging(dev->kt, dev->hRTDevice.handle, dev->pagingFence, dev->pagingFenceValue, value);
+   }
+   if (SUCCEEDED(hr)) dev->pagingWanted = 0;
    return hr;
 }
 
@@ -239,9 +281,12 @@ static HRESULT lock_cpu(RuntimeResource *p, void **address)
    if (p->offered)
       return DXGI_ERROR_INVALID_CALL;
    if (!p->cpu_locked) {
+      HRESULT hr = finish_paging(p);
+      if (FAILED(hr))
+         return hr;
       D3DDDICB_LOCK2 lock = {};
       lock.hAllocation = p->memory.allocation;
-      HRESULT hr = rt_trace(p, 7, p->callbacks.pfnLock2Cb(p->device, &lock));
+      hr = rt_trace(p, 7, p->callbacks.pfnLock2Cb(p->device, &lock));
       if (FAILED(hr))
          return hr;
       if (!lock.pData)
@@ -299,6 +344,10 @@ static HRESULT end_owner(RuntimeResource *p, bool pending)
    unlink_owner(p);
    AcquireSRWLockExclusive(&p->lock);
    HRESULT hr = p->cleanup_error;
+   /* Whatever has used it is done, and so is this, unless nobody ever has. If
+    * it cannot be waited for, the kernel drops what it has not done yet. */
+   if (!pending && !p->dead)
+      finish_paging(p);
    p->dead = true;
    /* Order matters: release this device's GPU addresses, drop the CPU lock,
     * and only then return the allocation to the runtime. */
@@ -582,8 +631,8 @@ static HRESULT create_owner(Device *dev, D3D10DDI_HRTRESOURCE runtime, RuntimeRe
    return S_OK;
 }
 
-/* Without `wait` it is up to the caller to wait for residency_fence. */
-static HRESULT make_resident(Device *dev, RuntimeResource *p, bool wait)
+/* Asks for it, and for what page_in() says unless the caller does that. */
+static HRESULT make_resident(Device *dev, RuntimeResource *p, bool cpu, bool later = false)
 {
    if (!dev || p->device != dev->hRTDevice.handle || p->queue != dev->pagingQueue)
       return E_INVALIDARG;
@@ -620,14 +669,13 @@ retry:
          }
          if (SUCCEEDED(hr) || hr == E_PENDING) {
             p->residency_requested = true;
-            p->residency_fence = resident.PagingFenceValue;
+            p->paging = resident.PagingFenceValue;
             hr = S_OK;
          }
       }
-      if (SUCCEEDED(hr) && wait) {
-         hr = rt_trace(p, 3, wait_paging(p->callbacks, p->device, p->fence, p->fence_value,
-                                         p->residency_fence), p->residency_fence);
-         if (SUCCEEDED(hr)) p->resident = true;
+      if (SUCCEEDED(hr) && !later) {
+         hr = page_in(dev, p, cpu);
+         p->resident = SUCCEEDED(hr);
       }
    }
    ReleaseSRWLockExclusive(&p->lock);
@@ -636,7 +684,8 @@ retry:
 
 HRESULT runtime_make_resident(Device *dev, RuntimeResource *p)
 {
-   return p ? make_resident(dev, p, true) : S_OK; // internal Vulkan memory has its own owner
+   /* What is locked can be written to by the CPU at any time. */
+   return p ? make_resident(dev, p, p->cpu_locked) : S_OK; // internal Vulkan memory has its own owner
 }
 
 HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining_budget)
@@ -654,11 +703,11 @@ HRESULT runtime_evict(RuntimeResource *p, uint64_t *bytes, uint64_t *remaining_b
          D3DDDICB_EVICT evict = {};
          evict.NumAllocations = 1;
          evict.AllocationList = &p->memory.allocation;
-         hr = rt_trace(p, 13, p->callbacks.pfnEvictCb(p->device, &evict), p->memory.size);
+         hr = finish_paging(p);
+         if (SUCCEEDED(hr)) hr = rt_trace(p, 13, p->callbacks.pfnEvictCb(p->device, &evict), p->memory.size);
          if (SUCCEEDED(hr)) {
             p->owner_device->residencyChanged = true;
             p->resident = p->residency_requested = false;
-            p->residency_fence = 0;
             *bytes = p->memory.size;
             if (remaining_budget) *remaining_budget = evict.NumBytesToTrim;
          }
@@ -709,7 +758,8 @@ static HRESULT make_ready(Device *dev, RuntimeResource *p, uint64_t bytes,
       if (!dev->nvk || (!dev->runtimeQueueAccepted && !can_open_alias))
          return DXGI_ERROR_UNSUPPORTED;
    }
-   HRESULT hr = runtime_make_resident(dev, p);
+   /* NVK maps it next and waits for that by itself. */
+   HRESULT hr = make_resident(dev, p, true);
    if (FAILED(hr))
       return hr;
    p->memory.version = displayable ? (dev->runtimeQueueAccepted ? WSI_WIN32_MEMORY_RUNTIME_VERSION :
@@ -781,7 +831,7 @@ bool runtime_memory_usable(const Device *dev)
 
 /* An address for all of an allocation. The mapping goes with the allocation,
  * and what is reserved for it has to be freed: see end_owner(). */
-static HRESULT map_private(const Device *dev, RuntimeResource *p, uint64_t alignment, uint32_t kind, uint64_t *fence)
+static HRESULT map_private(const Device *dev, RuntimeResource *p, uint64_t alignment, uint32_t kind)
 {
    /* The limits are whole pieces as well, and the last address is not one. */
    const uint64_t first = dev->vk.Native.first_address, end = dev->vk.Native.end_address - RESERVED_BYTES;
@@ -818,7 +868,8 @@ static HRESULT map_private(const Device *dev, RuntimeResource *p, uint64_t align
    const HRESULT hr = rt_trace(p, 4, p->callbacks.pfnMapGpuVirtualAddressCb(p->device, &map), p->memory.size);
    if (FAILED(hr) && hr != E_PENDING)
       return hr;
-   *fence = map.PagingFenceValue;
+   /* The paging queue does one thing after the other. */
+   if (map.PagingFenceValue > p->paging) p->paging = map.PagingFenceValue;
    p->address = map.VirtualAddress;
    if (map.BaseAddress ? p->address != map.BaseAddress :
        !p->address || (p->address & (PAGE_BYTES - 1)) || p->address < first || p->address > end - p->memory.size)
@@ -841,16 +892,11 @@ HRESULT runtime_memory_create(Device *dev, uint64_t bytes, uint64_t alignment, u
    D3DKMT_HANDLE kernel_resource = 0;
    hr = allocate_private(p, bytes, &kernel_resource);
    if (SUCCEEDED(hr))
-      hr = make_resident(dev, p, false);
-   uint64_t mapped = 0;
+      hr = make_resident(dev, p, false, true);
    if (SUCCEEDED(hr))
-      hr = map_private(dev, p, alignment, kind, &mapped);
-   /* The paging queue does one thing after the other: this is one wait, for
-    * the last of them. */
-   if (SUCCEEDED(hr)) {
-      const uint64_t fence = mapped > p->residency_fence ? mapped : p->residency_fence;
-      hr = rt_trace(p, 3, wait_paging(p->callbacks, p->device, p->fence, p->fence_value, fence), fence);
-   }
+      hr = map_private(dev, p, alignment, kind);
+   if (SUCCEEDED(hr))
+      hr = page_in(dev, p, false);
    if (SUCCEEDED(hr)) {
       p->resident = true;
       *out = p;
@@ -931,7 +977,8 @@ HRESULT runtime_offer(Device *dev, RuntimeResource *const *resources, UINT count
       if (j != unique) continue;
       handles[unique++] = p->memory.allocation;
       AcquireSRWLockExclusive(&p->lock);
-      if (p->cpu_locked) {
+      hr = finish_paging(p);
+      if (SUCCEEDED(hr) && p->cpu_locked) {
          D3DDDICB_UNLOCK2 unlock = {};
          unlock.hAllocation = p->memory.allocation;
          hr = rt_trace(p, 8, p->callbacks.pfnUnlock2Cb(p->device, &unlock));
