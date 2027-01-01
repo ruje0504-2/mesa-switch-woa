@@ -6,6 +6,10 @@
  * here, because the driver and the program calling it are built against this
  * same file. It is neither an SDK replacement nor an ABI reference, and no
  * target build ever sees it. See ../README.md.
+ *
+ * The enumerations say that they are of type int, as Microsoft's compiler has
+ * them without being told. So every value of 32 bits can be in one, and the
+ * runtime and the application do hand over some which no header knows.
  */
 #ifndef TGD3D_HOST_WINDOWS_H
 #define TGD3D_HOST_WINDOWS_H
@@ -206,6 +210,7 @@ FARPROC GetProcAddress(HMODULE, LPCSTR);
 /* Pages without access, for tests of over-reads. */
 #define MEM_COMMIT 0x1000u
 #define MEM_RESERVE 0x2000u
+#define MEM_TOP_DOWN 0x100000u
 #define MEM_RELEASE 0x8000u
 #define PAGE_NOACCESS 1u
 #define PAGE_READWRITE 4u

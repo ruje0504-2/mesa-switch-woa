@@ -6,10 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 using namespace tgd3d;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 static_assert(VK_STRUCTURE_TYPE_WSI_WIN32_WRITTEN_PRIMARIES_MESA != VK_STRUCTURE_TYPE_NVK_EMBEDDED_INSTANCE_INFO_MESA);
+int program_fail_new_after(int count); /* contracts.cpp */
 static UINT liveContexts, liveFences, nextContext, nextFence, submits, gpuWaits, gpuSignals, cpuWaits, cpuSignals;
 static bool failCreateContext, failCreateFence, failClose, nullContext, nullFenceValue;
 static bool failSubmit, failGpu, reuseOriginal;
@@ -152,6 +154,62 @@ static void final_queue_owner(FinalQueueState state)
    delete dev;
 }
 
+/* Only the end of the contexts tells that the GPU is done. Nothing which it may
+ * still use is released before that, and nothing at all if it does not come. */
+static void final_queue_work(bool one, bool closes)
+{
+   static std::string order; // the (c)ontext of the queue, a (v)iew, the (d)evice and the (r)untime's context
+   static wsi_win32_runtime transport;
+   static void *token;
+   order.clear();
+   Adapter adapter;
+   DeviceSlot slot{new Device};
+   Device *dev = slot.state;
+   dev->adapter = &adapter;
+   callbacks(dev, 0);
+   dev->shareContext = one;
+   dev->vkdev = reinterpret_cast<VkDevice>(1);
+   dev->kt.pfnDestroyContextCb = [](HANDLE, const D3DDDICB_DESTROYCONTEXT *args) APIENTRY -> HRESULT {
+      if (failClose) return D3DDDIERR_DEVICEREMOVED;
+      const bool runtime = args->hContext == reinterpret_cast<HANDLE>(0x3000);
+      order += runtime ? 'r' : 'c';
+      if (!runtime) --liveContexts;
+      return S_OK;
+   };
+   dev->vk.DestroyImageView = [](VkDevice, VkImageView, const VkAllocationCallbacks *) VKAPI_CALL { order += 'v'; };
+   dev->vk.DestroyDevice = [](VkDevice, const VkAllocationCallbacks *) VKAPI_CALL {
+      order += 'd';
+      CHECK(transport.destroy_context(transport.context, token) == VK_SUCCESS); // as NVK's device does it
+   };
+   CHECK(runtime_queue_prepare(dev, &transport) == S_OK);
+   CHECK(transport.create_context(transport.context, WSI_WIN32_RUNTIME_3D | WSI_WIN32_RUNTIME_COPY |
+                                  (one ? WSI_WIN32_RUNTIME_COMPUTE : 0u), &token) == VK_SUCCESS);
+   CHECK(dev->oneContext == one && liveContexts == !one);
+   dev->submitted = 3;
+   defer(dev, DeferredType::ImageView, 11, 3);
+
+   D3D11_1DDI_DEVICEFUNCS table = {};
+   device_fill_table11(&table);
+   failClose = !closes;
+   table.pfnDestroyDevice({&slot});
+   failClose = false;
+   CHECK(!slot.state && !liveContexts == (closes || one));
+   if (closes) {
+      CHECK(order == (one ? "rvd" : "cvdr") && !adapter.undrainedDevices);
+      return;
+   }
+   CHECK(order.empty() && adapter.undrainedDevices == dev && dev->vkdev && dev->deferred.size() == 1);
+   CHECK(dev->runtimeQueue && dev->hContext == reinterpret_cast<HANDLE>(0x3000));
+
+   // The end of the process. Only the test has anything to do then.
+   CHECK(transport.destroy_context(transport.context, token) == VK_SUCCESS && runtime_queue_finish(dev) == S_OK);
+   runtime_device_destroy(dev);
+   CHECK(order == (one ? "r" : "cr") && !liveContexts);
+   adapter.undrainedDevices = nullptr;
+   dev->deferred.clear();
+   delete dev;
+}
+
 /* The queue which draws gets the context which presents, if it may have it.
  * From then on that is the queue's, until the end of both. */
 static void shared_context()
@@ -270,7 +328,11 @@ void runtime_queue_contracts()
    UINT large[64] = {};
    memcpy(large, words, sizeof(words)); large[63] = 0xdeadbeef;
    expectedSequence = 3; expectedBytes = sizeof(large);
-   CHECK(a.submit(a.context, graphics, 0x20000, large, expectedBytes, 2, written) == VK_SUCCESS);
+   program_fail_new_after(0); // Without memory there is no submission, and it has used up no number.
+   const VkResult refused = a.submit(a.context, graphics, 0x20000, large, expectedBytes, 2, written);
+   program_fail_new_after(-1);
+   CHECK(refused == VK_ERROR_OUT_OF_HOST_MEMORY && submits == 3);
+   CHECK(a.submit(a.context, graphics, 0x20000, large, expectedBytes, 2, written) == VK_SUCCESS && submits == 4);
    const uintptr_t grown = submitStorage;
    CHECK(grown != firstStorage && grown != copyStorage);
    expectedSequence = 4; expectedBytes = sizeof(words);
@@ -424,8 +486,10 @@ void runtime_queue_contracts()
    for (auto state : {FinalQueueState::Drained, FinalQueueState::TokenHeld,
                       FinalQueueState::CloseFailed, FinalQueueState::CloseRecovered})
       final_queue_owner(state);
+   for (const bool one : {false, true}) for (const bool closes : {true, false}) final_queue_work(one, closes);
    shared_context();
    std::puts("PASS: D3D11 DestroyDevice retains the queue owner on incomplete finish and releases a drained queue");
+   std::puts("PASS: nothing which the GPU may use is released before the contexts are gone, or at all if they stay (CPU callbacks; no GPU)");
    std::puts("PASS: the queue takes over the context which presents, if it may, and destroys it once (CPU callbacks; no GPU)");
    std::puts("PASS: runtime-owned WDDM2 and 11.1 contexts, Win7 D3D10 consumer, command payload/WrittenPrimaries, unchanged v2 indirect payload, per-context sequences, same-device GPU fences, retained import lifetime, bounded CPU waits, quiescence before release and partial/failed cleanup (CPU callbacks; no GPU)");
 }

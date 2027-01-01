@@ -36,10 +36,12 @@ ABSENT(frame_pacing_contracts)
 ABSENT(legacy9_blend_contracts)
 #undef ABSENT
 
-/* The Vulkan driver and the kernel's fences, which other host programs have. */
+/* The Vulkan driver and the kernel's fences, which other host programs have.
+ * Only fence_import_contract() has two of these. */
 namespace host {
+static Fence sharedFences[2];
 PFN_vkVoidFunction get_instance_proc_addr(VkInstance, const char *) { return nullptr; }
-Fence *fence_from_handle(uint32_t) { return nullptr; }
+Fence *fence_from_handle(uint32_t handle) { return handle - 0x80 < 2 ? &sharedFences[handle - 0x80] : nullptr; }
 }
 
 /* Has to come first: a session which exists before the provider is registered
@@ -172,6 +174,49 @@ static void process_memory_failure_contract()
    std::puts("PASS: a texture of the process which gets no memory leaves nothing behind and is reported");
 }
 
+/* Without a queue of the runtime's Vulkan has the kernel open both fences. That can fail, and CreateDevice says why. */
+static void fence_import_contract()
+{
+   struct Case { VkResult vulkan; HRESULT ddi; };
+   static VkResult failure;
+   static unsigned created, destroyed, imported, failing;
+   static HANDLE last;
+   static UINT64 values[2];
+   Adapter adapter;
+   for (const Case &c : {Case{VK_ERROR_DEVICE_LOST, D3DDDIERR_DEVICEREMOVED}, {VK_ERROR_OUT_OF_HOST_MEMORY, E_OUTOFMEMORY},
+                         {VK_ERROR_INVALID_EXTERNAL_HANDLE, E_FAIL}}) {
+      failure = c.vulkan;
+      for (failing = 0; failing < 3; ++failing) { // The third time nothing fails.
+         reset(); Device dev; init_device(dev, &adapter);
+         dev.nvk = true; dev.runtimeFence = dev.runtimeIngress = 0;
+         created = destroyed = imported = 0;
+         dev.vk.CreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo *, const VkAllocationCallbacks *, VkSemaphore *out) VKAPI_CALL {
+            static uintptr_t next; *out = handle<VkSemaphore>(0x40 + next++ % 2); return VK_SUCCESS;
+         };
+         dev.vk.ImportSemaphoreWin32HandleKHR = [](VkDevice, const VkImportSemaphoreWin32HandleInfoKHR *info) VKAPI_CALL {
+            CHECK(!info->pNext && info->semaphore == handle<VkSemaphore>(0x40 + imported) && info->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT);
+            last = info->handle;
+            return imported++ == failing ? failure : VK_SUCCESS;
+         };
+         dev.kt.pfnCreateSynchronizationObject2Cb = [](HANDLE, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *a) APIENTRY -> HRESULT {
+            a->hSyncObject = 0x80 + created; a->Info.MonitoredFence.FenceValueCPUVirtualAddress = &values[created++]; return S_OK;
+         };
+         dev.kt.pfnDestroySynchronizationObjectCb = [](HANDLE, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *a) APIENTRY -> HRESULT {
+            CHECK(a->hSyncObject - 0x80 < created); ++destroyed; return S_OK;
+         };
+         dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT { return S_OK; };
+         const unsigned opened = std::min(failing + 1, 2u);
+         CHECK(sync_create(&dev) == (failing < 2 ? c.ddi : S_OK) && created == opened && imported == opened);
+         DWORD flags;
+         CHECK(!GetHandleInformation(last, &flags)); // Vulkan has its own by then.
+         CHECK(dev.runtimeFenceValue == (failing ? &values[0] : nullptr) && !setErrorCalls && SUCCEEDED(dev.lost));
+         sync_destroy(&dev);
+         CHECK(destroyed == created && !dev.runtimeFence && !dev.runtimeIngress && !dev.runtimeFenceValue);
+      }
+   }
+   std::puts("PASS: a fence which Vulkan cannot open fails the device with the reason, and leaves nothing behind");
+}
+
 struct Contract { const char *name; void (*run)(); };
 #define C(name) {#name, [] { name(); }}
 static const Contract contracts[] = {
@@ -197,7 +242,7 @@ static const Contract contracts[] = {
    {"shader_cache_contracts", [] { shader_contract(g_VS, true, "tgd3d-vs.spv"); shader_cache_contracts(false); }},
    C(tess_shader_contract), C(host_windows_contract), C(process_memory_failure_contract), C(input_buffers_contract),
    C(call_queue_contracts), C(gm20b_draw_contract), C(gm20b_request::contract), C(lost_rotation_contract), C(native_contracts), C(memory_contracts),
-   C(submit_contracts), C(device_creation_contract),
+   C(submit_contracts), C(device_creation_contract), C(fence_import_contract),
 };
 #undef C
 

@@ -224,7 +224,7 @@ static void primary_creation_contract()
          CHECK(a->pAllocationInfo2->PrivateDriverDataSize == sizeof(tg_gpu_primary_allocation_request));
          const auto &r = *static_cast<const tg_gpu_primary_allocation_request *>(a->pAllocationInfo2->pPrivateDriverData);
          CHECK(r.Buffer.flags == (TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_DISPLAY_PRIMARY));
-         CHECK(r.Format == primaryFormat && r.Width == primaryWidth && r.Height == primaryHeight);
+         CHECK(r.Format == uint32_t(primaryFormat) && r.Width == primaryWidth && r.Height == primaryHeight);
          CHECK(r.Pitch == primaryPitch && r.Buffer.bytes == primaryBytes && r.Rotation == primaryRotation);
          CHECK(r.ModeRotation == primaryModeRotation);
          ++primaryAllocations;
@@ -310,7 +310,7 @@ static void primary_creation_contract()
       D3D10DDI_DEVICEFUNCS table = {}; resource_fill_table(&table);
       tg_gpu_primary_allocation_request standard = {
          {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE | TG_GPU_ALLOCATION_DISPLAY_PRIMARY, primaryBytes},
-         primaryFormat, {60, 1}, primaryRotation, primaryWidth, primaryHeight, primaryPitch, rotation};
+         uint32_t(primaryFormat), {60, 1}, primaryRotation, primaryWidth, primaryHeight, primaryPitch, rotation};
       D3DDDI_OPENALLOCATIONINFO allocation = {};
       allocation.hAllocation = 0x60; allocation.pPrivateDriverData = &standard;
       allocation.PrivateDriverDataSize = sizeof(standard);
@@ -1481,7 +1481,8 @@ static void legacy9_residency_contract()
    queries = priorities = 0; status = D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY; callbackResult = S_OK;
    dev.kt.pfnQueryResidencyCb = [](HANDLE h, const D3DDDICB_QUERYRESIDENCY *a) APIENTRY -> HRESULT {
       CHECK(h == rt_device(0) && !a->hResource && a->NumAllocations == 1 && a->HandleList[0] == 0x60);
-      ++queries; *a->pResidencyStatus = static_cast<D3DDDI_RESIDENCYSTATUS>(status); return callbackResult;
+      static_assert(sizeof(*a->pResidencyStatus) == sizeof(status)); // The type itself has no room for unknown ones.
+      ++queries; std::memcpy(a->pResidencyStatus, &status, sizeof(status)); return callbackResult;
    };
    dev.kt.pfnSetPriorityCb = [](HANDLE h, D3DDDICB_SETPRIORITY *a) APIENTRY -> HRESULT {
       CHECK(h == rt_device(0) && !a->hResource && a->NumAllocations == 1 && a->HandleList[0] == 0x60 && *a->pPriorities == 0x87654321);
@@ -1506,8 +1507,8 @@ static void legacy9_residency_contract()
    handles[2] = &privateImage;
    query = {nullptr, 0}; CHECK(table.pfnQueryResourceResidency(&legacy, &query) == S_OK);
    query.NumResources = 1; CHECK(table.pfnQueryResourceResidency(&legacy, &query) == E_INVALIDARG);
-   query = {handles, 1}; status = 99;
-   CHECK(table.pfnQueryResourceResidency(&legacy, &query) == E_FAIL);
+   query = {handles, 1};
+   for (UINT unknown : {0u, 4u, 99u, UINT_MAX}) { status = unknown; CHECK(table.pfnQueryResourceResidency(&legacy, &query) == E_FAIL); }
    callbackResult = E_OUTOFMEMORY;
    CHECK(table.pfnQueryResourceResidency(&legacy, &query) == E_OUTOFMEMORY);
    D3DDDIARG_SETPRIORITY priority{&surface, 0x87654321};
@@ -1771,8 +1772,8 @@ static void shared_offer_contracts()
    RuntimeSharedDescription description;
    CHECK(runtime_shared_open(&consumer, &open, {rt_resource(1)}, &opened.storage.runtime, &description) == S_OK);
    static unsigned offers, reclaims;
-   static HRESULT offerResult;
-   offers = reclaims = 0; offerResult = E_OUTOFMEMORY;
+   static HRESULT offerResult, reclaimResult;
+   offers = reclaims = 0; offerResult = E_OUTOFMEMORY; reclaimResult = E_PENDING;
    for (Device *dev : {&producer, &consumer}) {
       dev->kt.pfnOfferAllocationsCb = [](HANDLE h, const D3DDDICB_OFFERALLOCATIONS *a) APIENTRY -> HRESULT {
          CHECK(a->NumAllocations == 1 && a->HandleList[0] == 0x60 + index(h));
@@ -1781,7 +1782,7 @@ static void shared_offer_contracts()
       dev->kt.pfnReclaimAllocations2Cb = [](HANDLE h, D3DDDICB_RECLAIMALLOCATIONS2 *a) APIENTRY -> HRESULT {
          CHECK(a->PagingQueue == 0x40 + index(h) && a->NumAllocations == 1);
          CHECK(a->HandleList[0] == 0x60 + index(h)); ++reclaims;
-         a->pDiscarded[0] = FALSE; a->PagingFenceValue = 11; return E_PENDING;
+         a->pDiscarded[0] = FALSE; a->PagingFenceValue = 11; return reclaimResult;
       };
    }
    View view; view.res = &source; producer.stage[STAGE_PS].srv[0] = &view;
@@ -1806,6 +1807,14 @@ static void shared_offer_contracts()
    CHECK(dxgi.pfnOfferResources(&offer) == E_INVALIDARG && offers == 2);
    BOOL discarded = TRUE;
    DXGI_DDI_ARG_RECLAIMRESOURCES reclaim = {(DXGI_DDI_HDEVICE)&producer, &resource, &discarded, 1};
+   for (HRESULT gone : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, D3DDDIERR_DEVICEREMOVED}) {
+      reclaimResult = gone; reclaims = 0; // As with Offer. The resource stays offered.
+      CHECK(dxgi.pfnReclaimResources(&reclaim) == gone && reclaims == 1 && producer.lost == D3DDDIERR_DEVICEREMOVED);
+      CHECK(dxgi.pfnReclaimResources(&reclaim) == D3DDDIERR_DEVICEREMOVED && reclaims == 1);
+      CHECK(runtime_is_offered(source.storage.runtime));
+      producer.lost = S_OK;
+   }
+   reclaimResult = E_PENDING; reclaims = 0; discarded = TRUE;
    CHECK(dxgi.pfnReclaimResources(&reclaim) == S_OK && reclaims == 1 && !discarded);
    CHECK(pagingValues[0] == 11 && !runtime_is_offered(source.storage.runtime));
    resource = (DXGI_DDI_HRESOURCE)&opened;
@@ -1861,7 +1870,7 @@ void runtime_contracts()
          tg_gpu_primary_allocation_request standard = {
             {TG_GPU_ALLOCATION_ABI, TG_GPU_ALLOCATION_CPU_VISIBLE |
                (primary ? TG_GPU_ALLOCATION_DISPLAY_PRIMARY : 0), UINT64_C(720) * 1280 * 4},
-            alpha ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_X8R8G8B8,
+            uint32_t(alpha ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_X8R8G8B8),
             {primary ? 60u : 0u, primary ? 1u : 0u}, D3DDDI_ROTATION_IDENTITY,
             720, 1280, 2880, 0};
          D3DDDI_OPENALLOCATIONINFO si = {};

@@ -5071,7 +5071,9 @@ void native_memory_limits()
       BYTE *all, *begin, *end;
       explicit Region(size_t page)
       {
-         all = static_cast<BYTE *>(VirtualAlloc(nullptr, 6 * page, MEM_RESERVE, PAGE_NOACCESS));
+         // At the top, for the address of vertex zero is far below that of a
+         // vertex with a large index, and must exist with 32 bits as well.
+         all = static_cast<BYTE *>(VirtualAlloc(nullptr, 6 * page, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS));
          CHECK(all);
          begin = all + page; end = begin + 4 * page;
          CHECK(VirtualAlloc(begin, 4 * page, MEM_COMMIT, PAGE_READWRITE) == begin);
