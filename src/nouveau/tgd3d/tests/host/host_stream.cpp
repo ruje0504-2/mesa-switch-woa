@@ -33,6 +33,9 @@ StreamCheck::StreamCheck(const char *log_path, StreamFault fault) : fault_(fault
       exec(std::move(e));
    };
    hooks.accepted = [this](uint64_t n) {
+      /* The GPU may have to, or the CPU has: it makes no difference here. */
+      if (const size_t missing = not_paged())
+         error("submission %" PRIu64 " does not wait for %zu things which the paging queue has yet to do", n, missing);
       if (late_) {
          gpu_.late++;
       } else {
@@ -812,6 +815,9 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    late_ = false;
    set_latency(0);
    kernel_config.reuse = seed % 2;
+   /* Memory is there at once, now and then, or not before somebody waits. */
+   constexpr unsigned PROMPT[] = {4, 1, 0};
+   kernel_config.prompt = PROMPT[seed / 2 % 3];
    references_ = module_references;
    does_ = {};
    before_ = kernel_counters;
@@ -969,9 +975,6 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("the driver has not mapped any memory");
    if (!check->failed() && native.submits && t.alone && !kernel_counters.submits)
       check->error("NVK has submitted everything");
-   /* Most memory the CPU has already waited for when the GPU uses it. */
-   if (!check->failed() && native.pages && kernel_counters.paging >= 1000 && t.draws >= 10000 && !kernel_counters.page_gates)
-      check->error("the GPU never waits for memory");
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,

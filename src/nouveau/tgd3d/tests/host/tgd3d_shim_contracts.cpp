@@ -233,6 +233,13 @@ struct Runtime {
       args.HandleList = &a;
       HOST_CHECK(kt.pfnDeallocateCb(this, &args) == S_OK);
    }
+   void deallocate_in_use(D3DKMT_HANDLE a)
+   {
+      D3DDDICB_DEALLOCATE2 args = {};
+      args.NumAllocations = 1;
+      args.HandleList = &a;
+      HOST_CHECK(kt.pfnDeallocate2Cb(this, &args) == S_OK);
+   }
    HRESULT resident(D3DKMT_HANDLE a, D3DDDI_MAKERESIDENT *args, bool final = false)
    {
       *args = {};
@@ -344,15 +351,19 @@ static void paging_contract()
    r.wait(reclaim.PagingFenceValue);
    HOST_CHECK(backing(a) == Backing::Usable && r.reached.size() == 1);
 
-   /* An operation is about the mapping it was for, not about what has its
-    * address by then. */
+   /* A driver gives nothing back while the paging queue has something to do
+    * with it, or it says that the memory may be in use. Then an operation is
+    * about the mapping which it was for, and not about what has its address by
+    * then. */
    r.free(at.VirtualAddress, 8192);
    HOST_CHECK(r.reached.empty());
    kernel_config.reuse = true;
+   const D3DKMT_HANDLE gone = r.allocate(8192);
    r.from_now_on();
-   HOST_CHECK(r.map(a, 0, 2, &at) == E_PENDING);
-   r.free(at.VirtualAddress, 8192);
-   HOST_CHECK(r.resident(b, &there) == E_PENDING);
+   HOST_CHECK(r.map(gone, 0, 2, &at) == E_PENDING);
+   HOST_CHECK(refused([&] { r.free(at.VirtualAddress, 8192); }) && refused([&] { r.deallocate(gone); }));
+   r.deallocate_in_use(gone);
+   HOST_CHECK(backing(gone) == Backing::Destroyed && r.resident(b, &there) == E_PENDING);
    HOST_CHECK(r.map(b, 0, 2, &other) == E_PENDING && other.VirtualAddress == at.VirtualAddress);
    r.wait(there.PagingFenceValue);
    HOST_CHECK(r.reached.empty());
@@ -387,7 +398,16 @@ static void address_contract()
    const D3DKMT_HANDLE a = r.allocate(65536), b = r.allocate(65536);
    HOST_CHECK(SUCCEEDED(r.resident(a, &there)) || there.PagingFenceValue);
    HOST_CHECK(SUCCEEDED(r.resident(b, &there)) || there.PagingFenceValue);
+   r.wait(there.PagingFenceValue);
    HOST_CHECK(r.map(a, range + 65536, 16, &at) == E_PENDING && at.VirtualAddress == range + 65536);
+   /* Until the paging queue is through with it a driver keeps its hands off. */
+   D3DDDICB_LOCK2 lock = {};
+   lock.hAllocation = a;
+   D3DDDICB_OFFERALLOCATIONS offer = {};
+   offer.HandleList = &a;
+   offer.NumAllocations = 1;
+   HOST_CHECK(refused([&] { r.free(range, 131072); }) && refused([&] { r.deallocate(a); }) && refused([&] { r.evict(a); }));
+   HOST_CHECK(refused([&] { r.kt.pfnLock2Cb(&r, &lock); }) && refused([&] { r.kt.pfnOfferAllocationsCb(&r, &offer); }));
    r.wait(at.PagingFenceValue);
    HOST_CHECK(r.reached.size() == 1);
    for (const uint64_t wrong : {range + 512, range + 61440, range + 65536, range + 126976, other + 4096})
@@ -543,6 +563,125 @@ static void own_memory_contract()
    HOST_CHECK(runtime_destroy(idle.storage.runtime) == S_OK && runtime_destroy(p) == S_OK);
 }
 
+/* What has been asked of the paging queue before a submission has to be done
+ * when the GPU gets to that: something in front of it waits, or it is done
+ * already. A wait anywhere else does not help. */
+static void gate_contract()
+{
+   using namespace host;
+   Runtime r;
+   D3DDDI_MAKERESIDENT there;
+   D3DDDI_MAPGPUVIRTUALADDRESS at;
+   Fence *const paged = fence_from_handle(r.queue.hSyncObject), *const f = fence_create();
+   const HANDLE a = context_create(&r), b = context_create(&r), foreign = context_create(&at);
+   D3DKMT_HANDLE memory[3];
+   const auto ask = [&](unsigned i) {
+      memory[i] = r.allocate(4096);
+      r.from_now_on();
+      HOST_CHECK(r.resident(memory[i], &there) == E_PENDING && r.map(memory[i], 0, 1, &at) == E_PENDING);
+   };
+   context_work(a);
+   HOST_CHECK(!not_paged());
+   ask(0);
+   HOST_CHECK(not_paged() == 2);
+   context_work(foreign);
+   HOST_CHECK(!not_paged());
+   context_wait(b, paged, at.PagingFenceValue);
+   context_work(a);
+   page_ahead();
+   HOST_CHECK(not_paged() == 2 && r.reached.empty());
+   context_signal(b, f, 1);
+   context_wait(a, f, 1);
+   context_work(a);
+   HOST_CHECK(!not_paged() && r.reached.empty());
+   page_ahead();
+   HOST_CHECK(!not_paged() && r.reached.size() == 1);
+
+   ask(1);
+   context_signal(b, f, 2);
+   context_wait(b, paged, at.PagingFenceValue); /* too late for what waits for the signal */
+   context_wait(a, f, 2);
+   context_work(a);
+   page_ahead();
+   HOST_CHECK(not_paged() == 2 && r.reached.size() == 1);
+   context_wait(a, paged, there.PagingFenceValue);
+   context_work(a);
+   page_ahead();
+   HOST_CHECK(not_paged() == 1 && backing(memory[1]) == Backing::Usable && r.reached.size() == 1);
+   ask(2);
+   r.wait(at.PagingFenceValue);
+   context_work(a);
+   HOST_CHECK(!not_paged() && r.reached.size() == 3);
+   complete_submissions(0);
+   for (const HANDLE h : {a, b, foreign}) context_destroy(h);
+   HOST_CHECK(!not_paged());
+   fence_destroy(f->handle);
+   for (const D3DKMT_HANDLE m : memory) r.deallocate(m);
+}
+
+/* The same for the driver. There is no wait if everything has been done early
+ * or the CPU has reached for it. */
+static void driver_gate_contract()
+{
+   using namespace tgd3d;
+   using host::KernelCall;
+   for (const unsigned prompt : {1, 4, 0}) for (const bool gpu : {false, true}) for (const bool mapped : {false, true}) {
+      host::kernel_config.prompt = prompt;
+      Driver driver;
+      Device &dev = driver.dev;
+      dev.pagingOnGpu = gpu;
+      RuntimeResource *p[5];
+      for (auto &one : p) {
+         uint8_t *cpu = nullptr;
+         HOST_CHECK(runtime_memory_create(&dev, 4096, 65536, 0, &one) == S_OK);
+         HOST_CHECK(!mapped || (runtime_memory_map(one, &cpu) == S_OK && cpu));
+      }
+      const bool late = dev.pagingWanted > *dev.pagingFenceValue;
+      HOST_CHECK(late ? gpu && !mapped && prompt != 1 : !gpu || mapped || prompt);
+      host::context_work(dev.hContext);
+      HOST_CHECK(late ? host::not_paged() : !host::not_paged()); /* somebody has forgotten it */
+      const uint64_t before = host::kernel_counters.page_gates;
+      HOST_CHECK(gate_paging(&dev) == S_OK && host::kernel_counters.page_gates - before == late);
+      host::context_work(dev.hContext);
+      HOST_CHECK(!host::not_paged());
+      host::page_ahead();
+      HOST_CHECK(driver.reached.size() == 5);
+      host::complete_submissions(0);
+      for (auto *one : p) HOST_CHECK(runtime_destroy(one) == S_OK);
+   }
+
+   /* If the CPU cannot wait the address may still be going to be mapped. A
+    * range which the driver has reserved goes to nobody else then, and any
+    * other address is the kernel's. */
+   host::kernel_config.prompt = 0;
+   host::kernel_config.reuse = true;
+   {
+      Driver driver;
+      Device &dev = driver.dev;
+      dev.pagingOnGpu = true;
+      constexpr uint64_t BYTES = 7 * 65536; /* of which there is nothing else to be used again */
+      for (const uint64_t alignment : {4096u, 65536u}) {
+         RuntimeResource *p = nullptr, *next = nullptr;
+         uint8_t *cpu = nullptr;
+         HOST_CHECK(runtime_memory_create(&dev, BYTES, alignment, 0, &p) == S_OK);
+         const uint64_t address = runtime_memory_address(p), frees = host::kernel_counters.frees;
+         host::kernel_config.fail = [](KernelCall c) { return c == KernelCall::CpuWait; };
+         HOST_CHECK(runtime_destroy(p) == S_OK && host::kernel_counters.frees == frees);
+         HOST_CHECK(host::kernel_counters.allocations == host::kernel_counters.destroyed);
+         host::kernel_config.fail = nullptr;
+         HOST_CHECK(runtime_memory_create(&dev, BYTES, alignment, 0, &next) == S_OK);
+         HOST_CHECK((runtime_memory_address(next) == address) == (alignment == 4096));
+         HOST_CHECK(runtime_memory_map(next, &cpu) == S_OK && driver.reached.size() == 1);
+         HOST_CHECK(driver.reached.count(runtime_memory_address(next)) && runtime_destroy(next) == S_OK);
+         D3DDDICB_FREEGPUVIRTUALADDRESS range = {};
+         range.BaseAddress = address;
+         range.Size = BYTES;
+         HOST_CHECK(alignment == 4096 || driver.callbacks.pfnFreeGpuVirtualAddressCb(&driver, &range) == S_OK);
+      }
+   }
+   host::kernel_config = {};
+}
+
 int main()
 {
    submit_contract();
@@ -552,6 +691,8 @@ int main()
    address_contract();
    residency_contract();
    own_memory_contract();
+   gate_contract();
+   driver_gate_contract();
    puts("PASS: host queue, paging and residency failures leave their previous state intact");
    return 0;
 }

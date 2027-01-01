@@ -83,6 +83,11 @@ static HRESULT rt_trace(RuntimeResource *p, unsigned stage, HRESULT hr, uint64_t
    return hr;
 }
 
+static bool is_removal(HRESULT hr)
+{
+   return hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
 static VkResult vk_result(RuntimeResource *p, HRESULT hr)
 {
    if (SUCCEEDED(hr))
@@ -92,8 +97,7 @@ static VkResult vk_result(RuntimeResource *p, HRESULT hr)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (hr == D3DDDIERR_OUTOFVIDEOMEMORY)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   if (hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED ||
-       hr == DXGI_ERROR_DEVICE_RESET)
+   if (is_removal(hr))
       return VK_ERROR_DEVICE_LOST;
    return VK_ERROR_UNKNOWN;
 }
@@ -120,11 +124,12 @@ static HRESULT wait_paging(const D3DDDI_DEVICECALLBACKS &cb, HANDLE device, D3DK
 }
 
 /* Waits until the paging queue is through with the allocation. That is for the
- * CPU, and for what ends its use; the GPU can wait by itself. */
+ * CPU, and for what ends its use; the GPU can wait by itself. Also if there is
+ * nothing to wait for, this is where a device turns out to be gone. */
 static HRESULT finish_paging(RuntimeResource *p)
 {
-   if (!p->paging) return S_OK;
-   const HRESULT hr = rt_trace(p, 3, wait_paging(p->callbacks, p->device, p->fence, p->fence_value, p->paging), p->paging);
+   const HRESULT hr = wait_paging(p->callbacks, p->device, p->fence, p->fence_value, p->paging);
+   if (p->paging || FAILED(hr)) rt_trace(p, 3, hr, p->paging);
    if (SUCCEEDED(hr)) p->paging = 0;
    return hr;
 }
@@ -133,7 +138,9 @@ static HRESULT finish_paging(RuntimeResource *p)
  * on. With `cpu`, or if the GPU cannot wait for it, it is there right now. */
 static HRESULT page_in(Device *dev, RuntimeResource *p, bool cpu)
 {
-   if (!dev->pagingOnGpu || cpu) return finish_paging(p);
+   const UINT64 done = dev->pagingFenceValue ? *dev->pagingFenceValue : 0;
+   const bool gone = done == UINT64_MAX || p->paging == UINT64_MAX; /* see wait_paging() */
+   if (!dev->pagingOnGpu || cpu || gone) return finish_paging(p);
    if (p->paging > dev->pagingWanted) dev->pagingWanted = p->paging;
    return S_OK;
 }
@@ -345,9 +352,14 @@ static HRESULT end_owner(RuntimeResource *p, bool pending)
    AcquireSRWLockExclusive(&p->lock);
    HRESULT hr = p->cleanup_error;
    /* Whatever has used it is done, and so is this, unless nobody ever has. If
-    * it cannot be waited for, the kernel drops what it has not done yet. */
-   if (!pending && !p->dead)
-      finish_paging(p);
+    * it cannot be waited for, the paging queue may still be going to map what
+    * is there. Windows is documented to ignore that once the address has been
+    * freed, but a range which nobody gets any more costs less than relying on
+    * it. Nothing is to come any more on a device which is gone. */
+   if (!pending && !p->dead) {
+      const HRESULT paged = finish_paging(p);
+      pending = FAILED(paged) && !is_removal(paged);
+   }
    p->dead = true;
    /* Order matters: release this device's GPU addresses, drop the CPU lock,
     * and only then return the allocation to the runtime. */
@@ -905,7 +917,7 @@ HRESULT runtime_memory_create(Device *dev, uint64_t bytes, uint64_t alignment, u
    hr = cleanup_failed_create(p, hr);
    if (hr == E_OUTOFMEMORY || hr == D3DDDIERR_OUTOFVIDEOMEMORY)
       return E_OUTOFMEMORY;
-   if (hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+   if (is_removal(hr))
       return hr;
    /* The system does not do it like this. NVK has another way to ask. */
    trace(TGD3D_TRACE_RUNTIME_MEMORY, hr, UINT64_C(15) << 32, bytes);
