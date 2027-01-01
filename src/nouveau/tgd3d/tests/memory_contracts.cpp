@@ -36,12 +36,14 @@ struct Block {
    uint64_t address = 0;
    uint32_t kind = 0;
    unsigned resident = 0, locks = 0;
+   uint64_t paged = 0; /* the last thing the paging queue has to do with it */
    bool offered = false;
 };
 struct State {
    /* A letter for each callback: Allocate, make Resident, reserVe an address,
-    * Map, Wait for the paging queue, Lock, Unlock, Free an address,
-    * Deallocate. Evict, Offer and reClaim are the same for all memory. */
+    * Map, Wait for the paging queue, or let the GPU do that, Lock, Unlock,
+    * Evict, Free an address, Deallocate. Offer and reClaim are the same for
+    * all memory. */
    std::string calls;
    char failing = 0;
    HRESULT failure = E_OUTOFMEMORY;
@@ -52,7 +54,7 @@ struct State {
    std::map<D3DKMT_HANDLE, Block> blocks;
    std::map<uint64_t, uint64_t> ranges;
    D3DKMT_HANDLE lastHandle = 0x500;
-   uint64_t next = FIRST + PIECE, paging = 0, lastPaging = 0, render = 0;
+   uint64_t next = FIRST + PIECE, paging = 0, lastPaging = 0, gated = 0, render = 0;
    unsigned errors = 0;
    HRESULT error = S_OK;
 
@@ -67,14 +69,17 @@ struct State {
    std::string take() { return std::exchange(calls, {}); }
 } s;
 
-HRESULT page(uint64_t *fence)
+HRESULT page(Block &b, uint64_t *fence)
 {
    if (!s.calls.empty() && std::strchr(s.atOnce, s.calls.back())) { *fence = 0; return S_OK; }
-   *fence = ++s.lastPaging;
+   *fence = b.paged = ++s.lastPaging;
    if (s.pending) return E_PENDING;
    s.paging = s.lastPaging;
    return S_OK;
 }
+/* Nobody touches what the paging queue is not done with. Only what cannot be
+ * waited for is given back nevertheless. */
+bool settled(const Block &b) { return s.paging >= b.paged; }
 
 Block &block_at(uint64_t address)
 {
@@ -120,7 +125,7 @@ void init(Device *dev, Adapter *adapter, UINT version)
    cb.pfnDeallocateCb = [](HANDLE d, const D3DDDICB_DEALLOCATE *a) APIENTRY -> HRESULT {
       CHECK(d == h<HANDLE>(0x1000) && !a->hResource && a->NumAllocations == 1);
       const Block &b = s.blocks.at(a->HandleList[0]);
-      CHECK(!b.locks);
+      CHECK(!b.locks && (settled(b) || s.failing == 'W'));
       for (const auto &o : s.buffers) CHECK(!o.second || o.second != b.address); // They go before it.
       if (s.fails('D')) return s.failure;
       s.blocks.erase(a->HandleList[0]); return S_OK;
@@ -129,7 +134,13 @@ void init(Device *dev, Adapter *adapter, UINT version)
       CHECK(a->hPagingQueue == 0x40 && a->NumAllocations == 1 && !a->Flags.MustSucceed);
       Block &b = s.blocks.at(a->AllocationList[0]); CHECK(!b.resident && !b.offered);
       if (s.fails('R')) return s.failure;
-      ++b.resident; return page(&a->PagingFenceValue);
+      ++b.resident; return page(b, &a->PagingFenceValue);
+   };
+   cb.pfnEvictCb = [](HANDLE, D3DDDICB_EVICT *a) APIENTRY -> HRESULT {
+      CHECK(a->NumAllocations == 1);
+      Block &b = s.blocks.at(a->AllocationList[0]); CHECK(b.resident == 1 && !b.offered && settled(b));
+      if (s.fails('E')) return s.failure;
+      --b.resident; a->NumBytesToTrim = 0; return S_OK;
    };
    cb.pfnReserveGpuVirtualAddressCb = [](HANDLE d, D3DDDI_RESERVEGPUVIRTUALADDRESS *a) APIENTRY -> HRESULT {
       CHECK(d == h<HANDLE>(0x1000) && !a->hAdapter && !a->BaseAddress && a->Size);
@@ -154,11 +165,12 @@ void init(Device *dev, Adapter *adapter, UINT version)
       b.address = s.answer ? s.answer : a->BaseAddress ? a->BaseAddress : s.next + 4096;
       if (!a->BaseAddress) s.next += b.cpu.size() + PIECE;
       b.kind = a->DriverProtection;
-      a->VirtualAddress = b.address; return page(&a->PagingFenceValue);
+      a->VirtualAddress = b.address; return page(b, &a->PagingFenceValue);
    };
    cb.pfnFreeGpuVirtualAddressCb = [](HANDLE, const D3DDDICB_FREEGPUVIRTUALADDRESS *a) APIENTRY -> HRESULT {
       const auto r = s.ranges.find(a->BaseAddress); // What is mapped anywhere else goes with its allocation.
       CHECK(r != s.ranges.end() && r->second == a->BaseAddress + a->Size);
+      for (const auto &b : s.blocks) CHECK(b.second.address < r->first || b.second.address >= r->second || settled(b.second) || s.failing == 'W');
       if (s.fails('F')) return s.failure;
       s.ranges.erase(r); return S_OK;
    };
@@ -167,8 +179,14 @@ void init(Device *dev, Adapter *adapter, UINT version)
       if (s.fails('W')) return s.failure;
       s.paging = std::max(s.paging, a->FenceValueArray[0]); return S_OK;
    };
+   cb.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE d, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *a) APIENTRY -> HRESULT {
+      CHECK(d == h<HANDLE>(0x1000) && a->hContext == h<HANDLE>(0x2000) && a->ObjectCount == 1 && a->ObjectHandleArray[0] == 0x41);
+      const UINT64 value = a->MonitoredFenceValueArray[0]; CHECK(value <= s.lastPaging && value > s.paging && value > s.gated);
+      if (s.fails('G')) return s.failure;
+      s.gated = value; return S_OK;
+   };
    cb.pfnLock2Cb = [](HANDLE, D3DDDICB_LOCK2 *a) APIENTRY -> HRESULT {
-      Block &b = s.blocks.at(a->hAllocation); CHECK(!b.locks && !b.offered);
+      Block &b = s.blocks.at(a->hAllocation); CHECK(!b.locks && !b.offered && settled(b));
       if (s.fails('L')) return s.failure;
       ++b.locks; a->pData = b.cpu.data(); return S_OK;
    };
@@ -178,15 +196,17 @@ void init(Device *dev, Adapter *adapter, UINT version)
    };
    cb.pfnOfferAllocationsCb = [](HANDLE, const D3DDDICB_OFFERALLOCATIONS *a) APIENTRY -> HRESULT {
       for (UINT i = 0; i < a->NumAllocations; ++i) {
-         Block &b = s.blocks.at(a->HandleList[i]); CHECK(!b.locks && !b.offered); b.offered = true;
+         Block &b = s.blocks.at(a->HandleList[i]); CHECK(!b.locks && !b.offered && settled(b)); b.offered = true;
       }
       return S_OK;
    };
    cb.pfnReclaimAllocations2Cb = [](HANDLE, D3DDDICB_RECLAIMALLOCATIONS2 *a) APIENTRY -> HRESULT {
+      HRESULT hr = S_OK;
       for (UINT i = 0; i < a->NumAllocations; ++i) {
          Block &b = s.blocks.at(a->HandleList[i]); CHECK(b.offered); b.offered = false; a->pDiscarded[i] = FALSE;
+         hr = page(b, &a->PagingFenceValue);
       }
-      return page(&a->PagingFenceValue);
+      return hr;
    };
 
    dev->vk.CreateBuffer = [](VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *out) VKAPI_CALL {
@@ -270,11 +290,12 @@ void callback_contract()
    Adapter adapter; Device dev; init(&dev, &adapter, D3D11_1_DDI_INTERFACE_VERSION);
    RuntimeResource *p = nullptr;
    const auto create = [&](uint64_t alignment, uint64_t bytes = 70000) { return runtime_memory_create(&dev, bytes, alignment, KIND, &p); };
-   for (const bool pending : {true, false}) for (const uint64_t alignment : {256u, 4096u, 8192u, 65536u, 1u << 21}) {
-      s.pending = pending;
+   for (const unsigned mode : {0, 1, 2, 3}) for (const uint64_t alignment : {256u, 4096u, 8192u, 65536u, 1u << 21}) {
+      s.pending = mode & 1; dev.pagingOnGpu = mode & 2;
       const bool reserved = alignment > 4096;
-      const std::string wait = pending ? "W" : "";
-      CHECK(create(alignment) == S_OK && s.take() == (reserved ? "ARVM" : "ARM") + wait);
+      const std::string cpu_waits = mode == 1 ? "W" : "", gpu_waits = mode == 3 ? "G" : "";
+      CHECK(create(alignment) == S_OK && s.take() == (reserved ? "ARVM" : "ARM") + cpu_waits);
+      CHECK(gate_paging(&dev) == S_OK && s.take() == gpu_waits && !dev.pagingWanted);
       const uint64_t address = runtime_memory_address(p);
       const Block &b = block_at(address);
       CHECK(b.cpu.size() == 73728 && b.kind == KIND && b.resident == 1 && s.blocks.size() == 1);
@@ -286,14 +307,18 @@ void callback_contract()
       }
       // The CPU reaches it once somebody wants to.
       uint8_t *cpu = nullptr;
-      CHECK(runtime_memory_map(p, &cpu) == S_OK && cpu == b.cpu.data() && s.take() == "L");
+      CHECK(runtime_memory_map(p, &cpu) == S_OK && cpu == b.cpu.data() && s.take() == (mode == 3 ? "WL" : "L"));
       CHECK(runtime_memory_map(p, &cpu) == S_OK && cpu == b.cpu.data() && s.take().empty());
       CHECK(runtime_destroy(p) == S_OK && s.take() == (reserved ? "FUD" : "UD") && s.blocks.empty() && s.ranges.empty());
    }
-   s.pending = true;
+   s.pending = true; dev.pagingOnGpu = false;
    for (const char *call : {"R", "M"}) { // Then the other one is what counts.
       s.atOnce = call;
       CHECK(create(4096) == S_OK && s.take() == "ARMW" && s.paging == s.lastPaging && runtime_destroy(p) == S_OK && s.take() == "D");
+      dev.pagingOnGpu = true;
+      CHECK(create(4096) == S_OK && s.take() == "ARM" && dev.pagingWanted == s.lastPaging && s.paging < s.lastPaging);
+      CHECK(runtime_destroy(p) == S_OK && s.take() == "WD" && s.paging == s.lastPaging && gate_paging(&dev) == S_OK && s.take().empty());
+      dev.pagingOnGpu = false;
    }
    s.atOnce = "";
    for (const uint64_t bytes : {uint64_t(0), uint64_t(TG_GPU_MEMORY_BUDGET_BYTES) + 1, ~uint64_t(0)})
@@ -318,7 +343,7 @@ void callback_contract()
    s.failing = 'D'; s.failure = E_FAIL;
    { const auto map = dev.kt.pfnMapGpuVirtualAddressCb;
      dev.kt.pfnMapGpuVirtualAddressCb = [](HANDLE, D3DDDI_MAPGPUVIRTUALADDRESS *) APIENTRY -> HRESULT { return E_OUTOFMEMORY; };
-     CHECK(create(4096) == D3DDDIERR_DEVICEREMOVED && !p && s.take() == "ARD" && s.blocks.size() == 1);
+     CHECK(create(4096) == D3DDDIERR_DEVICEREMOVED && !p && s.take() == "ARWD" && s.blocks.size() == 1);
      dev.kt.pfnMapGpuVirtualAddressCb = map; s.blocks.clear(); }
    s.failing = 0;
    // Not where it was to be, or where NVK has something: that is no address.
@@ -333,13 +358,122 @@ void callback_contract()
    for (const uint64_t answer : {uint64_t(0), FIRST + 4096}) {
       s.reserved = answer; dev.ownMemory = true;
       CHECK(create(65536) == S_FALSE && !p && s.blocks.empty() && s.ranges.empty() && !dev.ownMemory);
-      CHECK(s.take() == "ARVFD");
+      CHECK(s.take() == "ARVWFD");
    }
    s.reserved = ~UINT64_C(0); dev.ownMemory = true;
    // A device which is gone releases whoever waits.
    s.paging = UINT64_MAX;
    CHECK(create(4096) == D3DDDIERR_DEVICEREMOVED && !p && s.take() == "ARMD" && s.blocks.empty() && dev.ownMemory);
    s.paging = 0;
+   dev.vkdev = VK_NULL_HANDLE; runtime_device_destroy(&dev);
+}
+
+/* The GPU waits for the paging queue instead of the CPU: once for everything
+ * there has been since the last submission. */
+void paging_contract()
+{
+   Adapter adapter; Device dev; init(&dev, &adapter, D3D11_1_DDI_INTERFACE_VERSION);
+   dev.pagingOnGpu = true;
+   RuntimeResource *p[4] = {};
+   uint8_t *cpu = nullptr;
+   uint64_t bytes = 0;
+   for (RuntimeResource *&one : p) CHECK(runtime_memory_create(&dev, 70000, 65536, KIND, &one) == S_OK && s.take() == "ARVM");
+   CHECK(dev.pagingWanted == s.lastPaging && !s.paging && !dev.stats.submission);
+   CHECK(gate_paging(&dev) == S_OK && s.take() == "G" && s.gated == s.lastPaging && !dev.pagingWanted);
+   CHECK(dev.stats.submission == FrameStats::PAGING && gate_paging(&dev) == S_OK && s.take().empty());
+
+   // The CPU has to, before it gets to one or somebody takes it away. It does
+   // so for that one only.
+   CHECK(runtime_memory_map(p[0], &cpu) == S_OK && s.take() == "WL" && s.paging == 2);
+   CHECK(runtime_evict(p[1], &bytes) == S_OK && s.take() == "WE" && bytes == 73728 && s.paging == 4);
+   CHECK(runtime_offer(&dev, &p[2], 1, D3DDDI_OFFER_PRIORITY_NORMAL) == S_OK && s.take() == "W" && s.paging == 6);
+   CHECK(runtime_destroy(p[3]) == S_OK && s.take() == "WFD" && s.paging == 8 && s.blocks.size() == 3);
+   CHECK(runtime_reclaim(&dev, &p[2], 1, nullptr) == S_OK && s.take() == "W");
+
+   // What has been evicted is brought back for the GPU as well, unless the CPU
+   // could be writing there.
+   for (const bool locked : {false, true}) {
+      if (locked) CHECK(runtime_memory_map(p[1], &cpu) == S_OK && s.take() == "WL");
+      CHECK(runtime_evict(p[1], &bytes) == S_OK && s.take() == (locked ? "E" : "") && bytes == (locked ? 73728u : 0u));
+      runtime_use(&dev, p[1]); runtime_use(&dev, p[0]);
+      CHECK(prepare_resource_residency(&dev) == S_OK && s.take() == (locked ? "RW" : "R") && !dev.usedAbsent);
+      CHECK(dev.pagingWanted == (locked ? 0 : s.lastPaging) && gate_paging(&dev) == S_OK && s.take() == (locked ? "" : "G"));
+      runtime_use(&dev, p[1]); CHECK(!dev.usedAbsent);
+   }
+
+   // By then the paging queue may be done.
+   const auto create = [&] { s.take(); return runtime_memory_create(&dev, 70000, 4096, KIND, &p[3]); };
+   dev.stats.submission = 0;
+   CHECK(create() == S_OK && s.take() == "ARM"); s.paging = s.lastPaging;
+   CHECK(gate_paging(&dev) == S_OK && s.take().empty() && !dev.pagingWanted && !dev.stats.submission);
+   CHECK(runtime_destroy(p[3]) == S_OK && s.take() == "D");
+
+   // What is there at once does not make up for what is not.
+   RuntimeResource *other = nullptr;
+   CHECK(create() == S_OK && s.take() == "ARM" && dev.pagingWanted == s.lastPaging);
+   s.atOnce = "RM";
+   CHECK(runtime_memory_create(&dev, 70000, 4096, KIND, &other) == S_OK && s.take() == "ARM" && dev.pagingWanted == s.lastPaging);
+   CHECK(runtime_memory_map(other, &cpu) == S_OK && s.take() == "L" && s.paging < s.lastPaging);
+   s.atOnce = "";
+   CHECK(gate_paging(&dev) == S_OK && s.take() == "G" && s.gated == s.lastPaging);
+   CHECK(runtime_destroy(other) == S_OK && s.take() == "UD" && runtime_destroy(p[3]) == S_OK && s.take() == "WD");
+   dev.stats.submission = 0;
+
+   // What the CPU could not wait for is as before, and it has to wait again.
+   CHECK(create() == S_OK && s.take() == "ARM" && gate_paging(&dev) == S_OK && s.take() == "G");
+   s.failing = 'W'; s.failure = E_OUTOFMEMORY;
+   for (unsigned i = 0; i < 2; ++i) {
+      CHECK(runtime_memory_map(p[3], &cpu) == E_OUTOFMEMORY && s.take() == "W");
+      CHECK(runtime_evict(p[3], &bytes) == E_OUTOFMEMORY && s.take() == "W" && !bytes);
+      CHECK(runtime_offer(&dev, &p[3], 1, D3DDDI_OFFER_PRIORITY_NORMAL) == E_OUTOFMEMORY && s.take() == "W");
+   }
+   s.failing = 0;
+   CHECK(runtime_memory_map(p[3], &cpu) == S_OK && s.take() == "WL");
+   CHECK(runtime_evict(p[3], &bytes) == S_OK && s.take() == "E" && bytes == 73728);
+   runtime_use(&dev, p[3]); s.failing = 'W';
+   for (const char *calls : {"RW", "W"}) // It is on its way, but not there yet.
+      CHECK(prepare_resource_residency(&dev) == E_OUTOFMEMORY && s.take() == calls && dev.usedAbsent);
+   s.failing = 0;
+   CHECK(prepare_resource_residency(&dev) == S_OK && s.take() == "W" && !dev.usedAbsent && !dev.pagingWanted);
+   CHECK(runtime_destroy(p[3]) == S_OK && s.take() == "UD");
+   // NVK maps some of it, and the CPU has waited by then.
+   CHECK(runtime_private_create(&dev, {h<HANDLE>(7)}, 5000, &other) == S_OK && s.take() == "ARW" && !dev.pagingWanted);
+   CHECK(runtime_destroy(other) == S_OK && s.take() == "D");
+   // Nobody waits if the GPU may never get through with its work there. What
+   // becomes of the memory is up to the system then.
+   dev.kt.pfnDeallocate2Cb = [](HANDLE, const D3DDDICB_DEALLOCATE2 *a) APIENTRY -> HRESULT {
+      CHECK(a->NumAllocations == 1 && !a->Flags.Value && s.blocks.erase(a->HandleList[0]) == 1);
+      s.calls += 'd'; return S_OK;
+   };
+   ImageStorage image;
+   CHECK(runtime_memory_create(&dev, 70000, 4096, KIND, &image.runtime) == S_OK && s.take() == "ARM" && s.paging < s.lastPaging);
+   park_image(&dev, image); CHECK(!image.runtime && dev.parkedImages && s.take() == "d" && !s.errors);
+   release_parked_images(&dev); CHECK(!dev.parkedImages && s.take().empty() && !s.errors);
+   dev.kt.pfnDeallocate2Cb = nullptr;
+   CHECK(gate_paging(&dev) == S_OK && s.take() == "G"); dev.stats.submission = 0;
+
+   // If the GPU cannot, the CPU does. If nobody can, it stays like that.
+   CHECK(create() == S_OK && s.take() == "ARM");
+   s.failing = 'G'; s.failure = E_INVALIDARG;
+   CHECK(gate_paging(&dev) == S_OK && s.take() == "GW" && !dev.pagingWanted && s.paging == s.lastPaging && !dev.stats.submission);
+   CHECK(runtime_destroy(p[3]) == S_OK && create() == S_OK && s.take() == "ARM");
+   dev.kt.pfnWaitForSynchronizationObjectFromCpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *) APIENTRY -> HRESULT {
+      s.calls += 'W'; return E_OUTOFMEMORY;
+   };
+   for (unsigned i = 0; i < 2; ++i) CHECK(gate_paging(&dev) == E_OUTOFMEMORY && s.take() == "GW" && dev.pagingWanted == s.lastPaging);
+   s.failing = 0; CHECK(gate_paging(&dev) == S_OK && s.take() == "G" && !dev.pagingWanted);
+
+   // A device which is gone releases whoever waits. That is noticed now.
+   s.paging = UINT64_MAX;
+   CHECK(runtime_destroy(p[3]) == S_OK && create() == S_OK && s.take() == "ARM");
+   CHECK(gate_paging(&dev) == D3DDDIERR_DEVICEREMOVED && s.take().empty() && dev.pagingWanted == s.lastPaging);
+   CHECK(runtime_memory_map(p[3], &cpu) == D3DDDIERR_DEVICEREMOVED && s.take().empty());
+   CHECK(runtime_destroy(p[3]) == S_OK && s.take() == "D");
+   s.paging = s.lastPaging; dev.pagingWanted = UINT64_MAX;
+   CHECK(gate_paging(&dev) == D3DDDIERR_DEVICEREMOVED && s.take().empty());
+   dev.pagingWanted = 0;
+   for (unsigned i = 0; i < 3; ++i) CHECK(runtime_destroy(p[i]) == S_OK);
+   CHECK(s.blocks.empty() && s.ranges.empty() && !s.errors);
    dev.vkdev = VK_NULL_HANDLE; runtime_device_destroy(&dev);
 }
 
@@ -356,8 +490,10 @@ void done(Device &dev)
 
 void buffer_contract()
 {
-   for (const UINT version : {UINT(D3D9_RUNTIME_INTERFACE), UINT(D3D11_1_DDI_INTERFACE_VERSION)}) {
+   /* Who waits for new images makes no difference here. */
+   for (const bool gpu : {false, true}) for (const UINT version : {UINT(D3D9_RUNTIME_INTERFACE), UINT(D3D11_1_DDI_INTERFACE_VERSION)}) {
       Adapter adapter; Device dev; init(&dev, &adapter, version);
+      dev.pagingOnGpu = gpu;
       Slice a, b, c;
       CHECK(slice_alloc(&dev, 1000, 256, &a) == S_OK && s.take() == "ARMWL");
       CHECK(slice_alloc(&dev, 2000, 256, &b) == S_OK && b.chunk == a.chunk && s.take().empty()); // One allocation for many.
@@ -490,10 +626,11 @@ void missing_buffer_contract()
 
 void image_contract()
 {
-   for (const UINT version : {UINT(D3D10_0_7_DDI_INTERFACE_VERSION), UINT(D3D11_1_DDI_INTERFACE_VERSION)}) {
+   for (const bool gpu : {false, true}) for (const UINT version : {UINT(D3D10_0_7_DDI_INTERFACE_VERSION), UINT(D3D11_1_DDI_INTERFACE_VERSION)}) {
       const bool offered = version == D3D11_1_DDI_INTERFACE_VERSION; // Each image is an allocation the runtime can offer.
       for (const uint64_t alignment : {uint64_t(4096), uint64_t(1) << 17}) {
          Adapter adapter; Device dev; init(&dev, &adapter, version);
+         dev.pagingOnGpu = gpu;
          D3D10DDI_DEVICEFUNCS table = {}; resource_fill_table(&table);
          D3D10DDI_MIPINFO mip = {65, 17, 1, 65, 17, 1};
          D3D10DDIARG_CREATERESOURCE desc = {};
@@ -508,7 +645,7 @@ void image_contract()
             res[i] = reinterpret_cast<Resource *>(storage[i]);
          };
          s.alignment = alignment;
-         const std::string made = alignment > 4096 ? "ARVMW" : "ARMW", gone = alignment > 4096 ? "FD" : "D";
+         const std::string made = std::string(alignment > 4096 ? "ARVM" : "ARM") + (gpu ? "" : "W"), gone = alignment > 4096 ? "FD" : "D";
          create(0); CHECK(!s.errors && s.take() == made && s.images.size() == 1 && !s.memories && !s.bound);
          create(1); CHECK(!s.errors && s.take() == made && s.images.size() == 2);
          // Each has one place in the list of what waits for the GPU, and one if its memory has an owner.
@@ -520,6 +657,7 @@ void image_contract()
          }
          CHECK(dev.stats.nativeMemories == 2 && !dev.stats.otherMemories && dev.chunks.size() == (offered ? 0u : 2u));
          CHECK(!dev.frame.chunkCreate); // That is the number of those for buffers.
+         CHECK(dev.pagingWanted == (gpu ? s.lastPaging : 0) && gate_paging(&dev) == S_OK && s.take() == (gpu ? "G" : "")); s.paging = s.lastPaging;
          // The memory stays for as long as the GPU may be at work there.
          dev.submitted = 7; res[0]->storage.lastUse = 7; res[1]->storage.lastUse = 6; s.render = 6; retire(&dev);
          table.pfnDestroyResource({&dev}, {res[1]});
@@ -531,7 +669,7 @@ void image_contract()
 
          // Without memory there is no image, but the device is as before.
          for (const char step : {'A', 'R', 'V', 'M', 'W'}) {
-            if (step == 'V' && alignment <= 4096) continue;
+            if ((step == 'V' && alignment <= 4096) || (step == 'W' && gpu)) continue;
             s.failing = step; s.failure = E_OUTOFMEMORY; create(0); s.failing = 0;
             CHECK(s.errors == 1 && s.error == E_OUTOFMEMORY && SUCCEEDED(dev.lost) && !dev.resources && s.images.empty() && s.blocks.empty());
             CHECK(s.ranges.empty() && dev.chunks.empty() && !dev.unqueuedDeferredHandles && dev.ownMemory && !s.memories && !dev.deferredReserved);
@@ -567,9 +705,10 @@ void memory_contracts()
 {
    usable_contract();
    callback_contract();
+   paging_contract();
    buffer_contract();
    missing_buffer_contract();
    image_contract();
-   std::puts("PASS: buffers and images in memory of tgd3d's own: order and arguments of the callbacks, one wait, every failure, "
-             "what NVK gets a name for and when, memory in use, and NVK's memory where that is needed (CPU control)");
+   std::puts("PASS: buffers and images in memory of tgd3d's own: order and arguments of the callbacks, one wait of the CPU's or the GPU's, "
+             "every failure, what NVK gets a name for and when, memory in use, and NVK's memory where that is needed (CPU control)");
 }

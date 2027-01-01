@@ -937,7 +937,7 @@ struct FrameStats {
    uint32_t nativeCopies = 0, otherCopies = 0; /* by the copy engine with words from here, and by NVK; also fills */
    uint32_t nativeMemories = 0, otherMemories = 0; /* allocated and mapped from here, and by NVK; also its buffers */
    uint32_t parts = 0, submission = 0; /* submitted without a command buffer, and what NVK did about it */
-   enum : uint32_t { NVK = 1, PREPARED = 2, ONE_CONTEXT = 4 };
+   enum : uint32_t { NVK = 1, PREPARED = 2, ONE_CONTEXT = 4, PAGING = 8 };
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
    uint64_t backpressureNs = 0;
 };
@@ -1065,6 +1065,11 @@ struct Device : DeviceSlot {
    const volatile UINT64 *runtimeFenceValue = nullptr;
    D3DKMT_HANDLE pagingQueue = 0, pagingFence = 0;
    const volatile UINT64 *pagingFenceValue = nullptr;
+   /* If all work comes after what is in the runtime's context, a wait there is
+    * enough for memory which has just been mapped or made resident. This is
+    * the value it has to wait for, zero if it has done so: gate_paging(). */
+   bool pagingOnGpu = false;
+   uint64_t pagingWanted = 0;
    /* Set with the first runtime allocation evicted or offered: from then on
     * every use looks whether its allocation is one of those, see buffer_use()
     * and image_use(). `usedAbsent` lists the ones the recording uses. */
@@ -1574,9 +1579,11 @@ void runtime_device_destroy(Device *dev);
 HRESULT runtime_private_create(Device *dev, D3D10DDI_HRTRESOURCE resource,
                                 uint64_t bytes, RuntimeResource **out);
 /* An allocation at an address of its own, resident, for page table entries of
- * this kind. NVK has nothing to do with it. S_FALSE if it is to do that
- * instead: always if runtime_memory_usable() was false for Device::ownMemory,
- * and from the first time on that the system refuses to do it like this. */
+ * this kind. The GPU can use it from the next submission on, and the CPU after
+ * runtime_memory_map(). NVK has nothing to do with it. S_FALSE if it is to do
+ * that instead: always if runtime_memory_usable() was false for
+ * Device::ownMemory, and from the first time on that the system refuses to do
+ * it like this. */
 bool runtime_memory_usable(const Device *dev);
 HRESULT runtime_memory_create(Device *dev, uint64_t bytes, uint64_t alignment, uint32_t kind, RuntimeResource **out);
 uint64_t runtime_memory_address(const RuntimeResource *resource);
@@ -1594,6 +1601,9 @@ struct ResidencyRestore {
    uint64_t ticks = 0;
 };
 HRESULT prepare_resource_residency(Device *dev, ResidencyRestore *restore = nullptr);
+/* Lets the GPU wait for Device::pagingWanted before anything which comes next,
+ * in particular the submission or Present which is about to follow. */
+HRESULT gate_paging(Device *dev);
 HRESULT trim_residency_for_allocation(Device *dev, RuntimeResource *exclude,
                                      uint64_t requested, uint64_t *released);
 HRESULT runtime_offer(Device *dev, RuntimeResource *const *resources, UINT count,

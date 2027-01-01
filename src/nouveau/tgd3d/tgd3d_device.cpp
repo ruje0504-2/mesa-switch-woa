@@ -381,6 +381,7 @@ HRESULT initialize_graphics_device(Device *dev, bool use_runtime_queue, bool all
       stage = 3;
       trace(TGD3D_TRACE_DEVICE_STAGE, E_PENDING, stage, identity);
       hr = sync_create(dev);
+      dev->pagingOnGpu = (dev->oneContext || dev->runtimeIngress) && gm20b_requested(L"TGD3D_GM20B_PAGING");
       trace(TGD3D_TRACE_DEVICE_STAGE, hr, stage, identity);
    }
    if (SUCCEEDED(hr)) {

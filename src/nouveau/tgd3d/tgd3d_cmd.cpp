@@ -991,11 +991,13 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       if (FAILED(dev->lost))
          return dev->lost;
       /* Restore evicted backing before either queue can execute this batch.
-       * Paging completion is independent of, and cannot advance, the render fence. */
+       * Paging completion is independent of, and cannot advance, the render fence.
+       * New memory may be on its way as well: nothing behind this gets ahead of it. */
       const bool timing = trace_timing_enabled();
       ResidencyRestore restore;
       const uint64_t restoreBegin = timing ? qpc_now() : 0;
-      const HRESULT residency = prepare_resource_residency(dev, timing ? &restore : nullptr);
+      HRESULT residency = prepare_resource_residency(dev, timing ? &restore : nullptr);
+      if (SUCCEEDED(residency)) residency = gate_paging(dev);
       const uint64_t restoreEnd = timing ? qpc_now() : 0;
       if (FAILED(residency)) {
          TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
@@ -1147,9 +1149,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->vk.NativeMemory && (dev->stats.nativeMemories || dev->stats.otherMemories))
             trace(TGD3D_TRACE_GM20B_MEMORY, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativeMemories) << 32) | dev->stats.otherMemories);
-         if (dev->nativeQueue.context || dev->oneContext)
+         if (dev->nativeQueue.context || dev->oneContext || dev->stats.submission)
             trace(TGD3D_TRACE_GM20B_SUBMIT, result == VK_SUCCESS ? S_OK : E_FAIL, value,
-                  (uint64_t(dev->stats.parts) << 32) | (native ? dev->stats.submission : FrameStats::NVK) |
+                  (uint64_t(dev->stats.parts) << 32) | dev->stats.submission | (native ? 0u : FrameStats::NVK) |
                   (dev->oneContext ? FrameStats::ONE_CONTEXT : 0u));
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
@@ -1163,6 +1165,10 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       dev->stats.parts = dev->stats.submission = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
+   } else if (FAILED(gate_paging(dev))) {
+      /* What is presented now may be there only since a moment ago. */
+      TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
+      return dev->lost;
    }
    /* Every submission, including upload/readback-triggered ones, must be
     * visible to subsequent runtime signals and waits, even if the optional

@@ -86,6 +86,8 @@ template<typename Device> bool native_submits(const Device *, long) { return fal
 /* Does the GPU work for it in the context with which the runtime presents? */
 template<typename Device> auto one_context(const Device *dev, int) -> decltype(bool(dev->oneContext)) { return dev->oneContext; }
 template<typename Device> bool one_context(const Device *, long) { return false; }
+template<typename Device> auto pages(const Device *dev, int) -> decltype(bool(dev->pagingOnGpu)) { return dev->pagingOnGpu; }
+template<typename Device> bool pages(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -183,6 +185,7 @@ protected:
       native_.maps |= native_maps(dev, 0);
       native_.submits |= native_submits(dev, 0);
       native_.one_context |= one_context(dev, 0);
+      native_.pages |= pages(dev, 0);
       native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
@@ -236,16 +239,17 @@ private:
       std::vector<std::pair<Box, Box>> boxes; /* from and to, one per layer; memory leaves its box empty */
    };
    using Change = std::pair<uint16_t, uint32_t>; /* method, value */
+   struct Use { uint32_t allocation; const char *what; };
    struct Exec {
       uint64_t submission;
       bool continues = false; /* the one before, with the state which that has left */
       std::vector<nvk_stream_push> pushes;
       std::vector<std::vector<uint32_t>> words;
+      std::vector<Use> used;
    };
    static void exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count);
    void exec(Exec &&submission);
    void execute(uint64_t submission);
-   void check_residency();
    void record(VkCommandBuffer cmd, const Transfer &t);
    void dispatch_seen(const uint32_t *qmd);
    void copy_seen(const StreamCopy &c);
@@ -267,15 +271,14 @@ private:
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
    /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
-   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps, submits, one_context; } native_ = {};
+   struct { uint64_t draws, able, alone; bool batch, memory, copies, maps, submits, one_context, pages; } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;
    bool inside_ = false;                         /* between the markers of a copy */
    bool engine_ = false;                         /* the copy engine is what is at work */
    uint64_t copies_ordered_ = 1;                 /* it has done everything from before this time */
-   struct Use { uint32_t allocation; const char *what; };
-   std::vector<Use> used_;
+   std::vector<Use> used_; /* by the recording */
    unsigned seed_ = 0;
    uint32_t streams_ = 0;                        /* read by the last draw */
    struct Range { uint64_t begin, end; Access by; };

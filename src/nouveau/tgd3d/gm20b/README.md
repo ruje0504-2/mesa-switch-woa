@@ -176,8 +176,9 @@ to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
 the macro, `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
 buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
 `TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers,
-`TGD3D_GM20B_SUBMIT=0` has `vkQueueSubmit2` submit everything, and
-`TGD3D_GM20B_CONTEXT=0` gives its queue a context of its own.
+`TGD3D_GM20B_SUBMIT=0` has `vkQueueSubmit2` submit everything,
+`TGD3D_GM20B_CONTEXT=0` gives its queue a context of its own, and
+`TGD3D_GM20B_PAGING=0` has the CPU wait for the paging queue.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -232,14 +233,21 @@ buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
   for all of them before a barrier, before NVK gets its turn, and at the end of
   each piece of commands, since that can be a submission of its own.
 * Images and buffers get memory from the runtime, see `runtime_memory_create()`
-  in `../tgd3d_runtime.cpp`: an allocation, its residency and its address, with
-  one wait for both. NVK computes the layout of an image, says what that needs
+  in `../tgd3d_runtime.cpp`: an allocation, its residency and its address. The
+  paging queue has to do both of these before anybody gets there. The CPU only
+  waits for that if it is the one, or if nobody has used the memory when it is
+  given back. NVK computes the layout of an image, says what that needs
   (`get_memory`) and is told where it is (`place_image`). It gets a name for a
   buffer only once one of its commands has to have it (`place_buffer`). An
   alignment of more than 4 KiB takes a reserved range of addresses. This needs
   contexts of the runtime's device, for it is this device which has the memory
   resident. What others see is imported by NVK as before, and it allocates
   D32_SFLOAT_S8_UINT, of which it keeps a second copy of the stencil values.
+* The GPU waits for the paging queue by itself: `gate_paging()` puts that into
+  the context of the runtime in front of the next submission or Present, once
+  for everything which is new since the last one. All work comes behind it,
+  whoever submits that, because it is in the same context or waits for this
+  one. What has been evicted comes back in the same way.
 * `nvk-native-check` in NVK's host tests compares the launches with those of
   NVK's own copy engine functions, register by register. The stream checks run
   them on a model which knows what is still being copied, and compare the

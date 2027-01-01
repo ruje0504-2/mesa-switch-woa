@@ -37,7 +37,7 @@ Words operator+(Words a, const Words &b) { a.insert(a.end(), b.begin(), b.end())
 enum Context { RUNTIME, QUEUE };
 bool one;
 Context working() { return one ? RUNTIME : QUEUE; }
-enum Fence { RENDER, INGRESS };
+enum Fence { RENDER, INGRESS, PAGING };
 constexpr uintptr_t DEVICE = 0x1000, CONTEXT = 0x2000, FENCE = 0x21, SEMAPHORE = 0x31;
 constexpr uint64_t ADDRESS = UINT64_C(0x3f0010000);
 const Words BEGIN = {gm20b::DROP_HEADERS[0], gm20b::DROP_HEADERS[1], gm20b::DROP_HEADERS[2], gm20b::DROP_CONSTANTS};
@@ -53,7 +53,8 @@ struct State {
     * for the start, takes (C)ommands and (S)ignals the end, for which the
     * context of the runtime has to (g)ate. Also submissions by (N)VK, and when
     * the CPU goes to sleep (Z). With one context for all of that there is
-    * nothing to indicate, to wait for or to gate. */
+    * nothing to indicate, to wait for or to gate. The context of the runtime
+    * may also wait for (m)emory, or if it cannot the CPU does (z). */
    std::string calls;
    Device *dev = nullptr;
    char failing = 0;
@@ -69,7 +70,7 @@ struct State {
    HRESULT error = S_OK;
    uint32_t lastWord = 0x100000;
 
-   alignas(8) uint64_t value[2] = {}; /* of the fences */
+   alignas(8) uint64_t value[3] = {}; /* of the fences, the last one that of the paging queue */
    std::vector<Step> steps[2];        /* which each context has to do in order */
    size_t at[2] = {};
 
@@ -120,6 +121,12 @@ HRESULT sync(Context context, char what, UINT count, const D3DKMT_HANDLE *handle
 {
    CHECK(count == 1);
    const Fence fence = Fence(handles[0] - FENCE);
+   if (fence == PAGING) {
+      CHECK(context == RUNTIME && what == 'w' && s.value[PAGING] < values[0]);
+      if (s.fails('m')) return s.failure;
+      s.steps[context].push_back({what, fence, values[0]});
+      return S_OK;
+   }
    /* Each of the four has one direction. */
    CHECK(one ? context == RUNTIME && what == 's' && fence == RENDER :
                fence == ((context == RUNTIME) == (what == 's') ? INGRESS : RENDER));
@@ -156,6 +163,10 @@ void callbacks(D3DDDI_DEVICECALLBACKS &cb)
       CHECK(!"the CPU never says that the GPU is done"); return E_FAIL;
    };
    cb.pfnWaitForSynchronizationObjectFromCpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU *a) APIENTRY -> HRESULT {
+      if (a->ObjectCount == 1 && a->ObjectHandleArray[0] == FENCE + PAGING && !a->hAsyncEvent) {
+         if (s.fails('z')) return s.failure;
+         s.value[PAGING] = std::max(s.value[PAGING], a->FenceValueArray[0]); return S_OK;
+      }
       CHECK(a->ObjectCount == 1 && a->ObjectHandleArray[0] == FENCE + RENDER && a->hAsyncEvent);
       if (s.fails('Z')) return s.failure;
       s.work_until(a->FenceValueArray[0]);
@@ -430,6 +441,48 @@ void mixed()
    CHECK(s.ends() && s.value[RENDER] == 5 && dev.freeCommands.size() == 2 && !s.errors);
 }
 
+/* Memory which the paging queue is not done with yet. Nothing that comes gets
+ * ahead of it, whoever submits that, and not what the runtime does either. */
+void paging()
+{
+   const auto change = [](Device &dev) {
+      dev.pagingFence = FENCE + PAGING; dev.pagingFenceValue = &s.value[PAGING]; dev.pagingOnGpu = true;
+   };
+   {
+      Fixture f(change); Device &dev = f.dev;
+      f.record(); CHECK(f.submits("iPWCSg"));
+      dev.pagingWanted = 3; f.record(); CHECK(f.submits("miWCSg") && !dev.pagingWanted);
+      f.record(); CHECK(f.submits("iWCSg"));
+      for (const uint64_t done : {0, 2}) { s.value[PAGING] = done; s.work_until(); CHECK(s.value[RENDER] == 1); }
+      s.value[PAGING] = 3; CHECK(s.ends() && s.value[RENDER] == 3);
+      dev.pagingWanted = 3; f.record(); CHECK(f.submits("iWCSg") && !dev.pagingWanted); // It is there.
+
+      dev.pagingWanted = 5; CHECK(f.nvk_records() && f.submits("miNg") && !dev.pagingWanted); s.nvk = false;
+      s.work_until(); CHECK(s.value[RENDER] == 4); s.value[PAGING] = 5; CHECK(s.ends() && s.value[RENDER] == 5);
+
+      /* There is nothing to submit, but what comes in the same context could
+       * be Present. */
+      s.nvk = true; // What it has submitted is over.
+      dev.pagingWanted = 6; CHECK(flush_present(&dev, nullptr) == S_OK && s.take() == "m" && dev.submitted == 5 && !dev.pagingWanted);
+      CHECK(flush_present(&dev, nullptr) == S_OK && s.take().empty() && s.resets == 1 && !s.ends());
+      s.nvk = false; s.value[PAGING] = 6; CHECK(s.ends());
+
+      /* The CPU waits if the GPU cannot. */
+      s.failing = 'm'; dev.pagingWanted = 8; f.record();
+      CHECK(f.submits("mziWCSg") && s.value[PAGING] == 8 && s.ends() && !s.errors);
+   }
+   for (const bool work : {false, true}) for (const bool gone : {false, true}) {
+      Fixture f(change); Device &dev = f.dev;
+      if (work) f.record();
+      dev.pagingWanted = 1;
+      if (gone) s.value[PAGING] = UINT64_MAX;
+      dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT { s.calls += 'm'; return E_FAIL; };
+      s.failing = 'z';
+      CHECK(flush(&dev, false) == DXGI_ERROR_DEVICE_REMOVED && s.take() == (gone ? "" : "mz") && s.errors == 1 && FAILED(dev.lost));
+      CHECK(!dev.submitted && !dev.uncertainSubmit && s.ends());
+   }
+}
+
 /* Nothing comes behind a call which fails, and nobody waits for it. */
 void failures()
 {
@@ -567,12 +620,13 @@ void submit_contracts()
       parts();
       primaries();
       mixed();
+      paging();
       failures();
       completion();
       ordinary();
    }
    std::puts("PASS: submissions without NVK's queue, in a context of its own and in the one which presents: order of the calls, words and "
-             "requests, more than one part, written primaries, what NVK prepares, one timeline with its own, every failure, completion by "
+             "requests, more than one part, written primaries, what NVK prepares, one timeline with its own, memory which is not there yet, every failure, completion by "
              "the fence alone, and the ordinary way where something is missing (CPU control)");
 }
 #endif
