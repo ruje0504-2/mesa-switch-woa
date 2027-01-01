@@ -180,6 +180,7 @@ struct VkDeviceApi {
    nvk_tgd3d_native_api Native = {};   /* and without one here NVK records all render passes */
    bool NativeBatch = false;           /* draws in these passes need not call its macro */
    bool NativeCommands = false;        /* they need not go into its command buffers at once */
+   bool NativeCopies = false;          /* then copies are recorded here as well */
 #define X(n) PFN_vk##n n = nullptr;
    TGD3D_VK_DEVICE_FUNCS(X)
    TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)

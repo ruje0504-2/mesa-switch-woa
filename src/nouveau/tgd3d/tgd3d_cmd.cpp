@@ -10,6 +10,7 @@
  * Flush limits outstanding submissions and Present limits outstanding frames.
  */
 #include "tgd3d.h"
+#include "gm20b/copies.h"
 #include "gm20b/native.h"
 #include "vulkan/util/vk_internal_exts.h"
 #include <winternl.h>
@@ -277,15 +278,13 @@ static bool begin_nvk(Device *dev)
    return true;
 }
 
-/* Begins a recording if there is none. False if nothing can be recorded. With
- * `nvk` its command buffer is the first to get something. */
-static bool open_recording(Device *dev, bool nvk = false)
+bool open_recording(Device *dev, bool nvk)
 {
    if (FAILED(dev->lost))
       return false;
    if (dev->recording())
       return true;
-   dev->native.known = false;
+   dev->native.known = dev->native.copying = false;
    if (dev->commands.usable()) {
       dev->commands.begin();
       /* What the CPU has written since the last recording may be in caches with
@@ -305,6 +304,16 @@ static bool open_recording(Device *dev, bool nvk = false)
    return true;
 }
 
+void native_finish_copies(Device *dev)
+{
+   static_assert(sizeof(gm20b::COPIES_DONE) == CommandMemory::LAST_WORDS * sizeof(uint32_t));
+   if (!dev->native.copying)
+      return;
+   dev->native.copying = false;
+   for (const uint32_t word : gm20b::COPIES_DONE)
+      *dev->commands.next++ = word;
+}
+
 /* NVK's command buffer behind everything which is recorded so far. Nothing
  * comes after the `last` call. */
 static VkCommandBuffer hand_over(Device *dev, bool last)
@@ -315,6 +324,7 @@ static VkCommandBuffer hand_over(Device *dev, bool last)
 #endif
    if (!open_recording(dev, true))
       return VK_NULL_HANDLE;
+   native_finish_copies(dev);
    const bool joins = !dev->cmd, words = dev->commands.pending();
    if (joins && !begin_nvk(dev))
       return VK_NULL_HANDLE;
@@ -414,58 +424,6 @@ VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write)
    return cmd;
 }
 
-static bool overlap(const CopyRange &a, const CopyRange &b)
-{
-   if (a.object == CopyRange::ANYTHING || b.object == CopyRange::ANYTHING) return true;
-   if (a.object != b.object || a.sub != b.sub) return false;
-   for (UINT i = 0; i < 3; ++i)
-      if (a.begin[i] >= b.end[i] || b.begin[i] >= a.end[i]) return false;
-   return true;
-}
-
-/* cmd_begin() for a copy, which also notes that it writes. Copies often come in
- * a row: tiles of a window, glyphs of a text, parts of a vertex buffer. One has
- * to wait for another only if they have something in common that one of them
- * writes. `from` stays empty for memory which only the CPU writes. */
-VkCommandBuffer copy_begin(Device *dev, ImageStorage *write, const CopyRange &to, const CopyRange &from)
-{
-   end_rendering(dev);
-   /* Clears of images which the copy leaves alone wait for their render pass:
-    * it can still begin with them. */
-   auto touches = [](const CopyRange &range, const ImageStorage &cleared) {
-      return range.object == CopyRange::ANYTHING || range.object == (uint64_t)cleared.image;
-   };
-   for (const PendingClear &clear : dev->pendingClears) {
-      const ImageStorage &cleared = clear.view->res->storage;
-      if (touches(to, cleared) || touches(from, cleared)) {
-         flush_pending_clears(dev, nullptr);
-         break;
-      }
-   }
-   const ImageStorage *image = write;
-   if (!prepare_image_writes(dev, &image, 1) || !cmd_nvk(dev))
-      return VK_NULL_HANDLE;
-   const uint32_t before = dev->copiesSinceBarrier;
-   bool wait = !dev->barrierDedup || dev->workSinceBarrier || before == std::size(dev->copiesTo);
-   for (uint32_t i = 0; !wait && i < before; ++i)
-      wait = overlap(dev->copiesTo[i], to) || overlap(dev->copiesTo[i], from) || overlap(dev->copiesFrom[i], to);
-   if (wait) {
-      command_barrier(dev);
-      dev->copiesSinceBarrier = 0;
-   }
-   dev->copiesTo[dev->copiesSinceBarrier] = to;
-   dev->copiesFrom[dev->copiesSinceBarrier++] = from;
-   if (write)
-      image_use(dev, *write, true);
-   else
-      dev->bufferWriteSerial = ++dev->writeSerial;
-   /* Everything since the barrier is in the lists. A new image also got its
-    * layout, but nothing before can have used that. */
-   dev->workSinceBarrier = false;
-   dev->cmdHasWork = true;
-   return SUCCEEDED(dev->lost) ? dev->cmd : VK_NULL_HANDLE;
-}
-
 /* D3D's implicit ordering covers RAW, WAR and WAW hazards, including
  * attachment LOAD across separate dynamic rendering instances. */
 void command_barrier(Device *dev)
@@ -479,6 +437,7 @@ void command_barrier(Device *dev)
    if (!open_recording(dev))
       return;
    if (records_here(dev)) {
+      native_finish_copies(dev);
       native_words(dev, gm20b::WAIT_FOR_WRITES, gm20b::DROP_TEXELS, gm20b::DROP_BUFFERS, gm20b::WAIT_FOR_ENGINES);
    } else {
       VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -970,6 +929,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
        * memory dependency before a CPU fence wait can expose GPU writes. */
       if (records_here(dev)) {
          /* That is one thing here: all writes are in memory. */
+         native_finish_copies(dev);
          native_words(dev, gm20b::WAIT_FOR_WRITES, gm20b::WAIT_FOR_ENGINES);
       } else {
          for (VkImage image : dev->sharedImages) {
@@ -1123,6 +1083,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->commands.usable())
             trace(TGD3D_TRACE_GM20B_COMMANDS, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.commandWords) << 32) | dev->stats.commandGaps);
+         if (dev->native.copies && (dev->stats.nativeCopies || dev->stats.otherCopies))
+            trace(TGD3D_TRACE_GM20B_COPIES, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.nativeCopies) << 32) | dev->stats.otherCopies);
       }
       dev->stats.gm20bTotals = dev->stats.gm20bMask = dev->stats.gm20bStart = 0;
       dev->stats.draws = dev->stats.renderPasses = 0;
@@ -1130,6 +1093,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       dev->stats.nativeDraws = dev->stats.nativePasses = 0;
       dev->stats.nativeCalls = dev->stats.nativeLarge = dev->stats.nativeEmpty = dev->stats.nativeJoined = 0;
       dev->stats.commandWords = dev->stats.commandGaps = 0;
+      dev->stats.nativeCopies = dev->stats.otherCopies = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 
    }

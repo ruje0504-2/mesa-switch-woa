@@ -128,6 +128,9 @@ struct Hooks {
    std::function<void(uint64_t)> completing;
 };
 extern Hooks hooks;
+/* Whether one of the images which there are is what somebody looks for. This
+ * needs VulkanConfig::objects. */
+bool any_image(const std::function<bool(VkImage)> &wanted);
 
 /* Failures. Each takes effect once, `after` further calls from now. */
 enum class Fault { None, SubmitLost, CounterError, CounterRemoved, OutOfMemory };

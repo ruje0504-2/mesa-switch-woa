@@ -187,8 +187,10 @@ nvk_descriptor_check = executable(
 
 nvk_native_check = executable(
   'nvk-native-check',
-  ['native_check.c', 'nvk_host.c', with_platform_windows ? files('kmt_model.c') : []],
-  include_directories : [inc_include, inc_src, include_directories('../..')],
+  ['native_check.c', 'native_copies.c', 'tgd3d_copies.cpp', 'nvk_host.c', nvk_kmd_core,
+   with_platform_windows ? files('kmt_model.c') : []],
+  include_directories : [inc_include, inc_src, include_directories('../..', nvk_kmd_dir)],
+  c_args : ['-Wno-pointer-arith'], # the KMD sources build without this warning
   dependencies : [
     declare_dependency(dependencies : nvk_deps).partial_dependency(compile_args : true, includes : true),
     dep_dl,

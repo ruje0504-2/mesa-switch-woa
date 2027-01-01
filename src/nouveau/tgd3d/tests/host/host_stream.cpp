@@ -102,6 +102,10 @@ StreamCheck::execute(uint64_t n)
          model_->exec(pending_.front().pushes.data(), pending_.front().pushes.size());
          if (!model_->error.empty())
             error("%s", model_->error.c_str());
+         /* The fence only tells that nothing else is at work. */
+         const auto flies = [](const auto &a) { return a.by.flying; };
+         if (std::any_of(writes_.begin(), writes_.end(), flies) || std::any_of(box_writes_.begin(), box_writes_.end(), flies))
+            error("a submission ends while the copy engine is at work");
       }
       pending_.pop_front();
    }
@@ -147,15 +151,32 @@ StreamCheck::barrier_seen(uint32_t m, uint32_t v)
    case NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI:
       texels_invalidated_ = now;
       break;
+   case NVB0B5_LAUNCH_DMA: { /* of nothing: when it is over, so are those before it */
+      if (NVVAL_GET(v, NVB0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE) != NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED ||
+          !NVVAL_GET(v, NVB0B5, LAUNCH_DMA, FLUSH_ENABLE))
+         break;
+      copies_ordered_ = now;
+      for (const Box &b : box_writes_)
+         if (b.by.flying) surface_written_[b.image] = now;
+      const auto land = [now](auto &list) {
+         for (auto &a : list)
+            if (a.by.flying) a.by = {now, true, false};
+      };
+      land(writes_);
+      land(reads_);
+      land(box_writes_);
+      land(box_reads_);
+      break;
    }
-   if (idle_ == now) {
-      writes_.clear();
-      reads_.clear();
-      box_reads_.clear();
    }
-   const uint64_t seen = std::min(idle_, texels_invalidated_);
-   box_writes_.erase(std::remove_if(box_writes_.begin(), box_writes_.end(), [seen](const Box &b) { return b.clock < seen; }),
-                     box_writes_.end());
+   const auto forget = [](auto &list, uint64_t before) {
+      list.erase(std::remove_if(list.begin(), list.end(), [before](const auto &a) { return !a.by.flying && a.by.clock < before; }),
+                 list.end());
+   };
+   forget(writes_, idle_);
+   forget(reads_, idle_);
+   forget(box_reads_, idle_);
+   forget(box_writes_, std::min(idle_, texels_invalidated_));
 }
 
 void
@@ -167,7 +188,7 @@ StreamCheck::record(VkCommandBuffer cmd, const Transfer &t)
    const auto box = [](VkImage image, const VkImageSubresourceLayers &sub, uint32_t layer, const VkOffset3D &at, uint32_t width,
                        uint32_t height) {
       return Box{nvk_probe_image_address(image), sub.mipLevel, sub.baseArrayLayer + layer, uint32_t(at.x), uint32_t(at.y),
-                 width, height, 0};
+                 width, height, {}};
    };
    switch (t.kind) {
    case Transfer::CopyBuffer:
@@ -255,6 +276,80 @@ StreamCheck::dispatch_seen(const uint32_t *qmd)
       submitted_.pop_front();
 }
 
+/* The part of an image at one end of a launch. False if there only is memory. */
+bool
+StreamCheck::find_box(const StreamCopy &c, bool target, Box *box)
+{
+   const bool linear = target ? c.dst_linear : c.src_linear;
+   const StreamCopy::Blocks &b = target ? c.dst_blocks : c.src_blocks;
+   const uint64_t address = target ? c.dst : c.src;
+   nvk_probe_level level = {};
+   const bool found = any_image([&](VkImage image) {
+      if (!nvk_probe_image_level(image, address, &level) || level.linear != linear)
+         return false;
+      box->image = nvk_probe_image_address(image);
+      return linear || (!level.offset && level.blocks == b.size && level.row_stride == b.width * c.element_bytes &&
+                        level.height == b.height && level.depth == b.depth && level.element_bytes == c.element_bytes);
+   });
+   if (!found) {
+      if (!linear)
+         error("the copy engine %s blocks which are no level of an image", target ? "writes to" : "reads");
+      return false;
+   }
+   if (level.element_bytes != 4 || level.depth != 1) {
+      error("a copy of texels with %u bytes in %u slices", level.element_bytes, level.depth);
+      return false;
+   }
+   box->level = level.level;
+   box->layer = level.layer;
+   box->x = linear ? uint32_t(level.offset % level.row_stride) / 4 : b.x;
+   box->y = linear ? uint32_t(level.offset / level.row_stride) : b.y;
+   box->width = c.dst_line_bytes / 4;
+   box->height = c.lines;
+   if (box->x + box->width > level.row_stride / 4 || box->y + box->height > level.height)
+      error("the copy engine leaves level %u of an image", level.level);
+   return true;
+}
+
+/* What the driver has the copy engine do. Memory gets its new contents from
+ * the model. */
+void
+StreamCheck::copy_seen(const StreamCopy &c)
+{
+   if (failed() || inside_)
+      return;
+   gpu_.launches++;
+   ++clock_;
+   if (c.waits)
+      copies_ordered_ = clock_;
+   if (!c.whole)
+      error("the copy engine takes elements apart");
+   engine_ = true;
+   Box from = {}, to = {};
+   const bool image_from = !c.fills && find_box(c, false, &from), image_to = find_box(c, true, &to);
+   const auto bytes = [&c](uint32_t pitch, uint32_t line) { return uint64_t(pitch) * (c.lines - 1) + line; };
+   if (failed()) {
+      /* There is nothing to be learned from the rest. */
+   } else if (!image_from && !image_to) {
+      if (!c.fills)
+         read_linear(c.src, bytes(c.src_pitch, c.src_line_bytes), "a copy");
+      write_linear(c.dst, bytes(c.dst_pitch, c.dst_line_bytes), "a copy");
+   } else if (c.fills) {
+      error("the copy engine fills an image");
+   } else {
+      Copy copy = {image_from && image_to ? Transfer::ImageToImage : image_to ? Transfer::BufferToImage : Transfer::ImageToBuffer};
+      copy.src = image_from ? 0 : c.src;
+      copy.dst = image_to ? 0 : c.dst;
+      copy.row_bytes = c.dst_line_bytes;
+      copy.row_pitch = image_from ? c.dst_pitch : c.src_pitch;
+      copy.rows = c.lines;
+      copy.bytes = bytes(copy.row_pitch, copy.row_bytes);
+      copy.boxes = {{from, to}};
+      perform(copy);
+   }
+   engine_ = false;
+}
+
 /* Moves the contents of the real memory and of the texels which stand for
  * those of images. */
 void
@@ -338,10 +433,10 @@ void
 StreamCheck::read_linear(uint64_t address, uint64_t bytes, const char *what)
 {
    for (const Range &w : writes_) {
-      if (address < w.end && w.begin < address + bytes)
+      if (address < w.end && w.begin < address + bytes && busy(w.by))
          error("%s reads memory which a copy may still be writing", what);
    }
-   reads_.push_back({address, address + bytes});
+   reads_.push_back({address, address + bytes, access()});
 }
 
 void
@@ -349,25 +444,26 @@ StreamCheck::write_linear(uint64_t address, uint64_t bytes, const char *what)
 {
    for (const auto *list : {&writes_, &reads_}) {
       for (const Range &r : *list) {
-         if (address < r.end && r.begin < address + bytes)
+         if (address < r.end && r.begin < address + bytes && busy(r.by))
             error("%s writes memory which something before it may still %s", what, list == &reads_ ? "read" : "write");
       }
    }
-   writes_.push_back({address, address + bytes});
+   writes_.push_back({address, address + bytes, access()});
 }
 
-/* One subresource can be read and written in several places at a time. */
+/* One subresource can be read and written in several places at a time. Only
+ * shaders have a cache for texels. */
 void
 StreamCheck::read_box(const Box &box)
 {
    const auto drawn = surface_drawn_.find(box.image);
-   if (drawn != surface_drawn_.end() && (drawn->second > idle_ || drawn->second > texels_invalidated_))
+   if (drawn != surface_drawn_.end() && (drawn->second > idle_ || (!engine_ && drawn->second > texels_invalidated_)))
       error("a copy reads an image without waiting for the draw which wrote it");
    for (const Box &w : box_writes_)
-      if (overlap(w, box))
+      if (overlap(w, box) && (!engine_ || busy(w.by)))
          error("a copy reads texels without waiting for the copy which wrote them");
    box_reads_.push_back(box);
-   box_reads_.back().clock = ++clock_;
+   box_reads_.back().by = access();
 }
 
 void
@@ -380,10 +476,11 @@ StreamCheck::write_box(Box box)
       error("a copy writes to an image which a draw before may still sample");
    for (const auto *list : {&box_writes_, &box_reads_}) {
       for (const Box &b : *list)
-         if (b.clock > idle_ && overlap(b, box))
+         if (busy(b.by) && overlap(b, box))
             error("a copy writes texels which a copy before may still %s", list == &box_reads_ ? "read" : "write");
    }
-   box.clock = surface_written_[box.image] = ++clock_;
+   box.by = access();
+   surface_written_[box.image] = box.by.clock;
    box_writes_.push_back(box);
 }
 
@@ -393,6 +490,9 @@ StreamCheck::read_surface(uint64_t address, const char *what)
    const auto written = surface_written_.find(address);
    if (written != surface_written_.end() && (written->second > idle_ || written->second > texels_invalidated_))
       error("%s: sampled without waiting for the last write", what);
+   for (const Box &b : box_writes_)
+      if (b.image == address && b.by.flying)
+         error("%s: sampled while the copy engine may still write to it", what);
    sampled_.push_back(address);
 }
 
@@ -404,7 +504,7 @@ StreamCheck::write_surface(uint64_t address, const char *what)
       error("%s: written while a draw before may still sample it", what);
    for (const auto *list : {&box_writes_, &box_reads_}) {
       for (const Box &b : *list)
-         if (b.image == address && b.clock > idle_)
+         if (b.image == address && busy(b.by))
             error("%s: written while a copy may still %s it", what, list == &box_reads_ ? "read" : "write");
    }
    surface_written_[address] = surface_drawn_[address] = ++clock_;
@@ -675,6 +775,7 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    };
    model_->on_clear = [this](uint32_t v) { if (!failed() && !inside_) clear_seen(v); };
    model_->on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
+   model_->on_copy = [this](const StreamCopy &c) { copy_seen(c); };
    model_->on_barrier = [this](uint32_t m, uint32_t v) { barrier_seen(m, v); };
    shown_.assign(0x1000, {});
    changes_[flushing].clear();
@@ -687,7 +788,7 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    surface_read_.clear();
    texels_.clear();
    sampled_.clear();
-   inside_ = false;
+   inside_ = engine_ = false;
    cached_constants_.clear();
    executed_ = draws_ = 0;
    streams_ = 0;
@@ -827,6 +928,9 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       check->error("no draw is a packed one, of %" PRIu64 " which are recorded without NVK", native.draws);
    if (!check->failed() && (native.memory ? native.alone >= 1000 && t.command_buffers >= 200 && !t.alone : t.alone != 0))
       check->error("%" PRIu64 " of %" PRIu64 " command buffers have nothing from NVK", t.alone, t.command_buffers);
+   const auto &gpu = check->gpu_;
+   if (!check->failed() && (native.copies ? gpu.transfers >= 1000 && !gpu.launches : gpu.launches != 0))
+      check->error("%" PRIu64 " launches of the copy engine, and %" PRIu64 " transfers by NVK", gpu.launches, gpu.transfers);
 
    printf("draws %" PRIu64 ", clears %" PRIu64 ", dispatches %" PRIu64 ", submissions %" PRIu64 ", words %" PRIu64
           ", constant-buffer binds %" PRIu64 ", validated %" PRIu64 " bytes\n", t.draws, t.clears, t.dispatches, t.submissions,
@@ -834,6 +938,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    printf("draws recorded without NVK %" PRIu64 "; draws of one word %" PRIu64 " in %" PRIu64 " packets, others without a macro %" PRIu64
           "\n", native.draws, t.packed_draws, t.packed_packets, t.plain_draws);
    printf("command buffers %" PRIu64 ", without anything from NVK %" PRIu64 "\n", t.command_buffers, t.alone);
+   printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],
           compiled[1].load());
    check->report();

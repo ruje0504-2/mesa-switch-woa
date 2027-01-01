@@ -173,8 +173,8 @@ what `tgd3d_draw.cpp` calls. NVK offers the interface in
 `vk_internal_exts.h` only for this chip and a matching binding interface.
 Set `TGD3D_GM20B_STATE=0`, or `TGD3D_GM20B_DRAW=0`, before device creation
 to have all passes from NVK. `TGD3D_GM20B_BATCH=0` only has each draw call
-the macro, and `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
-buffer at once.
+the macro, `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
+buffer at once, and `TGD3D_GM20B_COPIES=0` leaves copies to NVK.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -204,6 +204,19 @@ buffer at once.
   then. These words may come at any place in a pass. One of NVK's takes them
   over at once. Statistics stay with NVK, since it counts what compute
   shaders do.
+* Copies and fills go to the copy engine, see `copies.h` and
+  `../tgd3d_copy.cpp`. NVK tells where a level is and how large its blocks
+  are, and the rest is arithmetic. The engine moves whole elements, so what
+  takes depth or stencil out of one, or has different sizes on both sides,
+  stays with NVK. One launch does a slice of an image or up to 16 GiB of
+  memory. They run beside each other unless one depends on another: that one
+  is launched in order, and needs no barrier. `native_finish_copies()` waits
+  for all of them before a barrier, before NVK gets its turn, and at the end of
+  each piece of commands, since that can be a submission of its own.
+* `nvk-native-check` in NVK's host tests compares the launches with those of
+  NVK's own copy engine functions, register by register. The stream checks run
+  them on a model which knows what is still being copied, and compare the
+  results.
 * If anybody writes behind the end, moves NVK's cursor while a pass uses it,
   or there is no memory for another piece, the device is lost, and the
   commands are not submitted.

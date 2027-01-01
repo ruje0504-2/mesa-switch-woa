@@ -905,6 +905,8 @@ StreamModel::copy(uint32_t launch)
       (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_SRC_COMPONENTS) + 1 : 1);
    c.dst_line_bytes = reg(NVB0B5_LINE_LENGTH_IN) * size *
       (remap ? NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS) + 1 : 1);
+   c.waits = NVVAL_GET(launch, NVB0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE) ==
+             NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED;
    if (!c.src_line_bytes || !c.lines) { /* only waits for those before */
       char text[96];
       snprintf(text, sizeof(text), "copy engine LAUNCH_DMA %x", launch);
@@ -914,6 +916,32 @@ StreamModel::copy(uint32_t launch)
       return;
    }
    counters.copies++;
+   c.fills = remap && NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, DST_X) ==
+                      NVB0B5_SET_REMAP_COMPONENTS_DST_X_CONST_A;
+   if (remap) {
+      const uint32_t count = NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, NUM_DST_COMPONENTS) + 1;
+      c.element_bytes = size * count;
+      c.whole = c.fills ? c.element_bytes == 4 : c.src_line_bytes == c.dst_line_bytes;
+      for (uint32_t i = 0; i < count && !c.fills; i++)
+         c.whole &= (components >> 4 * i & 7) == i;
+   }
+   /* The registers of both sides have the same order */
+   const auto blocks = [&reg](uint32_t m) {
+      const uint32_t first = NVB0B5_SET_SRC_BLOCK_SIZE, origin = reg(m + NVB0B5_SET_SRC_ORIGIN - first);
+      StreamCopy::Blocks b;
+      b.size = reg(m);
+      b.width = reg(m + NVB0B5_SET_SRC_WIDTH - first);
+      b.height = reg(m + NVB0B5_SET_SRC_HEIGHT - first);
+      b.depth = reg(m + NVB0B5_SET_SRC_DEPTH - first);
+      b.layer = reg(m + NVB0B5_SET_SRC_LAYER - first);
+      b.x = NVVAL_GET(origin, NVB0B5, SET_SRC_ORIGIN, X);
+      b.y = NVVAL_GET(origin, NVB0B5, SET_SRC_ORIGIN, Y);
+      return b;
+   };
+   if (!c.src_linear)
+      c.src_blocks = blocks(NVB0B5_SET_SRC_BLOCK_SIZE);
+   if (!c.dst_linear)
+      c.dst_blocks = blocks(NVB0B5_SET_DST_BLOCK_SIZE);
    if (on_copy)
       on_copy(c);
    if (!c.dst_linear)
@@ -924,8 +952,7 @@ StreamModel::copy(uint32_t launch)
          fail("copy to an unmapped address");
          return;
       }
-      if (remap && NVVAL_GET(components, NVB0B5, SET_REMAP_COMPONENTS, DST_X) ==
-                      NVB0B5_SET_REMAP_COMPONENTS_DST_X_CONST_A && c.dst_line_bytes % 4 == 0) {
+      if (c.fills && c.dst_line_bytes % 4 == 0) {
          for (uint32_t i = 0; i < c.dst_line_bytes / 4; i++)
             static_cast<uint32_t *>(dst)[i] = reg(NVB0B5_SET_REMAP_CONST_A);
          continue;

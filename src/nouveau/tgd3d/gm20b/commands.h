@@ -6,7 +6,8 @@
  * ordinary memory which no GPU has to reach, and the next recording can use it
  * as soon as the last one is submitted. It comes in pieces. One of them is as
  * long as the commands of a submission may be, and in front of these there is
- * room for the header.
+ * room for the header. The last words of each are for what a submission has to
+ * end with, see native_grow().
  *
  * NVK still records what tgd3d does not. Then its command buffer takes over
  * the words from here one after the other, see hand_over().
@@ -20,7 +21,7 @@ namespace tgd3d {
 
 class CommandMemory {
 public:
-   static constexpr uint32_t PIECE_WORDS = 16384, HEADER_WORDS = 8;
+   static constexpr uint32_t PIECE_WORDS = 16384, HEADER_WORDS = 8, LAST_WORDS = 4;
    /* So many of them are in use. Tests take less, and so see the end of more. */
 #ifdef TGD3D_NATIVE_CHECKS
    static inline uint32_t length = PIECE_WORDS;
@@ -29,9 +30,9 @@ public:
    static constexpr uint32_t length = PIECE_WORDS;
 #endif
 
-   /* Where the next words go, and where they have to end. Null unless there is
-    * a recording. While a render pass is open its words are behind these, see
-    * NativeState. */
+   /* Where the next words go, and where they have to end, except for the last
+    * ones of a piece. Null unless there is a recording. While a render pass is
+    * open its words are behind these, see NativeState. */
    uint32_t *next = nullptr, *end = nullptr;
 
    CommandMemory() = default;
@@ -122,7 +123,7 @@ private:
       piece = p;
       p->from = 0;
       next = p->words;
-      end = p->words + length;
+      end = p->words + length - LAST_WORDS;
    }
    uint32_t count() const { return uint32_t(next - piece->words); }
    void free_from(Piece *p)

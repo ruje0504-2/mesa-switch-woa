@@ -667,7 +667,7 @@ static HRESULT begin_color_transfer(Device *dev, Resource *dst, Resource *src)
    image_use(dev, src->storage, false);
    barrier_for_read(dev, src->storage.writeSerial);
    image_use(dev, dst->storage, true);
-   // Both the raw copy and scaled blit record a new transfer after the source dependency.
+   // The scaled blit is a new transfer after the source dependency.
    if (!cmd_draw(dev)) return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
    return S_OK;
 }
@@ -680,16 +680,15 @@ static HRESULT copy_color_rect(Device *dev, Resource *dst, UINT dst_sub, UINT x,
    if (!(blit_features(dev, src, src->storage.tiling) & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) ||
        !(blit_features(dev, dst, dst->storage.tiling) & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
       return DXGI_ERROR_UNSUPPORTED;
-   const HRESULT hr = begin_color_transfer(dev, dst, src);
-   if (FAILED(hr)) return hr;
    VkImageCopy copy = {};
    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, src_sub % src->mips, src_sub / src->mips, 1};
    copy.srcOffset = {rect.left, rect.top, 0};
    copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, dst_sub % dst->mips, dst_sub / dst->mips, 1};
    copy.dstOffset = {(int32_t)x, (int32_t)y, 0};
    copy.extent = {(UINT)(rect.right - rect.left), (UINT)(rect.bottom - rect.top), 1};
-   dev->vk.CmdCopyImage(dev->cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL,
-                        dst->storage.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+   if (!copy_image(dev, dst->storage, src->storage, copy, texels_of(dst, dst_sub, copy.dstOffset, copy.extent),
+                   texels_of(src, src_sub, copy.srcOffset, copy.extent)))
+      return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
    dev->stats.copyBytes += (uint64_t)copy.extent.width * copy.extent.height * format_info(src->format)->bytes;
    return S_OK;
 }

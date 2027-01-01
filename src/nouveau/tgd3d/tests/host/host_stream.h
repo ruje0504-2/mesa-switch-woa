@@ -33,6 +33,7 @@ extern "C" {
 #include "clb06f.h"
 #include "clb197.h"
 #include "clb197tex.h"
+#include "clb0b5.h"
 #include "clb1c0.h"
 #include "clb1c0qmd.h"
 }
@@ -70,6 +71,9 @@ template<typename Device> auto native_batch(const Device *dev, int) -> decltype(
 template<typename Device> bool native_batch(const Device *, long) { return false; }
 template<typename Device> auto native_memory(const Device *dev, int) -> decltype(dev->commands.usable()) { return dev->commands.usable(); }
 template<typename Device> bool native_memory(const Device *, long) { return false; }
+/* The same for copies, which take the copy engine then. */
+template<typename Device> auto native_copies(const Device *dev, int) -> decltype(bool(dev->native.copies)) { return dev->native.copies; }
+template<typename Device> bool native_copies(const Device *, long) { return false; }
 
 class StreamCheck {
 public:
@@ -163,6 +167,7 @@ protected:
       native_.able += native_able(dev, 0);
       native_.batch |= native_batch(dev, 0);
       native_.memory |= native_memory(dev, 0);
+      native_.copies |= native_copies(dev, 0);
       native_.alone += native_pass(dev, 0) && native_memory(dev, 0) && !needs_nvk_;
    }
    /* Memory the commands being recorded now depend on. */
@@ -187,14 +192,26 @@ protected:
    std::mt19937 rng_;
    std::atomic<uint64_t> executed_{0}; /* draws the GPU has run */
    std::atomic<unsigned> draws_{0};  /* draws the application has issued */
-   struct { uint64_t late, transfers, uploads, handles, descriptors, waits; } gpu_ = {};
+   /* Transfers which NVK has recorded, and launches of the copy engine by the
+    * driver. */
+   struct { uint64_t late, transfers, launches, uploads, handles, descriptors, waits; } gpu_ = {};
    /* Shaders of draws with direct bindings, and those which have no handle: of
     * NAK and of UAM */
    struct { uint64_t all, bare; } shaders_[2] = {};
 
 private:
+   /* When and by whom memory is used. The copy engine runs beside the others.
+    * What it does is over for them when it has been told to finish everything
+    * and they have waited after that. */
+   struct Access { uint64_t clock = 0; bool engine = false, flying = false; };
+   Access access() { return {++clock_, engine_, engine_}; }
+   /* May this still go on beside whoever is at work now? */
+   bool busy(const Access &before) const
+   {
+      return before.engine && engine_ ? before.clock > copies_ordered_ : before.flying || before.clock > idle_;
+   }
    /* A part of one level and layer of an image. */
-   struct Box { uint64_t image; uint32_t level, layer, x, y, width, height; uint64_t clock; };
+   struct Box { uint64_t image; uint32_t level, layer, x, y, width, height; Access by; };
    /* A transfer with its addresses, waiting for the dispatch which does it. */
    struct Copy {
       Transfer::Kind kind;
@@ -214,6 +231,8 @@ private:
    void check_residency();
    void record(VkCommandBuffer cmd, const Transfer &t);
    void dispatch_seen(const uint32_t *qmd);
+   void copy_seen(const StreamCopy &c);
+   bool find_box(const StreamCopy &c, bool target, Box *box);
    void barrier_seen(uint32_t method, uint32_t value);
    void write_linear(uint64_t address, uint64_t bytes, const char *what);
    void read_box(const Box &box);
@@ -231,16 +250,18 @@ private:
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
    /* Draws without NVK, all which could be, and those where the whole command buffer could be. */
-   struct { uint64_t draws, able, alone; bool batch, memory; } native_ = {};
+   struct { uint64_t draws, able, alone; bool batch, memory, copies; } native_ = {};
    std::deque<Exec> pending_;
    std::map<VkCommandBuffer, std::vector<Copy>> recorded_;
    std::deque<Copy> submitted_;
    bool inside_ = false;                         /* between the markers of a copy */
+   bool engine_ = false;                         /* the copy engine is what is at work */
+   uint64_t copies_ordered_ = 1;                 /* it has done everything from before this time */
    struct Use { const tgd3d::RuntimeResource *runtime; const char *what; };
    std::vector<Use> used_;
    unsigned seed_ = 0;
    uint32_t streams_ = 0;                        /* read by the last draw */
-   struct Range { uint64_t begin, end; };
+   struct Range { uint64_t begin, end; Access by; };
    std::vector<Range> writes_, reads_;           /* of memory, not waited for: by copies, by anything */
    std::vector<Box> box_writes_, box_reads_;     /* of images, by copies; writes stay until texels are read anew */
    enum : uint32_t { ROW = 256 };

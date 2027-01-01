@@ -333,6 +333,8 @@ const char *const object_names[OBJECT_KINDS] = {
    "Shader"
 };
 std::atomic<int64_t> living[OBJECT_KINDS]; // shaders may come from threads of the driver
+std::mutex images_lock;
+std::set<VkImage> images;
 
 template<unsigned kind, typename Create, typename Destroy> struct Object;
 template<unsigned kind, typename Info, typename Handle>
@@ -344,11 +346,19 @@ struct Object<kind, VkResult (VKAPI_PTR *)(VkDevice, const Info *, const VkAlloc
    {
       const VkResult result = driver_create(device, info, a, out);
       living[kind] += result == VK_SUCCESS;
+      if constexpr (kind == OBJECT_Image) {
+         std::lock_guard<std::mutex> lock(images_lock);
+         if (result == VK_SUCCESS) images.insert(*out);
+      }
       return result;
    }
    static void VKAPI_PTR destroy(VkDevice device, Handle object, const VkAllocationCallbacks *a)
    {
       living[kind] -= object != VK_NULL_HANDLE;
+      if constexpr (kind == OBJECT_Image) {
+         std::lock_guard<std::mutex> lock(images_lock);
+         images.erase(object);
+      }
       driver_destroy(device, object, a);
    }
 };
@@ -589,6 +599,12 @@ bool compiled_by_uam(VkShaderEXT shader)
 {
    std::lock_guard<std::mutex> lock(programs_lock);
    return programs.count(shader);
+}
+
+bool any_image(const std::function<bool(VkImage)> &wanted)
+{
+   std::lock_guard<std::mutex> lock(images_lock);
+   return std::any_of(images.begin(), images.end(), wanted);
 }
 
 PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance i, const char *name)

@@ -617,14 +617,11 @@ static void APIENTRY SoSetTargets(D3D10DDI_HDEVICE hDevice, UINT count, UINT cle
       }
    }
    dev->passReady = false; /* the next draw may have to capture */
-   VkCommandBuffer cmd = VK_NULL_HANDLE;
    for (UINT i = 0; i < count; ++i) {
       Resource *res = static_cast<Resource *>(buffers[i].pDrvPrivate);
       if (res && offsets[i] != UINT_MAX) {
-         if (!cmd && !(cmd = cmd_begin(dev, nullptr))) return;
-         dev->vk.CmdFillBuffer(cmd, res->soCounter.buffer(), res->soCounter.offset, sizeof(UINT), offsets[i]);
+         if (!fill_bytes(dev, res->soCounter, 0, sizeof(UINT), offsets[i])) return;
          res->soCounterLastUse = dev->recordingSeq();
-         buffer_written(dev);
       }
       dev->soTargets[i] = res;
    }

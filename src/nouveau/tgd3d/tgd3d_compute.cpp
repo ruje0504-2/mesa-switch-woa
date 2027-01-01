@@ -46,12 +46,8 @@ bool set_uavs(Device *dev, View **slots, UINT start, UINT count, const D3D11DDI_
    }
    for (UINT i = 0; i < count; ++i) {
       View *v = static_cast<View *>(views[i].pDrvPrivate);
-      if (v && v->counter && initialCounts && initialCounts[i] != UINT_MAX) {
-         VkCommandBuffer cmd = cmd_begin(dev);
-         if (!cmd) return false;
-         dev->vk.CmdFillBuffer(cmd, v->counter.buffer(), v->counter.offset, 4, initialCounts[i]);
-         buffer_written(dev);
-      }
+      if (v && v->counter && initialCounts && initialCounts[i] != UINT_MAX && !fill_bytes(dev, v->counter, 0, 4, initialCounts[i]))
+         return false;
       if (slots[start+i] != v && slots == dev->graphicsUav)
          dev->dirty |= DIRTY_GRAPHICS_UAVS;
       slots[start+i] = v;
@@ -78,11 +74,8 @@ void APIENTRY ClearUavUint11(D3D10DDI_HDEVICE h, D3D11DDI_HUNORDEREDACCESSVIEW h
         v->format != DXGI_FORMAT_R32_UINT && v->format != DXGI_FORMAT_R32_SINT && v->format != DXGI_FORMAT_R32_FLOAT)) {
       TG_ERROR(dev, DXGI_ERROR_UNSUPPORTED); return;
    }
-   if (VkCommandBuffer cmd = cmd_begin(dev)) {
-      dev->vk.CmdFillBuffer(cmd, r->slice.buffer(), r->slice.offset + v->bufferOffset, v->bufferRange, values[0]);
+   if (fill_bytes(dev, r->slice, v->bufferOffset, v->bufferRange, values[0]))
       buffer_use(dev, r, true);
-      buffer_written(dev);
-   }
 }
 
 void APIENTRY CopyStructureCount11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dstHandle, UINT offset,
@@ -95,12 +88,8 @@ void APIENTRY CopyStructureCount11(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dstHan
        dst->size < 4 || offset > dst->size - 4 || !src || src->dev != dev || !src->counter) {
       TG_ERROR(dev, E_INVALIDARG); return;
    }
-   VkCommandBuffer cmd = cmd_begin(dev);
-   if (!cmd) return;
-   VkBufferCopy region{src->counter.offset, dst->slice.offset + offset, 4};
-   dev->vk.CmdCopyBuffer(cmd, src->counter.buffer(), dst->slice.buffer(), 1, &region);
-   buffer_use(dev, dst, true);
-   buffer_written(dev);
+   if (copy_bytes(dev, dst->slice, offset, src->counter, 0, 4))
+      buffer_use(dev, dst, true);
 }
 
 static bool is_uav(const ShaderBinding &b)

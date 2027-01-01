@@ -18,11 +18,15 @@ using namespace gm20b;
 
 /* ---- Room in the command buffer ---- */
 
-static_assert(CommandMemory::PIECE_WORDS == NVK_TGD3D_NATIVE_PIECE && NATIVE_ROOM <= CommandMemory::PIECE_WORDS);
+static_assert(CommandMemory::PIECE_WORDS == NVK_TGD3D_NATIVE_PIECE &&
+              NATIVE_ROOM + CommandMemory::LAST_WORDS <= CommandMemory::PIECE_WORDS);
 
 [[gnu::noinline, gnu::cold]]
 void native_grow(Device *dev)
 {
+   /* What is full now can be a submission of its own. None ends while the copy
+    * engine is at work: the system may move memory as soon as it is over. */
+   native_finish_copies(dev);
    if (!dev->commands.grow())
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
 }

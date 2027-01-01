@@ -124,7 +124,7 @@ HRESULT device_layouts_create(Device *dev)
    dev->native.batch = dev->vk.NativeBatch;
    /* Without memory for the commands they go into that of NVK. */
    if (dev->native.enabled && dev->vk.NativeCommands)
-      dev->commands.create();
+      dev->native.copies = dev->commands.create() && dev->vk.NativeCopies;
    return S_OK;
 }
 

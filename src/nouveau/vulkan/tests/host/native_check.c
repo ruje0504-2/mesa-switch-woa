@@ -4,8 +4,9 @@
  *
  * The tgd3d frontend records render passes itself with what it gets through
  * struct nvk_tgd3d_native_api.  Its own stream checks compare what comes out.
- * This is about who gets the interface, what the driver keeps to itself, and
- * the moments at which it takes the 3D engine back.
+ * This is about who gets the interface, what the driver keeps to itself, the
+ * moments at which it takes the 3D engine back, and copies, see
+ * native_copies.c.
  *
  * The driver is linked statically.  On Linux it takes the DRM shim, where
  * NOUVEAU_CHIPSET selects a chip which should not have the interface.
@@ -18,6 +19,7 @@
 #include "nvk_tgd3d_binding.h"
 
 #include "nvk_host.h"
+#include "tgd3d_copies.h"
 
 #include "nv_push_cl9097.h"
 
@@ -58,7 +60,8 @@ create_device(const struct nvk_tgd3d_native_api *question, bool interlock)
    CHECK(api.handles == nvk_root_descriptor_offset(dynamic_buffers));
    CHECK(api.sample_locations == nvk_root_descriptor_offset(draw.sample_locations));
    CHECK(api.zero_page && api.zero_page == dev->zero_page->va->addr);
-   CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.take && api.reserve && api.append);
+   CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.get_level);
+   CHECK(api.take && api.reserve && api.append);
    return true;
 }
 
@@ -505,6 +508,7 @@ main(void)
       check_shaders();
       check_commands();
       check_pieces();
+      check_copies(&host, &api);
    }
    nvk_host_close(&host);
    printf("PASS: %s\n", found ? "the interface keeps its word" : "this chip does not have the interface");

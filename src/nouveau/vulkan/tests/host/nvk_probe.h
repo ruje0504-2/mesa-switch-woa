@@ -94,6 +94,18 @@ uint64_t nvk_probe_buffer_address(VkBuffer buffer);
 uint64_t nvk_probe_image_address(VkImage image);
 /* There, which is less than the memory it needs if that holds other data. */
 uint64_t nvk_probe_image_bytes(VkImage image);
+/* What the copy engine has to know about a level, in elements as they lie in
+ * memory.  Blocks are the word of SET_DST_BLOCK_SIZE. */
+struct nvk_probe_level {
+   uint32_t level, layer;
+   uint64_t offset;      /* from the beginning of the layer to the address */
+   uint32_t row_stride;  /* in bytes */
+   uint32_t height, depth, element_bytes;
+   uint32_t blocks;
+   bool linear;
+};
+/* Which one of the image is at this address? */
+bool nvk_probe_image_level(VkImage image, uint64_t address, struct nvk_probe_level *level);
 /* The descriptor which lets shaders write to an image */
 uint32_t nvk_probe_storage_image(VkImageView view);
 

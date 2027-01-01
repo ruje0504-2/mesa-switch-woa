@@ -18,6 +18,7 @@ tgd3d_files = files(
   'tgd3d_clear.cpp',
   'tgd3d_cmd.cpp',
   'tgd3d_compute.cpp',
+  'tgd3d_copy.cpp',
   'tgd3d_ddi11.cpp',
   'tgd3d_device.cpp',
   'tgd3d_draw.cpp',
