@@ -513,7 +513,10 @@ fn nak_compile_shader_internal(
     };
 
     // Whatever is allocated from here on is gone in the end, except the binary.
-    let scope = nv_heap::Scope::enter();
+    //
+    // SAFETY: No other thread gets any of it. A compilation has only this one,
+    // and keeps nothing for the next.
+    let scope = unsafe { nv_heap::Scope::enter() };
 
     let sm = ShaderModelInfo::new(nak.sm, nak.warps_per_sm);
     let mut s = nak_shader_from_nir(nak, nir, &sm, has_task_shader);
