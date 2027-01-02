@@ -260,16 +260,25 @@ tg_kmt_wait_fences(const struct tg_kmt_device *dev, uint32_t count,
    return status;
 }
 
+/* How far the paging queue has got. Read in one piece: on 32 bits half of the
+ * value of a device which is gone and half of the one before would look as if
+ * that was far enough. */
+static uint64_t
+paging_done(const struct tg_kmt_device *dev)
+{
+   return dev->paging.value ? __atomic_load_n(dev->paging.value, __ATOMIC_ACQUIRE) : 0;
+}
+
 static LONG
 wait_paging(const struct tg_kmt_device *dev, uint64_t target)
 {
-   const uint64_t completed = dev->paging.value ? *dev->paging.value : 0;
+   const uint64_t completed = paging_done(dev);
    if (completed == UINT64_MAX || target == UINT64_MAX)
       return TG_KMT_DEVICE_REMOVED;
    if (!target || (dev->paging.value && completed >= target))
       return 0;
    LONG status = tg_kmt_wait_fences(dev, 1, &dev->paging.handle, &target, false, INFINITE);
-   if (status >= 0 && dev->paging.value && *dev->paging.value == UINT64_MAX)
+   if (status >= 0 && paging_done(dev) == UINT64_MAX)
       return TG_KMT_DEVICE_REMOVED;
    return status;
 }
