@@ -27,7 +27,7 @@ struct Scene : D3D {
    RenderTargetView colorView[TARGETS];
    DepthStencilView depthView, readOnlyDepthView;
    ShaderResourceView textureView[TEXTURES], tableView, depthTextureView, bonesView, streamedView, mippedView;
-   Texture streamed, mipped;
+   Texture streamed, mipped, window, portrait; /* the last two are what DXGI puts a picture on */
    TextureDesc mippedDesc;
    SamplerState samplers[2];
    Buffer frameConstants, objectConstants, materialConstants[CONSTANTS], bigConstants, defaultConstants;
@@ -96,6 +96,11 @@ struct Scene : D3D {
       mippedDesc.misc = D3D10_DDI_RESOURCE_AUTO_GEN_MIP_MAP;
       mipped = texture(mippedDesc);
       mippedView = srv(mipped, mippedDesc);
+      TextureDesc screen = colorDesc;
+      screen.width = 960; screen.height = 540;
+      window = texture(screen);
+      screen.width = 720; screen.height = 1280;
+      portrait = texture(screen);
 
       ShaderDesc v, p;
       v.constant_buffers = 3;
@@ -151,7 +156,7 @@ struct Scene : D3D {
       all(ddi.pfnDestroyShaderResourceView, textureView, tableView, depthTextureView, bonesView, streamedView, mippedView, idleViews);
       all(ddi.pfnDestroyRenderTargetView, colorView, manySamplesView);
       all(ddi.pfnDestroyDepthStencilView, depthView, readOnlyDepthView, manySamplesDepthView);
-      all(ddi.pfnDestroyResource, color, depth, sampledDepth, textures, streamed, mipped, manySamples, idleTextures);
+      all(ddi.pfnDestroyResource, color, depth, sampledDepth, textures, streamed, mipped, window, portrait, manySamples, idleTextures);
       all(ddi.pfnDestroyResource, frameConstants, objectConstants, materialConstants, bigConstants, defaultConstants, vertices, indices,
           dynamicVertices, dynamicIndices, table, bones, idle);
       all(ddi.pfnDestroySampler, samplers);
@@ -197,6 +202,25 @@ struct Scene : D3D {
       FLOAT c[4] = {0, 0, 0, 1};
       ddi.pfnClearRenderTargetView(h, colorView[0].handle, c);
       ddi.pfnClearDepthStencilView(h, depthView.handle, D3D10_DDI_CLEAR_DEPTH | D3D10_DDI_CLEAR_STENCIL, 1.0f, 0);
+   }
+   void clear_parts(unsigned i)
+   {
+      const FLOAT c[4] = {0, 0, 0, 1};
+      const LONG x = i % 16 * 32;
+      const RECT parts[2] = {{x, 0, x + 32, 32}, {x, 64, x + 32, 96}};
+      ddi.pfnClearView(h, D3D10DDI_HT_RENDERTARGETVIEW, colorView[0].handle.pDrvPrivate, c, parts, 2);
+   }
+   /* What DXGI asks for to show a picture which has another size than the
+    * window, or on a display which has been turned. */
+   void blt(const Texture &to, UINT width, UINT height, DXGI_DDI_MODE_ROTATION rotation)
+   {
+      DXGI_DDI_ARG_BLT args = {};
+      args.hDevice = DXGI_DDI_HDEVICE(h.pDrvPrivate);
+      args.hSrcResource = DXGI_DDI_HRESOURCE(color[1].handle.pDrvPrivate);
+      args.hDstResource = DXGI_DDI_HRESOURCE(to.handle.pDrvPrivate);
+      args.DstRight = width; args.DstBottom = height;
+      args.Rotate = rotation;
+      HOST_CHECK(SUCCEEDED(dev.dxgi.pfnBlt(&args)));
    }
    void states(unsigned blendIndex, unsigned depthIndex, unsigned rasterIndex)
    {
@@ -491,7 +515,12 @@ const BenchCase<Scene> cases[] = {
     "copy a texture with seven levels"},
    {"mips", [](Scene &s, unsigned) { s.ddi.pfnGenMips(s.h, s.mippedView.handle); s.draw(); }, 100,
     "make six levels of a texture"},
+   {"blt", [](Scene &s, unsigned) { s.blt(s.window, 960, 540, DXGI_DDI_MODE_ROTATION_IDENTITY); s.draw(); }, 200,
+    "scale a picture to the size of a window"},
+   {"blt_turned", [](Scene &s, unsigned) { s.blt(s.portrait, 720, 1280, DXGI_DDI_MODE_ROTATION_ROTATE90); s.draw(); }, 200,
+    "turn a picture for a display in portrait"},
    {"clear", [](Scene &s, unsigned) { s.clear(); s.draw(); }, 200, "clear color and depth"},
+   {"clear_parts", [](Scene &s, unsigned i) { s.clear_parts(i); s.draw(); }, 200, "clear two rectangles of the target"},
    {"new_buffer", [](Scene &s, unsigned i) {
        const uint32_t data[256] = {i};
        const Buffer b = s.buffer(1024, D3D10_DDI_BIND_VERTEX_BUFFER, D3D10_DDI_USAGE_IMMUTABLE, data);

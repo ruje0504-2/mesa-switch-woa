@@ -76,6 +76,7 @@ struct TextureRef {
    unsigned group = 0;  /* targets of one group fit together */
    bool cleared = false, offered = false;
    uint32_t clear[4] = {};
+   SurfaceHistory history; /* of a target */
    UINT width(UINT sub) const { return std::max(1u, desc.width >> sub % desc.mips); }
    UINT height(UINT sub) const { return std::max(1u, desc.height >> sub % desc.mips); }
 };
@@ -122,11 +123,12 @@ struct ExpectStage {
    std::vector<std::pair<unsigned, int>> samplers; /* slot, maximum LOD or -1 */
 };
 struct ExpectTarget {
-   bool present = false, cleared = false, integer = false;
+   bool present = false, cleared = false;
    UINT width = 0, height = 0;
    uint32_t format = 0; /* as the hardware calls it */
    uint64_t address = 0;
    uint32_t clear[4] = {};
+   SurfaceHistory history;
 };
 struct ExpectDraw {
    unsigned number = 0;
@@ -210,9 +212,11 @@ private:
    void update_texture(TextureRef &t);
    void copy_texture(TextureRef &dst, TextureRef &src);
    void generate_mips(TextureRef &t);
+   void blit(TextureRef &dst, TextureRef &src);
    TextureRef *image(bool written);
    void copies();
    void clear();
+   void clear_parts();
    void event();
    void query();
    void read_back();
@@ -251,8 +255,8 @@ private:
    }
 
    struct {
-      uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, events, queries,
-         readbacks, offers, dropped, sampled_depths, copies, rows, counting, uam_counting, uam[3];
+      uint64_t draws, constants, promoted, textures, surfaces, samplers, texels, streams, indices, clears, parts, events, queries,
+         readbacks, offers, dropped, sampled_depths, copies, rows, blits, turned, counting, uam_counting, uam[3];
    } seen = {};
    std::map<uint64_t, std::array<uint32_t, 4>> hardware_clear_; /* target_key -> last value */
 
@@ -319,36 +323,29 @@ target_format(DXGI_FORMAT format)
 void
 Check::clear_seen(uint32_t v)
 {
-   log("clear %x\n", v);
-   /* Direct3D clears views as a whole, whatever else is bound. */
-   const auto covers = [this](uint32_t width, uint32_t height) {
-      const uint32_t control = reg(NVB197_SET_CLEAR_SURFACE_CONTROL);
-      const uint32_t x = reg(NVB197_SET_CLEAR_RECT_HORIZONTAL), y = reg(NVB197_SET_CLEAR_RECT_VERTICAL);
-      if (NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0) ||
-          NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_VIEWPORT_CLIP0))
-         error("a clear is cut to the %s", NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0) ?
-               "scissor" : "viewport");
-      if (NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT) &&
-          ((x & 0xffff) || (y & 0xffff) || x >> 16 < width || y >> 16 < height))
-         error("a clear of %ux%u is cut to %u..%u x %u..%u", width, height, x & 0xffff, x >> 16, y & 0xffff, y >> 16);
-   };
+   const bool all = clears_all(v);
+   if (all) log("clear %x\n", v);
+   if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE) || NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE))
+      write_surface(model_->address3d(NVB197_SET_ZT_A), "a clear of depth");
+   if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE))
+      write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT))), "a clear");
+   if (!all) {
+      seen.parts++;
+      return;
+   }
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE) || NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE)) {
-      covers(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B));
       auto &value = hardware_clear_[target_key(reg(NVB197_SET_ZT_SIZE_A), reg(NVB197_SET_ZT_SIZE_B), DEPTH_BUFFER)];
       if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE))
          value[0] = reg(NVB197_SET_Z_CLEAR_VALUE);
       if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE))
          value[1] = reg(NVB197_SET_STENCIL_CLEAR_VALUE);
-      write_surface(model_->address3d(NVB197_SET_ZT_A), "a clear of depth");
    }
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE)) {
       const unsigned rt = NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT);
-      covers(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)));
       auto &value = hardware_clear_[target_key(reg(NVB197_SET_COLOR_TARGET_WIDTH(rt)), reg(NVB197_SET_COLOR_TARGET_HEIGHT(rt)),
                                                NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(rt)), NVB197, SET_COLOR_TARGET_FORMAT, V))];
       for (unsigned i = 0; i < 4; i++)
          value[i] = reg(NVB197_SET_COLOR_CLEAR_VALUE(i));
-      write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(rt)), "a clear");
    }
    seen.clears++;
    state_seen(nullptr, v);
@@ -503,9 +500,11 @@ Check::check_target(const ExpectTarget &e, unsigned i, UINT width, UINT height, 
       error("%s %u was %s", what, i, e.cleared ? "never cleared" : "cleared without being asked to");
       return;
    }
-   if (e.cleared && !e.integer && memcmp(clear->second.data(), e.clear, sizeof(e.clear)))
+   if (e.cleared && memcmp(clear->second.data(), e.clear, sizeof(e.clear)))
       error("%s %u was last cleared to %x %x %x %x, not %x %x %x %x", what, i, clear->second[0], clear->second[1],
             clear->second[2], clear->second[3], e.clear[0], e.clear[1], e.clear[2], e.clear[3]);
+   same_history(address, e.history, what, i);
+   drawn_to(address, expected_.front().number);
 }
 
 void
@@ -834,6 +833,8 @@ Check::create()
       zetas_.push_back(new_texture(groups[g].zeta, D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE,
                                    D3D10_DDI_USAGE_DEFAULT, 1, 1, g));
    }
+   for (const auto *list : {&colors_, &zetas_})
+      for (const auto &t : *list) surface_size(address(t.get()), t->desc.width, t->desc.height);
    for (UINT i = 0; i < 6; i++) {
       auto s = std::make_unique<SamplerRef>();
       s->max_lod = 16 * (1 + sampler_lods_++ % 200);
@@ -1376,6 +1377,70 @@ Check::generate_mips(TextureRef &t)
    use(&t, "a texture whose levels are generated");
 }
 
+/* DXGI's copies can change the size and turn the picture, also within one image. */
+void
+Check::blit(TextureRef &dst, TextureRef &src)
+{
+   const UINT to = pick(dst.contents.size()), from = pick(src.contents.size());
+   const unsigned turns = (dst.desc.bind & D3D10_DDI_BIND_RENDER_TARGET) && chance(50) ? 1 + pick(3) : 0;
+   const bool whole = chance(30), cover = chance(30), same_size = chance(40);
+   UINT sx = 0, sy = 0, sw = src.width(from), sh = src.height(from);
+   if (!whole) {
+      sw = 1 + pick(sw);
+      sh = 1 + pick(sh);
+      sx = pick(src.width(from) - sw + 1);
+      sy = pick(src.height(from) - sh + 1);
+   }
+   UINT dx = 0, dy = 0, dw = dst.width(to), dh = dst.height(to);
+   if (!cover) {
+      dw = same_size ? std::min(dw, turns & 1 ? sh : sw) : 1 + pick(dw);
+      dh = same_size ? std::min(dh, turns & 1 ? sw : sh) : 1 + pick(dh);
+      dx = pick(dst.width(to) - dw + 1);
+      dy = pick(dst.height(to) - dh + 1);
+   }
+   const DXGI_DDI_MODE_ROTATION angles[4] = {DXGI_DDI_MODE_ROTATION_IDENTITY, DXGI_DDI_MODE_ROTATION_ROTATE90,
+                                             DXGI_DDI_MODE_ROTATION_ROTATE180, DXGI_DDI_MODE_ROTATION_ROTATE270};
+   HRESULT hr;
+   if (whole && chance(50)) {
+      DXGI_DDI_ARG_BLT args = {};
+      args.hDevice = DXGI_DDI_HDEVICE(d3d_->h.pDrvPrivate);
+      args.hDstResource = DXGI_DDI_HRESOURCE(dst.object.handle.pDrvPrivate);
+      args.DstSubresource = to;
+      args.DstLeft = dx, args.DstTop = dy, args.DstRight = dx + dw, args.DstBottom = dy + dh;
+      args.hSrcResource = DXGI_DDI_HRESOURCE(src.object.handle.pDrvPrivate);
+      args.SrcSubresource = from;
+      args.Rotate = turns || chance(50) ? angles[turns] : DXGI_DDI_MODE_ROTATION_UNSPECIFIED;
+      hr = heard(device_->dxgi.pfnBlt(&args));
+   } else {
+      DXGI_DDI_ARG_BLT1 args = {};
+      args.hDevice = DXGI_DDI_HDEVICE(d3d_->h.pDrvPrivate);
+      args.hDstResource = DXGI_DDI_HRESOURCE(dst.object.handle.pDrvPrivate);
+      args.DstSubresource = to;
+      args.DstLeft = dx, args.DstTop = dy, args.DstRight = dx + dw, args.DstBottom = dy + dh;
+      args.hSrcResource = DXGI_DDI_HRESOURCE(src.object.handle.pDrvPrivate);
+      args.SrcSubresource = from;
+      args.SrcLeft = sx, args.SrcTop = sy, args.SrcRight = sx + sw, args.SrcBottom = sy + sh;
+      args.Rotate = angles[turns];
+      hr = heard(device_->dxgi.pfnBlt1(&args));
+   }
+   if (FAILED(hr)) {
+      error("a blit from %ux%u to %ux%u with %u turns failed: 0x%08x", sw, sh, dw, dh, turns, (unsigned)hr);
+      return;
+   }
+   const auto source = src.contents[from]; /* as it was, if it is the same */
+   Level &level = change(dst, to);
+   for (UINT y = 0; y < dh; y++) {
+      for (UINT x = 0; x < dw; x++) {
+         const auto [u, v] = blit_source(turns, x, y, dw, dh, sw, sh);
+         level.texels[(dy + y) * level.width + dx + x] = source ? source->texels[(sy + v) * source->width + sx + u] : UNKNOWN;
+      }
+   }
+   seen.blits++;
+   seen.turned += turns != 0;
+   use(&src, "the source of a blit");
+   use(&dst, "the target of a blit");
+}
+
 /* One which can be copied, if a random choice finds it. */
 TextureRef *
 Check::image(bool written)
@@ -1419,6 +1484,72 @@ Check::copies()
    seen.rows++;
 }
 
+/* What a clear writes to a target of this format. */
+static std::array<uint32_t, 4>
+clear_words(DXGI_FORMAT format, const FLOAT color[4])
+{
+   std::array<uint32_t, 4> words;
+   memcpy(words.data(), color, sizeof(words));
+   for (unsigned i = 0; i < 4; i++)
+      if (format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT) words[i] = uint32_t(int32_t(color[i]));
+   return words;
+}
+
+/* Some rectangles of a target, which may be bound or not, and may have parts
+ * outside of it. */
+void
+Check::clear_parts()
+{
+   serial_++;
+   const bool color = chance(70);
+   TextureRef *t = color ? chance(70) && now_.color[1] ? now_.color[pick(2)] : any(colors_) : now_.zeta ? now_.zeta : any(zetas_);
+   if (!t || t->offered || t->desc.format == DXGI_FORMAT_D24_UNORM_S8_UINT) /* A clear of a view has no stencil. */
+      return;
+   const LONG width = t->desc.width, height = t->desc.height;
+   std::vector<RECT> rects(chance(95) ? 1 + pick(4) : 30 + pick(40));
+   std::vector<SurfaceHistory::Part> parts;
+   bool all = false;
+   for (RECT &r : rects) {
+      r.left = LONG(pick(width + 8)) - 6;
+      r.top = LONG(pick(height + 8)) - 6;
+      r.right = r.left + pick(width);
+      r.bottom = r.top + pick(height);
+      if (with_queries_ && chance(3)) r = {0, 0, width + LONG(pick(2)), height};
+      const SurfaceHistory::Part part = {UINT(std::max<LONG>(r.left, 0)), UINT(std::max<LONG>(r.top, 0)),
+                                  UINT(std::clamp<LONG>(r.right, 0, width)), UINT(std::clamp<LONG>(r.bottom, 0, height))};
+      if (part.left >= part.right || part.top >= part.bottom)
+         continue;
+      if (!part.left && !part.top && part.right == UINT(width) && part.bottom == UINT(height)) {
+         /* Drivers put these off for different times. */
+         if (with_queries_) all = true;
+         else if (width > 1) {
+            r.right = width - 1;
+            parts.push_back({0, 0, UINT(width - 1), UINT(height)});
+         }
+         continue;
+      }
+      parts.push_back(part);
+   }
+   FLOAT value[4] = {(serial_ & 0xfffff) / 1048576.0f, 0.125f, 1.0f, chance(50) ? 1.0f : 0.0f};
+   if (t->desc.format == DXGI_FORMAT_R32_UINT || t->desc.format == DXGI_FORMAT_R32_SINT)
+      value[0] = float(serial_ % 1000);
+   d3d_->ddi.pfnClearView(d3d_->h, color ? D3D10DDI_HT_RENDERTARGETVIEW : D3D10DDI_HT_DEPTHSTENCILVIEW,
+                          color ? t->target.handle.pDrvPrivate : t->zeta[0].handle.pDrvPrivate, value, rects.data(), UINT(rects.size()));
+   const auto words = clear_words(t->desc.format, value);
+   const unsigned count = color ? 4 : 1;
+   if (all) {
+      t->history.clear(0, words.data(), count, nullptr);
+      std::copy_n(words.data(), count, t->clear);
+      t->cleared = true;
+   } else {
+      for (const SurfaceHistory::Part &part : parts) t->history.clear(0, words.data(), count, &part);
+   }
+   if (!all && parts.empty())
+      return;
+   t->contents[0] = nullptr;
+   use(t, "a target cleared in parts");
+}
+
 void
 Check::clear()
 {
@@ -1431,7 +1562,9 @@ Check::clear()
       if (t.desc.format == DXGI_FORMAT_R32_UINT || t.desc.format == DXGI_FORMAT_R32_SINT)
          color[0] = float(serial_ % 1000);
       d3d_->ddi.pfnClearRenderTargetView(d3d_->h, t.target.handle, color);
-      memcpy(t.clear, color, sizeof(color));
+      const auto words = clear_words(t.desc.format, color);
+      std::copy(words.begin(), words.end(), t.clear);
+      t.history.clear(0, t.clear, 4, nullptr);
       t.cleared = true;
       t.contents[0] = nullptr;
       use(&t, "a cleared target");
@@ -1452,6 +1585,8 @@ Check::clear()
          memcpy(&t.clear[0], &depth, 4);
       if (clears_stencil)
          t.clear[1] = serial_ & 0xff;
+      if (clears_depth) t.history.clear(0, &t.clear[0], 1, nullptr);
+      if (clears_stencil) t.history.clear(1, &t.clear[1], 1, nullptr);
       t.cleared = true;
       use(&t, "a cleared target");
    }
@@ -1918,7 +2053,7 @@ Check::expect(ExpectDraw &e, bool indexed)
       e.index32 = now_.ib32;
       use(now_.ib, "an index buffer");
    }
-   const auto target = [this](const TextureRef *t) {
+   const auto target = [this, &e](TextureRef *t) {
       ExpectTarget r;
       if (!t)
          return r;
@@ -1928,8 +2063,9 @@ Check::expect(ExpectDraw &e, bool indexed)
       r.height = t->desc.height;
       r.format = target_format(t->desc.format);
       r.address = address(t);
-      r.integer = t->desc.format == DXGI_FORMAT_R32_UINT || t->desc.format == DXGI_FORMAT_R32_SINT;
       memcpy(r.clear, t->clear, sizeof(r.clear));
+      r.history = t->history;
+      t->history.draw(e.number);
       use(t, "a target");
       return r;
    };
@@ -2081,7 +2217,7 @@ Check::step()
       if (!t->offered) update_texture(*t);
       break;
    }
-   case 29: case 30: what = "a clear"; clear(); break;
+   case 29: case 30: what = "a clear"; chance(70) ? clear() : clear_parts(); break;
    case 31: event(); break;
    case 32: if (chance(20)) { what = "reading back"; read_back(); } break;
    case 40: what = "a row of copies"; copies(); break;
@@ -2096,6 +2232,12 @@ Check::step()
       if (TextureRef *t = any(stagings_); chance(70)) write_staging(*t, pick(t->contents.size()));
       else read_staging(*t, pick(t->contents.size()));
       break;
+   case 39: {
+      what = "a blit";
+      TextureRef *dst = image(true), *src = image(false);
+      if (dst && src && dst->desc.usage != D3D10_DDI_USAGE_STAGING && src->desc.usage != D3D10_DDI_USAGE_STAGING) blit(*dst, *src);
+      break;
+   }
    case 43: {
       what = "making levels";
       TextureRef *t = textures_[10 + pick(2)].get();
@@ -2159,6 +2301,9 @@ Check::work(unsigned seed, unsigned ops)
       for (auto &q : queries_)
          if (q->ended && !look_at(*q, false))
             error("%s has no result, but the GPU is idle", query_name(q->type));
+      for (auto *list : {&colors_, &zetas_})
+         for (unsigned t = 0; t < list->size(); t++)
+            same_history(address((*list)[t].get()), (*list)[t]->history, list == &colors_ ? "color" : "depth", t);
    }
 }
 
@@ -2262,7 +2407,9 @@ Check::report() const
    printf("transfers %" PRIu64 ", of which texture uploads %" PRIu64 ", clears %" PRIu64 ", late submissions %" PRIu64
           ", events %" PRIu64 ", query results %" PRIu64 ", read back %" PRIu64 ", offers %" PRIu64 "\n", gpu_.transfers,
           gpu_.uploads, s.clears, gpu_.late, s.events, s.queries, s.readbacks, s.offers);
-   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 "\n", s.copies, s.rows);
+   printf("clears of parts %" PRIu64 "\n", s.parts);
+   printf("copies between textures %" PRIu64 ", rows of copies %" PRIu64 ", blits %" PRIu64 ", %" PRIu64 " of them turned\n",
+          s.copies, s.rows, s.blits, s.turned);
    printf("draws which sample their depth buffer %" PRIu64 ", waits for idle %" PRIu64 "\n", s.sampled_depths, gpu_.waits);
    printf("draws with vertex shaders of UAM %" PRIu64 ", pixel shaders %" PRIu64 ", both %" PRIu64
           ", draws which count vertices or instances %" PRIu64 ", of these with UAM %" PRIu64 "\n", s.uam[0], s.uam[1],

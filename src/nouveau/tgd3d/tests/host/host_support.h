@@ -135,6 +135,7 @@ struct Fence {
    volatile uint64_t value = 0;
    uint64_t queued = 0; /* last value something has promised to signal */
    uint32_t handle = 0;
+   unsigned shared = 0; /* handles of the process to it which are open */
    HANDLE device = nullptr; /* the runtime's, if it is one of its own */
    std::function<void(uint64_t)> wanted; /* somebody waits for this value */
 };

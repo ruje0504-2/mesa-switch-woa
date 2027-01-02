@@ -90,25 +90,24 @@ image_3d_view_as_2d_array(struct nil_image *image,
 }
 
 void
-nvk_image_view_get_color_target(const struct nvk_image_view *view,
-                                const struct nvk_image_plane *plane,
-                                struct nvk_render_target *target)
+nvk_image_get_color_target(const struct nvk_image *image,
+                           const struct nvk_image_plane *plane,
+                           VkFormat format, uint32_t mip_level,
+                           uint32_t base_array_layer,
+                           struct nvk_render_target *target)
 {
-   const struct nvk_image *image = (const struct nvk_image *)view->vk.image;
    const struct nil_image *nil_image = &plane->nil;
-   const uint32_t mip_level = view->vk.base_mip_level;
    const struct nil_image_level *level = &nil_image->levels[mip_level];
    const struct nil_Extent4D_Samples level_extent_sa =
       nil_image_level_extent_sa(nil_image, mip_level);
-   const enum pipe_format p_format =
-      nvk_format_to_pipe_format(view->vk.format);
+   const enum pipe_format p_format = nvk_format_to_pipe_format(format);
 
    uint64_t addr = nvk_image_plane_base_address(plane) + level->offset_B;
    if (nil_image->dim == NIL_IMAGE_DIM_3D) {
       addr += nil_image_level_z_offset_B(nil_image, mip_level,
-                                         view->vk.base_array_layer);
+                                         base_array_layer);
    } else {
-      addr += view->vk.base_array_layer * (uint64_t)nil_image->array_stride_B;
+      addr += base_array_layer * (uint64_t)nil_image->array_stride_B;
    }
 
    uint32_t width, memory, array_pitch;
@@ -134,7 +133,7 @@ nvk_image_view_get_color_target(const struct nvk_image_view *view,
       /* NVIDIA can only render to non-multisampled images */
       assert(nil_image->sample_layout == NIL_SAMPLE_LAYOUT_1X1);
       /* NVIDIA doesn't support linear array images */
-      assert(view->vk.base_array_layer == 0);
+      assert(base_array_layer == 0);
 
       /* The render hardware gets grumpy if things aren't 128B-aligned. */
       assert(addr % 128 == 0);
@@ -268,7 +267,9 @@ nvk_image_view_init_target(const struct nvk_physical_device *pdev,
       if (level->tiling.gob_type != NIL_GOB_TYPE_LINEAR &&
           nil_format_supports_color_targets(&pdev->info,
              nvk_format_to_pipe_format(view->vk.format))) {
-         nvk_image_view_get_color_target(view, plane, &view->target);
+         nvk_image_get_color_target(image, plane, view->vk.format,
+                                    view->vk.base_mip_level,
+                                    view->vk.base_array_layer, &view->target);
          view->has_target = true;
       }
    }

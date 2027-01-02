@@ -205,6 +205,18 @@ struct ConstantBuffer {
    bool operator==(const ConstantBuffer &o) const { return address == o.address && size == o.size; }
 };
 
+struct Program {
+   nvk_tgd3d_native_shader native = {};
+   uint32_t words[7];
+   bool fits = true;
+   /* Number `n`. `setup` is what it has in common with others of its stage. */
+   void fill(Stage stage, unsigned n, uint64_t setup);
+};
+struct Target {
+   uint32_t words[NVK_TGD3D_NATIVE_TARGET_WORDS];
+   bool fits = true;
+};
+
 /* A buffer as NVK's commands and descriptors name it, or nothing at all: then
  * there is no place in it either. */
 struct Named {
@@ -252,6 +264,24 @@ struct Driver {
     * often somebody has asked for one. */
    std::map<VkImage, nvk_tgd3d_native_level> levels;
    uint32_t asked = 0;
+
+   /* What blits are made of, as long as it is there, and what cannot be made.
+    * The shaders begin with the number 8. */
+   struct Picture {
+      std::unique_ptr<Program> program = std::make_unique<Program>();
+      uint32_t rotation = 0;
+      std::vector<uint32_t> bindings;
+   };
+   std::map<VkShaderEXT, Picture> pictures;
+   std::map<VkImageView, VkImageViewCreateInfo> views;
+   std::map<VkSampler, VkFilter> samplers;
+   uint32_t made = 0; /* ever */
+   bool no_shader = false, unfit_shader = false, no_view = false, no_sampler = false, no_target = false;
+   static uint32_t target_word(VkImage image, VkFormat format, uint32_t level, uint32_t layer, uint32_t word)
+   {
+      return uint32_t(uintptr_t(image)) << 24 | uint32_t(format) << 16 | level << 12 | layer << 8 | word << 4;
+   }
+   VkResult make_shader(const VkShaderCreateInfoEXT &info, VkShaderEXT *out);
 
    /* What the last commands of these kinds have. */
    VkRenderingInfo info;
@@ -338,12 +368,13 @@ struct Driver {
       std::copy_n(words, count, cursor);
       if (ahead) {
          const Own::Words these{words, words + count};
-         const uint32_t done = these.have(ahead) ? uint32_t(ahead - words) : count;
-         CHECK(piece + 2 >= pieces.size() && position == (piece == pieces.size() - 1 ? cursor : pieces[piece].end));
-         piece = pieces.size() - 1;
-         position = cursor + done;
-         if (packet)
-            packet = these.have(packet) ? cursor + (packet - words) : nullptr;
+         if (const uint32_t done = these.have(ahead) ? uint32_t(ahead - words) : count) {
+            CHECK(piece + 2 >= pieces.size() && position == (piece == pieces.size() - 1 ? cursor : pieces[piece].end));
+            piece = pieces.size() - 1;
+            position = cursor + done;
+            if (packet)
+               packet = these.have(packet) ? cursor + (packet - words) : nullptr;
+         }
          if (these.have(ahead))
             ahead = nullptr;
       }
@@ -521,18 +552,48 @@ TGD3D_VK_DEVICE_FUNCS(X)
 TGD3D_VK_OPTIONAL_DEVICE_FUNCS(X)
 #undef X
 
-struct Program {
-   nvk_tgd3d_native_shader native = {};
-   uint32_t words[7];
-   bool fits = true;
-};
-struct Target {
-   uint32_t words[NVK_TGD3D_NATIVE_TARGET_WORDS];
-   bool fits = true;
-};
+void Program::fill(Stage stage, unsigned n, uint64_t setup)
+{
+   const uint32_t g = native_group[stage];
+   words[0] = immediate(NVB197_SET_PIPELINE_SHADER(g + 1), 1 | (g + 1) << 4);
+   words[1] = increasing(NVB197_SET_PIPELINE_PROGRAM(g + 1), 1);
+   words[2] = 0x10000 * (n + 1);
+   words[3] = immediate(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), 4 + n);
+   words[4] = immediate(NVB197_SET_PIPELINE_BINDING(g + 1), g);
+   words[5] = immediate(NVB197_SET_ATTRIBUTE_POINT_SIZE, n);
+   native.words = words;
+   native.setup = setup;
+   native.last_setup = stage == STAGE_PS ? 0 : 0x22;
+   native.program = words[2];
+   native.count = 5;
+   native.last_count = stage == STAGE_PS ? 5 : 6;
+   native.registers = 4 + n;
+}
 
 constexpr uint32_t HANDLES = 0x400, SAMPLE_LOCATIONS = 0x20;
 constexpr uint64_t ZERO_PAGE = 0x12345000, REPORTS = UINT64_C(0x5'0000'0000);
+
+VkResult Driver::make_shader(const VkShaderCreateInfoEXT &info, VkShaderEXT *out)
+{
+   if (no_shader)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   Picture picture;
+   const Stage stage = info.stage == VK_SHADER_STAGE_VERTEX_BIT ? STAGE_VS : STAGE_PS;
+   if (info.pSpecializationInfo)
+      memcpy(&picture.rotation, info.pSpecializationInfo->pData, sizeof(uint32_t));
+   const uint32_t *const code = static_cast<const uint32_t *>(info.pCode);
+   for (size_t i = 5; i < info.codeSize / 4; i += code[i] >> 16)
+      if (code[i] == (4u << 16 | 71) && code[i + 2] == 33) /* OpDecorate, Binding */
+         picture.bindings.push_back(code[i + 3]);
+   Program &program = *picture.program;
+   program.fill(stage, 8 + pictures.size(), stage == STAGE_VS ? 0x11 : 0x77);
+   program.native.last_setup = stage == STAGE_PS ? 0 : 0x44;
+   program.fits = !unfit_shader;
+   *out = handle<VkShaderEXT>(&program);
+   pictures.emplace(*out, std::move(picture));
+   ++made;
+   return VK_SUCCESS;
+}
 
 void provide(Device &dev)
 {
@@ -572,6 +633,27 @@ void provide(Device &dev)
    dev.vk.CreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo *, const VkAllocationCallbacks *, VkQueryPool *out) VKAPI_CALL {
       *out = handle<VkQueryPool>(7); return VK_SUCCESS;
    };
+   dev.vk.CreateShadersEXT = [](VkDevice, uint32_t count, const VkShaderCreateInfoEXT *info, const VkAllocationCallbacks *, VkShaderEXT *out) VKAPI_CALL {
+      CHECK(count == 1);
+      return driver->make_shader(*info, out);
+   };
+   dev.vk.DestroyShaderEXT = [](VkDevice, VkShaderEXT shader, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(driver->pictures.erase(shader)); };
+   dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *, VkImageView *out) VKAPI_CALL {
+      if (driver->no_view)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      *out = handle<VkImageView>(0x900 + ++driver->made);
+      driver->views[*out] = *info;
+      return VK_SUCCESS;
+   };
+   dev.vk.DestroyImageView = [](VkDevice, VkImageView view, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(driver->views.erase(view)); };
+   dev.vk.CreateSampler = [](VkDevice, const VkSamplerCreateInfo *info, const VkAllocationCallbacks *, VkSampler *out) VKAPI_CALL {
+      if (driver->no_sampler)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      *out = handle<VkSampler>(++driver->made);
+      driver->samplers[*out] = info->magFilter;
+      return VK_SUCCESS;
+   };
+   dev.vk.DestroySampler = [](VkDevice, VkSampler sampler, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(driver->samplers.erase(sampler)); };
    dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
       CHECK(!driver->rendering);
       driver->command("CmdBeginRendering");
@@ -637,7 +719,9 @@ void provide(Device &dev)
       driver->command("set_constant_buffers");
       for (uint32_t i = 0; i < count; ++i) driver->constants[buffers[i].slot] = {buffers[i].address, uint32_t(buffers[i].size)};
    };
-   binding.get_sampler_handle = [](VkSampler) VKAPI_CALL { return 1u << 20; };
+   binding.get_sampler_handle = [](VkSampler sampler) VKAPI_CALL {
+      return 1u << 20 | (driver->samplers.count(sampler) ? uint32_t(uintptr_t(sampler)) << 21 : 0);
+   };
    binding.get_image_handle = [](VkImageView v) VKAPI_CALL { return uint32_t(uintptr_t(v)); };
    binding.get_texel_buffer_handle = [](VkBufferView) VKAPI_CALL { return 2u; };
 
@@ -663,6 +747,11 @@ void provide(Device &dev)
    native.get_target = [](VkImageView view) VKAPI_CALL -> const uint32_t * {
       const auto *target = (const Target *)(uintptr_t)view;
       return target->fits ? target->words : nullptr;
+   };
+   native.get_image_target = [](VkImage image, VkFormat format, uint32_t level, uint32_t layer, uint32_t *words) VKAPI_CALL -> VkBool32 {
+      for (uint32_t w = 0; !driver->no_target && w < NVK_TGD3D_NATIVE_TARGET_WORDS; ++w)
+         words[w] = Driver::target_word(image, format, level, layer, w);
+      return !driver->no_target;
    };
    native.get_vertex_format = [](VkDevice, VkFormat format) VKAPI_CALL -> uint32_t {
       return format == VK_FORMAT_UNDEFINED ? 0 : uint32_t(format) << 21;
@@ -691,6 +780,7 @@ void provide(Device &dev)
    };
    dev.vk.NativeCommands = own_memory;
    dev.vk.NativeCopies = true; /* which needs the other one */
+   dev.vk.NativeBlits = true;
 }
 
 /* ---- A device with something to draw ---- */
@@ -707,8 +797,9 @@ struct Fixture {
    Resource images[4];     /* two colors, depth, a texture */
    View views[4];
    Target targets[4];
-   Chunk chunk, reports;
+   Chunk chunk, reports, uploads;
    alignas(16) uint64_t results[1024] = {}; /* in `reports` */
+   alignas(16) uint8_t uploaded[1 << 16];   /* in `uploads` */
    Resource buffers[3];
    RasterizerState raster{};
    ElementLayout layout{};
@@ -789,6 +880,10 @@ struct Fixture {
       reports.size = sizeof(results);
       reports.cpu = reinterpret_cast<uint8_t *>(results);
       dev.currentStaticChunk = &reports;
+      uploads.buffer = handle<VkBuffer>(502);
+      uploads.address = UINT64_C(0x4'0000'0000);
+      uploads.size = sizeof(uploaded);
+      uploads.cpu = uploaded;
       for (unsigned i = 0; i < 3; ++i) {
          buffers[i].dev = &dev; buffers[i].kind = ResKind::Buffer; buffers[i].size = 0x1000;
          buffers[i].slice = {&chunk, 0x1000 * (i + 1), 0x1000};
@@ -847,22 +942,8 @@ struct Fixture {
    {
       s.dev = &dev;
       s.stage = stage;
-      const uint32_t g = native_group[stage];
-      Program &p = programs[n];
-      p.words[0] = immediate(NVB197_SET_PIPELINE_SHADER(g + 1), 1 | (g + 1) << 4);
-      p.words[1] = increasing(NVB197_SET_PIPELINE_PROGRAM(g + 1), 1);
-      p.words[2] = 0x10000 * (n + 1);
-      p.words[3] = immediate(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), 4 + n);
-      p.words[4] = immediate(NVB197_SET_PIPELINE_BINDING(g + 1), g);
-      p.words[5] = immediate(NVB197_SET_ATTRIBUTE_POINT_SIZE, n);
-      p.native.words = p.words;
-      p.native.setup = setup;
-      p.native.last_setup = stage == STAGE_PS ? 0 : 0x22;
-      p.native.program = p.words[2];
-      p.native.count = 5;
-      p.native.last_count = stage == STAGE_PS ? 5 : 6;
-      p.native.registers = 4 + n;
-      s.variants.push_back({0, handle<VkShaderEXT>(&p)});
+      programs[n].fill(stage, n, setup);
+      s.variants.push_back({0, handle<VkShaderEXT>(&programs[n])});
    }
 
    void target(View *color, View *depth = nullptr)
@@ -1690,6 +1771,20 @@ void clears()
    both = f.draws();
    CHECK(contains(both, call(NVK_MME_CLEAR, {clear_color(0) | clear_depth, 6})) && contains(both, call(NVK_MME_CLEAR, {clear_color(1), 6})));
    for (View &v : f.views) v.layers = 1;
+   CHECK(f.ends().empty());
+   /* There is nothing to clear in a target which is not there. */
+   VkRenderingAttachmentInfo colors[2] = {};
+   colors[0].imageView = handle<VkImageView>(&f.targets[0]);
+   colors[0].loadOp = colors[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   VkRenderingInfo pass = {};
+   pass.renderArea.extent = {32, 16};
+   pass.layerCount = 1;
+   pass.colorAttachmentCount = 2;
+   pass.pColorAttachments = colors;
+   CHECK(native_begin(&f.dev, pass, VK_FORMAT_UNDEFINED));
+   native_end(&f.dev);
+   both = nvk.run();
+   CHECK(contains(both, call(NVK_MME_CLEAR, {clear_color(0), 1})) && !contains(both, call(NVK_MME_CLEAR, {clear_color(1), 1})));
    f.target(&f.views[0], &f.views[2]);
    f.draws();
    /* Something else is not cleared in this pass, and may never be a target
@@ -1710,6 +1805,709 @@ void clears()
    clear_target();
    CHECK(same(nvk.run(), {"CmdClearAttachments"}) && nvk.clear.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && nvk.clear.clearValue.color.float32[0] == 1);
    CHECK(same(f.draws(), {"CmdDraw"}));
+}
+
+/* Parts of a target are cleared in the open pass if it has that target and is
+ * large enough, and otherwise in a pass of their own. If nothing of the target
+ * is left, the next pass can begin with that. */
+void rectangles()
+{
+   const FLOAT red[4] = {1, 0, 0, 1};
+   const uint32_t one = float_bits(1.0f);
+   const std::string control = write(NVB197_SET_CLEAR_SURFACE_CONTROL, uint32_t(NVDEF(NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT, TRUE)));
+   const std::string always = write(NVB197_SET_RENDER_ENABLE_OVERRIDE, NVB197_SET_RENDER_ENABLE_OVERRIDE_MODE_ALWAYS_RENDER);
+   const Steps color{write(NVB197_SET_COLOR_CLEAR_VALUE(0), one), write(NVB197_SET_COLOR_CLEAR_VALUE(1), 0),
+                     write(NVB197_SET_COLOR_CLEAR_VALUE(2), 0), write(NVB197_SET_COLOR_CLEAR_VALUE(3), one)};
+   const std::string half = write(NVB197_SET_Z_CLEAR_VALUE, float_bits(0.5f)), stencil = write(NVB197_SET_STENCIL_CLEAR_VALUE, 0x7f);
+   /* These surfaces in these rectangles, up to 32 at a time. */
+   const auto cleared = [&](uint32_t surfaces, const std::vector<RECT> &rects, uint32_t layers = 1) {
+      Steps steps;
+      for (size_t i = 0; i < rects.size(); ++i) {
+         const RECT &r = rects[i];
+         if (i % 32 == 0) {
+            steps.push_back(control);
+            if (surfaces & clear_depth) steps.push_back(half);
+            if (surfaces & clear_stencil) steps.push_back(stencil);
+         }
+         steps.push_back(write(NVB197_SET_CLEAR_RECT_HORIZONTAL, uint32_t(r.left | r.right << 16)));
+         steps.push_back(write(NVB197_SET_CLEAR_RECT_VERTICAL, uint32_t(r.top | r.bottom << 16)));
+         if (i % 32 == 0 && !(surfaces & (clear_depth | clear_stencil))) steps = steps + color;
+         steps.push_back(call(NVK_MME_CLEAR, {surfaces, layers}));
+      }
+      return steps;
+   };
+   const auto ends_with = [](const Steps &all, const Steps &last) {
+      return all.size() >= last.size() && same(Steps(all.end() - last.size(), all.end()), last);
+   };
+
+   Fixture f;
+   auto &nvk = f.nvk;
+   Device &dev = f.dev;
+   for (unsigned i = 0; i < 2; ++i) f.views[i].format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   f.views[2].info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   const auto clear = [&](unsigned i, const std::vector<RECT> &rects) {
+      ClearView11(f.h, D3D10DDI_HT_RENDERTARGETVIEW, &f.views[i], red, rects.data(), UINT(rects.size()));
+      return nvk.run();
+   };
+   const auto clear_z = [&](UINT flags, const std::vector<RECT> &rects) {
+      clear_depth_stencil_rects(&dev, &f.views[2], flags, 0.5f, 0x7f, rects.data(), UINT(rects.size()));
+      return nvk.run();
+   };
+   const auto bind = [&] {
+      const D3D10DDI_HRENDERTARGETVIEW both[2] = {{&f.views[0]}, {&f.views[1]}};
+      f.table.pfnSetRenderTargets(f.h, both, 2, 6, {&f.views[2]});
+   };
+   const auto nothing_open = [&] { return !dev.rendering && !dev.native.next && !nvk.rendering; };
+   /* A pass from here which does nothing but this, and does not wait for a predicate. */
+   const auto alone = [&](const Steps &steps, const Steps &what) {
+      for (const std::string &step : steps)
+         if (is_command(step) && step != barrier()) return unexpected(steps, step.c_str());
+      return nothing_open() && !contains(steps, always) && steps.size() > what.size() && ends_with(steps, what);
+   };
+   constexpr uint32_t D = D3D10_DDI_CLEAR_DEPTH, S = D3D10_DDI_CLEAR_STENCIL;
+   const RECT all = {0, 0, 32, 16};
+
+   /* In the open pass: whatever is outside of the target is left out. */
+   bind();
+   CHECK(begins(f.draws(), draw(3)) && f.native());
+   CHECK(same(clear(1, {{-5, 2, 8, 9}, {40, 0, 50, 5}, {30, 10, 99, 99}}), cleared(clear_color(1), {{0, 2, 8, 9}, {30, 10, 32, 16}})));
+   CHECK(clear(1, {{40, 0, 50, 5}, {4, 4, 4, 9}}).empty());
+   CHECK(same(clear_z(D | S, {{1, 2, 3, 4}}), cleared(clear_depth | clear_stencil, {{1, 2, 3, 4}})));
+   CHECK(same(clear_z(S, {{1, 2, 3, 4}, {5, 6, 7, 8}}), cleared(clear_stencil, {{1, 2, 3, 4}, {5, 6, 7, 8}})));
+   CHECK(f.native() && same(f.draws(), {draw(3)}));
+   /* Everything, whatever else there is, and however large the rectangle. */
+   CHECK(same(clear(0, {{1, 1, 2, 2}, {-1, -1, 99, 99}, {3, 3, 4, 4}}), cleared(clear_color(0), {all})));
+   CHECK(same(clear_z(D, {all}), cleared(clear_depth, {all})) && f.native());
+   /* As many as there are. */
+   for (const int count : {31, 32, 33, 64, 65}) {
+      std::vector<RECT> many;
+      for (int i = 0; i < count; ++i) many.push_back({i % 31, i % 7, i % 31 + 1, i % 7 + 3});
+      CHECK(same(clear(0, many), cleared(clear_color(0), many)));
+      many.insert(many.begin() + count / 2, {50, 50, 60, 60}); /* These take no place. */
+      many.push_back({-9, -9, -2, -2});
+      std::vector<RECT> there = many;
+      there.erase(there.begin() + count / 2);
+      there.pop_back();
+      CHECK(same(clear(0, many), cleared(clear_color(0), there)));
+   }
+   CHECK(dev.stats.renderPasses == 1 && dev.stats.nativePasses == 1);
+
+   /* In every layer. */
+   f.ends();
+   for (View &v : f.views) v.layers = 6;
+   CHECK(f.draws().back() == draw(3));
+   CHECK(same(clear(1, {{1, 2, 3, 4}}), cleared(clear_color(1), {{1, 2, 3, 4}}, 6)));
+   CHECK(same(clear(1, {{1, 2, 3, 4}, {5, 6, 7, 8}}), cleared(clear_color(1), {{1, 2, 3, 4}, {5, 6, 7, 8}}, 6)));
+   f.table.pfnClearRenderTargetView(f.h, {&f.views[1]}, const_cast<FLOAT *>(red));
+   CHECK(same(nvk.run(), cleared(clear_color(1), {all}, 6)) && f.native());
+   for (View &v : f.views) v.layers = 1;
+
+   /* Another image than those of the pass. That also is the first target of its pass. */
+   f.target(&f.views[0]);
+   f.draws();
+   CHECK(alone(clear(1, {{1, 2, 3, 4}, {5, 6, 7, 8}}), cleared(clear_color(0), {{1, 2, 3, 4}, {5, 6, 7, 8}})));
+   CHECK(nvk.reg(NVB197_SET_COLOR_TARGET_A(0) + 4) == f.targets[1].words[1] && nvk.reg(NVB197_SET_ZT_SELECT) == 0);
+   CHECK(alone(clear_z(D, {{1, 2, 3, 4}}), cleared(clear_depth, {{1, 2, 3, 4}})));
+   CHECK(nvk.reg(NVB197_SET_ZT_SELECT) == 1 && nvk.reg(NVB197_SET_COLOR_TARGET_FORMAT(0)) == NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED);
+   CHECK(f.images[1].storage.lastUse == dev.recordingSeq() && f.images[2].storage.lastUse == dev.recordingSeq());
+   CHECK(f.draws().back() == draw(3) && f.native() && nvk.reg(NVB197_SET_COLOR_TARGET_A(0) + 4) == f.targets[0].words[1]);
+   /* If nothing of it is left, that waits until somebody wants it, like any other clear. */
+   CHECK(clear(1, {all}).empty() && nothing_open() && dev.pendingClears.size() == 1);
+   CHECK(clear_z(D | S, {all}).empty() && dev.pendingClears.size() == 2);
+   bind();
+   const Steps both = f.draws();
+   CHECK(contains(both, always) && contains(both, call(NVK_MME_CLEAR, {clear_color(1) | clear_depth | clear_stencil, 1})));
+   CHECK(both.back() == draw(3) && dev.pendingClears.empty() && f.native());
+
+   /* A part of what waits for its clear comes behind that. */
+   f.target(&f.views[0]);
+   f.draws();
+   CHECK(clear(1, {all}).empty() && dev.pendingClears.size() == 1);
+   const Steps behind = clear(1, {{1, 2, 3, 4}});
+   CHECK(nothing_open() && dev.pendingClears.empty() && contains(behind, always) && contains(behind, call(NVK_MME_CLEAR, {clear_color(0), 1})) == false);
+   CHECK(std::count(behind.begin(), behind.end(), call(NVK_MME_CLEAR, {clear_color(0), 1})) == 2);
+   CHECK(ends_with(behind, cleared(clear_color(0), {{1, 2, 3, 4}})));
+
+   /* The depth buffer of Direct3D 9 may be larger than the target. What is
+    * beyond the pass cannot be cleared there, and neither may it be lost. */
+   f.views[2].width = 64; f.views[2].height = 32;
+   f.target(&f.views[0], &f.views[2]);
+   CHECK(f.draws().back() == draw(3) && f.native());
+   CHECK(same(clear_z(D, {{1, 2, 32, 16}, {70, 0, 80, 9}}), cleared(clear_depth, {{1, 2, 32, 16}})) && f.native());
+   for (const RECT &beyond : {RECT{1, 2, 33, 16}, RECT{1, 2, 32, 17}, RECT{0, 0, 32, 32}, RECT{0, 0, 64, 16}}) {
+      CHECK(f.draws().back() == draw(3) && f.native());
+      CHECK(alone(clear_z(D, {{1, 1, 2, 2}, beyond}), cleared(clear_depth, {{1, 1, 2, 2}, beyond})));
+      CHECK(nvk.reg(NVB197_SET_SURFACE_CLIP_HORIZONTAL) == 64u << 16 && nvk.reg(NVB197_SET_SURFACE_CLIP_VERTICAL) == 32u << 16);
+   }
+   for (const RECT &size : {RECT{0, 0, 64, 32}, RECT{0, 0, 64, 16}, RECT{0, 0, 32, 32}}) {
+      f.views[2].width = size.right; f.views[2].height = size.bottom;
+      const Steps whole[3] = {cleared(clear_depth, {size}), cleared(clear_color(0), {all}), {draw(3)}};
+      for (const bool open : {false, true}) {
+         if (open) CHECK(f.draws().back() == draw(3) && f.native());
+         CHECK(clear_z(D, {size}).empty() && nothing_open() && dev.pendingClears.size() == 1);
+         CHECK(clear(0, {all}).empty() && dev.pendingClears.size() == 2);
+         const Steps steps = f.draws();
+         /* All of the depth buffer, then the pass of the draw with the clear of its target. */
+         size_t found[3];
+         for (unsigned i = 0; i < 3; ++i)
+            found[i] = std::search(steps.begin(), steps.end(), whole[i].begin(), whole[i].end()) - steps.begin();
+         CHECK(found[0] < found[1] && found[1] < found[2] && found[2] == steps.size() - 1 && dev.pendingClears.empty());
+         const Steps between(steps.begin() + found[0], steps.begin() + found[1]);
+         CHECK(contains(between, write(NVB197_SET_SURFACE_CLIP_HORIZONTAL, 32u << 16)) && contains(between, write(NVB197_SET_SURFACE_CLIP_VERTICAL, 16u << 16)));
+         CHECK(f.native());
+      }
+   }
+   f.views[2].width = 32; f.views[2].height = 16;
+
+   /* What a shader has read in the pass must not be changed in it. */
+   f.target(&f.views[0], &f.views[2]);
+   f.draws();
+   dev.depthSampled = true;
+   CHECK(alone(clear_z(D, {{1, 2, 3, 4}}), cleared(clear_depth, {{1, 2, 3, 4}})));
+   f.draws();
+   dev.depthSampled = true;
+   CHECK(same(clear(0, {{1, 2, 3, 4}}), cleared(clear_color(0), {{1, 2, 3, 4}})) && f.native());
+   CHECK(clear_z(D, {all}).empty() && nothing_open() && dev.pendingClears.size() == 1);
+   CHECK(contains(f.draws(), call(NVK_MME_CLEAR, {clear_depth, 1})));
+
+   /* A submission names so many primaries. Before there is one more, those go. */
+   static unsigned submitted;
+   submitted = 0;
+   dev.vk.QueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence) VKAPI_CALL { ++submitted; return VK_SUCCESS; };
+   for (const bool known : {true, false}) {
+      f.target(&f.views[0]);
+      f.draws();
+      dev.writtenCount = WSI_WIN32_MAX_WRITTEN_PRIMARIES;
+      for (uint32_t i = 0; i < dev.writtenCount; ++i) dev.writtenAllocations[i] = 0x100 + i;
+      f.images[1].storage.writtenAllocation = known ? 0x103 : 0x200;
+      CHECK(ends_with(clear(1, {{1, 2, 3, 4}}), cleared(clear_color(0), {{1, 2, 3, 4}})) && nothing_open() && SUCCEEDED(dev.lost));
+      CHECK(submitted == !known && dev.writtenCount == (known ? WSI_WIN32_MAX_WRITTEN_PRIMARIES : 1));
+      CHECK(dev.writtenAllocations[0] == (known ? 0x100u : 0x200u));
+   }
+   f.images[1].storage.writtenAllocation = 0;
+
+   /* NVK clears parts in its own passes, and if it is asked to, or the image
+    * is none for a pass from here. */
+   const Steps ordinary{"CmdBeginRendering", "CmdClearAttachments", "CmdEndRendering"};
+   for (const bool asked : {false, true}) {
+      f.target(&f.views[0]);
+      f.draws();
+      if (asked) dev.native.blits = false;
+      else f.targets[1].fits = false;
+      const Steps by_nvk = clear(1, {{1, 2, 3, 4}});
+      CHECK(nothing_open() && ends_with(by_nvk, ordinary) && nvk.clear.colorAttachment == 0 && nvk.clear.clearValue.color.float32[0] == 1);
+      CHECK(nvk.info.renderArea.extent.width == 32 && nvk.color[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+      dev.native.blits = f.targets[1].fits = true;
+   }
+   f.target(&f.views[0]);
+   CHECK(f.draws().back() == draw(3) && f.native());
+   dev.native.blits = false; /* not even in the open pass then */
+   CHECK(ends_with(clear(0, {{1, 2, 3, 4}}), ordinary) && nothing_open());
+   CHECK(f.draws().back() == draw(3) && f.native());
+   dev.native.blits = true;
+   f.programs[3].fits = false;
+   f.pixel_shader(&f.ps[2]);
+   bind();
+   CHECK(f.draws().back() == "CmdDraw" && f.ordinary());
+   CHECK(same(clear(1, {{1, 2, 3, 4}}), {"CmdClearAttachments"}) && nvk.clear.colorAttachment == 1);
+   CHECK(same(clear_z(S, {{1, 2, 3, 4}}), {"CmdClearAttachments"}) && nvk.clear.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT &&
+         nvk.clear.clearValue.depthStencil.stencil == 0x7f);
+   CHECK(same(f.draws(), {"CmdDraw"}));
+}
+
+/* ---- Blits ---- */
+
+/* An image with levels and layers which can be read and drawn into. */
+struct Image : Resource {
+   Image(Fixture &f, unsigned n, UINT w, UINT h, UINT levels = 1, UINT layers = 1, DXGI_FORMAT f_ = DXGI_FORMAT_R8G8B8A8_UNORM)
+   {
+      dev = &f.dev; kind = ResKind::Image; format = f_; vkFormat = format_info(f_)->vk; aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      width = w; height = h; mips = levels; arraySize = layers;
+      bind = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE;
+      storage.image = handle<VkImage>(0x80 + n); storage.layoutReady = true;
+   }
+   ~Image() { storage_destroy(dev, storage, false); }
+   UINT at(UINT level, UINT layer = 0) const { return layer * mips + level; }
+   RECT all(UINT level = 0) const { return {0, 0, LONG(mipWidth(level)), LONG(mipHeight(level))}; }
+};
+
+/* What the GPU has: every register, the last arguments of each macro, handles
+ * of the shaders and constant buffers. */
+struct Hardware {
+   std::map<uint32_t, uint32_t> registers;
+   std::map<uint32_t, std::vector<uint32_t>> calls;
+   std::vector<uint32_t> table;
+   std::array<ConstantBuffer, GROUP_COUNT * 18> buffers;
+   explicit Hardware(const Driver &nvk) : registers(nvk.registers), calls(nvk.calls), table(nvk.table)
+   {
+      std::copy_n(&nvk.buffers[0][0], buffers.size(), buffers.begin());
+   }
+};
+/* The same but for what `skip` leaves out, which can name all kinds by the step which changes them. */
+bool same_hardware(const Hardware &got, const Hardware &want, const std::function<bool(const std::string &)> &skip)
+{
+   bool ok = true;
+   const auto differs = [&](const std::string &what) {
+      if (skip(what)) return;
+      std::fprintf(stderr, "another value: %s\n", what.c_str());
+      ok = false;
+   };
+   for (const auto &r : got.registers)
+      if (const auto w = want.registers.find(r.first); w == want.registers.end() || w->second != r.second)
+         differs(write(r.first, r.second));
+   for (const auto &c : got.calls)
+      if (const auto w = want.calls.find(c.first); w == want.calls.end() || w->second != c.second)
+         differs(call(c.first, c.second));
+   for (uint32_t i = 0; i < got.table.size(); ++i)
+      if (got.table[i] != want.table[i])
+         differs(root(4 * i, {got.table[i]}));
+   for (uint32_t i = 0; i < got.buffers.size(); ++i)
+      if (!(got.buffers[i] == want.buffers[i]))
+         differs(words("buffer", i / 18, {i % 18, uint32_t(got.buffers[i].address >> 32), uint32_t(got.buffers[i].address), got.buffers[i].size}));
+   return ok;
+}
+
+constexpr uint32_t PICTURE = HANDLES + 4 * (STAGE_PS * 48 + 15); /* sampler and texture in slot 0 */
+
+/* A blit is a draw for each layer, with a level of the source for the first
+ * vertex and a layer for the first instance. Nothing is written twice. */
+void blits()
+{
+   Fixture f;
+   Device &dev = f.dev;
+   Driver &nvk = f.nvk;
+   auto &hw = nvk.registers;
+   const FrameStats &stats = dev.stats;
+   dev.currentChunk = &f.uploads;
+   Image from(f, 0, 64, 32, 3, 4), to(f, 1, 32, 16, 2, 3), next(f, 2, 16, 8);
+   const auto nothing_open = [&] { return !dev.rendering && !dev.native.next && !nvk.rendering; };
+   const auto blit = [&](Image &target, UINT dst, const RECT &a, Image &source, UINT src, const RECT &b) {
+      CHECK(native_color_blit(&dev, &target, dst, a, &source, src, b) == S_OK && nothing_open());
+      return nvk.run();
+   };
+   /* All words of a color target but the layers, which are behind them in the text. */
+   const auto has_target = [&](const Image &image, VkFormat format, uint32_t level, uint32_t layer, uint32_t layers) {
+      for (uint32_t w = 0; w < TARGET_WORDS - 1; ++w)
+         CHECK(hw[NVB197_SET_COLOR_TARGET_A(0) + 4 * w] ==
+               (w == COLOR_LAYERS ? layers : Driver::target_word(image.storage.image, format, level, layer, w)));
+      CHECK(hw[NVB197_SET_COLOR_COMPRESSION(0)] == Driver::target_word(image.storage.image, format, level, layer, COLOR_COMPRESSION));
+      for (uint32_t i = 1; i < 8; ++i)
+         CHECK(hw[NVB197_SET_COLOR_TARGET_FORMAT(i)] == NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED);
+      return !hw[NVB197_SET_ZT_SELECT] && hw[NVB197_SET_SURFACE_CLIP_HORIZONTAL] == image.mipWidth(level) << 16 &&
+             hw[NVB197_SET_SURFACE_CLIP_VERTICAL] == image.mipHeight(level) << 16;
+   };
+   const auto picture = [&](Stage stage) -> const Driver::Picture & {
+      const uint32_t program = hw[NVB197_SET_PIPELINE_PROGRAM(native_group[stage] + 1)];
+      CHECK(hw[NVB197_SET_PIPELINE_SHADER(native_group[stage] + 1)] & 1);
+      for (const auto &p : nvk.pictures)
+         if (p.second.program->native.program == program) return p.second;
+      std::exit(1);
+   };
+   const auto region = [&] { /* which the vertex shader has */
+      const ConstantBuffer &b = nvk.buffers[GROUP_VS][native_slot(0)];
+      const Chunk &chunk = b.address - f.uploads.address < f.uploads.size ? f.uploads : f.reports;
+      CHECK(b.size == 0x100 && b.address >= chunk.address && b.address + b.size <= chunk.address + chunk.size);
+      std::array<float, 4> values;
+      memcpy(values.data(), chunk.cpu + (b.address - chunk.address), sizeof(values));
+      return values;
+   };
+   const auto texture = [&](const Image &image) -> VkImageViewCreateInfo { /* which the pixel shader has */
+      for (const auto &v : nvk.views)
+         if (uint32_t(uintptr_t(v.first)) == nvk.table[PICTURE / 4 + 1] && v.second.image == image.storage.image) return v.second;
+      std::exit(1);
+   };
+
+   /* The first one of a recording, in a part of a level and a layer, from all of another. */
+   Steps steps = blit(to, to.at(1, 1), {2, 1, 10, 7}, from, from.at(1, 2), from.all(1));
+   CHECK(begins(steps, draw(3, 1, 4 * 1, 2 << 11)) && has_target(to, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 1));
+   CHECK(hw[NVB197_SET_SCISSOR_ENABLE(0)] == 1 && hw[NVB197_SET_SCISSOR_HORIZONTAL(0)] == (2 | 10 << 16) &&
+         hw[NVB197_SET_SCISSOR_VERTICAL(0)] == (1 | 7 << 16) && !hw[NVB197_SET_SCISSOR_ENABLE(1)]);
+   CHECK(hw[NVB197_SET_VIEWPORT_SCALE_X(0)] == float_bits(4) && hw[NVB197_SET_VIEWPORT_OFFSET_X(0)] == float_bits(6) &&
+         hw[NVB197_SET_VIEWPORT_OFFSET_Y(0)] == float_bits(4) && hw[NVB197_SET_VIEWPORT_OFFSET_Z(0)] == 0);
+   CHECK(!hw[NVB197_SET_DEPTH_TEST] && !hw[NVB197_SET_DEPTH_WRITE] && !hw[NVB197_SET_STENCIL_TEST] && !hw[NVB197_SET_BLEND(0)] &&
+         !hw[NVB197_OGL_SET_CULL] && !hw[NVB197_SET_LOGIC_OP] && !hw[NVB197_SET_ANTI_ALIAS_ALPHA_CONTROL]);
+   CHECK((nvk.calls[NVK_MME_SET_WRITE_MASK] == std::vector<uint32_t>{1, 0xf}) && (nvk.calls[NVK_MME_SET_VB_ENABLES] == std::vector<uint32_t>{0}));
+   CHECK(picture(STAGE_VS).rotation == 0 && (region() == std::array<float, 4>{0, 0, 1, 1}) && dev.blitPrograms.whole.cpu() >= f.reports.cpu);
+   CHECK((picture(STAGE_PS).bindings == std::vector<uint32_t>{STAGE_PS * 48 + 15, STAGE_PS * 48 + 16}) ||
+         (picture(STAGE_PS).bindings == std::vector<uint32_t>{STAGE_PS * 48 + 16, STAGE_PS * 48 + 15}));
+   for (const Stage stage : {STAGE_HS, STAGE_DS, STAGE_GS})
+      CHECK(!(hw[NVB197_SET_PIPELINE_SHADER(native_group[stage] + 1)] & 1));
+   /* It reads the image with all of its levels and layers, and is larger than what it draws. */
+   const VkImageViewCreateInfo view = texture(from);
+   CHECK(view.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY && view.format == VK_FORMAT_R8G8B8A8_UNORM && view.subresourceRange.levelCount == 3 &&
+         view.subresourceRange.layerCount == 4 && !view.subresourceRange.baseMipLevel && !view.subresourceRange.baseArrayLayer);
+   const uint32_t scaled = nvk.table[PICTURE / 4];
+   CHECK(nvk.samplers.at(dev.blitPrograms.linear) == VK_FILTER_LINEAR && scaled == (1u << 20 | uint32_t(uintptr_t(dev.blitPrograms.linear)) << 21));
+   CHECK(stats.nativeBlits == 1 && !stats.otherBlits && stats.nativePasses == 1 && stats.renderPasses == 1 && stats.draws == 1 && stats.nativeDraws == 1);
+   CHECK(from.storage.lastUse == dev.recordingSeq() && to.storage.lastUse == dev.recordingSeq() && to.storage.writeSerial == dev.writeSerial);
+
+   /* The same again is a barrier and the draw. */
+   const uint32_t made = nvk.made;
+   CHECK(same(blit(to, to.at(1, 1), {2, 1, 10, 7}, from, from.at(1, 2), from.all(1)), {barrier(), draw(3, 1, 4, 2 << 11)}));
+   /* Another place to read from is in the draw as well. */
+   CHECK(same(blit(to, to.at(1, 1), {2, 1, 10, 7}, from, from.at(0, 3), from.all(0)), {barrier(), draw(3, 1, 0, 3 << 11)}));
+   CHECK(same(blit(to, to.at(1, 1), {2, 1, 10, 7}, from, from.at(2, 0), from.all(2)), {barrier(), draw(3, 1, 8, 0)}));
+   CHECK(nvk.made == made && nvk.views.size() == 1);
+   /* A part of it takes a constant buffer, which is free when the GPU is done. */
+   const uint32_t live = f.uploads.live;
+   steps = blit(to, to.at(1, 1), {2, 1, 10, 7}, from, from.at(1, 2), {8, 4, 24, 12});
+   CHECK(steps.size() == 1 + 3 + 1 + 1 + 1 && steps.back() == draw(3, 1, 4, 2 << 11) && (region() == std::array<float, 4>{0.25f, 0.25f, 0.5f, 0.5f}));
+   CHECK(f.uploads.live == live && nvk.made == made);
+   /* Without scaling there is nothing to filter. */
+   steps = blit(to, to.at(1, 1), {2, 1, 10, 7}, from, from.at(1, 2), {8, 4, 16, 10});
+   CHECK(contains(steps, root(PICTURE, {1u << 20 | uint32_t(uintptr_t(dev.blitPointSampler)) << 21})) &&
+         nvk.samplers.at(dev.blitPointSampler) == VK_FILTER_NEAREST && nvk.made == made + 1);
+   /* Another target, also the source of the one before. That one is written first. */
+   const uint64_t before = to.storage.writeSerial;
+   steps = blit(next, 0, next.all(), to, to.at(1, 1), to.all(1));
+   CHECK(steps[0] == barrier() && steps.back() == draw(3, 1, 4, 1 << 11) && has_target(next, VK_FORMAT_R8G8B8A8_UNORM, 0, 0, 1));
+   CHECK(dev.barrierSerial >= before && texture(to).subresourceRange.layerCount == 3);
+   /* What waits for its clear is cleared before somebody reads it. */
+   View clear;
+   clear.dev = &dev; clear.res = &to; clear.type = ViewType::RTV; clear.width = 32; clear.height = 16; clear.layers = 1;
+   clear.info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   clear.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+   clear.cache[0] = {to.storage.image, handle<VkImageView>(&f.targets[1]), false, 0};
+   f.table.pfnClearRenderTargetView(f.h, {&clear}, const_cast<FLOAT *>(std::array<FLOAT, 4>{}.data()));
+   CHECK(dev.pendingClears.size() == 1);
+   steps = blit(next, 0, next.all(), to, 0, to.all());
+   CHECK(dev.pendingClears.empty() && std::count(steps.begin(), steps.end(), barrier()) == 2 && contains(steps, call(NVK_MME_CLEAR, {clear_color(0), 1})));
+
+   /* Formats without alpha keep what is there. Both images count. */
+   Image opaque(f, 3, 16, 8, 1, 1, DXGI_FORMAT_B8G8R8X8_UNORM);
+   blit(opaque, 0, opaque.all(), from, 0, from.all());
+   CHECK((nvk.calls[NVK_MME_SET_WRITE_MASK] == std::vector<uint32_t>{1, 0x7}) && texture(from).components.a == VK_COMPONENT_SWIZZLE_IDENTITY);
+   blit(next, 0, next.all(), opaque, 0, opaque.all());
+   CHECK((nvk.calls[NVK_MME_SET_WRITE_MASK] == std::vector<uint32_t>{1, 0xf}) && texture(opaque).components.a == VK_COMPONENT_SWIZZLE_ONE);
+
+   /* It closes a pass, and the next draw begins one. */
+   f.draws();
+   CHECK(f.native());
+   blit(next, 0, next.all(), from, 0, from.all());
+   CHECK(f.draws().back() == draw(3) && f.native());
+
+   /* In another command buffer nothing is known, but all objects are there. */
+   const uint32_t now = nvk.made;
+   CHECK(SUCCEEDED(flush(&dev, false)));
+   CHECK(begins(blit(next, 0, next.all(), from, 0, from.all()), draw(3)) && nvk.made == now);
+
+   /* As many layers as an array has. */
+   Image large(f, 4, 4, 4, 1, 2048), same_size(f, 5, 4, 4, 1, 2048);
+   CHECK(blit(large, 0, large.all(), same_size, 2047, same_size.all()).back() == draw(3, 1, 0, 2047u << 11));
+   blit_destroy(&dev);
+   CHECK(nvk.pictures.empty() && nvk.samplers.size() == (dev.defaultSampler ? 1 : 0) && !dev.blitPrograms.whole && !dev.blitPrograms.pixel.handle);
+}
+
+/* Each level of a texture comes from the one before, in all layers at once. */
+void levels()
+{
+   Fixture f;
+   Device &dev = f.dev;
+   Driver &nvk = f.nvk;
+   auto &hw = nvk.registers;
+   dev.currentChunk = &f.uploads;
+   /* Without a kind of its own, and the view is on another curve. */
+   Image texture(f, 0, 16, 9, 4, 8, DXGI_FORMAT_R8G8B8A8_TYPELESS);
+   View view;
+   view.dev = &dev; view.res = &texture;
+   view.format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+   view.formatFlags = format_info(view.format)->flags;
+   view.info.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+   view.info.format = VK_FORMAT_R8G8B8A8_SRGB;
+   view.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 3, 2, 6};
+   D3D10DDI_DEVICEFUNCS table = {};
+   resource_fill_table(&table);
+   table.pfnGenMips(f.h, {&view});
+   const Steps steps = nvk.run();
+   const std::string draws[2] = {draw(3, 6, 4 * 1, 2 << 11), draw(3, 6, 4 * 2, 2 << 11)};
+   const auto first = std::find(steps.begin(), steps.end(), draws[0]);
+   CHECK(begins(steps, draws[1]) && first != steps.end() && *(first + 1) == barrier());
+   /* The second one has another target, smaller rectangles, and that is all. */
+   const Steps second(first + 1, steps.end());
+   Steps want{barrier(), write(NVB197_SET_SURFACE_CLIP_HORIZONTAL, 2 << 16), write(NVB197_SET_SURFACE_CLIP_VERTICAL, 1 << 16)};
+   for (uint32_t w = 0; w < TARGET_WORDS; ++w)
+      want.push_back(write(w == COLOR_COMPRESSION ? NVB197_SET_COLOR_COMPRESSION(0) : NVB197_SET_COLOR_TARGET_A(0) + 4 * w,
+                           w == COLOR_LAYERS ? 6 : Driver::target_word(texture.storage.image, VK_FORMAT_R8G8B8A8_SRGB, 3, 2, w)));
+   want = want + Steps{write(NVB197_SET_VIEWPORT_SCALE_X(0), float_bits(1)), write(NVB197_SET_VIEWPORT_SCALE_Y(0), float_bits(0.5f)),
+                       write(NVB197_SET_VIEWPORT_SCALE_Z(0), float_bits(1)), write(NVB197_SET_VIEWPORT_OFFSET_X(0), float_bits(1)),
+                       write(NVB197_SET_VIEWPORT_OFFSET_Y(0), float_bits(0.5f)), write(NVB197_SET_VIEWPORT_OFFSET_Z(0), 0),
+                       write(NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(0), 2 << 16), write(NVB197_SET_VIEWPORT_CLIP_VERTICAL(0), 1 << 16),
+                       write(NVB197_SET_SCISSOR_ENABLE(0), 1), write(NVB197_SET_SCISSOR_HORIZONTAL(0), 2 << 16),
+                       write(NVB197_SET_SCISSOR_VERTICAL(0), 1 << 16), draws[1]};
+   CHECK(same(second, want));
+   CHECK(!contains(second, root(PICTURE + 4, {nvk.table[PICTURE / 4 + 1]})) && nvk.views.size() == 1 && nvk.views.begin()->second.format == VK_FORMAT_R8G8B8A8_SRGB);
+   CHECK(nvk.table[PICTURE / 4] == (1u << 20 | uint32_t(uintptr_t(dev.blitPrograms.linear)) << 21) && hw[NVB197_SET_VIEWPORT_SCALE_X(0)] == float_bits(1));
+   CHECK(dev.stats.nativeBlits == 2 && !dev.stats.otherBlits && dev.stats.copyBytes == 4 * (4 * 2 + 2 * 1) && !dev.rendering);
+   CHECK(texture.storage.writeSerial == dev.writeSerial && texture.storage.lastUse == dev.recordingSeq());
+   /* One level is nothing to do. */
+   view.info.subresourceRange.levelCount = 1;
+   table.pfnGenMips(f.h, {&view});
+   CHECK(nvk.run().empty());
+   /* Something else than colors, or one with depth, is NVK's. */
+   for (unsigned n = 0; n < 2; ++n) {
+      view.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1};
+      view.formatFlags = n ? 0 : FMT_UINT;
+      view.info.viewType = n ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+      texture.imageType = n ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+      table.pfnGenMips(f.h, {&view});
+      CHECK(contains(nvk.run(), "CmdBlitImage") && dev.stats.otherBlits == n + 1 && dev.stats.nativeBlits == 2);
+   }
+   texture.imageType = VK_IMAGE_TYPE_2D;
+   blit_destroy(&dev);
+}
+
+/* The draw behind a blit has all that it would have without: registers, what
+ * macros have been told, constants and textures. */
+void state_after_blits()
+{
+   const FLOAT factors[4] = {0.5f, 0.25f, 0.125f, 1};
+   const D3D10_DDI_VIEWPORT viewports[3] = {{1, 2, 30, 12, 0, 1}, {0, 0, 8, 8, 0.5f, 1}, {4, 2, 8, 8, 0.25f, 0.5f}};
+   const D3D10_DDI_RECT rects[3] = {{0, 1, 20, 9}, {1, 1, 5, 5}, {2, 2, 9, 9}};
+   RasterizerState raster{};
+   raster.desc = {D3D10_DDI_FILL_WIREFRAME, D3D10_DDI_CULL_FRONT, TRUE, 3, 1, 2, FALSE, TRUE, FALSE, FALSE};
+   DepthStencilState depth{};
+   const D3D10_DDI_DEPTH_STENCILOP_DESC face = {D3D10_DDI_STENCIL_OP_REPLACE, D3D10_DDI_STENCIL_OP_INCR, D3D10_DDI_STENCIL_OP_ZERO,
+                                                D3D10_DDI_COMPARISON_LESS};
+   depth.desc.DepthEnable = depth.desc.StencilEnable = depth.desc.FrontEnable = depth.desc.BackEnable = TRUE;
+   depth.desc.DepthWriteMask = D3D10_DDI_DEPTH_WRITE_MASK_ALL;
+   depth.desc.DepthFunc = D3D10_DDI_COMPARISON_GREATER;
+   depth.desc.StencilReadMask = 0x7f; depth.desc.StencilWriteMask = 0x3f;
+   depth.desc.FrontFace = depth.desc.BackFace = face;
+   BlendState blend{}, logic{};
+   blend.equations[0] = logic.equations[0] = {VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_OP_SUBTRACT,
+                                              VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX};
+   blend.desc.BlendEnable[0] = blend.desc.AlphaToCoverageEnable = TRUE;
+   blend.desc.RenderTargetWriteMask[0] = 0x6;
+   logic.desc.RenderTargetWriteMask[0] = logic.desc.RenderTargetWriteMask[1] = 0xf;
+   logic.logicOpEnabled = true;
+   logic.logicOp = VK_LOGIC_OP_XOR;
+   Shader *geometry = nullptr;
+   const std::function<void(Fixture &)> states[] = {
+      [](Fixture &) {},
+      [&](Fixture &f) { /* everything the fixed stages have */
+         f.target(&f.views[0], &f.views[2]);
+         f.table.pfnSetRasterizerState(f.h, {&raster});
+         f.table.pfnSetDepthStencilState(f.h, {&depth}, 3);
+         f.table.pfnSetBlendState(f.h, {&blend}, factors, 1);
+         f.table.pfnSetViewports(f.h, 3, 13, viewports);
+         f.table.pfnSetScissorRects(f.h, 3, 13, rects);
+      },
+      [&](Fixture &f) { /* slot 0 of both stages */
+         f.ps[1].srvMask[0] = f.ps[1].samplerMask = 1;
+         f.ps[1].srvKind[0] = 5;
+         f.ps[1].srvs_known();
+         f.pixel_shader(&f.ps[1]);
+         const D3D10DDI_HSHADERRESOURCEVIEW s{&f.views[3]};
+         f.table.pfnPsSetShaderResources(f.h, 0, 1, &s);
+         f.constants(STAGE_VS, 0, &f.buffers[1]);
+         f.constants(STAGE_PS, 3, &f.buffers[2]);
+      },
+      [](Fixture &f) { /* only depth, and nothing which draws pixels */
+         const D3D10DDI_HRENDERTARGETVIEW none{};
+         f.table.pfnSetRenderTargets(f.h, &none, 0, 8, {&f.views[2]});
+         f.pixel_shader(nullptr);
+      },
+      [&](Fixture &f) { /* other primitives with a vertex buffer */
+         f.vs.inputRegisters = 1;
+         f.stream(2, &f.buffers[0], 12, 0x20);
+         f.table.pfnIaSetInputLayout(f.h, {&f.layout});
+         f.table.pfnIaSetTopology(f.h, D3D10_DDI_PRIMITIVE_TOPOLOGY_LINESTRIP);
+      },
+      [&](Fixture &f) { /* another last stage before the rasterizer */
+         f.program(*geometry, STAGE_GS, 3, 0x55);
+         f.table.pfnGsSetShader(f.h, {geometry});
+      },
+      [&](Fixture &f) { /* two targets with layers */
+         const D3D10DDI_HRENDERTARGETVIEW two[2] = {{&f.views[0]}, {&f.views[1]}};
+         f.views[0].layers = f.views[1].layers = 5;
+         f.table.pfnSetRenderTargets(f.h, two, 2, 6, {});
+         f.table.pfnSetBlendState(f.h, {&logic}, factors, ~0u);
+      },
+   };
+   const auto name = [](const std::string &step) { return step.substr(0, step.find(':')); };
+   for (size_t n = 0; n < std::size(states); ++n) {
+      for (unsigned kind = 0; kind < 4; ++kind) {
+         Shader gs;
+         geometry = &gs;
+         Fixture f;
+         Device &dev = f.dev;
+         Driver &nvk = f.nvk;
+         f.adapter.vk.caps.tessellationShader = true;
+         dev.currentChunk = &f.uploads;
+         Image from(f, 0, 64, 32, 3, 4), to(f, 1, 16, 32), opaque(f, 2, 32, 16, 1, 1, DXGI_FORMAT_B8G8R8X8_UNORM);
+         View view;
+         view.dev = &dev; view.res = &from; view.format = from.format; view.info.format = from.vkFormat;
+         view.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 3, 0, 4};
+         const auto blit = [&] {
+            const RECT part = {4, 2, 36, 18};
+            if (kind == 0)
+               return native_color_blit(&dev, &to, 0, to.all(), &from, 1, from.all(1));
+            if (kind == 1)
+               return native_color_blit(&dev, &opaque, 0, {1, 2, 9, 7}, &from, 3, part);
+            if (kind == 2)
+               return native_mips(&dev, &view);
+            DXGI_DDI_ARG_BLT turn = {};
+            turn.hDevice = reinterpret_cast<DXGI_DDI_HDEVICE>(&dev);
+            turn.hSrcResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(static_cast<Resource *>(&from));
+            turn.hDstResource = reinterpret_cast<DXGI_DDI_HRESOURCE>(static_cast<Resource *>(&to));
+            turn.DstRight = 16; turn.DstBottom = 32;
+            turn.Rotate = DXGI_DDI_MODE_ROTATION_ROTATE90;
+            return rotated_blit(&dev, &turn, &part);
+         };
+         states[n](f);
+         /* A program which is off is no matter, or slots which no shader reads.
+          * Which constant buffer was bound last is nothing but that. */
+         const Shader *const pixel = dev.stage[STAGE_PS].shader;
+         const auto skip = [&](const std::string &what) {
+            const std::string where = name(what);
+            for (const uint32_t method : {NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, NVB197_SET_CONSTANT_BUFFER_SELECTOR_B,
+                                          NVB197_SET_CONSTANT_BUFFER_SELECTOR_C})
+               if (where == name(write(method, 0))) return true;
+            if (where == name(call(NVK_MME_SELECT_CB0, {0}))) return true;
+            if (!dev.native.colors && where == name(write(NVB197_SET_BLEND(0), 0))) return true; /* without a target */
+            for (const uint32_t method : {NVB197_SET_PIPELINE_PROGRAM(GROUP_PS + 1), NVB197_SET_PIPELINE_REGISTER_COUNT(GROUP_PS + 1),
+                                          NVB197_SET_PIPELINE_BINDING(GROUP_PS + 1)})
+               if (!pixel && where == name(write(method, 0))) return true;
+            for (const uint32_t slot : {PICTURE, PICTURE + 4})
+               if ((!pixel || !pixel->reads_srv(0)) && where == name(root(slot, {0}))) return true;
+            return false;
+         };
+         f.draws();
+         CHECK(f.native());
+         const Hardware want(nvk);
+         for (const bool first : {false, true}) {
+            if (first) {
+               CHECK(SUCCEEDED(flush(&dev, false)));
+               for (auto &r : nvk.registers) r.second = UNUSED;
+               nvk.calls.clear();
+               std::fill(nvk.table.begin(), nvk.table.end(), UNUSED);
+               for (auto &group : nvk.buffers) for (ConstantBuffer &b : group) b = {1, 1};
+            }
+            const uint32_t before = dev.stats.nativeBlits;
+            CHECK(blit() == S_OK && !dev.rendering && dev.stats.nativeBlits == before + (kind == 2 ? 2 : 1));
+            nvk.run();
+            f.table.pfnDraw(f.h, 3, 0);
+            CHECK(f.native() && nvk.run().back() == draw(3));
+            const auto unset = [&](const std::string &what) {
+               /* Slots which nobody has set up in this recording are nobody's. */
+               return first && (what.find(words("root", 0, {}).substr(0, 4)) == 0 || what.find("buffer") == 0);
+            };
+            if (!same_hardware(Hardware(nvk), want, [&](const std::string &what) { return skip(what) || unset(what); })) {
+               std::fprintf(stderr, "state %zu behind blit %u%s\n", n, kind, first ? ", the first of its recording" : "");
+               std::exit(1);
+            }
+            if (first && pixel && pixel->reads_srv(0))
+               CHECK(nvk.table[PICTURE / 4] == want.table[PICTURE / 4] && nvk.table[PICTURE / 4 + 1] == want.table[PICTURE / 4 + 1]);
+            if (first)
+               CHECK(nvk.buffers[GROUP_VS][native_slot(0)] == want.buffers[GROUP_VS * 18 + native_slot(0)]);
+         }
+         blit_destroy(&dev);
+      }
+   }
+}
+
+/* What a pass from here cannot do is for NVK, and then nothing has happened
+ * yet. Errors are told once. */
+void refused_blits()
+{
+   static HRESULT told;
+   static unsigned times;
+   struct Case {
+      const char *name;
+      void (*spoil)(Fixture &, Image &to, Image &from);
+   };
+   const Case cases[] = {
+      {"switched off", [](Fixture &f, Image &, Image &) { f.dev.native.blits = false; }},
+      {"no such target", [](Fixture &f, Image &, Image &) { f.nvk.no_target = true; }},
+      {"no shader", [](Fixture &f, Image &, Image &) { f.nvk.no_shader = true; }},
+      {"a shader for NVK only", [](Fixture &f, Image &, Image &) { f.nvk.unfit_shader = true; }},
+      {"no sampler", [](Fixture &f, Image &, Image &) { f.nvk.no_sampler = true; }},
+      {"no memory for constants", [](Fixture &f, Image &, Image &) { f.reports.used = f.reports.size; }},
+      {"several samples", [](Fixture &, Image &, Image &from) { from.samples = VK_SAMPLE_COUNT_4_BIT; }},
+      {"integers", [](Fixture &, Image &to, Image &) { to.format = DXGI_FORMAT_R8G8B8A8_UINT; }},
+      {"without a type", [](Fixture &, Image &, Image &from) { from.format = DXGI_FORMAT_R8G8B8A8_TYPELESS; }},
+      {"depth", [](Fixture &, Image &, Image &from) { from.aspects = VK_IMAGE_ASPECT_DEPTH_BIT; }},
+      {"a volume", [](Fixture &, Image &to, Image &) { to.imageType = VK_IMAGE_TYPE_3D; }},
+      {"for copies only", [](Fixture &, Image &, Image &from) { from.bind = 0; }},
+      {"the same image", [](Fixture &, Image &to, Image &from) { to.storage.image = from.storage.image; }},
+   };
+   for (const Case &c : cases) {
+      Fixture f([](Device &dev) {
+         dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { told = hr; ++times; };
+         dev.vk.CreateBuffer = [](VkDevice, const VkBufferCreateInfo *, const VkAllocationCallbacks *, VkBuffer *) VKAPI_CALL {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         };
+      });
+      Device &dev = f.dev;
+      times = 0;
+      Image from(f, 0, 64, 32), to(f, 1, 32, 16);
+      f.draws();
+      const VkImage image = to.storage.image;
+      c.spoil(f, to, from);
+      for (unsigned i = 0; i < 2; ++i) {
+         const uint32_t made = f.nvk.made;
+         const HRESULT hr = native_color_blit(&dev, &to, 0, {0, 0, 9, 9}, &from, 0, from.all());
+         if (hr != S_FALSE || times || !f.native() || !same(f.draws(), {draw(3)}) || dev.stats.nativeBlits) {
+            std::fprintf(stderr, "%s: %x\n", c.name, unsigned(hr));
+            std::exit(1);
+         }
+         CHECK(!i || f.nvk.made == made); /* What is of no use is not made again. */
+      }
+      to.storage.image = image;
+      f.nvk.no_shader = f.nvk.no_sampler = false;
+      blit_destroy(&dev);
+      CHECK(f.nvk.pictures.empty());
+   }
+   { /* No view of the source: Direct3D hears of it, and nothing is drawn by anybody. */
+      Fixture f([](Device &dev) { dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { told = hr; ++times; }; });
+      Image from(f, 0, 64, 32), to(f, 1, 32, 16);
+      f.draws();
+      times = 0;
+      f.nvk.no_view = true;
+      CHECK(native_color_blit(&f.dev, &to, 0, to.all(), &from, 0, from.all()) == E_OUTOFMEMORY && times == 1 && told == E_OUTOFMEMORY);
+      CHECK(f.native() && same(f.draws(), {draw(3)}) && !f.dev.stats.nativeBlits && !to.storage.lastUse);
+      f.nvk.no_view = false;
+      CHECK(native_color_blit(&f.dev, &to, 0, to.all(), &from, 0, from.all()) == S_OK && f.dev.stats.nativeBlits == 1);
+      blit_destroy(&f.dev);
+   }
+   { /* Nothing more is recorded for a device which is lost. */
+      Fixture f;
+      Image from(f, 0, 64, 32), to(f, 1, 32, 16);
+      f.draws();
+      f.ends();
+      f.dev.lost = DXGI_ERROR_DEVICE_REMOVED;
+      CHECK(native_color_blit(&f.dev, &to, 0, to.all(), &from, 0, from.all()) == DXGI_ERROR_DEVICE_REMOVED);
+      CHECK(f.nvk.run().empty() && !f.dev.stats.nativeBlits);
+      f.dev.lost = S_OK;
+      blit_destroy(&f.dev);
+   }
+   if (!own_memory) { /* NVK is out of memory: whatever it can do about that, a pass from here cannot begin. */
+      Fixture f;
+      Image from(f, 0, 64, 32), to(f, 1, 32, 16);
+      f.draws();
+      f.nvk.result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      CHECK(native_color_blit(&f.dev, &to, 0, to.all(), &from, 0, from.all()) == S_FALSE && !f.dev.stats.nativeBlits && !f.dev.native.next);
+      blit_destroy(&f.dev);
+   }
+   /* Blits which turn an image or only change its alpha come to NVK's pass if
+    * there is none from here, with the same rectangle. */
+   for (const bool native : {false, true}) {
+      Fixture f;
+      Device &dev = f.dev;
+      dev.currentChunk = &f.uploads;
+      dev.blitVertex[0] = dev.blitFragment = handle<VkShaderEXT>(2);
+      Image from(f, 0, 64, 32, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM), to(f, 1, 32, 16, 1, 1, DXGI_FORMAT_B8G8R8X8_UNORM);
+      dev.native.blits = native;
+      const RECT part = {1, 2, 9, 7};
+      CHECK(blit_bgra_targets(&dev, &to, 0, part, &from, 0, part) == S_OK);
+      const Steps steps = f.nvk.run();
+      CHECK(contains(steps, draw(3)) == native && contains(steps, "CmdBeginRendering") == !native && contains(steps, "CmdDraw") == !native);
+      CHECK(dev.stats.nativeBlits == native && dev.stats.otherBlits == !native && dev.stats.copyBytes == 8 * 5 * 4);
+      CHECK(native || (f.nvk.info.renderArea.offset.x == 1 && f.nvk.info.renderArea.extent.width == 8));
+      CHECK(f.draws().back() == draw(3) && f.native());
+      dev.blitVertex[0] = dev.blitFragment = VK_NULL_HANDLE;
+      blit_destroy(&dev);
+   }
 }
 
 /* The GPU writes number `n` of the results which are not in a pool of NVK's:
@@ -2419,7 +3217,13 @@ void reservations()
    std::fill_n(clear.color, 8, &color);
    clear.depth = clear.stencil = true;
    clear.value = {0.5f, 0xff};
-   clear.area = {0x4000, 0x4000};
+   VkClearRect areas[NativeClear::RECTS];
+   for (uint32_t i = 0; i < NativeClear::RECTS; ++i) areas[i] = {{{int32_t(i), 1}, {0x4000, 0x4000}}, 0, 1};
+   clear.rects = areas;
+   clear.count = 1;
+   NativeClear clear_rects = clear;
+   clear_rects.colors = 1;
+   clear_rects.count = NativeClear::RECTS;
    uint32_t handles[NVK_TGD3D_MAX_HANDLES] = {};
    /* Both bases change, to what does not fit an immediate value. */
    auto draw_without_macro = [&](uint32_t count) {
@@ -2454,6 +3258,7 @@ void reservations()
          native_constant_buffers(&dev);
       }},
       {"clear", [&] { native_clear(&dev, clear); }},
+      {"clear rectangles", [&] { native_clear(&dev, clear_rects); }},
       {"count", [&] { native_count(&dev); }},
       {"counted", [&] { native_counted(&dev, REPORTS); }},
       {"time", [&] { native_time(&dev, REPORTS); }},
@@ -3428,6 +4233,11 @@ void native_contracts()
       handles();
       vertices();
       clears();
+      rectangles();
+      blits();
+      levels();
+      state_after_blits();
+      refused_blits();
       queries();
       room();
       last_words();
@@ -3446,5 +4256,6 @@ void native_contracts()
              "unfit late, constants, handles, vertices, clears, queries, draws of one word, macros in NVK's passes, buffers which NVK cannot name "
              "and errors, with their "
              "words in NVK's memory and in that of tgd3d; what goes to NVK from there, in which order and when; copies and fills, what "
-             "they wait for and what waits for them (CPU control)");
+             "they wait for and what waits for them; blits and levels of a texture as draws, the state behind them, and which are NVK's "
+             "(CPU control)");
 }

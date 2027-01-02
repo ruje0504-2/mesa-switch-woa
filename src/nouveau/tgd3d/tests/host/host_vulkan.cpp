@@ -559,10 +559,15 @@ VkResult accept_transport(const VkDeviceCreateInfo *info)
 #else
 #define HOST_BINDING(X)
 #endif
+#if NVK_TGD3D_NATIVE_VERSION >= 7
+#define HOST_NATIVE_7(X) X(get_image_target)
+#else
+#define HOST_NATIVE_7(X)
+#endif
 #if NVK_TGD3D_NATIVE_VERSION >= 6
 #define HOST_NATIVE(X) \
    X(get_shader) X(get_target) X(get_vertex_format) X(get_level) X(get_memory) X(place_image) X(place_buffer) X(take) X(reserve) \
-   X(append) X(get_queue) X(prepare)
+   X(append) X(get_queue) X(prepare) HOST_NATIVE_7(X)
 #else
 #define HOST_NATIVE(X)
 #endif

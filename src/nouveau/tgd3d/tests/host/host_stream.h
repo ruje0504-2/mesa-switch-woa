@@ -75,6 +75,9 @@ template<typename Device> bool native_memory(const Device *, long) { return fals
 /* The same for copies, which take the copy engine then. */
 template<typename Device> auto native_copies(const Device *dev, int) -> decltype(bool(dev->native.copies)) { return dev->native.copies; }
 template<typename Device> bool native_copies(const Device *, long) { return false; }
+/* And for blits, which it draws in passes of its own. */
+template<typename Device> auto native_blits(const Device *dev, int) -> decltype(bool(dev->native.blits)) { return dev->native.blits; }
+template<typename Device> bool native_blits(const Device *, long) { return false; }
 /* And for memory, which it allocates with the runtime's device and maps by itself. */
 template<typename Device> auto native_maps(const Device *dev, int) -> decltype(bool(dev->ownMemory)) { return dev->ownMemory; }
 template<typename Device> bool native_maps(const Device *, long) { return false; }
@@ -89,6 +92,35 @@ template<typename Device> auto one_context(const Device *dev, int) -> decltype(b
 template<typename Device> bool one_context(const Device *, long) { return false; }
 template<typename Device> auto pages(const Device *dev, int) -> decltype(bool(dev->pagingOnGpu)) { return dev->pagingOnGpu; }
 template<typename Device> bool pages(const Device *, long) { return false; }
+
+/* A blit gives each texel of a target with dw x dh one of the source with sw x
+ * sh, after so many quarter turns counter-clockwise. The GPU looks at its
+ * neighbours as well. */
+constexpr std::pair<uint32_t, uint32_t>
+blit_source(unsigned turns, uint32_t x, uint32_t y, uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
+{
+   switch (turns) {
+   case 1: return {(dh - 1 - y) * sw / dh, x * sh / dw};
+   case 2: return {(dw - 1 - x) * sw / dw, (dh - 1 - y) * sh / dh};
+   case 3: return {y * sw / dh, (dw - 1 - x) * sh / dw};
+   default: return {x * sw / dw, y * sh / dh};
+   }
+}
+
+/* What clears and draws have done to a surface since all of it was cleared, as
+ * a number each for its color or depth and for its stencil. Zero if that has
+ * not happened. The application keeps the same for what it asks for, so that
+ * nothing can be left out, be cut, or come too early or too late. */
+struct SurfaceHistory {
+   struct Part { uint32_t left, top, right, bottom; };
+   uint64_t value[2] = {};
+   /* `part` is null if nothing of the surface is left. */
+   void clear(unsigned plane, const uint32_t *words, unsigned count, const Part *part);
+   void draw(unsigned number);
+
+private:
+   void add(unsigned plane, uint32_t word);
+};
 
 class StreamCheck {
 public:
@@ -179,8 +211,17 @@ protected:
    /* Has the last write to a surface been waited for before sampling it? */
    void read_surface(uint64_t address, const char *what);
    /* Before a draw or a clear writes to a surface, have the draws which sample
-    * it and all copies been waited for? Its texels are unknown afterwards. */
-   void write_surface(uint64_t address, const char *what);
+    * it and all copies been waited for? Its texels are unknown afterwards,
+    * unless the caller knows better. */
+   void write_surface(uint64_t address, const char *what, bool known = false);
+   /* How large it is. The hardware only knows that in whole blocks. */
+   void surface_size(uint64_t address, uint32_t width, uint32_t height) { sizes_[address] = {width, height}; }
+   /* Notes a clear. One which leaves something of a surface is written down
+    * here, the same way in whatever pass it is, and false is returned. */
+   bool clears_all(uint32_t surfaces);
+   /* The GPU has done to this surface what was asked for before, if that is known. */
+   void same_history(uint64_t address, const SurfaceHistory &want, const char *what, unsigned i);
+   void drawn_to(uint64_t address, unsigned number) { histories_[address].draw(number); }
    /* All reads of the root table: NAK lists them, of UAM's shaders there only
     * is the code. */
    void root_reads(const nvk_probe_shader &shader, const std::function<void(uint32_t offset, uint32_t bytes)> &read);
@@ -197,8 +238,9 @@ protected:
    const uint32_t *texture_header(uint32_t index, const char *what);
    const uint32_t *sampler_header(uint32_t index);
    /* Writes down changed state which a draw or clear looks at. `what` has the
-    * vertex streams which the draw read, or the surfaces of the clear. */
-   void state_seen(const StreamDraw *draw, uint32_t what);
+    * vertex streams which the draw read, or the surfaces of the clear. What
+    * is different for every way to draw a blit is left out of that. */
+   void state_seen(const StreamDraw *draw, uint32_t what, bool blit = false);
    uint32_t reg(uint32_t m) const { return model_->reg3d(m); }
 
    unsigned pick(unsigned n) { return std::uniform_int_distribution<unsigned>(0, n - 1)(rng_); }
@@ -207,8 +249,8 @@ protected:
    /* When there is a device, before it is used for anything. */
    template<typename Device> void made(const Device *dev)
    {
-      does_ = {native_batch(dev, 0), native_memory(dev, 0), native_copies(dev, 0), native_maps(dev, 0), native_submits(dev, 0),
-               one_context(dev, 0), pages(dev, 0)};
+      does_ = {native_batch(dev, 0), native_memory(dev, 0), native_copies(dev, 0), native_blits(dev, 0), native_maps(dev, 0),
+               native_submits(dev, 0), one_context(dev, 0), pages(dev, 0)};
       native_.add(does_);
    }
    /* Whenever the driver has just made a draw. As total_ this is about the
@@ -247,7 +289,7 @@ protected:
    std::atomic<unsigned> draws_{0};  /* draws the application has issued */
    /* Transfers which NVK has recorded, and launches of the copy engine by the
     * driver. */
-   struct { uint64_t late, transfers, launches, uploads, handles, descriptors, waits; } gpu_ = {};
+   struct { uint64_t late, transfers, launches, uploads, handles, descriptors, waits, blits, other_blits; } gpu_ = {};
    /* Shaders of draws with direct bindings, and those which have no handle: of
     * NAK and of UAM */
    struct Shaders { uint64_t all, bare; };
@@ -289,12 +331,16 @@ private:
    void record(VkCommandBuffer cmd, const Transfer &t);
    void dispatch_seen(const uint32_t *qmd);
    void copy_seen(const StreamCopy &c);
+   bool blit_seen(const StreamDraw &d);
+   void blit_state();
+   void blit_bytes(const uint32_t *header, int bytes[4]);
    bool find_box(const StreamCopy &c, bool target, Box *box);
    void barrier_seen(uint32_t method, uint32_t value);
    void write_linear(uint64_t address, uint64_t bytes, const char *what);
    void read_box(const Box &box);
    void write_box(Box box);
    void perform(const Copy &c);
+   void blit(const Box &from, const Box &to, unsigned turns = 0, const int *bytes = nullptr);
    /* What an image holds there, from one row to before another. */
    uint32_t *texels(const Box &box, uint32_t rows);
    static bool overlap(const Box &a, const Box &b);
@@ -316,7 +362,7 @@ private:
    uint64_t fault_points_[StreamFault::KINDS] = {};
    StreamCounters total_; /* of the first run of each seed */
    /* What the driver does by itself. */
-   struct Does { bool batch, memory, copies, maps, submits, one_context, pages; };
+   struct Does { bool batch, memory, copies, blits, maps, submits, one_context, pages; };
    Does does_ = {};        /* for the device there is now */
    KernelCounters before_; /* as they were without it */
    uint64_t submissions_before_ = 0;
@@ -326,8 +372,8 @@ private:
       uint64_t draws, able, alone;
       void add(const Does &d)
       {
-         for (const auto what : {&Does::batch, &Does::memory, &Does::copies, &Does::maps, &Does::submits, &Does::one_context,
-                                 &Does::pages})
+         for (const auto what : {&Does::batch, &Does::memory, &Does::copies, &Does::blits, &Does::maps, &Does::submits,
+                                 &Does::one_context, &Does::pages})
             this->*what |= d.*what;
       }
    } native_ = {};
@@ -345,6 +391,9 @@ private:
    std::vector<Box> box_writes_, box_reads_;     /* of images, by copies; writes stay until texels are read anew */
    enum : uint32_t { ROW = 256 };
    std::map<std::array<uint64_t, 3>, std::vector<uint32_t>> texels_; /* image, level, layer -> rows of ROW */
+   std::map<uint64_t, SurfaceHistory> histories_; /* by address */
+   std::map<uint64_t, std::pair<uint32_t, uint32_t>> sizes_;
+   std::map<uint32_t, uint32_t> blit_state_;     /* which all blits of the driver's own have */
    struct Shown { uint32_t logged = 0, drawn = 0; bool unused = false; };
    uint64_t begun_ = 0;                          /* command buffers when the log was last written */
    std::vector<Shown> shown_;                    /* by method: last logged, at the last draw */

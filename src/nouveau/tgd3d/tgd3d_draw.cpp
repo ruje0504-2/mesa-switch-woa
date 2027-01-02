@@ -122,6 +122,7 @@ HRESULT device_layouts_create(Device *dev)
       dev->defaultSamplerHandle = dev->vk.Binding.get_sampler_handle(dev->defaultSampler);
    dev->native.enabled = dev->directSrvs && dev->vk.Native.owner == dev->vkdev && caps.cbSlots == D3D_CB_SLOTS;
    dev->native.batch = dev->vk.NativeBatch;
+   dev->native.blits = dev->native.enabled && dev->vk.NativeBlits;
    /* Without memory for the commands they go into that of NVK. */
    if (dev->native.enabled && dev->vk.NativeCommands)
       dev->native.copies = dev->commands.create() && dev->vk.NativeCopies;
@@ -839,7 +840,7 @@ static bool writes_depth(const Device *dev)
 /* Before something in the open pass changes the depth or stencil target. Ends
  * the pass, and returns false, if that has to wait for draws in it which read
  * the target as a texture. */
-static bool depth_written(Device *dev)
+bool depth_written(Device *dev)
 {
    if (dev->depthSampled) {
       end_rendering(dev);
@@ -2048,44 +2049,13 @@ static bool overlap(const View &a, const View &b)
           q.baseArrayLayer < p.baseArrayLayer + p.layerCount;
 }
 
-static void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, const VkClearValue &value)
+void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, const VkClearValue &value)
 {
    if (!view || view->res->kind != ResKind::Image)
       return;
-   if (dev->rendering) {
-      /* Clear inside the open pass when the view is one of its attachments. */
-      VkClearAttachment attachment = {};
-      attachment.aspectMask = aspects;
-      attachment.clearValue = value;
-      bool bound = view == dev->dsv;
-      for (uint32_t i = 0; i < dev->boundColorCount && !bound; i++) {
-         if (dev->rtv[i] == view) {
-            attachment.colorAttachment = i;
-            bound = true;
-         }
-      }
-      if (bound && view->width == dev->renderWidth && view->height == dev->renderHeight &&
-          (view != dev->dsv || depth_written(dev))) {
-         if (dev->native.next) {
-            NativeClear clear;
-            clear.area = {dev->renderWidth, dev->renderHeight};
-            clear.layers = view->layers;
-            clear.value = value.depthStencil;
-            clear.depth = aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
-            clear.stencil = aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
-            if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
-               clear.colors = 1u << attachment.colorAttachment;
-               clear.color[attachment.colorAttachment] = &value.color;
-            }
-            native_clear(dev, clear);
-            return;
-         }
-         const VkClearRect rect = {{{0, 0}, {dev->renderWidth, dev->renderHeight}}, 0, view->layers};
-         dev->vk.CmdClearAttachments(dev->cmd, 1, &attachment, 1, &rect);
-         return;
-      }
-      end_rendering(dev);
-   }
+   if (clear_in_pass(dev, view, aspects, value, nullptr, 0))
+      return;
+   end_rendering(dev);
    for (auto &clear : dev->pendingClears) {
       if (clear.view == view) {
          if (aspects & VK_IMAGE_ASPECT_COLOR_BIT)

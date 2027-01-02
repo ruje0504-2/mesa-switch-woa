@@ -12,6 +12,7 @@
 #include "nil.h"
 
 struct nvk_device;
+struct nvk_image;
 struct nvk_image_plane;
 struct nvk_physical_device;
 
@@ -93,10 +94,13 @@ VkResult nvk_image_view_init(struct nvk_device *dev,
 void nvk_image_view_finish(struct nvk_device *dev,
                            struct nvk_image_view *view);
 
-/** What a view makes of a plane as a target with zero layers */
-void nvk_image_view_get_color_target(const struct nvk_image_view *view,
-                                     const struct nvk_image_plane *plane,
-                                     struct nvk_render_target *target);
+/** A plane as a target with zero layers, from this layer on */
+void nvk_image_get_color_target(const struct nvk_image *image,
+                                const struct nvk_image_plane *plane,
+                                VkFormat format, uint32_t mip_level,
+                                uint32_t base_array_layer,
+                                struct nvk_render_target *target);
+/** What a view makes of its image in the same way */
 void nvk_image_view_get_zeta_target(const struct nvk_physical_device *pdev,
                                     const struct nvk_image_view *view,
                                     struct nvk_render_target *target);

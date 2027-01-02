@@ -91,6 +91,9 @@ template<typename... Words> static inline void native_words(Device *dev, Words..
 bool native_fits(Device *dev);
 /* False if NVK has to begin this pass. Then nothing has happened. */
 bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat);
+/* The same with one color target and no clear. Its words are here already, from
+ * nvk_tgd3d_native_api::get_image_target(). */
+bool native_begin(Device *dev, const uint32_t *target, VkExtent2D size, uint32_t layers);
 void native_end(Device *dev);
 /* Before NVK begins a pass for draws: it has none of the bindings. */
 static inline void native_leave(Device *dev)
@@ -99,14 +102,16 @@ static inline void native_leave(Device *dev)
       bindings_reset(dev);
 }
 
-/* What a clear in the open pass does. All of the targets have the same size. */
+/* What a clear in the open pass does: either several targets, with one rectangle
+ * for all of them, or up to so many rectangles of one. */
 struct NativeClear {
+   static constexpr uint32_t RECTS = 32;
    uint32_t colors = 0; /* which targets */
-   const VkClearColorValue *color[NativeHardware::TARGETS] = {};
+   const VkClearColorValue *color[NativeHardware::TARGETS]; /* nothing for the others */
    bool depth = false, stencil = false;
    VkClearDepthStencilValue value = {};
-   VkExtent2D area = {};
-   uint32_t layers = 1;
+   uint32_t count = 0;
+   const VkClearRect *rects = nullptr; /* from the first layer on */
 };
 void native_clear(Device *dev, const NativeClear &clear);
 
@@ -172,12 +177,17 @@ void native_vertex_input(Device *dev, uint32_t bindings, const VkVertexInputBind
                          uint32_t attributes, const VkVertexInputAttributeDescription2EXT *attribute);
 void native_vertex_buffers(Device *dev);
 void native_index_buffer(Device *dev);
+/* For a triangle which is to replace these channels of the target. What of
+ * Direct3D's state makes no difference to it stays as it is. */
+void native_plain(Device *dev, VkColorComponentFlags channels);
 
 /* ---- Shaders and what they read ---- */
 
 /* Binds StageBindings::bound of these stages. False if one of them is for NVK
  * only, which its Shader knows from then on. The pass is over then. */
 bool native_shaders(Device *dev, uint32_t stages);
+/* These two, and none of the other stages. */
+void native_shaders(Device *dev, const nvk_tgd3d_native_shader *vertex, const nvk_tgd3d_native_shader *pixel);
 /* The constant buffers of all stages which are marked in Device::dirty. */
 void native_constant_buffers(Device *dev);
 

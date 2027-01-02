@@ -447,6 +447,20 @@ VkCommandBuffer cmd_begin(Device *dev, ImageStorage *write)
    return cmd;
 }
 
+bool prepare_own_pass(Device *dev, ImageStorage &write, ImageStorage *read)
+{
+   end_rendering(dev);
+   flush_pending_clears(dev, nullptr);
+   const ImageStorage *image = &write;
+   if (!prepare_image_writes(dev, &image, 1))
+      return false;
+   if (read)
+      image_use(dev, *read, false);
+   command_barrier(dev);
+   image_use(dev, write, true);
+   return cmd_mark(dev);
+}
+
 /* D3D's implicit ordering covers RAW, WAR and WAW hazards, including
  * attachment LOAD across separate dynamic rendering instances. */
 void command_barrier(Device *dev)
@@ -573,6 +587,23 @@ void barrier_for_read(Device *dev, uint64_t writeSerial)
    command_barrier(dev);
 }
 
+/* Does the next pass draw into all of a view? It is as large as the smallest
+ * of its attachments: in Direct3D 9 a depth buffer may be larger. */
+static bool next_pass_covers(const Device *dev, const View *view)
+{
+   bool bound = false, covers = true;
+   const auto attach = [&](const View *v) {
+      if (!v)
+         return;
+      bound |= v == view;
+      covers &= v->width >= view->width && v->height >= view->height && v->layers >= view->layers;
+   };
+   for (const View *rtv : dev->rtv)
+      attach(rtv);
+   attach(dev->dsv);
+   return bound && covers;
+}
+
 /* Clears recorded before a draw become that render pass's load operation.
  * A clear of anything else is executed as its own one-attachment pass. */
 void flush_pending_clears(Device *dev, const View *except_bound)
@@ -583,10 +614,7 @@ void flush_pending_clears(Device *dev, const View *except_bound)
    clears.swap(dev->pendingClears);
    for (const auto &clear : clears) {
       if (except_bound) {
-         bool bound = clear.view == dev->dsv;
-         for (View *rtv : dev->rtv)
-            bound |= clear.view == rtv;
-         if (bound) {
+         if (next_pass_covers(dev, clear.view)) {
             dev->pendingClears.push_back(clear);
             continue;
          }
@@ -1167,6 +1195,9 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
          if (dev->vk.NativeMemory && (dev->stats.nativeMemories || dev->stats.otherMemories))
             trace(TGD3D_TRACE_GM20B_MEMORY, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.nativeMemories) << 32) | dev->stats.otherMemories);
+         if (dev->native.blits && (dev->stats.nativeBlits || dev->stats.otherBlits))
+            trace(TGD3D_TRACE_GM20B_BLITS, result == VK_SUCCESS ? S_OK : E_FAIL, value,
+                  (uint64_t(dev->stats.nativeBlits) << 32) | dev->stats.otherBlits);
          if (dev->nativeQueue.context || dev->oneContext || dev->stats.submission)
             trace(TGD3D_TRACE_GM20B_SUBMIT, result == VK_SUCCESS ? S_OK : E_FAIL, value,
                   (uint64_t(dev->stats.parts) << 32) | dev->stats.submission | (native ? 0u : FrameStats::NVK) |
@@ -1180,6 +1211,7 @@ static HRESULT flush_recorded(Device *dev, bool waitForSpace)
       dev->stats.commandWords = dev->stats.commandGaps = 0;
       dev->stats.nativeCopies = dev->stats.otherCopies = 0;
       dev->stats.nativeMemories = dev->stats.otherMemories = 0;
+      dev->stats.nativeBlits = dev->stats.otherBlits = 0;
       dev->stats.parts = dev->stats.submission = 0;
       dev->stats.uploadBytes = dev->stats.copyBytes = dev->stats.readbackBytes = 0;
 

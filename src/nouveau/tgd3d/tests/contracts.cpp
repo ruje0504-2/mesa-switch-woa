@@ -416,9 +416,20 @@ static void clear_view_contract()
       v.info.format = resource_vk_format(&dev, format, D3D10_DDI_BIND_RENDER_TARGET);
       dev.views.push_back(&v);
       const unsigned batches = seen.batches;
-      table.pfnClearView({&dev}, D3D10DDI_HT_RENDERTARGETVIEW, &v, c, nullptr, 123);
+      /* One of everything waits for the pass which comes next. So does one with
+       * a rectangle around all of it, whatever else there is. */
+      const RECT around[] = {{1, 2, 3, 4}, {-1, 0, 65, 18}, {5, 5, 5, 5}};
+      table.pfnClearView({&dev}, D3D10DDI_HT_RENDERTARGETVIEW, &v, c, next & 1 ? nullptr : around, next & 1 ? 123 : 3);
+      const unsigned begins = seen.begins;
+      CHECK(dev.pendingClears.size() == 1 && dev.pendingClears[0].view == &v && seen.batches == batches);
+      flush_pending_clears(&dev, nullptr);
+      CHECK(dev.pendingClears.empty() && seen.begins == begins + 1);
       CHECK(seen.load == VK_ATTACHMENT_LOAD_OP_CLEAR && seen.batches == batches);
    };
+   /* All but a row of it is not everything. */
+   const RECT nearly[] = {{0, 0, 65, 16}, {0, 16, 64, 17}};
+   clear(color, nearly, 2);
+   CHECK(seen.load == VK_ATTACHMENT_LOAD_OP_LOAD && seen.batches == priorBatches + 4 && seen.rects.size() == 69);
    const FLOAT extremes[4] = {std::numeric_limits<float>::quiet_NaN(),
       std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), 9.75f};
    all(DXGI_FORMAT_R10G10B10A2_UINT, extremes);
@@ -476,7 +487,7 @@ static void clear_view_dimensions_contract()
          CHECK(a && !info->pStencilAttachment && info->colorAttachmentCount == (depth ? 0u : 1u));
          CHECK(a->loadOp == (begins ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD));
          CHECK(a->storeOp == VK_ATTACHMENT_STORE_OP_STORE);
-         if (depth) CHECK(a->clearValue.depthStencil.depth == (begins ? 0.0f : 1.0f));
+         if (depth && begins) CHECK(a->clearValue.depthStencil.depth == 0.0f);
          ++begins;
       };
       dev.vk.CmdClearAttachments = [](VkCommandBuffer, UINT count, const VkClearAttachment *a,
@@ -493,7 +504,7 @@ static void clear_view_dimensions_contract()
       res.storage.image = handle<VkImage>(0x420); res.storage.aspects = res.aspects;
       View view; view.dev = &dev; view.res = &res; view.type = depth ? ViewType::DSV : ViewType::RTV;
       view.width = 13; view.height = height; view.layers = 2;
-      view.format = depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+      view.format = depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM; view.formatFlags = depth ? FMT_DEPTH : 0;
       view.info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; view.info.viewType = viewType;
       view.info.format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
       view.info.subresourceRange = {res.aspects, 0, 1, 0, 2}; dev.views.push_back(&view);
@@ -503,8 +514,9 @@ static void clear_view_dimensions_contract()
       table.pfnClearView({&dev}, type, &view, color, &rect, 1);
       color[0] = std::numeric_limits<float>::quiet_NaN();
       table.pfnClearView({&dev}, type, &view, color, nullptr, 0);
-      CHECK(begins == 2 && rectangles == 1 && !setErrorCalls && !cpuWaits && !cpuSignals);
+      CHECK(begins == 1 && rectangles == 1 && dev.pendingClears.size() == 1);
       CHECK(flush(&dev, false) == S_OK);
+      CHECK(begins == 2 && rectangles == 1 && !setErrorCalls && !cpuWaits && !cpuSignals);
       storage_destroy(&dev, res.storage, false); CHECK(!viewsDestroyed);
       completedValue = dev.submitted; retire(&dev); CHECK(viewsDestroyed == 1);
       cmd_destroy(&dev); dev.views.clear();
@@ -528,7 +540,7 @@ static void legacy_depth_rect_clear_contract()
       CHECK(d.storeOp==VK_ATTACHMENT_STORE_OP_STORE && s.storeOp==VK_ATTACHMENT_STORE_OP_STORE);
       CHECK(d.loadOp==((expected.full && (expected.flags&D3D10_DDI_CLEAR_DEPTH))?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_LOAD));
       CHECK(s.loadOp==((expected.full && (expected.flags&D3D10_DDI_CLEAR_STENCIL))?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_LOAD));
-      CHECK(d.clearValue.depthStencil.depth==.25f && s.clearValue.depthStencil.stencil==0xa5);
+      CHECK(!expected.full || (d.clearValue.depthStencil.depth==.25f && s.clearValue.depthStencil.stencil==0xa5));
       ++expected.begins;
    };
    dev.vk.CmdClearAttachments=[](VkCommandBuffer,UINT count,const VkClearAttachment *a,UINT n,const VkClearRect *rects) VKAPI_CALL {
@@ -553,7 +565,10 @@ static void legacy_depth_rect_clear_contract()
       expected.flags=flags;expected.full=false;const UINT batches=expected.batches,rectangles=expected.rectangles;
       clear_depth_stencil_rects(&dev,&view,flags,.25f,0xa5,rects,65);
       CHECK(expected.batches==batches+3 && expected.rectangles==rectangles+65);
+      const UINT begins=expected.begins;
       expected.full=true;clear_depth_stencil_rects(&dev,&view,flags,.25f,0xa5,nullptr,0);
+      CHECK(expected.begins==begins && dev.pendingClears.size()==1);flush_pending_clears(&dev,nullptr);
+      CHECK(expected.begins==begins+1 && dev.pendingClears.empty());
    }
    const UINT begins=expected.begins;view.dsvFlags=D3D11_DDI_CREATE_DSV_READ_ONLY_DEPTH|D3D11_DDI_CREATE_DSV_READ_ONLY_STENCIL;
    clear_depth_stencil_rects(&dev,&view,D3D10_DDI_CLEAR_DEPTH|D3D10_DDI_CLEAR_STENCIL,.25f,0xa5,nullptr,0);
@@ -3925,6 +3940,7 @@ static VkResult VKAPI_CALL create(VkPhysicalDevice, const VkDeviceCreateInfo *in
          if (missing != 11) api->end_address = uint64_t(1) << 38; // or there is no room for anything
          if (missing != 12) api->get_queue = [](VkQueue, nvk_tgd3d_native_queue *) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
          if (missing != 13) api->prepare = [](VkQueue) VKAPI_CALL { return VK_ERROR_UNKNOWN; };
+         if (missing != 14) api->get_image_target = [](VkImage, VkFormat, uint32_t, uint32_t, uint32_t *) VKAPI_CALL -> VkBool32 { return VK_FALSE; };
          break;
       }
       case int(VK_STRUCTURE_TYPE_NVK_TGD3D_BINDING_QUERY_MESA): { // The other two depend on it.
@@ -3969,11 +3985,11 @@ public:
 /* What can be left out, and last what most of it depends on. */
 static constexpr const wchar_t *names[] = {L"TGD3D_GM20B_DRAW", L"TGD3D_GM20B_UAM", L"TGD3D_GM20B_STATE", L"TGD3D_GM20B_BATCH",
                                            L"TGD3D_GM20B_COMMANDS", L"TGD3D_GM20B_COPIES", L"TGD3D_GM20B_MEMORY",
-                                           L"TGD3D_GM20B_SUBMIT", L"TGD3D_DIRECT_BINDINGS"};
+                                           L"TGD3D_GM20B_SUBMIT", L"TGD3D_GM20B_BLITS", L"TGD3D_DIRECT_BINDINGS"};
 constexpr int NAMES = int(std::size(names)), PATHS = NAMES - 1;
 struct Settings {
    const Setting all[NAMES] = {Setting(names[0]), Setting(names[1]), Setting(names[2]), Setting(names[3]), Setting(names[4]),
-                               Setting(names[5]), Setting(names[6]), Setting(names[7]), Setting(names[8])};
+                               Setting(names[5]), Setting(names[6]), Setting(names[7]), Setting(names[8]), Setting(names[9])};
 };
 
 static void switches()
@@ -3999,15 +4015,16 @@ static void switches()
       settings.all[PATHS].set(bindings);
    };
    // Only of what tgd3d records itself, and NVK need not know: draws of one word, memory for the commands, copies, memory for
-   // anything else, and submissions.
+   // anything else, submissions, and clears in passes of their own.
    constexpr int PARTS = PATHS - 3;
    const auto parts = [](const VkDeviceApi &api) {
-      return std::array<bool, PARTS>{api.NativeBatch, api.NativeCommands, api.NativeCopies, api.NativeMemory, api.NativeSubmit};
+      return std::array<bool, PARTS>{api.NativeBatch, api.NativeCommands, api.NativeCopies, api.NativeMemory, api.NativeSubmit,
+                                     api.NativeBlits};
    };
    static constexpr const wchar_t *off[] = {L"0", L"2", L"yes", L"11"};
    for (const wchar_t *on : {static_cast<const wchar_t *>(nullptr), L"", L"1"}) { // Nothing in it is like none.
       for (int without = 0; without < 1 + PATHS * 4; without++) { // Nothing, or one of them in each way.
-         const wchar_t *value[PATHS] = {on, on, on, on, on, on, on, on};
+         const wchar_t *value[PATHS] = {on, on, on, on, on, on, on, on, on};
          if (without) value[(without - 1) / 4] = off[(without - 1) % 4];
          set(value, nullptr);
          for (int match = 0; match < 2; match++) {
@@ -4029,7 +4046,7 @@ static void switches()
    open(unbound);
    CHECK(asked[0] && asked[1] && asked[2] && unbound.Gm20bDraw.bind && !unbound.GmShader.upload && !unbound.Native.owner && parts(unbound) == nothing);
    set({}, nullptr);
-   for (missing = 0; missing < 14; missing++) {
+   for (missing = 0; missing < 15; missing++) {
       VkDeviceApi incomplete;
       open(incomplete);
       CHECK(asked[2] && incomplete.Gm20bDraw.bind && !incomplete.Native.owner && parts(incomplete) == nothing);

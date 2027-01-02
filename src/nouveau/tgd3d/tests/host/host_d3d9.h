@@ -118,10 +118,14 @@ public:
    static thread_local bool passing_on; /* is this thread the one which does it, whoever's it is? */
    tgd3d::legacy9::LegacyDevice *driver() const { return driver_; }
    HRESULT drawn() const { return drawn_; } /* the driver's answer to the last draw it got from the queue */
+   /* Could a draw from the queue not be made, or a change of a surface? Those
+    * behind it find something else there then than the application believes. */
+   bool astray() const { return astray_; }
    uint64_t drawn_by_others() const { return drawn_by_others_; } /* than the application's thread */
    uint64_t later() const { return later_; } /* buffers of which more was uploaded at a Present, each time */
-   /* An answer may tell of a draw which has failed in the queue. The call's
-    * own one, as far as it is known then. */
+   /* An answer may tell of a draw which has failed in the queue, or of a
+    * change of a surface for which there was no memory. The call's own one,
+    * as far as it is known then. */
    HRESULT without_late(HRESULT hr);
 
    /* What the driver has of the device. It belongs to the thread which makes
@@ -134,7 +138,7 @@ public:
 
 private:
    HANDLE buffer(UINT bytes, bool dynamic, const void *data, UINT index_size, bool locked);
-   template<auto member> struct Watched;
+   template<auto member, bool draw = true> struct Watched;
    static HRESULT APIENTRY waited(HANDLE h, const D3DDDIARG_WINFO *args);
    static HRESULT APIENTRY presented(HANDLE h, D3DDDIARG_PRESENT1 *args);
    void watch(const Watch &how);
@@ -150,9 +154,10 @@ private:
    D3DDDI_DEVICEFUNCS behind_ = {}; /* the functions of the driver itself */
    struct _TEB *const thread_ = NtCurrentTeb();
    HRESULT drawn_ = S_OK;
+   bool astray_ = false;
    uint64_t drawn_by_others_ = 0, later_ = 0;
    uint32_t slow_ = 0, dice_ = 1;
-   std::array<std::atomic<HRESULT>, 4096> failures_ = {}; /* of draws from the queue, the last ones */
+   std::array<std::atomic<HRESULT>, 4096> failures_ = {}; /* of calls from the queue, the last ones */
    std::atomic<unsigned> failed_{0};
    unsigned told_ = 0; /* the application knows of those before */
 };

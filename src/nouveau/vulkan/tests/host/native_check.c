@@ -61,7 +61,8 @@ create_device(const struct nvk_tgd3d_native_api *question, bool interlock)
    CHECK(api.handles == nvk_root_descriptor_offset(dynamic_buffers));
    CHECK(api.sample_locations == nvk_root_descriptor_offset(draw.sample_locations));
    CHECK(api.zero_page && api.zero_page == dev->zero_page->va->addr);
-   CHECK(api.get_shader && api.get_target && api.get_vertex_format && api.get_level);
+   CHECK(api.get_shader && api.get_target && api.get_image_target);
+   CHECK(api.get_vertex_format && api.get_level);
    CHECK(api.take && api.reserve && api.append);
    CHECK(api.get_memory && api.place_image && api.place_buffer);
    CHECK(api.get_queue && api.prepare);
@@ -126,6 +127,119 @@ check_targets(void)
    check_target(VK_FORMAT_R8G8B8A8_UNORM, 2, color, false);
    check_target(VK_FORMAT_R8G8B8A8_UNORM, 4, color, false);
    check_target(VK_FORMAT_D32_SFLOAT, 8, depth, false);
+}
+
+/* An image has the words of a view for the layers of a level from some one on,
+ * in any format which the image can be seen in.
+ */
+static void
+check_image_targets(void)
+{
+#define IMAGE(TYPE, FORMAT, W, H, D, LEVELS, LAYERS, SAMPLES, TILING, USAGE) {                                          \
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_##TYPE, .format = VK_FORMAT_##FORMAT,    \
+      .extent = {W, H, D}, .mipLevels = LEVELS, .arrayLayers = LAYERS, .samples = SAMPLES,                              \
+      .tiling = VK_IMAGE_TILING_##TILING, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (USAGE),                                \
+      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |                                \
+               (VK_IMAGE_TYPE_##TYPE == VK_IMAGE_TYPE_3D ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0),                \
+   }
+#define COLOR VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+#define BLITS VK_IMAGE_USAGE_TRANSFER_DST_BIT
+   static const struct {
+      VkImageCreateInfo image;
+      VkFormat format; /* of the view */
+      bool expected;
+   } cases[] = {
+      {IMAGE(2D, R8G8B8A8_UNORM, 1280, 720, 1, 1, 1, 1, OPTIMAL, COLOR), VK_FORMAT_R8G8B8A8_UNORM, true},
+      {IMAGE(2D, B8G8R8A8_UNORM, 200, 100, 1, 8, 6, 1, OPTIMAL, COLOR), VK_FORMAT_B8G8R8A8_SRGB, true},
+      {IMAGE(2D, R8_UNORM, 257, 130, 1, 9, 2, 1, OPTIMAL, COLOR), VK_FORMAT_R8_UNORM, true},
+      {IMAGE(2D, R16G16B16A16_SFLOAT, 641, 359, 1, 10, 3, 1, OPTIMAL, COLOR), VK_FORMAT_R16G16B16A16_SFLOAT, true},
+      {IMAGE(2D, R5G6B5_UNORM_PACK16, 37, 200, 1, 8, 1, 1, OPTIMAL, COLOR), VK_FORMAT_R5G6B5_UNORM_PACK16, true},
+      {IMAGE(2D, B10G11R11_UFLOAT_PACK32, 64, 64, 1, 7, 12, 1, OPTIMAL, COLOR), VK_FORMAT_R32_SFLOAT, true},
+      {IMAGE(2D, R32G32B32A32_SFLOAT, 1, 1, 1, 1, 1, 1, OPTIMAL, COLOR), VK_FORMAT_R32G32B32A32_UINT, true},
+      {IMAGE(3D, R8G8B8A8_UNORM, 40, 30, 17, 6, 1, 1, OPTIMAL, COLOR), VK_FORMAT_R8G8B8A8_SRGB, true},
+      {IMAGE(3D, R16_SFLOAT, 128, 64, 64, 8, 1, 1, OPTIMAL, COLOR), VK_FORMAT_R16_SFLOAT, true},
+      {IMAGE(2D, R8G8B8A8_UNORM, 100, 60, 1, 7, 3, 1, OPTIMAL, BLITS), VK_FORMAT_R8G8B8A8_SRGB, true},
+      /* Nobody can draw into these */
+      {IMAGE(2D, R32_SFLOAT, 64, 64, 1, 7, 2, 1, OPTIMAL, COLOR), VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, false},
+      {IMAGE(2D, B5G6R5_UNORM_PACK16, 64, 64, 1, 7, 2, 1, OPTIMAL, COLOR), VK_FORMAT_B5G6R5_UNORM_PACK16, false},
+      {IMAGE(2D, R8G8B8A8_UNORM, 64, 64, 1, 7, 2, 1, OPTIMAL, 0), VK_FORMAT_R8G8B8A8_UNORM, false},
+      {IMAGE(2D, BC1_RGB_UNORM_BLOCK, 64, 64, 1, 7, 2, 1, OPTIMAL, 0), VK_FORMAT_BC1_RGB_SRGB_BLOCK, false},
+      {IMAGE(2D, BC1_RGB_UNORM_BLOCK, 64, 64, 1, 7, 2, 1, OPTIMAL, BLITS), VK_FORMAT_BC1_RGB_SRGB_BLOCK, false},
+      {IMAGE(2D, D32_SFLOAT, 64, 64, 1, 1, 1, 1, OPTIMAL, 0), VK_FORMAT_D32_SFLOAT, false},
+      /* and only the driver into these */
+      {IMAGE(2D, R8G8B8A8_UNORM, 64, 64, 1, 1, 1, 1, LINEAR, COLOR), VK_FORMAT_R8G8B8A8_UNORM, false},
+      {IMAGE(2D, R8G8B8A8_UNORM, 64, 64, 1, 1, 2, 2, OPTIMAL, COLOR), VK_FORMAT_R8G8B8A8_UNORM, false},
+      {IMAGE(2D, R8G8B8A8_UNORM, 64, 64, 1, 1, 1, 8, OPTIMAL, COLOR), VK_FORMAT_R8G8B8A8_UNORM, false},
+      {IMAGE(2D, D24_UNORM_S8_UINT, 64, 64, 1, 1, 1, 1, OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT),
+       VK_FORMAT_D24_UNORM_S8_UINT, false},
+      {IMAGE(2D, G8_B8R8_2PLANE_420_UNORM, 64, 64, 1, 1, 1, 1, OPTIMAL, COLOR), VK_FORMAT_R8_UNORM, false},
+   };
+#undef BLITS
+#undef COLOR
+#undef IMAGE
+   uint32_t same = 0;
+   for (uint32_t i = 0; i < ARRAY_SIZE(cases); i++) {
+      const VkImageCreateInfo *info = &cases[i].image;
+      VkImage image;
+      NVK_HOST_VK(host.CreateImage(host.device, info, NULL, &image));
+      VkMemoryRequirements req;
+      host.GetImageMemoryRequirements(host.device, image, &req);
+      VkDeviceMemory memory;
+      NVK_HOST_VK(host.AllocateMemory(host.device, &(VkMemoryAllocateInfo) {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = req.size,
+         .memoryTypeIndex = __builtin_ctz(req.memoryTypeBits),
+      }, NULL, &memory));
+      NVK_HOST_VK(host.BindImageMemory(host.device, image, memory, 0));
+      const VkImageAspectFlags aspects = nvk_image_from_handle(image)->vk.aspects;
+
+      for (uint32_t level = 0; level < info->mipLevels; level++) {
+         const uint32_t layers = info->imageType == VK_IMAGE_TYPE_3D ? u_minify(info->extent.depth, level) :
+                                                                       info->arrayLayers;
+         for (uint32_t layer = 0; layer < layers; layer++) {
+            uint32_t words[NVK_TGD3D_NATIVE_TARGET_WORDS + 2], before[ARRAY_SIZE(words)];
+            memset(before, 0x5a, sizeof(before));
+            memcpy(words, before, sizeof(words));
+            CHECK(api.get_image_target(image, cases[i].format, level, layer, words) == cases[i].expected);
+            CHECK(!memcmp(words + NVK_TGD3D_NATIVE_TARGET_WORDS, before, 2 * sizeof(words[0])));
+            CHECK(cases[i].expected || !memcmp(words, before, sizeof(words)));
+            if (aspects & VK_IMAGE_ASPECT_PLANE_0_BIT)
+               continue;
+            /* As NVK does for its own blits */
+            const VkImageViewUsageCreateInfo usage = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            };
+            const bool blits = info->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VkImageView view;
+            NVK_HOST_VK(host.CreateImageView(host.device, &(VkImageViewCreateInfo) {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+               .pNext = blits ? &usage : NULL,
+               .flags = blits ? VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA : 0,
+               .image = image,
+               .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+               .format = cases[i].format,
+               .subresourceRange = {
+                  .aspectMask = aspects,
+                  .baseMipLevel = level, .levelCount = 1,
+                  .baseArrayLayer = layer, .layerCount = layers - layer,
+               },
+            }, NULL, &view));
+            const uint32_t *expected = api.get_target(view);
+            if (!(aspects & VK_IMAGE_ASPECT_DEPTH_BIT))
+               CHECK(!!expected == cases[i].expected);
+            if (cases[i].expected) {
+               CHECK(!memcmp(words, expected, NVK_TGD3D_NATIVE_TARGET_WORDS * sizeof(words[0])));
+               same++;
+            }
+            host.DestroyImageView(host.device, view, NULL);
+         }
+      }
+      host.DestroyImage(host.device, image, NULL);
+      host.FreeMemory(host.device, memory, NULL);
+   }
+   CHECK(same > 200);
+   printf("%u targets are those of views\n", same);
 }
 
 static void
@@ -677,6 +791,7 @@ main(void)
    const bool found = check_negotiation();
    if (found) {
       check_targets();
+      check_image_targets();
       check_vertex_formats();
       check_shaders();
       check_commands();

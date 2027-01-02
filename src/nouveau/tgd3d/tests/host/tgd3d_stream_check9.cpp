@@ -88,6 +88,7 @@ using Levels = std::vector<std::shared_ptr<const Level>>;
 struct TextureRef {
    HANDLE handle = nullptr;
    bool target = false;
+   bool alpha = true;
    Levels levels;
 };
 struct ShaderRef { HANDLE handle = nullptr; Shader9Desc desc; std::shared_ptr<const std::vector<UINT>> code; };
@@ -98,7 +99,13 @@ struct DeclarationRef {
    UINT extent[3] = {};     /* bytes of a vertex in each stream */
    int instanced = -1;      /* this stream steps with the instance */
 };
-struct TargetRef { HANDLE handle = nullptr; TextureRef *texture = nullptr; UINT width = 0, height = 0; };
+struct TargetRef {
+   HANDLE handle = nullptr;
+   TextureRef *texture = nullptr;
+   UINT width = 0, height = 0;
+   bool alpha = false;
+   SurfaceHistory history;
+};
 
 /* The first of each two are those of the vertex shader. */
 struct Registers {
@@ -114,6 +121,8 @@ struct State : Registers {
    ShaderRef *vertex = nullptr, *pixel = nullptr;
    TextureRef *texture[16] = {};
    TargetRef *target = nullptr;
+   bool depth = false, scissored = false;
+   RECT viewport = {}, scissor = {};
    UINT instances = 1, divisor = 0;
    UINT rates[2] = {1, 1}; /* as last given to SetStreamSourceFreq */
 };
@@ -131,8 +140,9 @@ struct Drawn {
    ShaderRef shader[2];       /* without a handle: the driver makes one */
    Registers registers;
    struct { HANDLE handle = nullptr; Levels levels; } texture[16];
-   HANDLE target = nullptr;
+   HANDLE target = nullptr, depth = nullptr;
    UINT width = 0, height = 0;
+   SurfaceHistory history, depth_history; /* of the two */
 };
 
 /* ------------------------------------------------------------------ */
@@ -150,7 +160,7 @@ struct ExpectConstants {
    std::vector<uint32_t> values;    /* empty: write down what is there */
    unsigned bytes = 0;
 };
-struct ExpectTexture { unsigned sampler; uint64_t address; Levels levels; };
+struct ExpectTexture { unsigned sampler; uint64_t address; Levels levels; bool astray; };
 struct ExpectStage {
    bool present = false;
    nvk_probe_shader shader = {};
@@ -163,8 +173,10 @@ struct ExpectDraw {
    std::vector<ExpectAttribute> attributes;
    unsigned uploadStride[3] = {};
    ExpectStage stage[STAGE_PS + 1];
-   uint64_t target = 0;
+   uint64_t target = 0, depth = 0;
    UINT width = 0, height = 0;
+   SurfaceHistory history, depth_history;
+   bool astray = false; /* see Device9::astray() */
 };
 
 uint32_t hash(const void *data, size_t bytes)
@@ -254,6 +266,8 @@ private:
    void fill(Store &data, UINT first, UINT bytes, UINT index_size);
    std::unique_ptr<BufferRef> new_buffer(UINT index_size);
    std::unique_ptr<TextureRef> new_texture(bool target);
+   std::unique_ptr<TextureRef> new_picture(bool alpha);
+   void paint(TextureRef &picture, UINT x, UINT y, UINT width, UINT height);
    std::unique_ptr<ShaderRef> new_shader(bool pixel);
    std::unique_ptr<DeclarationRef> new_declaration(unsigned kind);
    void create();
@@ -266,11 +280,13 @@ private:
    void write(BufferRef &b);
    void release();
    void write_texture(TextureRef &t);
+   void stretch();
    void bind_stream(unsigned slot);
    void bind_declaration();
    void bind_shaders();
    void bind_texture();
    void bind_target();
+   void clear();
    void set_constants();
    void set_state();
    void set_stage();
@@ -305,7 +321,8 @@ private:
 
    struct {
       uint64_t draws, vertices, attributes, constants, promoted, unread, textures, samplers, indexed, user, moved, promises,
-         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later;
+         discards, instanced, fixed, refused, queries, created, linked, compared, locked, by_others, presents, later, clears, parts,
+         stretches, conversions;
    } seen = {};
 
    Device9 *d3d_ = nullptr;
@@ -330,6 +347,7 @@ private:
    std::vector<std::unique_ptr<DeclarationRef>> declarations_;
    std::vector<std::unique_ptr<TargetRef>> targets_;
    HANDLE depth_ = nullptr;
+   SurfaceHistory depth_history_;
    struct QueryRef {
       HANDLE handle = nullptr;
       bool active = false, ended = false;
@@ -350,10 +368,12 @@ enum : UINT { DEPTH_WIDTH = 200, DEPTH_HEIGHT = 200 };
 void
 Check9::clear_seen(uint32_t v)
 {
-   log("clear %x\n", v);
+   const bool all = clears_all(v);
+   if (all) log("clear %x\n", v);
    if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE))
       write_surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT))), "a clear");
-   state_seen(nullptr, v);
+   if (all) state_seen(nullptr, v);
+   (all ? seen.clears : seen.parts)++;
 }
 
 /* Follows one attribute of all vertices the way the vertex fetch unit does. */
@@ -532,7 +552,7 @@ Check9::check_stage(const ExpectStage &e, unsigned s)
       log("  texture %u %08x %08x\n", t.sampler, h[0], h[7]); /* format, swizzle and color space */
       read_surface(address, what);
       for (uint32_t l = 0; l < t.levels.size(); l++) {
-         if (!t.levels[l]->texels.empty() && !same(address, l, 0, *t.levels[l], what))
+         if (!t.astray && !t.levels[l]->texels.empty() && !same(address, l, 0, *t.levels[l], what))
             return;
       }
    }
@@ -578,6 +598,15 @@ Check9::draw_seen(const StreamDraw &d)
        reg(NVB197_SET_SURFACE_CLIP_VERTICAL) != e.height << 16)
       error("renders to %" PRIx64 " clipped to %x %x, Direct3D bound %" PRIx64 " of %ux%u", target,
             reg(NVB197_SET_SURFACE_CLIP_HORIZONTAL), reg(NVB197_SET_SURFACE_CLIP_VERTICAL), e.target, e.width, e.height);
+   if (!e.astray) same_history(target, e.history, "render target", 0);
+   drawn_to(target, e.number);
+   if (e.depth) {
+      const uint64_t depth = NVVAL_GET(reg(NVB197_SET_ZT_SELECT), NVB197, SET_ZT_SELECT, TARGET_COUNT) ? model_->address3d(NVB197_SET_ZT_A) : 0;
+      if (depth != e.depth)
+         error("the depth buffer is at %" PRIx64 ", Direct3D bound %" PRIx64, depth, e.depth);
+      if (!e.astray) same_history(e.depth, e.depth_history, "depth buffer", 0);
+      drawn_to(e.depth, e.number);
+   }
    write_surface(target, "the render target");
    if (!bindings_->error.empty())
       error("%s", bindings_->error.c_str());
@@ -668,6 +697,46 @@ Check9::new_texture(bool target)
    return t;
 }
 
+/* A target which StretchRect reads and writes, and which no draw writes to. */
+std::unique_ptr<TextureRef>
+Check9::new_picture(bool alpha)
+{
+   auto t = std::make_unique<TextureRef>();
+   const auto level = std::make_shared<Level>(Level{32 + extents_ % 90, 32 + (extents_ * 7) % 90, {}});
+   extents_++;
+   level->texels.resize(level->width * level->height);
+   t->alpha = alpha;
+   t->levels.push_back(level);
+   const D3DDDI_SURFACEINFO info = {level->width, level->height, 1};
+   D3DDDIARG_CREATERESOURCE2 d = {};
+   d.Format = alpha ? D3DDDIFMT_A8R8G8B8 : D3DDDIFMT_X8R8G8B8;
+   d.Pool = D3DDDIPOOL_VIDEOMEMORY;
+   d.pSurfList = &info;
+   d.SurfCount = d.MipLevels = 1;
+   d.Flags.Texture = d.Flags.RenderTarget = 1;
+   d3d_->check(d3d_->ddi.pfnCreateResource2(d3d_->handle, &d), "CreateResource(picture)");
+   t->handle = d.hResource;
+   paint(*t, 0, 0, level->width, level->height);
+   return t;
+}
+
+/* An update of a part from memory */
+void
+Check9::paint(TextureRef &picture, UINT x, UINT y, UINT width, UINT height)
+{
+   const auto changed = std::make_shared<Level>(*picture.levels[0]);
+   std::vector<uint32_t> rows(width * height);
+   for (UINT i = 0; i < rows.size(); i++) changed->texels[(y + i / width) * changed->width + x + i % width] = rows[i] = word();
+   D3DDDIARG_UPDATESUBRESOURCEUP u = {};
+   u.hResource = picture.handle;
+   u.DstBox = {x, y, x + width, y + height, 0, 1};
+   u.Flags.BoxValid = 1;
+   u.pSysMemUP = rows.data();
+   u.RowPitch = width * 4;
+   d3d_->check(d3d_->ddi.pfnUpdateSubresourceUP(d3d_->handle, &u), "UpdateSubresourceUP(picture)");
+   picture.levels[0] = changed;
+}
+
 std::unique_ptr<ShaderRef>
 Check9::new_shader(bool pixel)
 {
@@ -742,6 +811,7 @@ Check9::create()
    for (unsigned i = 0; i < 7; i++) vertices_.push_back(new_buffer(0));
    for (unsigned i = 0; i < 4; i++) indices_.push_back(new_buffer(i % 2 ? 4 : 2));
    for (unsigned i = 0; i < 8; i++) textures_.push_back(new_texture(i >= 6));
+   for (unsigned i = 0; i < 4; i++) textures_.push_back(new_picture(i % 2));
    for (unsigned i = 0; i < 6; i++) shaders_[0].push_back(new_shader(false));
    for (unsigned i = 0; i < 6; i++) shaders_[1].push_back(new_shader(true));
    for (unsigned i = 0; i < 6; i++) declarations_.push_back(new_declaration(i));
@@ -759,9 +829,15 @@ Check9::create()
       t->height = texture->levels[0]->height;
       t->handle = texture->handle;
       t->texture = texture.get();
+      t->alpha = true;
       targets_.push_back(std::move(t));
    }
    depth_ = d3d_->surface(DEPTH_WIDTH, DEPTH_HEIGHT, D3DDDIFMT_D24S8, false);
+   depth_history_ = {};
+   d3d_->then([this] {
+      for (const auto &t : targets_) surface_size(address(t->handle), t->width, t->height);
+      surface_size(address(depth_), DEPTH_WIDTH, DEPTH_HEIGHT);
+   });
    for (unsigned i = 0; with_queries_ && i < 4; i++) queries_.push_back({d3d_->occlusion_query()});
    whole_ = true;
 }
@@ -794,10 +870,11 @@ Check9::replace()
       break;
    }
    case 3: {
-      auto &t = textures_[pick(6)];
+      const unsigned which = pick(10);
+      auto &t = textures_[which < 6 ? which : which + 2];
       for (auto &bound : now_.texture) if (bound == t.get()) bound = nullptr;
       destroy(t->handle);
-      t = new_texture(false);
+      t = which < 6 ? new_texture(false) : new_picture(t->alpha);
       break;
    }
    case 4: {
@@ -1024,6 +1101,43 @@ Check9::write_texture(TextureRef &t)
    t.levels[l] = changed;
 }
 
+/* StretchRect between two pictures, with and without alpha. What the source
+ * does not have stays as it is in the target, also if that is a byte of which
+ * the format makes no use. */
+void
+Check9::stretch()
+{
+   TextureRef &src = *textures_[8 + pick(4)], &dst = *textures_[8 + pick(4)];
+   const auto changed = std::make_shared<Level>(*dst.levels[0]);
+   Level &level = *changed;
+   const Level &from = *src.levels[0];
+   const UINT width = chance(30) ? std::min(level.width, from.width) : 1 + pick(std::min(level.width, from.width));
+   const UINT height = chance(30) ? std::min(level.height, from.height) : 1 + pick(std::min(level.height, from.height));
+   const UINT x = pick(level.width - width + 1), y = pick(level.height - height + 1);
+   if (&src == &dst) {
+      paint(dst, x, y, width, height);
+      return;
+   }
+   const UINT left = pick(from.width - width + 1), top = pick(from.height - height + 1);
+   const uint32_t kept = src.alpha && !dst.alpha ? 0xff000000 : 0, ones = dst.alpha && !src.alpha ? 0xff000000 : 0;
+   for (UINT row = 0; row < height; row++) {
+      for (UINT column = 0; column < width; column++) {
+         uint32_t &texel = level.texels[(y + row) * level.width + x + column];
+         texel = (texel & kept) | (from.texels[(top + row) * from.width + left + column] & ~kept) | ones;
+      }
+   }
+   D3DDDIARG_BLT b = {};
+   b.hSrcResource = src.handle;
+   b.hDstResource = dst.handle;
+   b.SrcRect = {LONG(left), LONG(top), LONG(left + width), LONG(top + height)};
+   b.DstRect = {LONG(x), LONG(y), LONG(x + width), LONG(y + height)};
+   b.Flags.Point = chance(50);
+   d3d_->check(d3d_->without_late(d3d_->ddi.pfnBlt(d3d_->handle, &b)), "Blt");
+   dst.levels[0] = changed;
+   seen.stretches++;
+   seen.conversions += src.alpha != dst.alpha;
+}
+
 void
 Check9::bind_stream(unsigned slot)
 {
@@ -1074,8 +1188,78 @@ Check9::bind_target()
          d3d_->bind_texture(i, nullptr);
       }
    }
-   d3d_->target(now_.target->handle, chance(80) ? depth_ : nullptr);
+   now_.depth = chance(80);
+   d3d_->target(now_.target->handle, now_.depth ? depth_ : nullptr);
    d3d_->viewport(now_.target->width, now_.target->height);
+   now_.viewport = now_.scissor = {0, 0, LONG(now_.target->width), LONG(now_.target->height)};
+   d3d_->check(d3d_->ddi.pfnSetScissorRect(d3d_->handle, &now_.scissor), "SetScissorRect");
+}
+
+/* Clears what the viewport and the scissor let through, or rectangles: also of
+ * the depth buffer, which is larger than every target. */
+void
+Check9::clear()
+{
+   static const UINT kinds[] = {D3DCLEAR_TARGET, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
+                                D3DCLEAR_ZBUFFER, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, D3DCLEAR_STENCIL};
+   constexpr UINT computes = 8; /* the driver finds out what the viewport and the scissor leave of the rectangles */
+   const UINT planes = now_.depth ? kinds[pick(std::size(kinds))] : UINT(D3DCLEAR_TARGET);
+   const UINT color = ++serial_ * 0x9e3779b1u, stencil = serial_ & 0xff;
+   const float depth = (serial_ & 0xfffff) / 1048576.0f;
+   const LONG width = now_.target->width, height = now_.target->height;
+   const bool bounded = chance(60);
+   std::vector<RECT> rects;
+   if (!bounded || chance(30)) {
+      const bool beyond = !(planes & D3DCLEAR_TARGET); /* what the target shows is not all of the depth buffer */
+      const LONG right = beyond ? LONG(DEPTH_WIDTH) : width, bottom = beyond ? LONG(DEPTH_HEIGHT) : height;
+      rects.resize(chance(95) ? 1 + pick(3) : 30 + pick(40));
+      for (RECT &r : rects) {
+         r.left = pick(right);
+         r.top = pick(bottom);
+         r.right = r.left + pick(right - r.left + 1);
+         r.bottom = r.top + pick(bottom - r.top + 1);
+         if (chance(rects.size() < 4 ? 25 : 1)) r = {0, 0, right, bottom};
+         /* Drivers put clears of everything off for different times. */
+         if (!with_queries_ && !r.left && !r.top && r.right >= width && r.bottom >= height) r.left = 1;
+      }
+   }
+   const D3DDDIARG_CLEAR args = {planes | (bounded ? computes : 0u), color, depth, stencil};
+   d3d_->check(d3d_->without_late(d3d_->ddi.pfnClear(d3d_->handle, &args, UINT(rects.size()), rects.data())), "Clear");
+
+   const auto cut = [](const RECT &a, const RECT &b) {
+      return RECT{std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+   };
+   if (bounded) {
+      const RECT bounds = now_.scissored ? cut(now_.viewport, now_.scissor) : now_.viewport;
+      if (rects.empty()) rects.push_back(bounds);
+      for (RECT &r : rects) r = cut(r, bounds);
+   }
+   const auto note = [&](SurfaceHistory &history, LONG right, LONG bottom, unsigned plane, const uint32_t *words, unsigned count) {
+      std::vector<SurfaceHistory::Part> parts;
+      bool all = false;
+      for (const RECT &r : rects) {
+         const RECT p = cut(r, {0, 0, right, bottom});
+         if (p.left >= p.right || p.top >= p.bottom) continue;
+         if (!p.left && !p.top && p.right == right && p.bottom == bottom) {
+            all = true;
+            parts.clear();
+            /* These come one by one, and what comes behind this one is seen again. */
+            if (!bounded) break;
+         } else if (!all || bounded) {
+            parts.push_back({UINT(p.left), UINT(p.top), UINT(p.right), UINT(p.bottom)});
+         }
+      }
+      if (all) history.clear(plane, words, count, nullptr);
+      for (const SurfaceHistory::Part &part : parts) history.clear(plane, words, count, &part);
+   };
+   const FLOAT channels[4] = {FLOAT(color >> 16 & 255) / 255, FLOAT(color >> 8 & 255) / 255, FLOAT(color & 255) / 255,
+                              now_.target->alpha ? FLOAT(color >> 24) / 255 : 1.0f};
+   uint32_t words[4], z;
+   memcpy(words, channels, sizeof(words));
+   memcpy(&z, &depth, sizeof(z));
+   if (planes & D3DCLEAR_TARGET) note(now_.target->history, width, height, 0, words, 4);
+   if (planes & D3DCLEAR_ZBUFFER) note(depth_history_, DEPTH_WIDTH, DEPTH_HEIGHT, 0, &z, 1);
+   if (planes & D3DCLEAR_STENCIL) note(depth_history_, DEPTH_WIDTH, DEPTH_HEIGHT, 1, &stencil, 1);
 }
 
 void
@@ -1130,15 +1314,21 @@ Check9::set_state()
       {D3DRS_SRCBLENDALPHA, {D3DBLEND_ONE, D3DBLEND_SRCALPHA}}, {D3DRS_DESTBLENDALPHA, {D3DBLEND_ZERO, D3DBLEND_ONE}},
    };
    const Choice &c = choices[pick(choices.size())];
-   d3d_->state(D3DRENDERSTATETYPE(c.state), c.values[pick(c.values.size())]);
+   const UINT value = c.values[pick(c.values.size())];
+   d3d_->state(D3DRENDERSTATETYPE(c.state), value);
+   if (c.state == D3DRS_SCISSORTESTENABLE) now_.scissored = value;
    if (chance(10)) {
       const UINT w = now_.target->width, h = now_.target->height, x = pick(w / 2), y = pick(h / 2);
-      d3d_->viewport(w - x - pick(w / 4), h - y - pick(h / 4), x, y);
+      const UINT width = w - x - pick(w / 4), height = h - y - pick(h / 4);
+      d3d_->viewport(width, height, x, y);
+      now_.viewport = {LONG(x), LONG(y), LONG(x + width), LONG(y + height)};
    }
    if (chance(10)) {
       const RECT r = {LONG(pick(20)), LONG(pick(20)), LONG(20 + pick(44)), LONG(20 + pick(44))};
-      if (now_.target->width >= 64 && now_.target->height >= 64)
+      if (now_.target->width >= 64 && now_.target->height >= 64) {
          d3d_->check(d3d_->ddi.pfnSetScissorRect(d3d_->handle, &r), "SetScissorRect");
+         now_.scissor = r;
+      }
    }
    if (chance(10)) {
       const D3DDDIARG_SETCLIPPLANE p = {pick(3), {1, 0, 0, float(pick(4))}};
@@ -1302,8 +1492,8 @@ Check9::step()
       write(b && chance(85) ? *b : chance(30) ? *any(indices_) : *any(vertices_));
       break;
    }
-   case 19: write_texture(*textures_[pick(6)]); break;
-   case 20: if (chance(40)) d3d_->clear(++serial_, false); break;
+   case 19: if (chance(60)) write_texture(*textures_[pick(6)]); else stretch(); break;
+   case 20: if (chance(40)) clear(); break;
    case 21: if (chance(30)) replace(); break;
    case 22: if (chance(60)) chance(50) ? flush() : present(); break;
    default:
@@ -1421,8 +1611,13 @@ Check9::drawn(UINT count, const std::vector<uint32_t> &vertices, const Source &s
    for (unsigned i = 0; i < 16; i++)
       if (const TextureRef *t = now_.texture[i]) d->texture[i] = {t->handle, t->levels};
    d->target = now_.target->handle;
+   d->depth = now_.depth ? depth_ : nullptr;
    d->width = now_.target->width;
    d->height = now_.target->height;
+   d->history = now_.target->history;
+   d->depth_history = depth_history_;
+   now_.target->history.draw(d->number);
+   if (now_.depth) depth_history_.draw(d->number);
    seen.fixed += !d->shader[0].handle || !d->shader[1].handle;
    seen.instanced += now_.instances > 1;
    return d;
@@ -1519,13 +1714,18 @@ Check9::expect(const Drawn &d)
          if (const auto &texture = d.texture[t.sampler]; texture.handle) {
             t.address = address(texture.handle);
             t.levels = texture.levels;
+            t.astray = d3d_->astray();
          }
          out.textures.push_back(std::move(t));
       }
    }
    e.target = address(d.target);
+   e.depth = d.depth ? address(d.depth) : 0;
    e.width = d.width;
    e.height = d.height;
+   e.history = d.history;
+   e.depth_history = d.depth_history;
+   e.astray = d3d_->astray();
    expected_.push_back(std::move(e));
 }
 
@@ -1872,6 +2072,10 @@ Check9::work(unsigned seed, unsigned operations)
       complete_submissions(0);
       for (const QueryRef &q : queries_)
          if (q.ended && !look_at(q)) error("a query has no result, but the GPU is idle");
+      if (d3d_->astray()) return; /* and nobody knows what is in the surfaces */
+      for (unsigned i = 0; i < targets_.size(); i++)
+         same_history(address(targets_[i]->handle), targets_[i]->history, "target", i);
+      same_history(address(depth_), depth_history_, "depth buffer", 0);
    }
 }
 
@@ -1977,7 +2181,8 @@ Check9::report() const
    printf("buffer writes %" PRIu64 " (%" PRIu64 " with the promise not to overwrite, %" PRIu64 " discards), draws from locked buffers %" PRIu64
           ", late submissions %" PRIu64 ", rejected or empty draws checked %" PRIu64 ", query results %" PRIu64 "\n", s.moved, s.promises,
           s.discards, s.locked, gpu_.late, s.refused, s.queries);
-   printf("frames ended %" PRIu64 "\n", s.presents);
+   printf("frames ended %" PRIu64 ", clears %" PRIu64 ", of parts %" PRIu64 "\n", s.presents, s.clears, s.parts);
+   printf("copies with StretchRect %" PRIu64 ", to another format %" PRIu64 "\n", s.stretches, s.conversions);
    if (s.by_others)
       printf("draws which a thread of the driver has made %" PRIu64 ", buffers completed between frames %" PRIu64 "\n",
              s.by_others, s.later);

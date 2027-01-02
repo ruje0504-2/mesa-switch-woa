@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT
- * DXGI rotation and D3D9 XRGB/ARGB copies on the Vulkan graphics queue.
+ * Copies which scale, turn or convert an image, and the levels of a texture,
+ * are draws: DXGI rotation and scaling, D3D9 XRGB/ARGB copies, GenerateMips.
+ * tgd3d records a pass for them itself if it can, and otherwise NVK does.
  * DC column presentation uses the original surface and bypasses this path.
  */
-#include "tgd3d.h"
+#include "gm20b/native.h"
 #include "shaders/blit_spv.h"
+#include "shaders/blit_layers_spv.h"
 
 namespace tgd3d {
 
@@ -19,6 +22,21 @@ static HRESULT blit_error(Device *dev, VkResult result)
    if (FAILED(hr))
       TG_ERROR(dev, hr);
    return hr;
+}
+
+/* For the texels of one level, whichever it is. */
+static VkResult blit_sampler(Device *dev, VkFilter filter, VkSampler *sampler)
+{
+   if (*sampler)
+      return VK_SUCCESS;
+   VkSamplerCreateInfo info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+   info.magFilter = info.minFilter = filter;
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   info.addressModeU = info.addressModeV = info.addressModeW =
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+   info.maxAnisotropy = 1.0f;
+   info.maxLod = VK_LOD_CLAMP_NONE;
+   return dev->vk.CreateSampler(dev->vkdev, &info, nullptr, sampler);
 }
 
 static HRESULT blit_shaders(Device *dev, UINT rotation)
@@ -84,18 +102,7 @@ static HRESULT blit_shaders(Device *dev, UINT rotation)
                                                             &dev->blitFragment));
       if (FAILED(hr)) return hr;
    }
-   if (!dev->blitPointSampler) {
-      VkSamplerCreateInfo info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-      info.magFilter = info.minFilter = VK_FILTER_NEAREST;
-      info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-      info.addressModeU = info.addressModeV = info.addressModeW =
-         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-      info.maxAnisotropy = 1.0f;
-      HRESULT hr = blit_error(dev, dev->vk.CreateSampler(dev->vkdev, &info, nullptr,
-                                                         &dev->blitPointSampler));
-      if (FAILED(hr)) return hr;
-   }
-   return S_OK;
+   return blit_error(dev, blit_sampler(dev, VK_FILTER_NEAREST, &dev->blitPointSampler));
 }
 
 void blit_destroy(Device *dev)
@@ -108,6 +115,12 @@ void blit_destroy(Device *dev)
    if (dev->blitPointSampler) dev->vk.DestroySampler(dev->vkdev, dev->blitPointSampler, nullptr);
    if (dev->blitPipelineLayout) dev->vk.DestroyPipelineLayout(dev->vkdev, dev->blitPipelineLayout, nullptr);
    if (dev->blitSetLayout) dev->vk.DestroyDescriptorSetLayout(dev->vkdev, dev->blitSetLayout, nullptr);
+   BlitPrograms &own = dev->blitPrograms;
+   for (const auto *program : {&own.vertex[0], &own.vertex[1], &own.vertex[2], &own.vertex[3], &own.pixel})
+      if (program->handle) dev->vk.DestroyShaderEXT(dev->vkdev, program->handle, nullptr);
+   if (own.linear) dev->vk.DestroySampler(dev->vkdev, own.linear, nullptr);
+   if (own.whole) slice_release(dev, own.whole, 0);
+   own = {};
    dev->blitFragment = VK_NULL_HANDLE;
    dev->blitPointSampler = VK_NULL_HANDLE;
    dev->blitPipelineLayout = VK_NULL_HANDLE;
@@ -131,24 +144,30 @@ static VkFormat blit_format(const Resource *res)
    }
 }
 
+using BlitView = ImageStorage::BlitView;
+
+/* Of one subresource, or of all of them if it is BlitView::ALL. */
 static HRESULT blit_view(Device *dev, Resource *res, UINT subresource, bool sampled,
-                         VkFormat format, VkImageView *out)
+                         VkFormat format, const BlitView **out)
 {
-   const UINT mip = subresource % res->mips, layer = subresource / res->mips;
-   ImageStorage::BlitView *slot = nullptr;
+   const bool all = subresource == BlitView::ALL;
+   const UINT mip = all ? subresource : subresource % res->mips, layer = all ? subresource : subresource / res->mips;
+   BlitView *slot = nullptr;
    for (auto &entry : res->storage.blitViews) {
       if (entry.handle && entry.format == format && entry.mip == mip &&
           entry.layer == layer && entry.sampled == sampled) {
-         *out = entry.handle;
+         *out = &entry;
          return S_OK;
       }
       if (!entry.handle) slot = &entry;
    }
    VkImageViewCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
    info.image = res->storage.image;
-   info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   info.viewType = all ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
    info.format = format;
    info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, layer, 1};
+   if (all)
+      info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, res->mips, 0, res->arraySize};
    if (sampled && (format_info(res->format)->flags & FMT_ALPHA_ONE))
       info.components.a = VK_COMPONENT_SWIZZLE_ONE;
    DeferredReserveScope deferredReserve(dev, 1);
@@ -166,8 +185,8 @@ static HRESULT blit_view(Device *dev, Resource *res, UINT subresource, bool samp
             res->storage.image);
    }
    deferredReserve.commit();
-   *slot = {view, format, mip, layer, sampled};
-   *out = view;
+   *slot = {view, format, mip, layer, sampled, all ? dev->vk.Binding.get_image_handle(view) : 0};
+   *out = slot;
    return S_OK;
 }
 
@@ -189,13 +208,13 @@ HRESULT red_primary_clear(Device *dev, Resource *res, UINT subresource)
    const uint64_t allocation = runtime_allocation(res->storage.runtime);
    const uint64_t extent = uint64_t(res->width) << 32 | res->height;
    trace(TGD3D_TRACE_RED_PRIMARY, E_PENDING, allocation, extent);
-   VkImageView view = VK_NULL_HANDLE;
+   const BlitView *view = nullptr;
    HRESULT hr = blit_view(dev, res, 0, false, format, &view);
    if (FAILED(hr)) return hr;
    if (!cmd_begin(dev, &res->storage)) return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
    image_use(dev, res->storage, true);
    VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-   attachment.imageView = view;
+   attachment.imageView = view->handle;
    attachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -217,6 +236,186 @@ struct BlitImage {
    UINT subresource;
    VkFormat viewFormat;
 };
+
+/* ---- Passes which tgd3d records itself ---- */
+
+static const nvk_tgd3d_native_shader *native_program(Device *dev, BlitPrograms::Program &program,
+                                                     VkShaderStageFlagBits stage, const uint32_t *code, size_t bytes,
+                                                     const VkSpecializationInfo *constants = nullptr)
+{
+   if (program.handle)
+      return program.native;
+   VkShaderCreateInfoEXT info = {VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
+   info.stage = stage;
+   info.nextStage = stage == VK_SHADER_STAGE_VERTEX_BIT ? VK_SHADER_STAGE_FRAGMENT_BIT : 0;
+   info.codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT;
+   info.codeSize = bytes;
+   info.pCode = code;
+   info.pName = "main";
+   info.setLayoutCount = dev->caps->graphicsSetCount();
+   info.pSetLayouts = dev->setLayouts;
+   info.pSpecializationInfo = constants;
+   if (dev->vk.CreateShadersEXT(dev->vkdev, 1, &info, nullptr, &program.handle) != VK_SUCCESS)
+      program.handle = VK_NULL_HANDLE;
+   else
+      program.native = dev->vk.Native.get_shader(program.handle);
+   return program.native;
+}
+
+static const nvk_tgd3d_native_shader *native_blit_vertex(Device *dev, UINT rotation)
+{
+   const VkSpecializationMapEntry map = {0, 0, sizeof(rotation)};
+   const VkSpecializationInfo constants = {1, &map, sizeof(rotation), &rotation};
+   return native_program(dev, dev->blitPrograms.vertex[rotation], VK_SHADER_STAGE_VERTEX_BIT,
+                         tgd3d_blit_layers_vert, sizeof(tgd3d_blit_layers_vert), &constants);
+}
+
+/* It reads what is in slot 0. Where that is depends on the number of slots, and
+ * in the code there are the numbers 0 for the sampler and 1 for the image. */
+static const nvk_tgd3d_native_shader *native_blit_pixel(Device *dev)
+{
+   uint32_t code[std::size(tgd3d_blit_layers_frag)];
+   memcpy(code, tgd3d_blit_layers_frag, sizeof(code));
+   constexpr uint32_t decorate = 4u << 16 | 71, binding = 33; /* SpvOpDecorate, SpvDecorationBinding */
+   for (uint32_t i = 5; i < std::size(code); i += code[i] >> 16)
+      if (code[i] == decorate && code[i + 2] == binding)
+         code[i + 3] = code[i + 3] ? direct_srv_binding(dev, STAGE_PS, 0) : direct_sampler_binding(dev, STAGE_PS, 0);
+   return native_program(dev, dev->blitPrograms.pixel, VK_SHADER_STAGE_FRAGMENT_BIT, code, sizeof(code));
+}
+
+/* The part of a level which a draw reads, as `source` in blit_layers.vert */
+struct BlitRegion {
+   float x = 0, y = 0, width = 1, height = 1;
+   bool whole() const { return !x && !y && width == 1 && height == 1; }
+};
+
+/* The draw is over, and the hardware still has what it took. Direct3D's next
+ * one looks at all of that again: what is the same is not written again. */
+static void native_blit_done(Device *dev, UINT rotation)
+{
+   for (uint32_t s = 0; s < GRAPHICS_STAGE_COUNT; ++s)
+      dev->stage[s].bound = VK_NULL_HANDLE;
+   dev->stage[STAGE_VS].bound = dev->blitPrograms.vertex[rotation].handle;
+   dev->stage[STAGE_PS].bound = dev->blitPrograms.pixel.handle;
+   dev->stage[STAGE_VS].cbDirty |= 1;
+   dev->stage[STAGE_PS].samplerDirty |= 1;
+   dev->stage[STAGE_PS].srvDirty[0] |= 1;
+   dev->dirty |= DIRTY_SHADERS | DIRTY_VERTEX_INPUT | DIRTY_TOPOLOGY | DIRTY_RASTERIZER | DIRTY_DEPTH_STENCIL |
+                 DIRTY_BLEND | DIRTY_VIEWPORTS | DIRTY_SCISSORS | dirty_constants(STAGE_VS) | dirty_textures(STAGE_PS);
+}
+
+/* One draw into so many layers, each from the one in the same place. The
+ * formats are no integers. S_FALSE if NVK has to do this: then no texel has
+ * changed. */
+static HRESULT native_blit(Device *dev, const BlitImage &input, const BlitRegion &region, const BlitImage &output,
+                           const RECT &target, UINT rotation, bool linear, UINT layers = 1)
+{
+   Resource *src = input.res, *dst = output.res;
+   const UINT level = output.subresource % dst->mips;
+   uint32_t words[NVK_TGD3D_NATIVE_TARGET_WORDS];
+   if (!dev->native.blits || src->samples != VK_SAMPLE_COUNT_1_BIT ||
+       !dev->vk.Native.get_image_target(dst->storage.image, output.viewFormat, level, output.subresource / dst->mips,
+                                        words))
+      return S_FALSE;
+   const nvk_tgd3d_native_shader *vertex = native_blit_vertex(dev, rotation);
+   const nvk_tgd3d_native_shader *pixel = vertex ? native_blit_pixel(dev) : nullptr;
+   BlitPrograms &own = dev->blitPrograms;
+   VkSampler &sampler = linear ? own.linear : dev->blitPointSampler;
+   if (!pixel || blit_sampler(dev, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, &sampler) != VK_SUCCESS)
+      return S_FALSE;
+   const BlitView *view = nullptr;
+   HRESULT hr = blit_view(dev, src, BlitView::ALL, true, input.viewFormat, &view);
+   if (FAILED(hr)) return hr;
+   Slice part, &constants = region.whole() ? own.whole : part;
+   if (!constants) {
+      hr = region.whole() ? slice_alloc_lasting(dev, sizeof(region), 256, &constants) :
+                            slice_alloc(dev, sizeof(region), 256, &constants);
+      if (FAILED(hr)) return FAILED(dev->lost) ? dev->lost : S_FALSE; /* NVK has other memory for that. */
+      memcpy(constants.cpu(), &region, sizeof(region));
+   }
+
+   hr = S_FALSE;
+   if (!prepare_own_pass(dev, dst->storage, &src->storage)) {
+      hr = FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
+   } else if (native_begin(dev, words, {dst->mipWidth(level), dst->mipHeight(level)}, layers)) {
+      const VkRect2D area = {{target.left, target.top}, {UINT(target.right - target.left), UINT(target.bottom - target.top)}};
+      const VkViewport viewport = {float(target.left), float(target.top), float(area.extent.width),
+                                   float(area.extent.height), 0.0f, 1.0f};
+      if (dev->dirty & DIRTY_STATIC)
+         native_static(dev);
+      dev->dirty &= ~DIRTY_STATIC;
+      native_plain(dev, format_info(dst->format)->flags & FMT_ALPHA_ONE ? 0x7 : 0xf);
+      native_viewports(dev, 1, &viewport);
+      native_scissors(dev, 1, &area);
+      native_vertex_input(dev, 0, nullptr, 0, nullptr);
+      native_shaders(dev, vertex, pixel);
+      dev->native.next = native_constant_buffer(dev->hardware, native_room(dev, NATIVE_CONSTANT_BUFFER_WORDS),
+                                                gm20b::GROUP_VS, native_slot(0), constants.address(), sizeof(region));
+      {
+         HandleWriter handles(dev, VK_NULL_HANDLE);
+         handles.set(direct_sampler_binding(dev, STAGE_PS, 0), dev->vk.Binding.get_sampler_handle(sampler));
+         handles.set(direct_srv_binding(dev, STAGE_PS, 0), view->texture);
+      }
+      native_draw<false>(dev, 3, layers, 4 * (input.subresource % src->mips), 0, input.subresource / src->mips << 11);
+      /* No shader of the application's has been in this draw. */
+      dev->stats.gm20bBound(false, false);
+      ++dev->stats.draws;
+      ++dev->stats.renderPasses;
+      ++dev->stats.nativeBlits;
+      native_end(dev);
+      native_blit_done(dev, rotation);
+      hr = S_OK;
+   }
+   if (part)
+      slice_release(dev, part, dev->recordingSeq());
+   return hr;
+}
+
+static BlitRegion blit_region(const Resource *res, UINT subresource, const RECT &part)
+{
+   const float width = float(res->mipWidth(subresource % res->mips)), height = float(res->mipHeight(subresource % res->mips));
+   return {part.left / width, part.top / height, (part.right - part.left) / width, (part.bottom - part.top) / height};
+}
+
+static bool sampled_color(const Resource *res, uint32_t flags)
+{
+   return res->kind == ResKind::Image && res->imageType == VK_IMAGE_TYPE_2D && res->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+          (res->bind & (D3D10_DDI_BIND_PRESENT | D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE)) &&
+          !(flags & (FMT_UINT | FMT_SINT | FMT_TYPELESS));
+}
+
+HRESULT native_color_blit(Device *dev, Resource *dst, UINT dstSub, const RECT &target,
+                          Resource *src, UINT srcSub, const RECT &source)
+{
+   if (!sampled_color(src, format_info(src->format)->flags) || !sampled_color(dst, format_info(dst->format)->flags) ||
+       src->storage.image == dst->storage.image)
+      return S_FALSE;
+   const bool linear = target.right - target.left != source.right - source.left ||
+                       target.bottom - target.top != source.bottom - source.top;
+   return native_blit(dev, {src, srcSub, src->vkFormat}, blit_region(src, srcSub, source),
+                      {dst, dstSub, dst->vkFormat}, target, 0, linear);
+}
+
+/* Each level from the one before it, in the format of the view: in that of the
+ * image the texels of a typeless one could be on another curve. */
+HRESULT native_mips(Device *dev, const View *view)
+{
+   Resource *res = view->res;
+   const VkImageSubresourceRange &range = view->info.subresourceRange;
+   if (!sampled_color(res, view->formatFlags))
+      return S_FALSE;
+   const UINT first = range.baseArrayLayer * res->mips + range.baseMipLevel;
+   for (UINT i = 1; i < range.levelCount; ++i) {
+      const UINT mip = range.baseMipLevel + i;
+      const HRESULT hr = native_blit(dev, {res, first + i - 1, view->info.format}, {}, {res, first + i, view->info.format},
+                                     {0, 0, LONG(res->mipWidth(mip)), LONG(res->mipHeight(mip))}, 0, true, range.layerCount);
+      if (hr != S_OK)
+         return hr;
+   }
+   return S_OK;
+}
+
+/* ---- Passes of NVK's ---- */
 
 static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
                          BlitImage output, const RECT &target, UINT rotation)
@@ -240,8 +439,22 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
        ((source_format == VK_FORMAT_R16G16B16A16_SFLOAT) !=
         (target_format == VK_FORMAT_R16G16B16A16_SFLOAT)))
       return DXGI_ERROR_UNSUPPORTED;
-   HRESULT hr = blit_shaders(dev, rotation);
-   VkImageView source_view = VK_NULL_HANDLE, target_view = VK_NULL_HANDLE;
+   const UINT imageWidth = src->mipWidth(srcSub % src->mips);
+   const UINT imageHeight = src->mipHeight(srcSub % src->mips);
+   const UINT sw = source ? source->right - source->left : imageWidth;
+   const UINT sh = source ? source->bottom - source->top : imageHeight;
+   const BlitRegion region = source ? blit_region(src, srcSub, *source) : BlitRegion();
+   const UINT dw = target.right - target.left, dh = target.bottom - target.top;
+   const bool quarter = rotation & 1;
+   const bool scaled = dw != (quarter ? sh : sw) || dh != (quarter ? sw : sh);
+   HRESULT hr = native_blit(dev, input, region, output, target, rotation, scaled);
+   if (hr != S_FALSE) {
+      if (hr == S_OK)
+         dev->stats.copyBytes += (uint64_t)dw * dh * format_info(dst->format)->bytes;
+      return hr;
+   }
+   hr = blit_shaders(dev, rotation);
+   const BlitView *source_view = nullptr, *target_view = nullptr;
    if (SUCCEEDED(hr)) hr = blit_view(dev, src, srcSub, true, source_format, &source_view);
    if (SUCCEEDED(hr)) hr = blit_view(dev, dst, dstSub, false, target_format, &target_view);
    if (FAILED(hr)) return hr;
@@ -252,19 +465,9 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
                                                                           dev->setLayouts[SET_TEX]);
    if (!set) return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
 
-   const UINT imageWidth = src->mipWidth(srcSub % src->mips);
-   const UINT imageHeight = src->mipHeight(srcSub % src->mips);
-   const UINT sw = source ? source->right - source->left : imageWidth;
-   const UINT sh = source ? source->bottom - source->top : imageHeight;
-   const float region[4] = {source ? float(source->left) / imageWidth : 0.0f,
-      source ? float(source->top) / imageHeight : 0.0f,
-      float(sw) / imageWidth, float(sh) / imageHeight};
-   const UINT dw = target.right - target.left, dh = target.bottom - target.top;
-   const bool quarter = rotation & 1;
-   const bool scaled = dw != (quarter ? sh : sw) || dh != (quarter ? sw : sh);
    VkDescriptorImageInfo images[] = {
       {scaled ? dev->defaultSampler : dev->blitPointSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
-      {VK_NULL_HANDLE, source_view, VK_IMAGE_LAYOUT_GENERAL},
+      {VK_NULL_HANDLE, source_view->handle, VK_IMAGE_LAYOUT_GENERAL},
    };
    VkWriteDescriptorSet writes[2] = {};
    for (UINT i = 0; i < 2; i++) {
@@ -283,7 +486,7 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
    if (!cmd) return FAILED(dev->lost) ? dev->lost : E_OUTOFMEMORY;
    const auto &vk = dev->vk;
    VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-   attachment.imageView = target_view;
+   attachment.imageView = target_view->handle;
    attachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -305,7 +508,7 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
    vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dev->blitPipelineLayout,
                            SET_TEX, 1, &set, 0, nullptr);
    vk.CmdPushConstants(cmd, dev->blitPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-                       0, sizeof(region), region);
+                       0, sizeof(region), &region);
    vk.CmdSetVertexInputEXT(cmd, 0, nullptr, 0, nullptr);
    vk.CmdSetPrimitiveTopology(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
    vk.CmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
@@ -349,6 +552,7 @@ static HRESULT draw_blit(Device *dev, BlitImage input, const RECT *source,
    for (auto &stage : dev->stage) { stage.bound = VK_NULL_HANDLE; stage.cbDirty = ~0u; stage.textures_changed(); }
    dev->textureSet = dev->texelBufferSet = VK_NULL_HANDLE;
    if (trace_timing_enabled()) ++dev->stats.renderPasses;
+   ++dev->stats.otherBlits;
    dev->stats.copyBytes += (uint64_t)dw * dh * format_info(dst->format)->bytes;
    return S_OK;
 }

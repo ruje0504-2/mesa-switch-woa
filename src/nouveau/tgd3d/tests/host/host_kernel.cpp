@@ -401,7 +401,7 @@ Fence *fence_from_handle(uint32_t handle)
 void fence_destroy(uint32_t handle)
 {
    Fence *f = fence_from_handle(handle);
-   HOST_CHECK(f);
+   HOST_CHECK(f && !f->shared);
    for (const auto &c : contexts)
       for (const Step &s : c.second.steps) HOST_CHECK(s.fence != f);
    fences[handle - 0x40000000u] = nullptr;

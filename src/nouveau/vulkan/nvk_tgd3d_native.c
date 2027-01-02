@@ -150,6 +150,31 @@ nvk_tgd3d_get_native_target(VkImageView handle)
    return view->target.dw;
 }
 
+/* As nvk_image_view_init_target() for a view of this format */
+static VkBool32 VKAPI_CALL
+nvk_tgd3d_get_image_target(VkImage handle, VkFormat format, uint32_t level,
+                           uint32_t layer, uint32_t *words)
+{
+   VK_FROM_HANDLE(nvk_image, image, handle);
+   struct nvk_device *dev =
+      container_of(image->vk.base.device, struct nvk_device, vk);
+   const struct nvk_image_plane *plane = &image->planes[0];
+   /* A blit draws as well, and only wants a destination of transfers. */
+   const VkImageUsageFlags drawn =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   if (image->plane_count != 1 || !(image->vk.usage & drawn) ||
+       plane->nil.levels[level].tiling.gob_type == NIL_GOB_TYPE_LINEAR ||
+       plane->nil.sample_layout != NIL_SAMPLE_LAYOUT_1X1 ||
+       !nil_format_supports_color_targets(&nvk_device_physical(dev)->info,
+          nvk_format_to_pipe_format(format)))
+      return false;
+
+   struct nvk_render_target target;
+   nvk_image_get_color_target(image, plane, format, level, layer, &target);
+   memcpy(words, target.dw, sizeof(target.dw));
+   return true;
+}
+
 static uint32_t VKAPI_CALL
 nvk_tgd3d_get_native_vertex_format(VkDevice owner, VkFormat format)
 {
@@ -349,6 +374,7 @@ nvk_tgd3d_negotiate_native(struct nvk_device *dev,
    query->api->end_address = dev->nvkmd->va_end;
    query->api->get_shader = nvk_tgd3d_get_native_shader;
    query->api->get_target = nvk_tgd3d_get_native_target;
+   query->api->get_image_target = nvk_tgd3d_get_image_target;
    query->api->get_vertex_format = nvk_tgd3d_get_native_vertex_format;
    query->api->get_level = nvk_tgd3d_get_native_level;
    query->api->get_memory = nvk_tgd3d_get_native_memory;

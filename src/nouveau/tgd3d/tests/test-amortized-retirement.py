@@ -470,6 +470,7 @@ enum {
 };
 #define TGD3D_TIMING_CPU_WAIT_BEGIN 1
 #define TGD3D_TIMING_CPU_WAIT 2
+#define TGD3D_TRACE_GM20B_BLITS 67
 #define TGD3D_TRACE_GM20B_SUBMIT 66
 #define TGD3D_TRACE_GM20B_MEMORY 65
 #define TGD3D_TRACE_GM20B_COPIES 64
@@ -734,7 +735,7 @@ struct Device : DeviceSlot {
    uint32_t dirtyUavs = 0;
    FrameStats stats;
    struct {} gmWriter;
-   struct { bool enabled = false, batch = false, copies = false, copying = false; } native;
+   struct { bool enabled = false, batch = false, copies = false, copying = false, blits = false; } native;
    CommandMemory commands;
    nvk_tgd3d_native_queue nativeQueue{};
    uint64_t queueWork = 0;
@@ -751,8 +752,8 @@ struct Device : DeviceSlot {
    uint64_t completed();
 };
 
-static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8], memoryEvents[8], submitEvents[8];
-static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount, memoryEventCount, submitEventCount;
+static uint64_t nativeEvents[8], batchEvents[8], commandEvents[8], copyEvents[8], memoryEvents[8], blitEvents[8], submitEvents[8];
+static unsigned nativeEventCount, batchEventCount, commandEventCount, copyEventCount, memoryEventCount, blitEventCount, submitEventCount;
 static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0) {
    if (kind == TGD3D_TRACE_GM20B_NATIVE)
       nativeEvents[nativeEventCount++ % 8] = arg1;
@@ -764,6 +765,8 @@ static inline void trace(int kind, HRESULT = 0, uint64_t = 0, uint64_t arg1 = 0)
       copyEvents[copyEventCount++ % 8] = arg1;
    else if (kind == TGD3D_TRACE_GM20B_MEMORY)
       memoryEvents[memoryEventCount++ % 8] = arg1;
+   else if (kind == TGD3D_TRACE_GM20B_BLITS)
+      blitEvents[blitEventCount++ % 8] = arg1;
    else if (kind == TGD3D_TRACE_GM20B_SUBMIT)
       submitEvents[submitEventCount++ % 8] = arg1;
 }
@@ -1304,6 +1307,8 @@ int main() {
             dev.stats.nativeCopies = 8; dev.stats.otherCopies = 9;
             dev.vk.NativeMemory = i != 0;
             dev.stats.nativeMemories = 10; dev.stats.otherMemories = 11;
+            dev.native.blits = i != 0;
+            dev.stats.nativeBlits = 12; dev.stats.otherBlits = 13;
             if (!i) CHECK(flush(&dev, false) == S_OK);
          }
          CHECK(Present(&present) == S_OK);
@@ -1332,9 +1337,12 @@ int main() {
          /* And who allocated memory, if it can be of another than NVK. */
          CHECK(memoryEventCount == unsigned(enabled) && (!enabled || memoryEvents[0] == ((10ull << 32) | 11)));
          CHECK(!dev.stats.nativeMemories && !dev.stats.otherMemories);
+         /* The same for clears and blits. */
+         CHECK(blitEventCount == unsigned(enabled) && (!enabled || blitEvents[0] == ((12ull << 32) | 13)));
+         CHECK(!dev.stats.nativeBlits && !dev.stats.otherBlits);
          CHECK(!submitEventCount); /* Nobody but NVK could have submitted them. */
          dev.commands.destroy();
-         nativeEventCount = batchEventCount = commandEventCount = copyEventCount = memoryEventCount = 0;
+         nativeEventCount = batchEventCount = commandEventCount = copyEventCount = memoryEventCount = blitEventCount = 0;
       }
       timingEnabled = false;
       CHECK(dev.chunks.size() == 1 && dev.idleDedicatedBytes);

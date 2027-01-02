@@ -452,15 +452,8 @@ HRESULT color_clear(Surface *surface, UINT sub, D3DCOLOR argb, UINT count, const
    const HRESULT viewHr = texture_target_view(surface, sub);
    if (FAILED(viewHr)) return viewHr;
    const auto view = surface->rtv(sub);
-   if (!count) {
-      dev->graphics.pfnClearRenderTargetView(dev->handle(), view, color);
-   } else {
-      for (UINT i = 0; i < count; ++i) {
-         D3D10_DDI_RECT rect = {rects[i].left, rects[i].top, rects[i].right, rects[i].bottom};
-         ClearView11(dev->handle(), D3D10DDI_HT_RENDERTARGETVIEW, view.pDrvPrivate, color, &rect, 1);
-         if (FAILED(dev->error)) break;
-      }
-   }
+   if (!count) dev->graphics.pfnClearRenderTargetView(dev->handle(), view, color);
+   else ClearView11(dev->handle(), D3D10DDI_HT_RENDERTARGETVIEW, view.pDrvPrivate, color, rects, count);
    surface->shadowCurrent = false;
    return dev->error;
 }
