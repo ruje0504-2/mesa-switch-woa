@@ -260,12 +260,23 @@ StreamModel::matters(uint32_t m, bool indexed) const
 
    /* One color target or viewport. A viewport comes with a scissor. */
    for (unsigned j = 0; j < 8; j++) {
-      if (m == NVB197_SET_CT_WRITE(j) || m == NVB197_SET_BLEND(j) ||
-          within(NVB197_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j), NVB197_SET_BLEND_PER_TARGET_ALPHA_DEST_COEFF(j)))
-         return reg3d(NVB197_SET_COLOR_TARGET_FORMAT(j)) != NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED;
+      const bool equation = within(NVB197_SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j), NVB197_SET_BLEND_PER_TARGET_ALPHA_DEST_COEFF(j));
+      if (m == NVB197_SET_CT_WRITE(j) || m == NVB197_SET_BLEND(j) || equation)
+         return reg3d(NVB197_SET_COLOR_TARGET_FORMAT(j)) != NVB197_SET_COLOR_TARGET_FORMAT_V_DISABLED &&
+                (!equation || on(NVB197_SET_BLEND(j)));
       if (within(NVB197_SET_WINDOW_CLIP_HORIZONTAL(j), NVB197_SET_WINDOW_CLIP_VERTICAL(j)))
          return on(NVB197_SET_WINDOW_CLIP_ENABLE);
    }
+   /* With what a test compares, and what comes of it */
+   if (m == NVB197_SET_DEPTH_FUNC)
+      return on(NVB197_SET_DEPTH_TEST);
+   if (within(NVB197_SET_STENCIL_OP_FAIL, NVB197_SET_STENCIL_MASK))
+      return on(NVB197_SET_STENCIL_TEST);
+   if (within(NVB197_SET_BACK_STENCIL_FUNC_REF, NVB197_SET_BACK_STENCIL_FUNC_MASK) ||
+       within(NVB197_SET_BACK_STENCIL_OP_FAIL, NVB197_SET_BACK_STENCIL_FUNC))
+      return on(NVB197_SET_STENCIL_TEST) && on(NVB197_SET_TWO_SIDED_STENCIL_TEST);
+   if (m == NVB197_SET_DEPTH_BIAS || m == NVB197_SET_SLOPE_SCALE_DEPTH_BIAS || m == NVB197_SET_DEPTH_BIAS_CLAMP)
+      return on(NVB197_SET_POLY_OFFSET_POINT) || on(NVB197_SET_POLY_OFFSET_LINE) || on(NVB197_SET_POLY_OFFSET_FILL);
    const bool constant = within(NVB197_SET_BLEND_CONST_RED, NVB197_SET_BLEND_CONST_ALPHA);
    if (m == NVB197_SET_LOGIC_OP_FUNC && !on(NVB197_SET_LOGIC_OP))
       return false;

@@ -179,8 +179,8 @@ static void fence_import_contract()
 {
    struct Case { VkResult vulkan; HRESULT ddi; };
    static VkResult failure;
-   static unsigned created, destroyed, imported, failing;
-   static HANDLE last;
+   static unsigned failing, semaphores, imported, created, destroyed[2];
+   static HANDLE handles[2];
    static UINT64 values[2];
    Adapter adapter;
    for (const Case &c : {Case{VK_ERROR_DEVICE_LOST, D3DDDIERR_DEVICEREMOVED}, {VK_ERROR_OUT_OF_HOST_MEMORY, E_OUTOFMEMORY},
@@ -189,29 +189,34 @@ static void fence_import_contract()
       for (failing = 0; failing < 3; ++failing) { // The third time nothing fails.
          reset(); Device dev; init_device(dev, &adapter);
          dev.nvk = true; dev.runtimeFence = dev.runtimeIngress = 0;
-         created = destroyed = imported = 0;
+         semaphores = imported = created = destroyed[0] = destroyed[1] = 0;
+         handles[0] = handles[1] = nullptr;
          dev.vk.CreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo *, const VkAllocationCallbacks *, VkSemaphore *out) VKAPI_CALL {
-            static uintptr_t next; *out = handle<VkSemaphore>(0x40 + next++ % 2); return VK_SUCCESS;
+            CHECK(semaphores < 2); *out = handle<VkSemaphore>(0x40 + semaphores++); return VK_SUCCESS;
          };
          dev.vk.ImportSemaphoreWin32HandleKHR = [](VkDevice, const VkImportSemaphoreWin32HandleInfoKHR *info) VKAPI_CALL {
-            CHECK(!info->pNext && info->semaphore == handle<VkSemaphore>(0x40 + imported) && info->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT);
-            last = info->handle;
+            DWORD flags;
+            CHECK(imported < 2 && !info->pNext && info->semaphore == handle<VkSemaphore>(0x40 + imported));
+            CHECK(info->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT && GetHandleInformation(info->handle, &flags));
+            handles[imported] = info->handle;
             return imported++ == failing ? failure : VK_SUCCESS;
          };
          dev.kt.pfnCreateSynchronizationObject2Cb = [](HANDLE, D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 *a) APIENTRY -> HRESULT {
+            CHECK(created < 2);
             a->hSyncObject = 0x80 + created; a->Info.MonitoredFence.FenceValueCPUVirtualAddress = &values[created++]; return S_OK;
          };
          dev.kt.pfnDestroySynchronizationObjectCb = [](HANDLE, const D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *a) APIENTRY -> HRESULT {
-            CHECK(a->hSyncObject - 0x80 < created); ++destroyed; return S_OK;
+            CHECK(a->hSyncObject - 0x80 < created); ++destroyed[a->hSyncObject - 0x80]; return S_OK;
          };
          dev.kt.pfnWaitForSynchronizationObjectFromGpuCb = [](HANDLE, const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *) APIENTRY -> HRESULT { return S_OK; };
          const unsigned opened = std::min(failing + 1, 2u);
          CHECK(sync_create(&dev) == (failing < 2 ? c.ddi : S_OK) && created == opened && imported == opened);
          DWORD flags;
-         CHECK(!GetHandleInformation(last, &flags)); // Vulkan has its own by then.
+         for (unsigned i = 0; i < opened; ++i) CHECK(!GetHandleInformation(handles[i], &flags)); // Vulkan has its own by then.
          CHECK(dev.runtimeFenceValue == (failing ? &values[0] : nullptr) && !setErrorCalls && SUCCEEDED(dev.lost));
          sync_destroy(&dev);
-         CHECK(destroyed == created && !dev.runtimeFence && !dev.runtimeIngress && !dev.runtimeFenceValue);
+         for (unsigned i = 0; i < 2; ++i) CHECK(destroyed[i] == (i < created));
+         CHECK(!dev.runtimeFence && !dev.runtimeIngress && !dev.runtimeFenceValue);
       }
    }
    std::puts("PASS: a fence which Vulkan cannot open fails the device with the reason, and leaves nothing behind");

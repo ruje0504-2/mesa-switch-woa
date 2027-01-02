@@ -2190,6 +2190,9 @@ static void APIENTRY GenMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEV
    const VkImageSubresourceRange range = view->info.subresourceRange;
    if (range.levelCount < 2)
       return;
+   for (uint32_t mip = range.baseMipLevel + 1; mip < range.baseMipLevel + range.levelCount; mip++)
+      dev->stats.copyBytes += (uint64_t)res->mipWidth(mip) * res->mipHeight(mip) * 4;
+   if (native_mips(dev, view) != S_FALSE) return;
    if (!cmd_begin(dev, &res->storage)) return;
    image_use(dev, res->storage, true);
    if (FAILED(dev->lost)) return;
@@ -2210,7 +2213,7 @@ static void APIENTRY GenMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEV
                             (int32_t)res->mipDepth(dst)};
       dev->vk.CmdBlitImage(cmd, res->storage.image, VK_IMAGE_LAYOUT_GENERAL, res->storage.image,
                            VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
-      dev->stats.copyBytes += (uint64_t)res->mipWidth(dst) * res->mipHeight(dst) * 4;
+      ++dev->stats.otherBlits;
    }
    res->storage.writeSerial = ++dev->writeSerial;
 }

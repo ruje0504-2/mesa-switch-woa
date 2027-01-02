@@ -425,17 +425,21 @@ void Device9::present()
 /* The driver behind its queue                                          */
 
 #ifdef HOST_DRIVER_QUEUE
-template<typename... Args, HRESULT (APIENTRY *D3DDDI_DEVICEFUNCS::*member)(HANDLE, Args...)>
-struct Device9::Watched<member> {
+template<typename... Args, HRESULT (APIENTRY *D3DDDI_DEVICEFUNCS::*member)(HANDLE, Args...), bool draw>
+struct Device9::Watched<member, draw> {
    static HRESULT APIENTRY call(HANDLE h, Args... args)
    {
       auto *const legacy = static_cast<tgd3d::legacy9::LegacyDevice *>(h);
       auto *const device = static_cast<Device9 *>(legacy->slot.state->hRTDevice.handle);
       device->seen_by_driver();
       const HRESULT hr = (device->behind_.*member)(h, args...);
-      device->drawn_ = hr;
-      device->drawn_by_others_ += NtCurrentTeb() != device->thread_;
-      if (FAILED(hr)) {
+      const bool missing = trouble() && not_made(hr);
+      device->astray_ |= missing;
+      if (draw) {
+         device->drawn_ = hr;
+         device->drawn_by_others_ += NtCurrentTeb() != device->thread_;
+      }
+      if (draw ? FAILED(hr) : missing) { /* for anything else the driver has no reason */
          const unsigned at = device->failed_.load(std::memory_order_relaxed);
          device->failures_[at % device->failures_.size()].store(hr, std::memory_order_relaxed);
          device->failed_.store(at + 1, std::memory_order_relaxed);
@@ -503,6 +507,9 @@ void Device9::watch(const Watch &how)
       queue_->direct.pfnDrawPrimitive2 = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawPrimitive2>::call;
       queue_->direct.pfnDrawIndexedPrimitive = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawIndexedPrimitive>::call;
       queue_->direct.pfnDrawIndexedPrimitive2 = Watched<&D3DDDI_DEVICEFUNCS::pfnDrawIndexedPrimitive2>::call;
+      queue_->direct.pfnClear = Watched<&D3DDDI_DEVICEFUNCS::pfnClear, false>::call;
+      queue_->direct.pfnColorFill = Watched<&D3DDDI_DEVICEFUNCS::pfnColorFill, false>::call;
+      queue_->direct.pfnBlt = Watched<&D3DDDI_DEVICEFUNCS::pfnBlt, false>::call;
       return;
    }
    using Wish = tgd3d::VulkanAdapter::ShaderThreads;

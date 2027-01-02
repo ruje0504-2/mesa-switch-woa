@@ -177,8 +177,9 @@ the macro, `TGD3D_GM20B_COMMANDS=0` has all words go into NVK's command
 buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
 `TGD3D_GM20B_MEMORY=0` has NVK allocate the memory of images and buffers,
 `TGD3D_GM20B_SUBMIT=0` has `vkQueueSubmit2` submit everything,
-`TGD3D_GM20B_CONTEXT=0` gives its queue a context of its own, and
-`TGD3D_GM20B_PAGING=0` has the CPU wait for the paging queue.
+`TGD3D_GM20B_CONTEXT=0` gives its queue a context of its own,
+`TGD3D_GM20B_PAGING=0` has the CPU wait for the paging queue, and
+`TGD3D_GM20B_BLITS=0` has blits and clears of parts drawn by NVK.
 
 * The 3D engine belongs to whoever used it last. `take` tells tgd3d whether
   NVK has recorded graphics since. NVK in turn forgets its own copy of the
@@ -248,10 +249,27 @@ buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
   for everything which is new since the last one. All work comes behind it,
   whoever submits that, because it is in the same context or waits for this
   one. What has been evicted comes back in the same way.
+* Blits which scale, turn or convert are draws, and so are the levels which
+  GenerateMips makes, see `native_blit()` in `../tgd3d_blit.cpp`. The pass has
+  a target without a view: NVK says what its words are for a level and the
+  layers from one on (`get_image_target`). The source has one view for all of
+  its levels and layers. Which of them a draw reads comes with its first vertex
+  and first instance, so only a part of an image takes a constant buffer. All
+  layers are instances of one draw. The state of the application stays in the
+  hardware as far as it does not matter here, and what its next draw needs is
+  compared with what there is. Several samples, integers, depth, volumes and
+  targets without such words (those which are linear, for example) stay with
+  NVK. So does everything if a shader, a sampler or memory is missing. Nothing
+  has been recorded then.
+* A clear of a part of a target is done in the open pass if that has the
+  target, and is not smaller than the part. Otherwise it gets a pass from here.
+  Rectangles which cover everything wait for the next pass, like any other clear.
+  No pass of a smaller area begins with one of a larger image: that takes a
+  pass of its own first.
 * `nvk-native-check` in NVK's host tests compares the launches with those of
-  NVK's own copy engine functions, register by register. The stream checks run
-  them on a model which knows what is still being copied, and compare the
-  results.
+  NVK's own copy engine functions, register by register, and the words of a
+  target with those of a view. The stream checks run copies and blits on a
+  model which knows what is still being copied, and compare the results.
 * If anybody writes behind the end, moves NVK's cursor while a pass uses it,
   or there is no memory for another piece, the device is lost, and the
   commands are not submitted.
@@ -284,6 +302,7 @@ buffer at once, `TGD3D_GM20B_COPIES=0` leaves copies to NVK,
   and those of NVK, event 65 the memory from here and what NVK has allocated
   or made a buffer of. Event 66 has the pieces which were submitted from here,
   and whether NVK has submitted everything (1) or had to prepare something (2).
+  Event 67 has the blits and levels drawn from here and by NVK.
 
 `../tests/native_contracts.cpp` checks this part alone. `stream_check` and
 `stream_check9` in `../tests/host` run random calls with the real NVK, decode

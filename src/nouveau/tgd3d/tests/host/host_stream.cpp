@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <tuple>
 #include <utility>
 
 /* See memory_fail(). */
@@ -457,6 +459,11 @@ StreamCheck::perform(const Copy &c)
          write_box(to);
       if (failed())
          return;
+      if (c.kind == Transfer::Blit) {
+         blit(from, to);
+         gpu_.other_blits++;
+         continue;
+      }
       /* Both may be the same level, which may have to grow first. */
       if (from.image)
          texels(from, from.y + from.height);
@@ -470,17 +477,32 @@ StreamCheck::perform(const Copy &c)
          source_pitch = ROW;
       }
       const uint32_t width = to.image ? to.width : from.width, height = to.image ? to.height : from.height;
-      for (uint32_t y = 0; y < height; y++) {
-         if (c.kind != Transfer::Blit) {
-            memcpy(dst + y * pitch, src + y * source_pitch, width * 4);
-            continue;
-         }
-         /* To half the size: takes one of four texels. */
-         for (uint32_t x = 0; x < width; x++)
-            dst[y * pitch + x] = src[y * from.height / height * source_pitch + x * from.width / width];
-      }
+      for (uint32_t y = 0; y < height; y++)
+         memcpy(dst + y * pitch, src + y * source_pitch, width * 4);
    }
    gpu_.uploads += c.kind == Transfer::BufferToImage;
+}
+
+/* Where the bytes of a target's texel come from, if not from one of the source */
+enum : int { KEPT = -1, ONES = -2 };
+
+void
+StreamCheck::blit(const Box &from, const Box &to, unsigned turns, const int *bytes)
+{
+   /* Both may be the same level, which may have to grow first. */
+   texels(from, from.y + from.height);
+   uint32_t *const out = texels(to, to.y + to.height);
+   const uint32_t *const in = texels(from, 0);
+   for (uint32_t y = 0; y < to.height; y++) {
+      for (uint32_t x = 0; x < to.width; x++) {
+         const auto [sx, sy] = blit_source(turns, x, y, to.width, to.height, from.width, from.height);
+         const uint32_t texel = in[(from.y + sy) * ROW + from.x + sx];
+         uint32_t &old = out[(to.y + y) * ROW + to.x + x], made = 0;
+         for (unsigned i = 0; bytes && i < 4; i++)
+            made |= ((bytes[i] == KEPT ? old >> 8 * i : bytes[i] == ONES ? 0xff : texel >> 8 * bytes[i]) & 0xff) << 8 * i;
+         old = bytes ? made : texel;
+      }
+   }
 }
 
 bool
@@ -571,7 +593,7 @@ StreamCheck::read_surface(uint64_t address, const char *what)
 }
 
 void
-StreamCheck::write_surface(uint64_t address, const char *what)
+StreamCheck::write_surface(uint64_t address, const char *what, bool known)
 {
    const auto read = surface_read_.find(address);
    if (read != surface_read_.end() && read->second > idle_)
@@ -582,7 +604,103 @@ StreamCheck::write_surface(uint64_t address, const char *what)
             error("%s: written while a copy may still %s it", what, list == &box_reads_ ? "read" : "write");
    }
    surface_written_[address] = surface_drawn_[address] = ++clock_;
-   texels_.erase({address, 0, 0});
+   if (!known) texels_.erase({address, 0, 0});
+}
+
+void
+SurfaceHistory::add(unsigned plane, uint32_t word)
+{
+   uint64_t &h = value[plane];
+   h = (h ^ word) * 1099511628211u;
+   h ^= h >> 32;
+   h |= !h;
+}
+
+void
+SurfaceHistory::clear(unsigned plane, const uint32_t *words, unsigned count, const Part *part)
+{
+   if (!part)
+      value[plane] = 14695981039346656037u;
+   else if (!value[plane])
+      return;
+   else
+      for (uint32_t edge : {part->left, part->top, part->right, part->bottom}) add(plane, edge);
+   for (unsigned i = 0; i < count; i++) add(plane, words[i]);
+}
+
+void
+SurfaceHistory::draw(unsigned number)
+{
+   for (unsigned plane = 0; plane < 2; plane++)
+      if (value[plane]) add(plane, ~number);
+}
+
+bool
+StreamCheck::clears_all(uint32_t v)
+{
+   const uint32_t control = reg(NVB197_SET_CLEAR_SURFACE_CONTROL);
+   if (NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0) ||
+       NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_VIEWPORT_CLIP0))
+      error("a clear is cut to the %s", NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_SCISSOR0) ? "scissor" : "viewport");
+   const bool rectangle = NVVAL_GET(control, NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT);
+   const bool first = !NVVAL_GET(v, NVB197, CLEAR_SURFACE, RT_ARRAY_INDEX); /* Direct3D clears all layers alike. */
+   bool all = true;
+   const auto surface = [&](uint64_t address, uint32_t width, uint32_t height, const char *what, unsigned plane,
+                            const uint32_t *words, unsigned count) {
+      if (const auto size = sizes_.find(address); size != sizes_.end()) {
+         if (size->second.first > width || size->second.second > height)
+            error("a clear of %s with %ux%u, which has %ux%u", what, width, height, size->second.first, size->second.second);
+         std::tie(width, height) = size->second;
+      }
+      const auto range = [&](uint32_t size, uint32_t clip, uint32_t edges) {
+         uint32_t from = clip & 0xffff, to = std::min(size, (clip & 0xffff) + (clip >> 16));
+         if (rectangle) {
+            from = std::max(from, edges & 0xffff);
+            to = std::min(to, edges >> 16);
+         }
+         return std::make_pair(from, to);
+      };
+      const auto x = range(width, reg(NVB197_SET_SURFACE_CLIP_HORIZONTAL), reg(NVB197_SET_CLEAR_RECT_HORIZONTAL));
+      const auto y = range(height, reg(NVB197_SET_SURFACE_CLIP_VERTICAL), reg(NVB197_SET_CLEAR_RECT_VERTICAL));
+      const SurfaceHistory::Part part = {x.first, y.first, x.second, y.second};
+      if (x.first >= x.second || y.first >= y.second)
+         error("a clear of nothing: %u..%u x %u..%u", x.first, x.second, y.first, y.second);
+      const bool whole = !x.first && !y.first && x.second == width && y.second == height;
+      if (first)
+         histories_[address].clear(plane, words, count, whole ? nullptr : &part);
+      if (whole)
+         return;
+      all = false;
+      if (!first)
+         return;
+      log("partial clear of %s %ux%u in %u..%u x %u..%u to", what, width, height, x.first, x.second, y.first, y.second);
+      for (unsigned i = 0; i < count; i++) log(" %x", words[i]);
+      log("\n");
+   };
+   if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, R_ENABLE)) {
+      const unsigned i = NVVAL_GET(v, NVB197, CLEAR_SURFACE, MRT_SELECT);
+      uint32_t color[4];
+      for (unsigned c = 0; c < 4; c++) color[c] = reg(NVB197_SET_COLOR_CLEAR_VALUE(c));
+      surface(model_->address3d(NVB197_SET_COLOR_TARGET_A(i)), reg(NVB197_SET_COLOR_TARGET_WIDTH(i)),
+              reg(NVB197_SET_COLOR_TARGET_HEIGHT(i)), "a target", 0, color, 4);
+   }
+   const uint32_t depth = reg(NVB197_SET_Z_CLEAR_VALUE), stencil = reg(NVB197_SET_STENCIL_CLEAR_VALUE);
+   const uint32_t width = reg(NVB197_SET_ZT_SIZE_A), height = reg(NVB197_SET_ZT_SIZE_B);
+   if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, Z_ENABLE))
+      surface(model_->address3d(NVB197_SET_ZT_A), width, height, "depth", 0, &depth, 1);
+   if (NVVAL_GET(v, NVB197, CLEAR_SURFACE, STENCIL_ENABLE))
+      surface(model_->address3d(NVB197_SET_ZT_A), width, height, "stencil", 1, &stencil, 1);
+   return all;
+}
+
+void
+StreamCheck::same_history(uint64_t address, const SurfaceHistory &want, const char *what, unsigned i)
+{
+   const SurfaceHistory &have = histories_[address];
+   for (unsigned plane = 0; plane < 2; plane++)
+      if (want.value[plane] && want.value[plane] != have.value[plane])
+         error("%s %u: not all clears and draws which Direct3D asked for have been before, or others%s", what, i,
+               plane ? ", of its stencil" : "");
 }
 
 bool
@@ -717,15 +835,6 @@ StreamCheck::sampler_header(uint32_t index)
    return h;
 }
 
-/* A pass which starts with a clear of depth sets these up, others have ZCULL off. */
-static bool
-is_zcull_state(uint16_t method)
-{
-   const char *name = stream_method_name(method);
-   return strstr(name, "ZCULL_REGION") || strstr(name, "ZCULL_SUBREGION") || strstr(name, "ZCULL_CRITERION") ||
-          strstr(name, "ZCULL_DIR_FORMAT");
-}
-
 /* Everything a draw or clear depends on by value. Addresses are left out:
  * what they point to has been checked, and where things lie may differ. */
 struct StateMethod { uint16_t method; bool compiler, clear; int8_t stream; };
@@ -760,8 +869,279 @@ state_methods()
    return methods;
 }
 
+/* ------------------------------------------------------------------ */
+/* Blits which are draws                                                */
+
+/* The programs with which a driver draws them, by the number of quarter turns.
+ * In a pass of its own they learn from the numbers of the draw, from the image
+ * and from a constant buffer what to read; older ones have none of these. In
+ * one of NVK's there are a view of that and push constants. */
+struct BlitPrograms { VkShaderEXT vertex[4], pixel; };
+template<typename Device> static auto own_programs(const Device *dev, int) -> decltype(void(dev->blitPrograms.pixel.handle), BlitPrograms())
+{
+   const auto &p = dev->blitPrograms;
+   return {{p.vertex[0].handle, p.vertex[1].handle, p.vertex[2].handle, p.vertex[3].handle}, p.pixel.handle};
+}
+template<typename Device> static BlitPrograms own_programs(const Device *, long) { return {}; }
+template<typename Device> static auto blit_layout(const Device *dev, int) -> decltype(VkDescriptorSetLayout(dev->blitSetLayout))
+{
+   return dev->blitSetLayout ? dev->blitSetLayout : dev->setLayouts[1];
+}
+template<typename Device> static VkDescriptorSetLayout blit_layout(const Device *dev, long) { return dev->setLayouts[1]; }
+
+/* Is this what one blit has of its own, or what depends on how it is drawn?
+ * Its depth is on the near plane, where it makes no difference how that clips,
+ * and goes nowhere after that. Nobody asks for the side from which the triangle
+ * is seen, for how lines would look, or for the layers of a target which is not
+ * there. */
+static bool
+differs_for_blits(uint32_t m)
+{
+   const auto within = [m](uint32_t first, uint32_t last) { return m >= first && m <= last; };
+   return within(NVB197_SET_COLOR_TARGET_A(0), NVB197_SET_COLOR_TARGET_LAYER(0)) ||
+          within(NVB197_SET_VIEWPORT_SCALE_X(0), NVB197_SET_VIEWPORT_SCALE_X(1) - 4) ||
+          within(NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(0), NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(1) - 4) ||
+          within(NVB197_SET_SCISSOR_HORIZONTAL(0), NVB197_SET_SCISSOR_VERTICAL(0)) ||
+          within(NVB197_SET_SURFACE_CLIP_HORIZONTAL, NVB197_SET_SURFACE_CLIP_VERTICAL) ||
+          m == NVB197_SET_CT_WRITE(0) || m == NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX || m == NVB197_SET_RT_LAYER ||
+          m == NVB197_SET_VIEWPORT_CLIP_CONTROL || within(NVB197_SET_POLY_OFFSET_POINT, NVB197_SET_POLY_OFFSET_FILL) ||
+          m == NVB197_SET_DEPTH_BIAS_CONTROL || m == NVB197_SET_DEPTH_BIAS || m == NVB197_SET_SLOPE_SCALE_DEPTH_BIAS ||
+          m == NVB197_SET_DEPTH_BIAS_CLAMP || m == NVB197_OGL_SET_FRONT_FACE || m == NVB197_SET_MME_SHADOW_RAM_CONTROL ||
+          m == NVB197_SET_LINE_MULTISAMPLE_OVERRIDE || m == NVB197_SET_ANTI_ALIASED_LINE ||
+          (within(NVB197_SET_COLOR_TARGET_A(1), NVB197_SET_COLOR_TARGET_LAYER(7)) &&
+           (m - NVB197_SET_COLOR_TARGET_A(0)) % 64 == NVB197_SET_COLOR_TARGET_THIRD_DIMENSION(0) - NVB197_SET_COLOR_TARGET_A(0));
+}
+
+/* The driver's own blits have the same state, whatever the draws before had. */
 void
-StreamCheck::state_seen(const StreamDraw *draw, uint32_t what)
+StreamCheck::blit_state()
+{
+   for (const StateMethod &m : state_methods()) {
+      if (m.stream >= 0 || m.compiler || m.clear || differs_for_blits(m.method) || !model_->matters(m.method, false))
+         continue;
+      const uint32_t v = reg(m.method);
+      const auto [known, first] = blit_state_.emplace(m.method, v);
+      if (model_->leftover3d(m.method))
+         error("a blit relies on what an earlier command buffer left in %s", stream_method_name(m.method));
+      else if (!first && known->second != v)
+         error("a blit with %x in %s, where others have %x", v, stream_method_name(m.method), known->second);
+   }
+}
+
+/* The model only knows bytes: what a sampler makes of them has to be what the
+ * target stores, but it may be in another order. */
+void
+StreamCheck::blit_bytes(const uint32_t *h, int bytes[4])
+{
+   const uint32_t format = NVVAL_GET(reg(NVB197_SET_COLOR_TARGET_FORMAT(0)), NVB197, SET_COLOR_TARGET_FORMAT, V);
+   const bool encodes = format == NVB197_SET_COLOR_TARGET_FORMAT_V_A8BL8GL8RL8 || format == NVB197_SET_COLOR_TARGET_FORMAT_V_A8RL8GL8BL8;
+   const bool reversed = format == NVB197_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8 || format == NVB197_SET_COLOR_TARGET_FORMAT_V_A8RL8GL8BL8;
+   if (!encodes && !reversed && format != NVB197_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8)
+      error("a blit to format %x", format);
+   if (NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, COMPONENTS) != NVB197_TEXHEAD_BL_COMPONENTS_SIZES_A8B8G8R8 ||
+       NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, R_DATA_TYPE) != NVB197_TEXHEAD_BL_R_DATA_TYPE_NUM_UNORM ||
+       NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, S_R_G_B_CONVERSION) != encodes)
+      error("a blit from texels like %x to format %x", h[0], format);
+   const uint32_t channels[4] = {
+      (uint32_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, X_SOURCE), (uint32_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, Y_SOURCE),
+      (uint32_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, Z_SOURCE), (uint32_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, W_SOURCE)};
+   for (unsigned c = 0; c < 4; c++) {
+      const bool written = reg(NVB197_SET_CT_WRITE(0)) >> 4 * c & 1, one = channels[c] >= NVB197_TEXHEAD_BL_X_SOURCE_IN_ONE_INT;
+      if (written && channels[c] < NVB197_TEXHEAD_BL_X_SOURCE_IN_R)
+         error("a blit leaves channel %u empty", c);
+      bytes[reversed && c < 3 ? 2 - c : c] = !written ? int(KEPT) : one ? int(ONES) : int(channels[c] - NVB197_TEXHEAD_BL_X_SOURCE_IN_R);
+   }
+}
+
+/* If the draw is a blit, looks at all it depends on, and does it. */
+bool
+StreamCheck::blit_seen(const StreamDraw &d)
+{
+   const tgd3d::Device *dev = driver();
+   const auto enabled = [this](unsigned stage) { return NVVAL_GET(reg(NVB197_SET_PIPELINE_SHADER(stage)), NVB197, SET_PIPELINE_SHADER, ENABLE); };
+   if (!dev || !enabled(5))
+      return false;
+   const BlitPrograms programs[2] = {own_programs(dev, 0),
+                                     {{dev->blitVertex[0], dev->blitVertex[1], dev->blitVertex[2], dev->blitVertex[3]}, dev->blitFragment}};
+   const auto bound = [this](VkShaderEXT shader, unsigned stage) {
+      return shader && nvk_probe_shader_object(shader).program == reg(NVB197_SET_PIPELINE_PROGRAM(stage));
+   };
+   const bool own = bound(programs[0].pixel, 5);
+   if (!own && !bound(programs[1].pixel, 5))
+      return false;
+   const BlitPrograms &used = programs[!own];
+   unsigned turns = 0;
+   while (turns < 4 && !bound(used.vertex[turns], 1)) turns++;
+   if (turns == 4 || !enabled(1) || enabled(0) || enabled(2) || enabled(3) || enabled(4)) {
+      error("a blit with other shaders than its own");
+      return true;
+   }
+   const nvk_probe_shader vs = nvk_probe_shader_object(used.vertex[turns]), ps = nvk_probe_shader_object(used.pixel);
+   for (const nvk_probe_shader *s : {&vs, &ps}) {
+      if (reg(NVB197_SET_PIPELINE_REGISTER_COUNT(s == &vs ? 1 : 5)) != s->registers)
+         error("a shader of a blit does not have %u registers", s->registers);
+      bindings_->check_data(*s);
+   }
+
+   /* Nothing may come between what the draw covers and what it writes. */
+   static const struct { uint32_t method, value; } plain[] = {
+      {NVB197_SET_RASTER_ENABLE, 1}, {NVB197_SET_STREAM_OUTPUT, 0}, {NVB197_SET_ZT_SELECT, 0}, {NVB197_SET_BLEND(0), 0},
+      {NVB197_SET_LOGIC_OP, 0}, {NVB197_SET_ALPHA_TEST, 0}, {NVB197_SET_ANTI_ALIAS_ALPHA_CONTROL, 0},
+      {NVB197_OGL_SET_CULL, 0}, {NVB197_SET_FRONT_POLYGON_MODE, NVB197_SET_FRONT_POLYGON_MODE_V_FILL},
+      {NVB197_SET_BACK_POLYGON_MODE, NVB197_SET_FRONT_POLYGON_MODE_V_FILL}, {NVB197_SET_SAMPLE_MASK_X0_Y0, 0xffff},
+      {NVB197_SET_SCISSOR_ENABLE(0), 1}, {NVB197_SET_GLOBAL_BASE_VERTEX_INDEX, 0}, {NVB197_SET_COLOR_TARGET_LAYER(0), 0},
+   };
+   for (const auto &p : plain)
+      if (reg(p.method) != p.value)
+         error("a blit with %x in %s", reg(p.method), stream_method_name(p.method));
+   if ((reg(NVB197_SET_CT_SELECT) & 0x7f) != 1) /* one, which is the first */
+      error("a blit to targets %x", reg(NVB197_SET_CT_SELECT));
+   if (model_->matters(NVB197_SET_VERTEX_ID_BASE, false) && reg(NVB197_SET_VERTEX_ID_BASE))
+      error("a blit numbers its vertices from %x", reg(NVB197_SET_VERTEX_ID_BASE));
+   if (d.indexed || d.count != 3 || d.topology != NVB197_BEGIN_OP_TRIANGLES || (own ? d.first & 3 : d.first || d.instances != 1))
+      error("a blit with %u vertices from %u, %u instances, topology %x", d.count, d.first, d.instances, d.topology);
+
+   /* To where: the triangle covers the viewport, if nothing else cuts it. */
+   const auto real = [](uint32_t word) { float f; memcpy(&f, &word, 4); return f; };
+   uint32_t to[2], size[2];
+   for (unsigned y = 0; y < 2; y++) {
+      const float half = real(reg(NVB197_SET_VIEWPORT_SCALE_X(0) + 4 * y)), middle = real(reg(NVB197_SET_VIEWPORT_OFFSET_X(0) + 4 * y));
+      const uint32_t scissor = reg(NVB197_SET_SCISSOR_HORIZONTAL(0) + 4 * y), clip = reg(NVB197_SET_SURFACE_CLIP_HORIZONTAL + 4 * y),
+                     window = reg(NVB197_SET_VIEWPORT_CLIP_HORIZONTAL(0) + 4 * y), surface = reg(NVB197_SET_COLOR_TARGET_WIDTH(0) + 4 * y);
+      to[y] = uint32_t(middle - half);
+      size[y] = uint32_t(2 * half);
+      const uint32_t end = to[y] + size[y];
+      if (to[y] != middle - half || !size[y] || size[y] != 2 * half)
+         error("a blit to %f around %f", 2 * half, middle);
+      if (to[y] < (scissor & 0xffff) || end > scissor >> 16 || to[y] < (clip & 0xffff) || end > (clip & 0xffff) + (clip >> 16) ||
+          to[y] < (window & 0xffff) || end > (window & 0xffff) + (window >> 16) || end > surface)
+         error("a blit to %u..%u is cut by %x, %x, %x or %u", to[y], end, scissor, clip, window, surface);
+   }
+   const uint64_t target = model_->address3d(NVB197_SET_COLOR_TARGET_A(0)), pitch = uint64_t(reg(NVB197_SET_COLOR_TARGET_ARRAY_PITCH(0))) << 2;
+   nvk_probe_level out = {};
+   uint64_t image = 0;
+   const auto find = [&](uint64_t address, nvk_probe_level *level) {
+      return any_image([&](VkImage i) {
+         image = nvk_probe_image_address(i);
+         return nvk_probe_image_level(i, address, level) && !level->offset && !level->linear && level->depth == 1;
+      });
+   };
+   if (!find(target, &out) || ((reg(NVB197_SET_COLOR_TARGET_MEMORY(0)) ^ out.blocks) & 0xff0) || out.element_bytes != 4 ||
+       reg(NVB197_SET_COLOR_TARGET_WIDTH(0)) * 4 > out.row_stride || to[1] + size[1] > out.height)
+      error("a blit to what is no level of an image");
+   const uint64_t written = image;
+   for (uint32_t n = 1; n < d.instances && !failed(); n++) {
+      nvk_probe_level next = {};
+      if (!find(target + n * pitch, &next) || image != written || next.level != out.level || next.layer != out.layer + n)
+         error("instance %u of a blit is for another layer", n);
+   }
+   if (d.instances > 1 && (reg(NVB197_SET_COLOR_TARGET_THIRD_DIMENSION(0)) < d.instances ||
+                           !NVVAL_GET(reg(NVB197_SET_RT_LAYER), NVB197, SET_RT_LAYER, CONTROL)))
+      error("a blit to %u layers of %u", d.instances, reg(NVB197_SET_COLOR_TARGET_THIRD_DIMENSION(0)));
+
+   /* From where */
+   uint32_t texture, sampler;
+   if (own) {
+      const SlotWord image_slot = slot_word(dev, ps, 2, Slot::Image, 0), sampler_slot = slot_word(dev, ps, 2, Slot::Sampler, 0);
+      texture = image_slot.index;
+      sampler = sampler_slot.index;
+      slots_done(dev, ps, "a blit");
+   } else {
+      const auto word = [&](uint32_t binding) { return bindings_->set_word(ps, 1, nvk_probe_binding_offset(blit_layout(dev, 0), binding, 0)); };
+      texture = word(2 * 144 + 16) & 0xfffff;
+      sampler = word(2 * 144) >> 20;
+   }
+   const uint32_t *const h = texture_header(texture, "a blit"), *const s = sampler_header(sampler);
+   float region[4] = {};
+   if (own) {
+      const StreamUbo u = bindings_->ubo(vs, dev->setLayouts[0], 0, 0);
+      const void *data = u.read && u.size >= sizeof(region) ? nvk_stream_map(u.address, sizeof(region)) : nullptr;
+      if (data) {
+         memcpy(region, data, sizeof(region));
+         read_linear(u.address, sizeof(region), "a blit");
+         auto &cached = cached_constants_[u.address];
+         uint32_t first;
+         memcpy(&first, region, 4);
+         if (cached.first > constants_invalidated_ && cached.second != first)
+            error("the constant cache may still hold something else than what a blit has there");
+         cached = {clock_, first};
+      } else {
+         error("a blit without its constant buffer");
+      }
+   } else {
+      for (unsigned i = 0; i < 4; i++) region[i] = real(bindings_->root_word(vs.group, nvk_probe_root_push() + 4 * i));
+   }
+   if (!bindings_->error.empty())
+      error("%s", bindings_->error.c_str());
+   if (failed())
+      return true;
+   const uint64_t source = (uint64_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, ADDRESS_BITS47TO32) << 32 |
+                           (uint64_t)NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, ADDRESS_BITS31TO9) << 9;
+   const uint32_t lod = own ? d.first >> 2 : 0, level = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, RES_VIEW_MIN_MIP_LEVEL) + lod;
+   const uint32_t layers = NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, DEPTH_MINUS_ONE) + 1, start = reg(NVB197_SET_GLOBAL_BASE_INSTANCE_INDEX);
+   nvk_probe_level in = {};
+   if (!find(source, &in) || in.level || level > NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, RES_VIEW_MAX_MIP_LEVEL) ||
+       (own ? (start & 2047) || (start >> 11) + d.instances > layers || bindings_->base_instance(vs.group) != start : start != 0) ||
+       NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, TEXTURE_TYPE) != (own ? NVB197_TEXHEAD_BL_TEXTURE_TYPE_TWO_D_ARRAY : NVB197_TEXHEAD_BL_TEXTURE_TYPE_TWO_D))
+      error("a blit from level %u and layer %u of an image with %u at %" PRIx64, level, start >> 11, layers, source);
+   const uint32_t layer = in.layer + (start >> 11), extent[2] = {
+      std::max<uint32_t>((NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, WIDTH_MINUS_ONE) + 1) >> level, 1),
+      std::max<uint32_t>((NVVAL_MW_GET(h, NVB197, TEXHEAD_BL, HEIGHT_MINUS_ONE) + 1) >> level, 1)};
+   uint32_t from[2], part[2];
+   for (unsigned y = 0; y < 2; y++) {
+      const float first = region[y] * extent[y], count = region[y + 2] * extent[y];
+      from[y] = uint32_t(lroundf(first));
+      part[y] = uint32_t(lroundf(count));
+      if (fabsf(first - lroundf(first)) > 0.01f || fabsf(count - lroundf(count)) > 0.01f || !part[y] || from[y] + part[y] > extent[y])
+         error("a blit from %f..%f of %u", first, first + count, extent[y]);
+   }
+   const bool scaled = part[turns & 1] != size[0] || part[!(turns & 1)] != size[1];
+   if (NVVAL_GET(s[0], NVB197, TEXSAMP0, ADDRESS_U) != NVB197_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE ||
+       NVVAL_GET(s[0], NVB197, TEXSAMP0, ADDRESS_V) != NVB197_TEXSAMP0_ADDRESS_U_CLAMP_TO_EDGE ||
+       NVVAL_GET(s[2], NVB197, TEXSAMP2, MIN_LOD_CLAMP) > lod * 256 || NVVAL_GET(s[2], NVB197, TEXSAMP2, MAX_LOD_CLAMP) < lod * 256 ||
+       (scaled && (NVVAL_GET(s[1], NVB197, TEXSAMP1, MAG_FILTER) != NVB197_TEXSAMP1_MAG_FILTER_MAG_LINEAR ||
+                   NVVAL_GET(s[1], NVB197, TEXSAMP1, MIN_FILTER) != NVB197_TEXSAMP1_MIN_FILTER_MIN_LINEAR)))
+      error("a blit with sampler %x %x %x", s[0], s[1], s[2]);
+   int bytes[4];
+   blit_bytes(h, bytes);
+   if (failed())
+      return true;
+
+   read_surface(image, "a blit");
+   write_surface(written, "a blit", true);
+   for (uint32_t n = 0; n < d.instances && !failed(); n++) {
+      const Box a = {image, level, layer + n, from[0], from[1], part[0], part[1], {}}, b = {written, out.level, out.layer + n, to[0], to[1], size[0], size[1], {}};
+      if (a.image == b.image && a.level == b.level && a.layer == b.layer)
+         error("a blit from and to level %u of the same image", a.level);
+      blit(a, b, turns, bytes);
+   }
+   if (own)
+      blit_state();
+   (own ? gpu_.blits : gpu_.other_blits)++;
+   /* Without turns NVK has a command for it, which is no draw here. */
+   if (turns) {
+      log("blit with %u turns from %ux%u at %u %u in level %u layer %u to %ux%u at %u %u in level %u layer %u\n", turns, part[0], part[1],
+          from[0], from[1], level, layer, size[0], size[1], to[0], to[1], out.level, out.layer);
+      state_seen(&d, 0, true);
+   } else {
+      surface_read_[image] = ++clock_;
+      sampled_.clear();
+   }
+   executed_++;
+   return true;
+}
+
+/* A pass which starts with a clear of depth sets these up, others have ZCULL off. */
+static bool
+is_zcull_state(uint16_t method)
+{
+   const char *name = stream_method_name(method);
+   return strstr(name, "ZCULL_REGION") || strstr(name, "ZCULL_SUBREGION") || strstr(name, "ZCULL_CRITERION") ||
+          strstr(name, "ZCULL_DIR_FORMAT");
+}
+
+void
+StreamCheck::state_seen(const StreamDraw *draw, uint32_t what, bool blit)
 {
    std::vector<Change> changed;
    if (draw) {
@@ -786,7 +1166,7 @@ StreamCheck::state_seen(const StreamDraw *draw, uint32_t what)
       log("event begin\n");
    for (const StateMethod &m : state_methods()) {
       /* How to step through a stream without data makes no difference. */
-      if (m.stream >= 0 && !(streams_ & 1u << m.stream))
+      if ((m.stream >= 0 && !(streams_ & 1u << m.stream)) || (blit && differs_for_blits(m.method)))
          continue;
       const bool leftover = model_->leftover3d(m.method);
       if (draw && leftover && model_->matters(m.method, draw->indexed))
@@ -845,7 +1225,7 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
       if (failed() || inside_) return;
       // A draw reading constants after an invalidation is newer than it.
       ++clock_;
-      draw_seen(d);
+      if (!blit_seen(d)) draw_seen(d);
    };
    model_->on_clear = [this](uint32_t v) { if (!failed() && !inside_) clear_seen(v); };
    model_->on_dispatch = [this](const uint32_t *qmd) { dispatch_seen(qmd); };
@@ -860,6 +1240,8 @@ StreamCheck::begin_pass(unsigned seed, bool flushing)
    surface_written_.clear();
    surface_drawn_.clear();
    surface_read_.clear();
+   histories_.clear();
+   sizes_.clear();
    texels_.clear();
    sampled_.clear();
    inside_ = engine_ = false;
@@ -1098,6 +1480,8 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    const auto &gpu = check->gpu_;
    if (!check->failed() && (native.copies ? gpu.transfers >= 1000 && !gpu.launches : gpu.launches != 0))
       check->error("%" PRIu64 " launches of the copy engine, and %" PRIu64 " transfers by NVK", gpu.launches, gpu.transfers);
+   if (!check->failed() && (native.blits ? gpu.other_blits : gpu.blits) != 0)
+      check->error("%" PRIu64 " blits by the driver itself, and %" PRIu64 " by NVK", gpu.blits, gpu.other_blits);
    if (!check->failed() && native.maps && !kernel_counters.maps)
       check->error("the driver has not mapped any memory");
    if (!check->failed() && native.submits && t.alone && !kernel_counters.submits)
@@ -1114,6 +1498,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
           kernel_counters.signals, kernel_counters.gates - kernel_counters.page_gates, kernel_counters.page_gates,
           kernel_counters.cpu_waits);
    printf("transfers by NVK %" PRIu64 ", launches of the copy engine without it %" PRIu64 "\n", gpu.transfers, gpu.launches);
+   printf("blits drawn without NVK %" PRIu64 ", by NVK %" PRIu64 "\n", gpu.blits, gpu.other_blits);
    printf("allocations %" PRIu64 ", mapped without NVK %" PRIu64 "; allocated by NVK %" PRIu64 "\n", kernel_counters.allocations,
           kernel_counters.maps, driver_allocations);
    printf("shaders %" PRIu64 ", of these %" PRIu64 " compiled by threads of the driver\n", compiled[0] + compiled[1],

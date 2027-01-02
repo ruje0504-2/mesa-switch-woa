@@ -24,7 +24,8 @@ DRIVER = 'runtime runtime_queue dxgi'.split()
 # NVK of the same tree, and host_kernel.cpp answers the driver's callbacks. The
 # contract tests bring their own substitutes for both.
 AROUND = 'windows absent vulkan runtime kernel'.split()
-EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d', 'stream'], 'stream_check9': ['d3d9', 'stream']}
+EXTRA = {'bench': ['d3d'], 'bench9': ['d3d9'], 'stream_check': ['d3d', 'stream'], 'stream_check9': ['d3d9', 'stream'],
+         'pixels': ['d3d']}
 # The benchmarks are linked once more with host_memory.cpp, as <name>-counts.
 COUNTED = ['bench', 'bench9']
 CONTRACTS = {

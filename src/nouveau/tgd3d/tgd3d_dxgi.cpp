@@ -849,6 +849,12 @@ static HRESULT blt(DXGI_DDI_ARG_BLT *args, const RECT *source)
          storage_destroy(dev, saved.storage, false);
          return hr;
       }
+      const RECT target = {(LONG)args->DstLeft, (LONG)args->DstTop, (LONG)args->DstRight, (LONG)args->DstBottom};
+      hr = native_color_blit(dev, dst, args->DstSubresource, target, src, args->SrcSubresource, region);
+      if (hr != S_FALSE) {
+         if (hr == S_OK) dev->stats.copyBytes += (uint64_t)dw * dh * dst_info->bytes;
+         return hr;
+      }
       hr = begin_color_transfer(dev, dst, src);
       if (FAILED(hr)) return hr;
       VkCommandBuffer cmd = dev->cmd;
@@ -862,6 +868,7 @@ static HRESULT blt(DXGI_DDI_ARG_BLT *args, const RECT *source)
       dev->vk.CmdBlitImage(cmd, src->storage.image, VK_IMAGE_LAYOUT_GENERAL, dst->storage.image,
                            VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                            (sw != dw || sh != dh) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+      ++dev->stats.otherBlits;
       dev->stats.copyBytes += (uint64_t)dw * dh * dst_info->bytes;
    }
    return hr;

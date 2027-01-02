@@ -131,34 +131,31 @@ static bool float_depth(VkFormat format)
    return format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
-bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat)
+/* What a pass draws into: words as from nvk_tgd3d_native_api::get_target(). */
+struct PassTargets {
+   uint32_t colors = 0; /* which of these there are */
+   const uint32_t *color[NativeHardware::TARGETS], *depth = nullptr;
+   bool stencil = false, floatDepth = false;
+   VkExtent2D size = {};
+   uint32_t layers = 0;
+};
+
+/* Is there a place for its words? */
+static bool can_begin(const Device *dev)
+{
+   const auto &w = dev->gmWriter;
+   return dev->native.enabled && (dev->commands.next || (w.cursor && *w.result == VK_SUCCESS));
+}
+
+/* Within both of its callers, which know most of `targets` */
+[[gnu::always_inline]] static inline void begin_pass(Device *dev, const PassTargets &targets)
 {
    constexpr uint32_t TARGETS = NativeHardware::TARGETS;
    NativeState &n = dev->native;
-   const auto &w = dev->gmWriter;
-   const auto &api = dev->vk.Native;
-   if (!n.enabled || info.pNext || (!dev->commands.next && (!w.cursor || *w.result != VK_SUCCESS)))
-      return false;
-
-   /* The ones with several samples are for NVK, and so are linear ones. */
-   const uint32_t *color[TARGETS] = {}, *depth = nullptr;
-   uint32_t colors = 0;
-   for (uint32_t i = 0; i < info.colorAttachmentCount; ++i) {
-      if (const VkImageView view = info.pColorAttachments[i].imageView) {
-         color[i] = api.get_target(view);
-         if (!color[i])
-            return false;
-         colors |= 1u << i;
-      }
-   }
-   if (info.pDepthAttachment) {
-      depth = api.get_target(info.pDepthAttachment->imageView);
-      if (!depth)
-         return false;
-   }
+   const uint32_t *const depth = targets.depth;
 
    NativeHardware &hw = dev->hardware;
-   if (dev->cmd && !api.take(dev->cmd))
+   if (dev->cmd && !dev->vk.Native.take(dev->cmd))
       n.known = false;
    if (!n.known) {
       n.known = true;
@@ -172,15 +169,14 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
 
    /* What the state of Direct3D means depends on these as well. Whoever
     * replaces a target has seen to the blend state. */
-   const bool stencil = info.pStencilAttachment != nullptr, floating = depth && float_depth(depthFormat);
-   if (n.floatDepth != floating)
+   if (n.floatDepth != targets.floatDepth)
       dev->dirty |= DIRTY_RASTERIZER;
-   if (n.depth != (depth != nullptr) || n.stencil != stencil)
+   if (n.depth != (depth != nullptr) || n.stencil != targets.stencil)
       dev->dirty |= DIRTY_DEPTH_STENCIL;
-   n.floatDepth = floating;
+   n.floatDepth = targets.floatDepth;
    n.depth = depth != nullptr;
-   n.stencil = stencil;
-   n.colors = uint8_t(colors);
+   n.stencil = targets.stencil;
+   n.colors = uint8_t(targets.colors);
 
    uint32_t *p = take_cursor(dev, 160);
    if (hw.passUnknown) {
@@ -196,7 +192,7 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
       *p++ = macro(NVK_MME_SET_ANTI_ALIAS, 1);
       *p++ = masked(0, 0xf0); /* log2 of the samples */
    }
-   const uint32_t area[2] = {info.renderArea.extent.width << 16, info.renderArea.extent.height << 16};
+   const uint32_t area[2] = {targets.size.width << 16, targets.size.height << 16};
    if (hw.area[0] != area[0] || hw.area[1] != area[1]) {
       p[0] = increasing(NVB197_SET_SURFACE_CLIP_HORIZONTAL, 2);
       p[1] = hw.area[0] = area[0];
@@ -207,16 +203,17 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
    /* Every target is something: colors which nobody takes go to an empty one,
     * and there are no pointers left over from the pass before. The KMD wants
     * the nine words of a target in one packet. */
-   if (hw.emptyLayers != info.layerCount) {
-      hw.emptyLayers = info.layerCount;
+   const uint32_t layers = targets.layers;
+   if (hw.emptyLayers != layers) {
+      hw.emptyLayers = layers;
       hw.emptyUnknown = ~0u;
    }
    for (uint32_t i = 0; i < TARGETS; ++i) {
       const uint32_t bit = 1u << i;
       uint32_t want[TARGET_WORDS];
-      if (color[i]) {
-         memcpy(want, color[i], sizeof(want));
-         want[COLOR_LAYERS] = info.layerCount;
+      if (targets.colors & bit) {
+         memcpy(want, targets.color[i], sizeof(want));
+         want[COLOR_LAYERS] = layers;
          if (!(hw.colorUnknown & bit) && !memcmp(hw.color[i], want, sizeof(want)))
             continue;
          memcpy(hw.color[i], want, sizeof(want));
@@ -226,7 +223,7 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
          if (!(hw.emptyUnknown & bit))
             continue;
          for (uint32_t word = 0; word < TARGET_WORDS; ++word)
-            want[word] = empty_target(word, info.layerCount);
+            want[word] = empty_target(word, layers);
          hw.emptyUnknown &= ~bit;
          hw.colorUnknown |= bit;
       }
@@ -237,7 +234,7 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
    if (depth) {
       uint32_t want[TARGET_WORDS];
       memcpy(want, depth, sizeof(want));
-      want[DEPTH_LAYERS] += info.layerCount;
+      want[DEPTH_LAYERS] += layers;
       if (hw.depthTargets != 1 || memcmp(hw.depth, want, sizeof(want))) {
          memcpy(hw.depth, want, sizeof(want));
          hw.depthTargets = 1;
@@ -258,11 +255,35 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
       *p++ = immediate(NVB197_SET_ZT_SELECT, 0);
    }
    n.next = p;
+}
+
+bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat)
+{
+   if (info.pNext || !can_begin(dev))
+      return false;
+   /* The ones with several samples are for NVK, and so are linear ones. */
+   const auto get_target = dev->vk.Native.get_target;
+   PassTargets targets;
+   for (uint32_t i = 0; i < info.colorAttachmentCount; ++i) {
+      if (const VkImageView view = info.pColorAttachments[i].imageView) {
+         targets.color[i] = get_target(view);
+         if (!targets.color[i])
+            return false;
+         targets.colors |= 1u << i;
+      }
+   }
+   if (info.pDepthAttachment && !(targets.depth = get_target(info.pDepthAttachment->imageView)))
+      return false;
+   targets.stencil = info.pStencilAttachment != nullptr;
+   targets.floatDepth = targets.depth && float_depth(depthFormat);
+   targets.size = info.renderArea.extent;
+   targets.layers = info.layerCount;
+   begin_pass(dev, targets);
 
    NativeClear clear;
    auto clears = [](const VkRenderingAttachmentInfo *a) { return a && a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; };
    for (uint32_t i = 0; i < info.colorAttachmentCount; ++i) {
-      if (color[i] && clears(&info.pColorAttachments[i])) {
+      if ((targets.colors & 1u << i) && clears(&info.pColorAttachments[i])) {
          clear.colors |= 1u << i;
          clear.color[i] = &info.pColorAttachments[i].clearValue.color;
       }
@@ -276,18 +297,32 @@ bool native_begin(Device *dev, const VkRenderingInfo &info, VkFormat depthFormat
       clear.value.stencil = info.pStencilAttachment->clearValue.depthStencil.stencil;
    }
    if (clear.colors || clear.depth || clear.stencil) {
-      clear.area = info.renderArea.extent;
-      clear.layers = info.layerCount;
-      p = native_room(dev, 2);
+      const VkClearRect all = {info.renderArea, 0, info.layerCount};
+      clear.rects = &all;
+      clear.count = 1;
+      uint32_t *p = native_room(dev, 2);
       p[0] = increasing(NVB197_SET_RENDER_ENABLE_OVERRIDE, 1);
       p[1] = NVB197_SET_RENDER_ENABLE_OVERRIDE_MODE_ALWAYS_RENDER;
-      n.next = p + 2;
+      dev->native.next = p + 2;
       native_clear(dev, clear);
       p = native_room(dev, 2);
       p[0] = increasing(NVB197_SET_RENDER_ENABLE_OVERRIDE, 1);
       p[1] = NVB197_SET_RENDER_ENABLE_OVERRIDE_MODE_USE_RENDER_ENABLE;
-      n.next = p + 2;
+      dev->native.next = p + 2;
    }
+   return true;
+}
+
+bool native_begin(Device *dev, const uint32_t *target, VkExtent2D size, uint32_t layers)
+{
+   if (!can_begin(dev))
+      return false;
+   PassTargets targets;
+   targets.colors = 1;
+   targets.color[0] = target;
+   targets.size = size;
+   targets.layers = layers;
+   begin_pass(dev, targets);
    return true;
 }
 
@@ -338,35 +373,51 @@ void native_time(Device *dev, uint64_t address)
 
 void native_clear(Device *dev, const NativeClear &clear)
 {
-   uint32_t *p = native_room(dev, 128);
+   constexpr uint32_t start = 2 + SET_WORDS, value = packet_words(4), rect = packet_words(2) + packet_words(2);
+   constexpr uint32_t once = start + NativeHardware::TARGETS * (value + rect);
+   static_assert(once <= NATIVE_ROOM && start + value + NativeClear::RECTS * rect <= NATIVE_ROOM);
+   uint32_t *p = native_room(dev, clear.count == 1 ? once : start + value + clear.count * rect);
    *p++ = immediate(NVB197_SET_CLEAR_SURFACE_CONTROL,
                     uint32_t(NVDEF(NVB197, SET_CLEAR_SURFACE_CONTROL, USE_CLEAR_RECT, TRUE)));
    if (clear.depth)
       p = set(p, NVB197_SET_Z_CLEAR_VALUE, float_bits(clear.value.depth));
    if (clear.stencil)
       *p++ = immediate(NVB197_SET_STENCIL_CLEAR_VALUE, clear.value.stencil & 0xff);
-   p[0] = increasing(NVB197_SET_CLEAR_RECT_HORIZONTAL, 2);
-   p[1] = clear.area.width << 16;
-   p[2] = clear.area.height << 16;
-   p += 3;
-   /* Depth and stencil go along with the first color. */
-   uint32_t parts = (clear.depth ? clear_depth : 0) | (clear.stencil ? clear_stencil : 0);
-   auto surfaces = [&](uint32_t payload) {
-      p[0] = macro(NVK_MME_CLEAR, 2);
-      p[1] = payload;
-      p[2] = clear.layers;
+   auto edges = [&p](const VkRect2D &r) {
+      const uint32_t x = uint32_t(r.offset.x), y = uint32_t(r.offset.y);
+      p[0] = increasing(NVB197_SET_CLEAR_RECT_HORIZONTAL, 2);
+      p[1] = x | (x + r.extent.width) << 16;
+      p[2] = y | (y + r.extent.height) << 16;
       p += 3;
    };
-   for (uint32_t mask = clear.colors; mask; mask &= mask - 1) {
-      const uint32_t i = __builtin_ctz(mask);
-      *p++ = increasing(NVB197_SET_COLOR_CLEAR_VALUE(0), 4);
-      memcpy(p, clear.color[i]->uint32, 4 * sizeof(uint32_t));
-      p += 4;
-      surfaces(clear_color(i) | parts);
-      parts = 0;
+   auto surfaces = [&p](uint32_t payload, uint32_t layers) {
+      p[0] = macro(NVK_MME_CLEAR, 2);
+      p[1] = payload;
+      p[2] = layers;
+      p += 3;
+   };
+   edges(clear.rects[0].rect);
+   /* Depth and stencil go along with the first color. */
+   uint32_t what = (clear.depth ? clear_depth : 0) | (clear.stencil ? clear_stencil : 0);
+   uint32_t colors = clear.colors;
+   for (;;) {
+      if (colors) {
+         const uint32_t i = __builtin_ctz(colors);
+         colors &= colors - 1;
+         what |= clear_color(i);
+         *p++ = increasing(NVB197_SET_COLOR_CLEAR_VALUE(0), 4);
+         memcpy(p, clear.color[i]->uint32, 4 * sizeof(uint32_t));
+         p += 4;
+      }
+      surfaces(what, clear.rects[0].layerCount);
+      if (!colors)
+         break;
+      what = 0;
    }
-   if (parts)
-      surfaces(parts);
+   for (uint32_t r = 1; r < clear.count; ++r) {
+      edges(clear.rects[r].rect);
+      surfaces(what, clear.rects[r].layerCount);
+   }
    dev->native.next = p;
 }
 
@@ -375,7 +426,7 @@ void native_clear(Device *dev, const NativeClear &clear)
 /* Writes the registers which get another value, but for those in `except`: what
  * they have makes no difference now. */
 template<uint32_t N>
-static inline uint32_t *update(uint32_t *p, NativeRegisters<N> &hw, const uint16_t (&methods)[N],
+[[gnu::always_inline]] static inline uint32_t *update(uint32_t *p, NativeRegisters<N> &hw, const uint16_t (&methods)[N],
                                const uint32_t (&want)[N], uint32_t except = 0)
 {
    uint32_t changed = hw.unknown;
@@ -517,6 +568,40 @@ void native_depth_stencil(Device *dev, const nvk_tgd3d_depth_stencil_state &stat
    dev->native.next = update(p, dev->hardware.depthStencil, depth_stencil_methods, want);
 }
 
+static inline uint32_t *set_blending(uint32_t *p, NativeHardware &hw, uint32_t i, uint32_t enable)
+{
+   auto &target = hw.blend[i];
+   if ((target.unknown & 1) || target.value[0] != enable) {
+      target.unknown &= ~1u;
+      target.value[0] = enable;
+      *p++ = immediate(NVB197_SET_BLEND(i), enable);
+   }
+   return p;
+}
+
+/* So many targets get what the shader has for them, with four bits in `write`
+ * for each one's channels. */
+static inline uint32_t *set_outputs(uint32_t *p, NativeHardware &hw, uint32_t count, uint32_t write)
+{
+   if (const uint64_t mask = uint64_t(count) << 32 | write; hw.writeMask != mask) {
+      hw.writeMask = mask;
+      p[0] = macro(NVK_MME_SET_WRITE_MASK, 2);
+      p[1] = count;
+      p[2] = write;
+      p += 3;
+   }
+   if (change(hw.colorSelect, target_select(count)))
+      p = set(p, NVB197_SET_CT_SELECT, hw.colorSelect);
+   return p;
+}
+
+static inline uint32_t *set_coverage(uint32_t *p, NativeHardware &hw, uint32_t coverage)
+{
+   if (change(hw.alphaControl, coverage))
+      *p++ = immediate(NVB197_SET_ANTI_ALIAS_ALPHA_CONTROL, coverage);
+   return p;
+}
+
 void native_blend(Device *dev, const NativeBlend &state)
 {
    NativeHardware &hw = dev->hardware;
@@ -534,34 +619,41 @@ void native_blend(Device *dev, const NativeBlend &state)
          blend_op(e.colorBlendOp), blend_factor(e.srcColorBlendFactor), blend_factor(e.dstColorBlendFactor),
          blend_op(e.alphaBlendOp), blend_factor(e.srcAlphaBlendFactor), blend_factor(e.dstAlphaBlendFactor),
       };
-      auto &target = hw.blend[i];
-      if ((target.unknown & 1) || target.value[0] != want[0]) {
-         target.unknown &= ~1u;
-         target.value[0] = want[0];
-         *p++ = immediate(NVB197_SET_BLEND(i), want[0]);
-      }
-      p = update_row(p, target, NVB197_SET_BLEND_PER_TARGET_COLOR_OP(i), 1, 6, want);
+      p = set_blending(p, hw, i, want[0]);
+      p = update_row(p, hw.blend[i], NVB197_SET_BLEND_PER_TARGET_COLOR_OP(i), 1, 6, want);
       write |= (state.masks[i] & 0xf) << (4 * i);
    }
    /* Nothing is written to a target which is not there. */
    for (uint32_t missing = ~uint32_t(dev->native.colors) & 0xff; missing; missing &= missing - 1)
       write &= ~(0xfu << (4 * __builtin_ctz(missing)));
-   if (const uint64_t mask = uint64_t(state.count) << 32 | write; hw.writeMask != mask) {
-      hw.writeMask = mask;
-      p[0] = macro(NVK_MME_SET_WRITE_MASK, 2);
-      p[1] = state.count;
-      p[2] = write;
-      p += 3;
-   }
-   if (change(hw.colorSelect, target_select(state.count)))
-      p = set(p, NVB197_SET_CT_SELECT, hw.colorSelect);
+   p = set_outputs(p, hw, state.count, write);
 
    uint32_t constants[4];
    memcpy(constants, state.constants, sizeof(constants));
    p = update_row(p, hw.blendConstants, NVB197_SET_BLEND_CONST_RED, 0, 4, constants);
-   if (change(hw.alphaControl, state.coverage))
-      *p++ = immediate(NVB197_SET_ANTI_ALIAS_ALPHA_CONTROL, state.coverage);
-   dev->native.next = p;
+   dev->native.next = set_coverage(p, hw, state.coverage);
+}
+
+void native_plain(Device *dev, VkColorComponentFlags channels)
+{
+   native_sample_mask(dev, ~0u);
+   native_topology(dev, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, 0);
+
+   NativeHardware &hw = dev->hardware;
+   uint32_t *p = native_room(dev, 2 * 4 + 2 * 3 + 2 + 3 + SET_WORDS + 1);
+   /* It is within the depth range, so any way to clip will do that is one. */
+   constexpr uint32_t raster = 1u << RASTER_FRONT_MODE | 1u << RASTER_BACK_MODE | 1u << RASTER_CULL;
+   constexpr uint32_t fill = polygon_mode(VK_POLYGON_MODE_FILL);
+   static constexpr uint32_t filled[RASTER_COUNT] = {clip_control(true, false, false), fill, fill, false};
+   p = update(p, hw.raster, raster_methods, filled, ~(raster | (hw.raster.unknown & 1u << RASTER_CLIP_CONTROL)));
+   constexpr uint32_t tests = 1u << DEPTH_TEST | 1u << DEPTH_WRITE | 1u << STENCIL_TEST;
+   static constexpr uint32_t off[DEPTH_STENCIL_COUNT] = {};
+   p = update(p, hw.depthStencil, depth_stencil_methods, off, ~tests);
+   if (change(hw.logicOp, 0))
+      *p++ = immediate(NVB197_SET_LOGIC_OP, 0);
+   p = set_blending(p, hw, 0, 0);
+   p = set_outputs(p, hw, 1, channels);
+   dev->native.next = set_coverage(p, hw, 0);
 }
 
 void native_viewports(Device *dev, uint32_t count, const VkViewport *viewports)
@@ -764,74 +856,91 @@ void native_index_buffer(Device *dev)
 
 /* ---- Shaders ---- */
 
+static inline void bind_shader(Device *dev, uint32_t g, const nvk_tgd3d_native_shader *shader)
+{
+   NativeState &n = dev->native;
+   NativeHardware &hw = dev->hardware;
+   auto &group = hw.groups[g];
+   if (!shader) {
+      hw.shaders[g] = nullptr;
+      if (change(group.enabled, 0)) {
+         uint32_t *p = native_room(dev, 1);
+         *p = no_shader(g);
+         n.next = p + 1;
+      }
+      return;
+   }
+   if (hw.shaders[g] == shader)
+      return;
+   /* Nearly all shaders of a stage only differ in these three. */
+   uint32_t *p = native_room(dev, shader->count + 4 + NATIVE_CONSTANT_BUFFER_WORDS);
+   if (!shader->setup || group.setup != shader->setup) {
+      memcpy(p, shader->words, shader->count * sizeof(uint32_t));
+      p += shader->count;
+      group.setup = shader->setup;
+      group.enabled = 1;
+      group.program = shader->program;
+      group.registers = shader->registers;
+   } else {
+      if (change(group.enabled, 1))
+         *p++ = same_shader(g);
+      if (change(group.program, shader->program))
+         p = set(p, NVB197_SET_PIPELINE_PROGRAM(g + 1), shader->program);
+      if (change(group.registers, shader->registers))
+         *p++ = immediate(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), shader->registers);
+   }
+   if (shader->data_size)
+      p = native_constant_buffer(hw, p, g, 1, shader->data_address, shader->data_size);
+   n.next = p;
+   hw.shaders[g] = shader;
+   if (g == GROUP_VS)
+      n.parameters = shader->draw_parameters | (n.batch ? 0 : NativeState::ALL_CALL);
+}
+
+/* What goes with the last stage before the rasterizer. */
+static inline void bind_last_stage(Device *dev)
+{
+   NativeHardware &hw = dev->hardware;
+   const nvk_tgd3d_native_shader *last = hw.shaders[GROUP_GS] ? hw.shaders[GROUP_GS] :
+                                         hw.shaders[GROUP_DS] ? hw.shaders[GROUP_DS] : hw.shaders[GROUP_VS];
+   if (last && (!last->last_setup || hw.lastSetup != last->last_setup)) {
+      const uint32_t words = last->last_count - last->count;
+      uint32_t *p = native_room(dev, words);
+      memcpy(p, last->words + last->count, words * sizeof(uint32_t));
+      dev->native.next = p + words;
+      hw.lastSetup = last->last_setup;
+   }
+}
+
 bool native_shaders(Device *dev, uint32_t stages)
 {
    /* From the first stage to the last one, as the hardware has them. */
    constexpr Stage order[GROUP_COUNT] = {STAGE_VS, STAGE_HS, STAGE_DS, STAGE_GS, STAGE_PS};
-   NativeState &n = dev->native;
-   NativeHardware &hw = dev->hardware;
    for (uint32_t g = 0; g < GROUP_COUNT; ++g) {
       const uint32_t s = order[g];
       if (!(stages & 1u << s))
          continue;
-      auto &group = hw.groups[g];
       const VkShaderEXT handle = dev->stage[s].bound;
-      if (!handle) {
-         hw.shaders[g] = nullptr;
-         if (change(group.enabled, 0)) {
-            uint32_t *p = native_room(dev, 1);
-            *p = no_shader(g);
-            n.next = p + 1;
-         }
-         continue;
-      }
-      const nvk_tgd3d_native_shader *shader = dev->vk.Native.get_shader(handle);
-      if (__builtin_expect(!shader, false)) {
+      const nvk_tgd3d_native_shader *shader = handle ? dev->vk.Native.get_shader(handle) : nullptr;
+      if (__builtin_expect(handle && !shader, false)) {
          /* A pass of NVK's takes it. The next draws do not even try. */
          dev->stage[s].shader->native = Shader::Native::Unfit;
-         n.again = true;
+         dev->native.again = true;
          end_rendering(dev);
          return false;
       }
-      if (hw.shaders[g] == shader)
-         continue;
-      /* Nearly all shaders of a stage only differ in these three. */
-      uint32_t *p = native_room(dev, shader->count + 4 + NATIVE_CONSTANT_BUFFER_WORDS);
-      if (!shader->setup || group.setup != shader->setup) {
-         memcpy(p, shader->words, shader->count * sizeof(uint32_t));
-         p += shader->count;
-         group.setup = shader->setup;
-         group.enabled = 1;
-         group.program = shader->program;
-         group.registers = shader->registers;
-      } else {
-         if (change(group.enabled, 1))
-            *p++ = same_shader(g);
-         if (change(group.program, shader->program))
-            p = set(p, NVB197_SET_PIPELINE_PROGRAM(g + 1), shader->program);
-         if (change(group.registers, shader->registers))
-            *p++ = immediate(NVB197_SET_PIPELINE_REGISTER_COUNT(g + 1), shader->registers);
-      }
-      if (shader->data_size)
-         p = native_constant_buffer(hw, p, g, 1, shader->data_address, shader->data_size);
-      n.next = p;
-      hw.shaders[g] = shader;
-      if (g == GROUP_VS)
-         n.parameters = shader->draw_parameters | (n.batch ? 0 : NativeState::ALL_CALL);
+      bind_shader(dev, g, shader);
    }
-
-   if (stages & ~(1u << STAGE_PS)) {
-      const nvk_tgd3d_native_shader *last = hw.shaders[GROUP_GS] ? hw.shaders[GROUP_GS] :
-                                            hw.shaders[GROUP_DS] ? hw.shaders[GROUP_DS] : hw.shaders[GROUP_VS];
-      if (last && (!last->last_setup || hw.lastSetup != last->last_setup)) {
-         const uint32_t words = last->last_count - last->count;
-         uint32_t *p = native_room(dev, words);
-         memcpy(p, last->words + last->count, words * sizeof(uint32_t));
-         n.next = p + words;
-         hw.lastSetup = last->last_setup;
-      }
-   }
+   if (stages & ~(1u << STAGE_PS))
+      bind_last_stage(dev);
    return true;
+}
+
+void native_shaders(Device *dev, const nvk_tgd3d_native_shader *vertex, const nvk_tgd3d_native_shader *pixel)
+{
+   for (uint32_t g = 0; g < GROUP_COUNT; ++g)
+      bind_shader(dev, g, g == GROUP_VS ? vertex : g == GROUP_PS ? pixel : nullptr);
+   bind_last_stage(dev);
 }
 
 /* A slot keeps its buffer until another one takes its place, whatever shaders

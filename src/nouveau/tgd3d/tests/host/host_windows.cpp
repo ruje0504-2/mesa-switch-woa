@@ -316,12 +316,20 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
       usleep(100);
    }
 }
+/* The handles to share a fence by are pointers to it with the low bit set. */
+static Fence *shared_fence(HANDLE h)
+{
+   const uintptr_t bits = reinterpret_cast<uintptr_t>(h);
+   return bits & 1 ? reinterpret_cast<Fence *>(bits & ~uintptr_t(1)) : nullptr;
+}
 static HANDLE last_closed;
 BOOL CloseHandle(HANDLE h)
 {
    last_closed = h;
-   /* Shared fence handles are Fence pointers with the low bit set. */
-   if (h && !(reinterpret_cast<uintptr_t>(h) & 1)) {
+   if (Fence *const fence = shared_fence(h)) {
+      HOST_CHECK(fence->shared);
+      --fence->shared;
+   } else if (h) {
       auto *object = static_cast<Object *>(h);
       if (object->thread) --thread_handles;
       delete object;
@@ -338,6 +346,7 @@ BOOL SetEvent(HANDLE h)
 BOOL GetHandleInformation(HANDLE h, DWORD *flags)
 {
    *flags = 0;
+   if (const Fence *const fence = shared_fence(h)) return fence->shared != 0;
    return h != last_closed;
 }
 
@@ -536,6 +545,7 @@ static NTSTATUS share_objects(UINT count, const UINT *objects, void *, DWORD, HA
    Fence *fence = fence_from_handle(objects[0]);
    HOST_CHECK(fence);
    *out = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(fence) | 1);
+   ++fence->shared;
    return 0;
 }
 static BOOLEAN shutdown_in_progress() { return exiting; }

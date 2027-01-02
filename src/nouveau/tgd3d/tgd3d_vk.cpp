@@ -707,7 +707,7 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
    /* This records into NVK's command buffers with the writer for draws, and the
     * bindings have to be of the kind which it can write. */
    if (native.version == NVK_TGD3D_NATIVE_VERSION && native.size == sizeof(native) &&
-       native.owner == *device && native.get_shader && native.get_target &&
+       native.owner == *device && native.get_shader && native.get_target && native.get_image_target &&
        native.get_vertex_format && native.get_level && native.take && native.reserve && native.append &&
        native.get_memory && native.place_image && native.place_buffer && native.end_address > native.first_address &&
        native.get_queue && native.prepare &&
@@ -718,6 +718,7 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       api->NativeCopies = gm20b_requested(L"TGD3D_GM20B_COPIES");
       api->NativeMemory = gm20b_requested(L"TGD3D_GM20B_MEMORY");
       api->NativeSubmit = gm20b_requested(L"TGD3D_GM20B_SUBMIT");
+      api->NativeBlits = gm20b_requested(L"TGD3D_GM20B_BLITS");
    }
    return VK_SUCCESS;
 }

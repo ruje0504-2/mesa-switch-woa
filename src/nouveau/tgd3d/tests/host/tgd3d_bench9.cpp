@@ -33,7 +33,7 @@ struct Scene : Device9 {
    std::vector<uint16_t> batch_indices;
    unsigned ring_at = 0, index_at = 0, frame = 0, salt = SHADERS;
    HANDLE newest[2] = {};
-   HANDLE pictures[2], painted, video, system;   /* render targets to sample, a picture which the CPU changes */
+   HANDLE pictures[2], translucent, painted, video, system; /* render targets to sample, a picture which the CPU changes */
    std::vector<UINT> image = std::vector<UINT>(256 * 256 * 2, 0x80402010);
    std::deque<HANDLE> level;                     /* what an application loads and drops at once */
    HANDLE pool = nullptr, pool_indices = nullptr; /* the geometry of a whole level */
@@ -66,6 +66,7 @@ struct Scene : Device9 {
       for (auto &row : queries)
          for (auto &q : row) q = occlusion_query();
       for (auto &p : pictures) p = target_texture(640, 360, D3DDDIFMT_X8R8G8B8);
+      translucent = target_texture(640, 360, D3DDDIFMT_A8R8G8B8);
       painted = texture(256, 256, 1, D3DDDIFMT_A8R8G8B8, image.data());
       video = texture(256, 256, 9, D3DDDIFMT_A8R8G8B8, image.data());
       system = system_texture(256, 256, 9, D3DDDIFMT_A8R8G8B8, image.data());
@@ -101,6 +102,11 @@ struct Scene : Device9 {
       const float value = i + 1;
       const float m[16] = {value, 0, 0, 0, 0, value, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
       vs_constants(0, 4, m);
+   }
+   void clear_part(const RECT &rect, UINT color)
+   {
+      const D3DDDIARG_CLEAR d = {D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, color, 1.0f, 0};
+      check(without_late(ddi.pfnClear(handle, &d, 1, &rect)), "Clear");
    }
    void draw_mesh() { draw_indexed(0, 0, 24, 0, 12); }
 
@@ -299,10 +305,14 @@ const BenchCase<Scene> cases[] = {
        s.target(s.pictures[i & 1], nullptr); s.viewport(640, 360); s.bind_texture(0, s.pictures[~i & 1]); s.draw_mesh(); }, 200,
     "draw into a texture which the next draw samples, as post-processing does"},
    {"9_clear", [](Scene &s, unsigned i) { s.clear(i, true); s.draw_mesh(); }, 200, "clear color and depth, then a draw"},
+   {"9_clear_part", [](Scene &s, unsigned i) {
+       const LONG x = i % 16 * 32; s.clear_part({x, 0, x + 32, 32}, i); s.draw_mesh(); }, 200, "clear a part of color and depth"},
    {"9_fill", [](Scene &s, unsigned i) {
        const LONG x = i % 16 * 32; s.fill(s.colors[0], {x, 0, x + 32, 32}, i); s.draw_mesh(); }, 200, "fill a part of the target"},
    {"9_copy", [](Scene &s, unsigned) { s.stretch(s.pictures[0], s.pictures[1], {0, 0, 640, 360}); s.draw_mesh(); }, 200,
     "copy one render target to another"},
+   {"9_copy_alpha", [](Scene &s, unsigned) { s.stretch(s.translucent, s.pictures[1], {0, 0, 640, 360}); s.draw_mesh(); }, 200,
+    "copy a render target without alpha to one which has it"},
    {"9_paint", [](Scene &s, unsigned i) {
        const LONG x = i % 8 * 32, y = i / 8 % 8 * 32;
        UINT pitch;

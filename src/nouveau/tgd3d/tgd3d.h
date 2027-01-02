@@ -226,10 +226,12 @@ struct ImageStorage {
    uint64_t lastUse = 0;                 /* submit sequence of the last GPU use */
    uint64_t writeSerial = 0;             /* barrier bookkeeping */
    struct BlitView {
+      static constexpr UINT ALL = UINT_MAX; /* of the subresources */
       VkImageView handle = VK_NULL_HANDLE;
       VkFormat format = VK_FORMAT_UNDEFINED;
       UINT mip = 0, layer = 0;
       bool sampled = false;
+      uint32_t texture = 0;             /* what shaders find one of all with */
    } blitViews[4];                        /* follows backing across identity rotation */
    /* Entries for this image in the caches of `View`. Too many are counted once
     * one was replaced or went without its image, but never too few. */
@@ -936,6 +938,7 @@ struct FrameStats {
    uint32_t commandWords = 0, commandGaps = 0;
    uint32_t nativeCopies = 0, otherCopies = 0; /* by the copy engine with words from here, and by NVK; also fills */
    uint32_t nativeMemories = 0, otherMemories = 0; /* allocated and mapped from here, and by NVK; also its buffers */
+   uint32_t nativeBlits = 0, otherBlits = 0; /* of images, with filters or other formats: passes from here, and NVK's */
    uint32_t parts = 0, submission = 0; /* submitted without a command buffer, and what NVK did about it */
    enum : uint32_t { NVK = 1, PREPARED = 2, ONE_CONTEXT = 4, PAGING = 8 };
    uint64_t uploadBytes = 0, copyBytes = 0, readbackBytes = 0;
@@ -954,6 +957,16 @@ struct ShaderCompiler {
    uint32_t limit = 0;     /* on the threads; without any the application waits for its shaders */
    uint32_t threads = 0, idle = 0;
    uint32_t linger = 2000; /* milliseconds after which a thread without work leaves */
+};
+
+/* What native_blit() draws with. */
+struct BlitPrograms {
+   struct Program {
+      VkShaderEXT handle = VK_NULL_HANDLE;
+      const nvk_tgd3d_native_shader *native = nullptr; /* none if only NVK can bind it */
+   } vertex[4], pixel;
+   VkSampler linear = VK_NULL_HANDLE;
+   Slice whole; /* constants of a draw which reads all of a level */
 };
 
 struct Device : DeviceSlot {
@@ -1048,6 +1061,7 @@ struct Device : DeviceSlot {
    VkDescriptorSetLayout blitSetLayout = VK_NULL_HANDLE; /* with direct bindings only */
    VkPipelineLayout blitPipelineLayout = VK_NULL_HANDLE;
    VkSampler blitPointSampler = VK_NULL_HANDLE;
+   BlitPrograms blitPrograms;
 
    /* Queue fence. `submitted` is the value the last submission signals;
     * `gated` is the last value queued as a GPU wait on the runtime context.
@@ -1356,6 +1370,20 @@ void image_use(Device *dev, ImageStorage &storage, bool write);
 void buffer_written(Device *dev);
 void barrier_for_read(Device *dev, uint64_t writeSerial);
 void flush_pending_clears(Device *dev, const View *except_bound);
+/* What a pass of its own needs, whoever records it: everything before is over,
+ * it can write one image, and read another if there is one. */
+bool prepare_own_pass(Device *dev, ImageStorage &write, ImageStorage *read = nullptr);
+
+/* Clears a view before whatever is next: in the open pass, or as what the next
+ * one begins with. */
+void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, const VkClearValue &value);
+/* The same for these rectangles of it, or for everything without any. False,
+ * and nothing has happened, unless the open pass draws into all of that. */
+bool clear_in_pass(Device *dev, View *view, VkImageAspectFlags aspects, const VkClearValue &value,
+                   const D3D10_DDI_RECT *rects, UINT count);
+/* The open pass is going to write its depth buffer. False if it is over now,
+ * since draws have read that. */
+bool depth_written(Device *dev);
 void APIENTRY ClearView11(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, void *,
                           const FLOAT[4], const D3D10_DDI_RECT *, UINT);
 void clear_depth_stencil_rects(Device *, View *, UINT, FLOAT, UINT8, const D3D10_DDI_RECT *, UINT);
@@ -1558,6 +1586,11 @@ HRESULT trim_memory(Device *dev);
 uint64_t resource_last_use(const Resource *res);
 bool direct_flip_compatible(Device *dev, const Resource *source, const Resource *target);
 HRESULT rotated_blit(Device *dev, const DXGI_DDI_ARG_BLT *args, const RECT *source = nullptr);
+/* These two are passes which tgd3d records itself. S_FALSE if NVK has to do it;
+ * then no texel has changed. The first one filters if the size changes. */
+HRESULT native_color_blit(Device *dev, Resource *dst, UINT dstSub, const RECT &target,
+                          Resource *src, UINT srcSub, const RECT &source);
+HRESULT native_mips(Device *dev, const View *view);
 HRESULT blit_bgra_targets(Device *dev, Resource *dst, UINT dstSub, const RECT &target,
                           Resource *src, UINT srcSub, const RECT &source);
 void blit_destroy(Device *dev);

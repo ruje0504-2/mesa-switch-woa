@@ -415,7 +415,7 @@ struct nvk_tgd3d_gm20b_draw_query {
  *
  * What the pointers below lead to lives as long as the object asked about.
  */
-#define NVK_TGD3D_NATIVE_VERSION 6u
+#define NVK_TGD3D_NATIVE_VERSION 7u
 /* A view as a render target: the words of SET_COLOR_TARGET_A to _LAYER and
  * SET_COLOR_COMPRESSION, or those of SET_ZT_A to _LAYER and SET_Z_COMPRESSION.
  * The number of layers is missing in both. */
@@ -485,6 +485,10 @@ struct nvk_tgd3d_native_api {
    /* Null if only NVK can bind this shader or draw into this view. */
    const struct nvk_tgd3d_native_shader *(VKAPI_PTR *get_shader)(VkShaderEXT shader);
    const uint32_t *(VKAPI_PTR *get_target)(VkImageView view);
+   /* The same words for the layers of a level from this one on, without a view,
+    * also for what only is a destination of transfers. False if it has none. */
+   VkBool32 (VKAPI_PTR *get_image_target)(VkImage image, VkFormat format, uint32_t level, uint32_t layer,
+                                          uint32_t *words);
    /* The parts of SET_VERTEX_ATTRIBUTE_A which depend on the format, or 0. */
    uint32_t (VKAPI_PTR *get_vertex_format)(VkDevice device, VkFormat format);
    /* False if only NVK can copy from and to this image. */

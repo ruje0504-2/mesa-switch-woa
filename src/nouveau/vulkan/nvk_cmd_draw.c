@@ -1612,7 +1612,9 @@ nvk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                vk_command_buffer_set_error(&cmd->vk, result);
             plane = &image->linear_tiled_shadows[ip];
          }
-         nvk_image_view_get_color_target(iview, plane, &target);
+         nvk_image_get_color_target(image, plane, iview->vk.format,
+                                    iview->vk.base_mip_level,
+                                    iview->vk.base_array_layer, &target);
          target_layout = plane->nil.sample_layout;
       }
 

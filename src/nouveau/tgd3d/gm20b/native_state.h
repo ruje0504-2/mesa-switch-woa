@@ -24,6 +24,7 @@ struct NativeState {
    bool enabled = false;       /* the device has everything this takes */
    bool copies = false;        /* and the copy engine does copies, see tgd3d_copy.cpp */
    bool copying = false;       /* nothing has waited for the last ones so far */
+   bool blits = false;         /* clears of rectangles, blits and mip levels are passes from here as well */
    bool known = false;         /* Device::hardware is that of this recording, unless NVK has taken the engine */
    bool touched = false;       /* what is bound is not bound for NVK's draws, see native_leave() */
    bool refused = false;       /* the next draw is one which only NVK records */

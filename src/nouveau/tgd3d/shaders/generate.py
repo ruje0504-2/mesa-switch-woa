@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Regenerate the checked-in presentation blit and NV12 CSC SPIR-V."""
+"""Regenerate the checked-in blit and NV12 CSC SPIR-V."""
 import pathlib
 import struct
 import subprocess
@@ -34,4 +34,5 @@ def emit(name, prefix):
 
 
 emit('blit', 'blit')
+emit('blit_layers', 'blit_layers')
 emit('nv12', 'nv12')
