@@ -546,6 +546,8 @@ mod tests {
         let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         trim();
         FIRST_SIZE.store(FIRST_BLOCK, Ordering::Relaxed);
+        // One which has failed may have left that.
+        NO_MORE_BLOCKS.store(false, Ordering::Relaxed);
         Some(guard)
     }
 
@@ -779,6 +781,9 @@ mod tests {
         drop(enter());
         let (turn, pool) = (AtomicUsize::new(0), SPARE.load(Ordering::Relaxed));
         assert!(!pool.is_null());
+        // A thread may see that it is its turn before it sees that the pool is
+        // back. It is not to get another one then, but to look again.
+        NO_MORE_BLOCKS.store(true, Ordering::Relaxed);
         std::thread::scope(|threads| {
             for own in 0..2 {
                 let (turn, pool) = (&turn, pool as usize);
@@ -786,19 +791,20 @@ mod tests {
                     let _failure = Failure(turn);
                     for round in (own..1000).step_by(2) {
                         let begin = Instant::now();
-                        loop {
+                        let scope = loop {
                             let now = turn.load(Ordering::Relaxed);
                             if now == OVER {
                                 return;
                             }
-                            let spare = SPARE.load(Ordering::Relaxed);
-                            if now == round && !spare.is_null() {
-                                break;
+                            if now == round {
+                                let scope = enter();
+                                if !scope.pool.is_null() {
+                                    break scope;
+                                }
                             }
                             assert!(begin.elapsed() < Duration::from_secs(60));
                             std::thread::yield_now();
-                        }
-                        let scope = enter();
+                        };
                         assert!(CURRENT.get() as usize == pool);
                         let mut list: Vec<usize> = Vec::new();
                         for i in 0..100 {
@@ -810,11 +816,13 @@ mod tests {
                         );
                         drop(list);
                         drop(scope);
-                        turn.store(round + 1, Ordering::Relaxed);
+                        // Unless it is OVER.
+                        turn.fetch_max(round + 1, Ordering::Relaxed);
                     }
                 });
             }
         });
+        NO_MORE_BLOCKS.store(false, Ordering::Relaxed);
         trim();
         assert!(blocks_in_use() == before);
     }
