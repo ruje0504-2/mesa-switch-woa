@@ -98,6 +98,39 @@ constexpr bool marks_changes(UINT slot)
    return false;
 }
 
+// How objects with a handle go. Calls in a queue know them by their address, see
+// QueuedDevice: while some wait the memory is kept, so that no other object gets
+// that address. This is rare, and all of it goes with the device. Nothing in here
+// is private: the device must stay a standard-layout type, it is found by its slot.
+struct KeptAddresses {
+   struct Block { Block *next; };
+
+   bool keep = false;
+   Block *first = nullptr;
+
+   KeptAddresses() = default;
+   ~KeptAddresses()
+   {
+      while (Block *const block = first) {
+         first = block->next;
+         ::operator delete(block);
+      }
+   }
+   KeptAddresses(const KeptAddresses &) = delete;
+   KeptAddresses &operator=(const KeptAddresses &) = delete;
+
+   template<typename Object> void destroy(Object *object)
+   {
+      static_assert(sizeof(Object) >= sizeof(Block) && alignof(Object) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+      if (!keep) {
+         delete object;
+         return;
+      }
+      object->~Object();
+      first = new (static_cast<void *>(object)) Block{first};
+   }
+};
+
 struct LegacyDevice {
    DeviceSlot slot{};
    D3D10DDI_DEVICEFUNCS graphics{};
@@ -105,6 +138,7 @@ struct LegacyDevice {
    decltype(&texture_replace) replaceTexture = nullptr; // For textures and samplers, otherwise through `graphics`.
    HRESULT error = S_OK;
    bool queued = false; // Calls wait in a queue, see QueuedDevice.
+   KeptAddresses addresses;
    uint32_t stale = STALE_ALL;
    PFND3DDDI_PRESENTCB present = nullptr;
    Surface *surfaces = nullptr;
@@ -405,6 +439,14 @@ struct DeclaredStreams {
 };
 // False if there is no such declaration.
 bool declared_streams(LegacyDevice *dev, HANDLE declaration, DeclaredStreams *streams);
+// What is bound, once there is a draw state. The buffers are in LegacyDevice;
+// this is memory of the application, with the stride or the size of an index.
+struct BoundMemory { const void *data; UINT size; };
+DeclaredStreams bound_declaration(const LegacyDevice *dev);
+BoundMemory bound_vertices(const LegacyDevice *dev, UINT stream);
+BoundMemory bound_indices(const LegacyDevice *dev);
+// For memory which is only there for one draw: nothing is bound after that.
+void forget_vertices(LegacyDevice *dev, UINT stream);
 // What draws otherwise create when they need it. False without memory.
 bool prepare_draw_state(LegacyDevice *dev);
 void install_resource_functions(D3DDDI_DEVICEFUNCS *table);

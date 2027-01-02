@@ -41,7 +41,16 @@ HRESULT check_fill(const Surface *res, const D3DDDIARG_COLORFILL *args);
  * thread, after finish() (see CallQueue) or on the way through it. Therefore
  * nothing is taken for granted here which was found out before record() or
  * finish() and may be different after a call from there. A surface may even be
- * gone: it is looked up again, and a call in the queue knows it by its handle.
+ * gone, or another one have its address: it is looked up again. And what is
+ * bound is taken from the driver after a call which did not wait.
+ *
+ * If something goes or gets bound from the inside of a call that has waited,
+ * that comes between calls which are written down already. No call waits after
+ * that. Those which still do have handles of what is gone. No other object gets
+ * such an address as long as they wait (KeptAddresses), so the driver finds
+ * nothing there and refuses them. But one which was to bind it binds nothing,
+ * and a draw which would now read memory of the application beside what it took
+ * along is not made. The runtime hears of that as of any other late failure.
  *
  * What creates, destroys or locks something should only come that way on the
  * application's thread. As long as the worker makes calls the runtime merely
@@ -148,9 +157,6 @@ private:
 
       /* May it wait in the queue? */
       bool first() const { return m_first; }
-      /* What is known of the application's calls is not for the worker, except
-       * after alone(). */
-      bool application() const { return m_by || m_alone; }
       /* Before the call goes to the driver. */
       void finish()
       {
@@ -158,23 +164,41 @@ private:
          q.calls.finish();
          if (m_by == &q.mutex.bySection) enter_driver(&q);
       }
-      /* After that, for calls which change what is kept track of here. One from
-       * the inside of a call that has waited comes too late for what has been
+      /* After that: is it the application's thread, and does nothing wait? What
+       * is known here of the application's calls is not for anybody else, and
+       * only then the driver has come as far. */
+      bool settled() const { return m_by && q.calls.idle(); }
+      /* The same for calls which change what is kept track of here. One from the
+       * inside of a call that has waited comes too late for what has been
        * written down since. The runtime has no reason for such a thing. */
-      void keep_track() { if (!m_by || !q.calls.idle()) q.calls.give_up(); }
+      bool keep_track()
+      {
+         const bool result = settled();
+         if (!result) q.calls.give_up();
+         return result;
+      }
+      /* Before something goes that a call may name. */
+      void goes() { q.device->addresses.keep = !keep_track(); }
+      /* Instead of finish(), before the driver binds something. True: what it
+       * has afterwards, whoever may come in between, is what is bound. */
+      bool settle()
+      {
+         finish();
+         if (!keep_track()) return false;
+         q.tell_bindings();
+         return true;
+      }
       /* After finish(), for calls which change what there is and what of it is
        * locked. The application's thread looks at that without the turn. */
       void alone()
       {
-         if (m_by) return;
-         m_section = q.stop_application();
-         m_alone = true;
+         if (!m_by) m_section = q.stop_application();
       }
 
    private:
       QueuedDevice &q;
       DeviceDdiMutex::Grant *m_by = nullptr;
-      bool m_first = false, m_alone = false, m_section = false;
+      bool m_first = false, m_section = false;
    };
 
    /* For the worker. When this returns the application's threads are outside
@@ -227,6 +251,23 @@ private:
       return __builtin_expect(failure.load(std::memory_order_relaxed) == S_OK, true) ? own : failure.exchange(S_OK);
    }
 
+   /* Whether what a call was to bind, which has waited and was refused, is gone.
+    * For the runtime it was bound when it went, so now nothing is: what was there
+    * before must not come back for the draws behind, which may have been written
+    * down without it. */
+   bool gone(HRESULT hr) const { return __builtin_expect(FAILED(hr), false) && calls.given_up(); }
+   template<typename Args> static constexpr bool binds = std::is_same_v<Args, D3DDDIARG_SETSTREAMSOURCE> || std::is_same_v<Args, D3DDDIARG_SETINDICES>;
+   void bind_nothing(const D3DDDIARG_SETSTREAMSOURCE &args)
+   {
+      const D3DDDIARG_SETSTREAMSOURCE nothing{args.Stream, nullptr, 0, 0};
+      direct.pfnSetStreamSource(device, &nothing);
+   }
+   void bind_nothing(const D3DDDIARG_SETINDICES &)
+   {
+      const D3DDDIARG_SETINDICES nothing{nullptr, 0};
+      direct.pfnSetIndices(device, &nothing);
+   }
+
    /* Calls which do not wait. */
    template<auto member> struct Now;
    template<typename Result, typename... Args, Result (APIENTRY *Functions::*member)(HANDLE, Args...)>
@@ -253,13 +294,29 @@ private:
       }
    };
 
+   /* And for those which destroy something that is only looked up there. */
+   template<auto member> struct Deletion {
+      static HRESULT APIENTRY call(HANDLE h, HANDLE object)
+      {
+         auto *q = static_cast<QueuedDevice *>(h);
+         Caller caller(q);
+         caller.finish();
+         caller.alone();
+         caller.goes();
+         return (q->direct.*member)(q->device, object);
+      }
+   };
+
    /* Calls with one structure. */
    template<auto member> struct State;
    template<typename Args, HRESULT (APIENTRY *Functions::*member)(HANDLE, const Args *)> struct State<member> {
       static void make(void *context, void *args)
       {
          auto *q = static_cast<QueuedDevice *>(context);
-         (q->direct.*member)(q->device, static_cast<const Args *>(args));
+         const auto &call = *static_cast<const Args *>(args);
+         [[maybe_unused]] const HRESULT hr = (q->direct.*member)(q->device, &call);
+         if constexpr (binds<Args>)
+            if (q->gone(hr)) q->bind_nothing(call);
       }
       static bool record(QueuedDevice *q, const Args *args)
       {
@@ -288,12 +345,13 @@ private:
          return (q->direct.*member)(q->device, args);
       }
    };
-   /* With one object. */
+   /* Which bind one object. */
    template<auto member> struct Object {
       static void make(void *context, void *args)
       {
          auto *q = static_cast<QueuedDevice *>(context);
-         (q->direct.*member)(q->device, *static_cast<const HANDLE *>(args));
+         const HRESULT hr = (q->direct.*member)(q->device, *static_cast<const HANDLE *>(args));
+         if (q->gone(hr)) (q->direct.*member)(q->device, nullptr);
       }
       static bool record(QueuedDevice *q, HANDLE object)
       {
@@ -378,7 +436,9 @@ private:
    {
       auto *q = static_cast<QueuedDevice *>(context);
       const auto &call = *static_cast<const Texture *>(args);
-      q->direct.pfnSetTexture(q->device, call.stage, call.handle);
+      const HRESULT hr = q->direct.pfnSetTexture(q->device, call.stage, call.handle);
+      // Some it refuses for what they are. Those leave the former one.
+      if (q->gone(hr) && !find_surface(q->device, call.handle)) q->direct.pfnSetTexture(q->device, call.stage, nullptr);
    }
    static HRESULT APIENTRY set_texture(HANDLE h, UINT stage, HANDLE handle)
    {
@@ -418,8 +478,8 @@ private:
    void mark(uint32_t bits, bool set) { special = set ? special | bits : special & ~bits; }
 
    /* Bindings. What the driver refuses leaves the former one: it goes there at
-    * once, as does the reason to the runtime. They are kept track of when no
-    * other call can come before that one any more. */
+    * once, as does the reason to the runtime. One which waits is kept track of
+    * when no other call can come before it any more. */
    bool accepts(const D3DDDIARG_SETSTREAMSOURCE *args)
    {
       if (!args || args->Stream >= max_vertex_streams || args->Stride > max_stream_stride) return false;
@@ -432,6 +492,25 @@ private:
       streams[args.Stream] = buffer;
       mark(1u << args.Stream, buffer && buffer->external);
       if (!args.Stream) vertices = nullptr;
+   }
+   /* After one which did not wait: whatever the driver has, see settle(). */
+   void take_stream(UINT stream)
+   {
+      Surface *const buffer = device->vertexStreams[stream];
+      const BoundMemory memory = bound_vertices(device, stream);
+      streams[stream] = buffer;
+      mark(1u << stream, memory.data || (buffer && buffer->external));
+      if (stream) return;
+      vertices = memory.data;
+      stride = memory.size;
+   }
+   void take_indices()
+   {
+      const BoundMemory memory = bound_indices(device);
+      indices = device->indexStream;
+      mark(OUTSIDE_INDICES, memory.data || (indices && indices->external));
+      userIndices = memory.data;
+      userIndexSize = memory.size;
    }
    using StreamSource = State<&Functions::pfnSetStreamSource>;
    static HRESULT APIENTRY set_stream_source(HANDLE h, const D3DDDIARG_SETSTREAMSOURCE *args)
@@ -454,10 +533,10 @@ private:
          q->bind(*args);
          return S_OK;
       }
-      caller.finish();
-      if (caller.application() && q->accepts(args)) q->bind(*args);
-      caller.keep_track();
-      return q->direct.pfnSetStreamSource(q->device, args);
+      const bool settled = caller.settle();
+      const HRESULT hr = q->direct.pfnSetStreamSource(q->device, args);
+      if (settled && args && args->Stream < max_vertex_streams) q->take_stream(args->Stream);
+      return hr;
    }
 
    bool accepts(const D3DDDIARG_SETINDICES *args)
@@ -492,10 +571,10 @@ private:
          q->bind(*args);
          return S_OK;
       }
-      caller.finish();
-      if (caller.application() && q->accepts(args)) q->bind(*args);
-      caller.keep_track();
-      return q->direct.pfnSetIndices(q->device, args);
+      const bool settled = caller.settle();
+      const HRESULT hr = q->direct.pfnSetIndices(q->device, args);
+      if (settled) q->take_indices();
+      return hr;
    }
 
    using VertexDeclaration = Object<&Functions::pfnSetVertexShaderDecl>;
@@ -521,15 +600,10 @@ private:
          q->declared = found;
          return S_OK;
       }
-      caller.finish();
-      // A runtime callback can delete or re-create a declaration while
-      // returning the turn. Only cache what the driver is about to bind.
-      if (caller.application() && declared_streams(q->device, declaration, &found)) {
-         q->known_declaration(declaration) = {declaration, found};
-         q->declared = found;
-      }
-      caller.keep_track();
-      return q->direct.pfnSetVertexShaderDecl(q->device, declaration);
+      const bool settled = caller.settle();
+      const HRESULT hr = q->direct.pfnSetVertexShaderDecl(q->device, declaration);
+      if (settled) q->declared = bound_declaration(q->device);
+      return hr;
    }
    static HRESULT APIENTRY create_declaration(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERDECL *args, const D3DDDIVERTEXELEMENT *elements)
    {
@@ -545,8 +619,7 @@ private:
       Caller caller(q);
       caller.finish();
       caller.alone();
-      // A call which waits may be going to bind it, and the driver will refuse.
-      caller.keep_track();
+      caller.goes();
       // If it is bound the streams which draws are taken to read stay the same,
       // although there will be no such draw.
       q->known_declaration(declaration) = {};
@@ -585,10 +658,10 @@ private:
             return S_OK;
          }
       }
-      caller.finish();
-      if (caller.application() && valid) q->bind(*args, data);
-      caller.keep_track();
-      return q->direct.pfnSetStreamSourceUm(q->device, args, data);
+      const bool settled = caller.settle();
+      const HRESULT hr = q->direct.pfnSetStreamSourceUm(q->device, args, data);
+      if (settled && valid) q->take_stream(args->Stream);
+      return hr;
    }
 
    struct IndexMemory { UINT size; const void *data; };
@@ -622,12 +695,12 @@ private:
             return S_OK;
          }
       }
-      caller.finish();
-      if (caller.application() && valid) q->bind(size, data);
-      caller.keep_track();
-      return q->direct.pfnSetIndicesUm(q->device, size, data);
+      const bool settled = caller.settle();
+      const HRESULT hr = q->direct.pfnSetIndicesUm(q->device, size, data);
+      if (settled) q->take_indices();
+      return hr;
    }
-   /* Before a draw which the driver makes at once. */
+   /* Before the driver draws or binds something at once. */
    void tell_bindings()
    {
       if (__builtin_expect(told, true)) return;
@@ -663,6 +736,21 @@ private:
       return !indexed || !indices || !indices->queued.locks;
    }
 
+   /* Whether a draw would read memory of the application as the driver has it
+    * now, except for the vertices of the streams in `own`. It did not when it was
+    * written down, but something may have been bound since from the inside of a
+    * call before it. Nobody knows whether that memory is still there. */
+   __attribute__((noinline)) bool reads_outside(bool indexed, uint32_t own = 0) const
+   {
+      const auto outside = [](const Surface *buffer, const BoundMemory &memory) { return memory.data || (buffer && buffer->external); };
+      if (indexed && outside(device->indexStream, bound_indices(device))) return true;
+      for (uint32_t mask = bound_declaration(device).mask & ~own; mask; mask &= mask - 1) {
+         const UINT stream = __builtin_ctz(mask);
+         if (outside(device->vertexStreams[stream], bound_vertices(device, stream))) return true;
+      }
+      return false;
+   }
+
    template<auto member> struct Draw;
    template<typename Args, typename... Rest, HRESULT (APIENTRY *Functions::*member)(HANDLE, const Args *, Rest...)>
    struct Draw<member> {
@@ -672,6 +760,7 @@ private:
       static void make(void *context, void *args)
       {
          auto *q = static_cast<QueuedDevice *>(context);
+         if (__builtin_expect(q->calls.given_up(), false) && q->reads_outside(indexed)) return q->note(D3DERR_INVALIDCALL);
          q->note((q->direct.*member)(q->device, static_cast<const Args *>(args), Rest{}...));
       }
       static HRESULT APIENTRY call(HANDLE h, const Args *args, Rest... rest)
@@ -697,7 +786,7 @@ private:
             }
          }
          caller.finish();
-         if (caller.application() && q->calls.idle()) q->tell_bindings();
+         if (caller.settled()) q->tell_bindings();
          return q->result((q->direct.*member)(q->device, args, rest...));
       }
    };
@@ -707,24 +796,35 @@ private:
    struct MemoryDraw {
       D3DDDIARG_SETSTREAMSOURCEUM stream;
       UINT before; // Bytes to that first vertex.
-      UINT indexSize, indices; // Where they are, if there are any.
+      UINT bytes;  // Of the vertices.
+      UINT indexSize; // If there are any.
       D3DPRIMITIVETYPE primitive;
       UINT minimum, range, primitives;
+      UINT indices() const { return (bytes + 3) & ~3u; } // Where they are.
    };
+   /* As reads_outside(): whether the declaration wants more of each vertex. */
+   __attribute__((noinline)) bool reads_beyond(const MemoryDraw &call) const
+   {
+      const DeclaredStreams now = bound_declaration(device);
+      const UINT count = call.indexSize ? call.range : draw_vertices(call.primitive, call.primitives);
+      return ((now.mask & 1) && vertex_bytes(count, call.stream.Stride, now) > call.bytes) || reads_outside(false, 1);
+   }
    static void make_memory_draw(void *context, void *args)
    {
       auto *q = static_cast<QueuedDevice *>(context);
       const auto &call = *static_cast<const MemoryDraw *>(args);
       const BYTE *const data = reinterpret_cast<const BYTE *>(&call + 1);
+      if (__builtin_expect(q->calls.given_up(), false) && q->reads_beyond(call)) return q->note(D3DERR_INVALIDCALL);
       // Nothing reads what lies between this address and the copy.
       q->direct.pfnSetStreamSourceUm(q->device, &call.stream, reinterpret_cast<const void *>(uintptr_t(data) - call.before));
       if (call.indexSize) {
          const D3DDDIARG_DRAWINDEXEDPRIMITIVE2 draw{call.primitive, 0, call.minimum, call.range, 0, call.primitives};
-         q->note(q->direct.pfnDrawIndexedPrimitive2(q->device, &draw, call.indexSize, data + call.indices, nullptr));
+         q->note(q->direct.pfnDrawIndexedPrimitive2(q->device, &draw, call.indexSize, data + call.indices(), nullptr));
       } else {
          const D3DDDIARG_DRAWPRIMITIVE draw{call.primitive, 0, call.primitives};
          q->note(q->direct.pfnDrawPrimitive(q->device, &draw, nullptr));
       }
+      forget_vertices(q->device, 0); // The copy is for this draw alone.
    }
    /* Zero for draws which the driver refuses or which draw nothing. */
    static UINT draw_vertices(D3DPRIMITIVETYPE primitive, UINT primitives)
@@ -732,25 +832,29 @@ private:
       const bool valid = UINT(primitive) - D3DPT_POINTLIST <= UINT(D3DPT_TRIANGLEFAN) - D3DPT_POINTLIST && primitives - 1 < max_primitives;
       return valid ? vertex_count(primitive, primitives) : 0;
    }
-   /* Bytes of so many vertices of stream zero, or zero if they had better be
-    * read where they are. The last one ends with its last element. */
+   /* Bytes of so many vertices of stream zero. The last one ends with its last
+    * element. */
+   static uint64_t vertex_bytes(uint64_t count, UINT stride, const DeclaredStreams &declared)
+   {
+      return (count - 1) * stride + std::min(declared.firstBytes, stride);
+   }
+   /* The same, or zero if they had better be read where they are. */
    UINT memory_bytes(uint64_t count) const
    {
       if (declared.mask != 1 || (special & ~OUTSIDE_INDICES & (LOCKED_BUFFERS | LOCKED_SURFACES | 1)) != 1 || !stride || !count) return 0;
-      const uint64_t bytes = (count - 1) * stride + std::min(declared.firstBytes, stride);
+      const uint64_t bytes = vertex_bytes(count, stride, declared);
       return bytes <= most_memory ? UINT(bytes) : 0;
    }
    MemoryDraw *record_memory(UINT before, UINT vertexBytes, UINT indexBytes, UINT indexSize)
    {
-      const UINT indicesAt = (vertexBytes + 3) & ~3u;
       if (before > uintptr_t(calls.memory())) return nullptr;
-      auto *draw = static_cast<MemoryDraw *>(calls.record(make_memory_draw, sizeof(MemoryDraw) + indicesAt + indexBytes));
+      auto *draw = static_cast<MemoryDraw *>(calls.record(make_memory_draw, sizeof(MemoryDraw) + ((vertexBytes + 3) & ~3u) + indexBytes));
       if (!draw) return nullptr;
       told = false;
       draw->stream = {0, stride};
       draw->before = before;
+      draw->bytes = vertexBytes;
       draw->indexSize = indexSize;
-      draw->indices = indicesAt;
       return draw;
    }
    /* Null if that would go on beyond the last address. */
@@ -793,7 +897,7 @@ private:
       draw->primitives = primitives;
       BYTE *const copy = reinterpret_cast<BYTE *>(draw + 1);
       copy_vertices(copy, read, bytes);
-      copy_vertices(copy + draw->indices, from, count * size);
+      copy_vertices(copy + draw->indices(), from, count * size);
       return true;
    }
    bool record_memory_draw(const D3DDDIARG_DRAWPRIMITIVE &args, const UINT *)
@@ -895,21 +999,20 @@ private:
       set(flags);
       return flags.Value;
    }
-   /* With a store there is the QueuedSurface::number of the buffer for it. */
-   struct Lock { D3DDDIARG_LOCK args; BYTE *store; UINT number; };
+   struct Lock { D3DDDIARG_LOCK args; BYTE *store; };
    static void make_lock(void *context, void *args)
    {
       auto *q = static_cast<QueuedDevice *>(context);
       auto &call = *static_cast<Lock *>(args);
       if (call.store) {
-         Surface *const buffer = numbered(find_surface(q->device, call.args.hResource), call.number);
-         if (buffer) {
-            BYTE *const former = buffer->ownedBytes.release();
-            buffer->ownedBytes.reset(call.store);
-            buffer->queued.give_back(former);
-         } else {
-            delete[] call.store; // Destroyed from the inside of a call before this one, see drop_stores().
+         Surface *const buffer = find_surface(q->device, call.args.hResource);
+         if (!buffer) { // Destroyed from the inside of a call before this one,
+            delete[] call.store; // see drop_stores().
+            return;
          }
+         BYTE *const former = buffer->ownedBytes.release();
+         buffer->ownedBytes.reset(call.store);
+         buffer->queued.give_back(former);
       }
       q->direct.pfnLock(q->device, &call.args);
    }
@@ -945,7 +1048,7 @@ private:
          else delete[] store;
          return false;
       }
-      *lock = {*args, store, number};
+      *lock = {*args, store};
       if (store) res->queued.newest = store;
       lock_newest(res->queued, args, start);
       return true;
@@ -982,7 +1085,7 @@ private:
             QueuedSurface &buffer = known.buffer->queued;
             if (!buffer.locks && args->Range.Offset < buffer.width && args->Range.Size <= buffer.width - args->Range.Offset) {
                if (auto *const lock = static_cast<Lock *>(q->calls.record_quickly(make_lock, sizeof(Lock)))) {
-                  *lock = {*args, nullptr, 0};
+                  *lock = {*args, nullptr};
                   q->lock_newest(buffer, args, args->Range.Offset);
                   return S_OK;
                }
@@ -1050,7 +1153,7 @@ private:
       Caller caller(q);
       caller.finish();
       caller.alone();
-      caller.keep_track();
+      caller.goes();
       if (Surface *const res = q->find(resource)) {
          q->count_locks(res, 0, false);
          q->drop_stores(res);
@@ -1092,23 +1195,16 @@ private:
       caller.finish();
       return q->direct.pfnIssueQuery(q->device, args);
    }
-   static HRESULT APIENTRY destroy_query(HANDLE h, HANDLE query)
-   {
-      auto *q = static_cast<QueuedDevice *>(h);
-      Caller caller(q);
-      caller.finish();
-      caller.alone();
-      caller.keep_track(); // issue_query() may be just about to write something into it.
-      return q->direct.pfnDestroyQuery(q->device, query);
-   }
    static HRESULT APIENTRY get_query_data(HANDLE h, const D3DDDIARG_GETQUERYDATA *args)
    {
       auto *q = static_cast<QueuedDevice *>(h);
       Caller caller(q);
       if (caller.first()) {
          const auto *const query = args ? find_query(q->device, args->hQuery) : nullptr;
-         // The question itself still waits.
-         if (query && !q->calls.made(query->issued) && q->calls.push()) return S_FALSE;
+         const uint64_t issued = query ? query->issued : 0;
+         // The question itself still waits. The runtime may have all calls made
+         // when it hears that the worker begins, or destroy the query then.
+         if (query && !q->calls.made(issued) && q->calls.push() && !q->calls.made(issued)) return S_FALSE;
       }
       caller.finish();
       return q->direct.pfnGetQueryData(q->device, args);
@@ -1194,7 +1290,7 @@ inline bool QueuedDevice::install(Functions *table)
    TGD3D_QUEUED(pfnClear, clear);
    TGD3D_QUEUED_AS(Copy, pfnColorFill);
    TGD3D_QUEUED_AS(Creation, pfnCreateQuery);
-   TGD3D_QUEUED(pfnDestroyQuery, destroy_query);
+   TGD3D_QUEUED_AS(Deletion, pfnDestroyQuery);
    TGD3D_QUEUED(pfnIssueQuery, issue_query);
    TGD3D_QUEUED(pfnGetQueryData, get_query_data);
    TGD3D_QUEUED(pfnFlush1, flush);
@@ -1229,8 +1325,8 @@ inline bool QueuedDevice::install(Functions *table)
    TGD3D_QUEUED_AS(Now, pfnCreatePixelShader);
    TGD3D_QUEUED_AS(Object, pfnSetVertexShaderFunc);
    TGD3D_QUEUED_AS(Object, pfnSetPixelShader);
-   TGD3D_QUEUED_AS(Now, pfnDeleteVertexShaderFunc);
-   TGD3D_QUEUED_AS(Now, pfnDeletePixelShader);
+   TGD3D_QUEUED_AS(Deletion, pfnDeleteVertexShaderFunc);
+   TGD3D_QUEUED_AS(Deletion, pfnDeletePixelShader);
    TGD3D_QUEUED(pfnSetVertexShaderConst, Registers<&Functions::pfnSetVertexShaderConst, 16>::call);
    TGD3D_QUEUED(pfnSetVertexShaderConstI, Registers<&Functions::pfnSetVertexShaderConstI, 16>::call);
    TGD3D_QUEUED(pfnSetVertexShaderConstB, Registers<&Functions::pfnSetVertexShaderConstB, 4>::call);

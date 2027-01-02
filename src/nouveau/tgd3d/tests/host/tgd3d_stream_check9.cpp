@@ -317,7 +317,10 @@ private:
    D3DPRIMITIVETYPE type_ = D3DPT_TRIANGLELIST;
    bool traces_ = false;     /* somebody listens to the events of the driver */
    unsigned emptied_ = 0;    /* times that one has told what a Present had to do before */
-   uint64_t draws_expected_ = 0;
+   /* What the driver has drawn, in the order of the calls which it gets. One
+    * that waits in its queue may fail for want of memory there, and the
+    * application only hears of that later. */
+   struct Made { uint64_t draws, vertices; } made_ = {};
    std::deque<ExpectDraw> expected_;
    bool whole_ = false;      /* is there everything that the operations use? */
    std::vector<std::unique_ptr<BufferRef>> vertices_, indices_;
@@ -330,9 +333,9 @@ private:
    struct QueryRef {
       HANDLE handle = nullptr;
       bool active = false, ended = false;
-      uint64_t draws = 0;    /* until it ended */
-      uint64_t vertices = 0; /* drawn while it was active */
+      std::shared_ptr<std::array<Made, 2>> at; /* its Begin and its End */
    };
+   void issue(QueryRef &q, bool begin);
    bool look_at(const QueryRef &q);
    std::vector<QueryRef> queries_;
    /* A lock which the application keeps for some time. */
@@ -1176,14 +1179,28 @@ Check9::look_at(const QueryRef &q)
    if (hr != S_FALSE && (q.active || hr != S_OK))
       error("a query which %s reported 0x%08x", q.active ? "is active" : "has ended", unsigned(hr));
    if (hr != S_OK) return false;
-   if (executed_ < q.draws)
-      error("a query was ready after %" PRIu64 " of %" PRIu64 " draws", executed_.load(), q.draws);
-   /* One of the draws in the queue may not have had the memory it needs, and
-    * the application has not heard of that yet. */
-   if (samples != DWORD(q.vertices) && !(d3d_->queued() && memory_failed()))
-      error("a query counted %u of %" PRIu64 " samples", unsigned(samples), q.vertices);
+   const Made none = {}, &begin = q.at ? (*q.at)[0] : none, &end = q.at ? (*q.at)[1] : none;
+   if (executed_ < end.draws)
+      error("a query was ready after %" PRIu64 " of %" PRIu64 " draws", executed_.load(), end.draws);
+   if (samples != DWORD(end.vertices - begin.vertices))
+      error("a query counted %u of %" PRIu64 " samples", unsigned(samples), end.vertices - begin.vertices);
    seen.queries++;
    return !failed();
+}
+
+/* The application may not look at what is kept here before there is a result. */
+void
+Check9::issue(QueryRef &q, bool begin)
+{
+   const bool first = begin || !q.active; /* an End without a Begin counts nothing */
+   if (first) q.at = std::make_shared<std::array<Made, 2>>();
+   d3d_->then([this, at = q.at, first] {
+      if (first) (*at)[0] = made_;
+      (*at)[1] = made_;
+   });
+   d3d_->issue(q.handle, begin);
+   q.active = begin;
+   q.ended = !begin;
 }
 
 /* Queries overlap, begin again before they have ended or before anybody has
@@ -1197,14 +1214,9 @@ Check9::query()
    if (action < 45) {
       look_at(q);
    } else if (action < (q.active ? 88 : 48)) {
-      d3d_->issue(q.handle, false);
-      if (!q.active) q.vertices = 0;
-      q.active = false;
-      q.ended = true;
-      q.draws = draws_expected_;
+      issue(q, false);
    } else if (action < 95) {
-      d3d_->issue(q.handle, true);
-      q = {q.handle, true};
+      issue(q, true);
    } else {
       const HRESULT hr = d3d_->ddi.pfnDestroyQuery(d3d_->handle, q.handle);
       q = {};
@@ -1411,11 +1423,8 @@ Check9::drawn(UINT count, const std::vector<uint32_t> &vertices, const Source &s
    d->target = now_.target->handle;
    d->width = now_.target->width;
    d->height = now_.target->height;
-   for (QueryRef &q : queries_)
-      if (q.active) q.vertices += uint64_t(count) * now_.instances;
    seen.fixed += !d->shader[0].handle || !d->shader[1].handle;
    seen.instanced += now_.instances > 1;
-   draws_expected_++;
    return d;
 }
 
@@ -1425,6 +1434,8 @@ Check9::expect(const Drawn &d)
 {
    if (failed()) return; /* answered() may have refused it, and then there are no shaders */
    if (Device9::passing_on && FAILED(d3d_->drawn())) return; /* answered() is about that */
+   made_.draws++;
+   made_.vertices += uint64_t(d.count) * d.instances;
    Device *dev = state();
    recorded_by(dev);
    ExpectDraw e;
@@ -1899,7 +1910,7 @@ Check9::pass(host::Adapter &adapter, unsigned seed, unsigned operations)
 {
    static const Device9::Watch paces[] = {{512, 4096, 30, 0}, {1, 1, 30, 0}, {64, 256, 0, 8}, {1, 64, 200, 40}};
    serial_ = extents_ = 0;
-   draws_expected_ = 0;
+   made_ = {};
    now_ = {};
    calm_ = 0;
    base_ = 0;

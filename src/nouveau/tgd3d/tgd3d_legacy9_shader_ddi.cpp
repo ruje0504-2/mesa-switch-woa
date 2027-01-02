@@ -491,7 +491,10 @@ HRESULT destroy(LegacyDevice *dev, HANDLE handle, ShaderStage stage)
    // Common DestroyShader unbinds any graphics reference and retires the
    // shared program after its last WDDM sequence, including device-loss cleanup.
    s.index.erase(object);
-   s.objects.erase(handle);
+   const auto known = s.objects.find(handle);
+   known->second.release();
+   s.objects.erase(known);
+   dev->addresses.destroy(object);
    return S_OK;
 }
 

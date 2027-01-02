@@ -26,6 +26,8 @@
 void shader_cache_fail_next_new();
 int program_fail_new_after(int count);
 long program_live_allocations();
+void program_hand_on(void *block, size_t bytes);
+size_t program_block_bytes(void *block);
 
 namespace {
 using namespace tgd3d;

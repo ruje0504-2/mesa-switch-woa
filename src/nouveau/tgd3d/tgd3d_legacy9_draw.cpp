@@ -487,15 +487,36 @@ static HRESULT APIENTRY bind_decl(HANDLE handle, HANDLE object)
    return S_OK;
 }
 
+static DeclaredStreams streams_of(const Declaration *decl)
+{
+   DeclaredStreams streams;
+   if (!decl) return streams;
+   streams.firstBytes = decl->extent[0];
+   for (UINT i = 0; i < max_vertex_streams; ++i) streams.mask |= uint32_t(decl->extent[i] != 0) << i;
+   return streams;
+}
+
 bool declared_streams(LegacyDevice *dev, HANDLE declaration, DeclaredStreams *streams)
 {
-   *streams = {};
-   if (!declaration) return true;
-   const Declaration *decl = find_linked(dev->draw->declarationIndex, dev->draw->declarations, declaration);
-   if (!decl) return false;
-   streams->firstBytes = decl->extent[0];
-   for (UINT i = 0; i < max_vertex_streams; ++i) streams->mask |= uint32_t(decl->extent[i] != 0) << i;
-   return true;
+   const Declaration *decl = declaration ? find_linked(dev->draw->declarationIndex, dev->draw->declarations, declaration) : nullptr;
+   *streams = streams_of(decl);
+   return decl || !declaration;
+}
+
+DeclaredStreams bound_declaration(const LegacyDevice *dev) { return streams_of(dev->draw->decl); }
+
+BoundMemory bound_vertices(const LegacyDevice *dev, UINT stream)
+{
+   const auto &bound = dev->draw->streams[stream];
+   return {bound.stream, bound.stride};
+}
+
+BoundMemory bound_indices(const LegacyDevice *dev) { return {dev->draw->userIndices, dev->draw->indexSize}; }
+
+void forget_vertices(LegacyDevice *dev, UINT stream)
+{
+   dev->draw->streams[stream].stream = nullptr;
+   dev->stale |= STALE_STREAMS;
 }
 
 bool prepare_draw_state(LegacyDevice *dev) { return draw_state(dev); }
@@ -515,7 +536,7 @@ static HRESULT APIENTRY delete_decl(HANDLE handle, HANDLE object)
       if (dev->slot.state->inputLayout == &layout->layout) dev->graphics.pfnIaSetInputLayout(dev->handle(), {});
    *prev = decl->next;
    s.declarationIndex.erase(decl);
-   delete decl;
+   dev->addresses.destroy(decl);
    return S_OK;
 }
 
