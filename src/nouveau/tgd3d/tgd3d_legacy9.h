@@ -99,9 +99,9 @@ constexpr bool marks_changes(UINT slot)
 }
 
 // How objects with a handle go. Calls in a queue know them by their address, see
-// QueuedDevice: while some wait the memory is kept, so that no other object gets
-// that address. This is rare, and all of it goes with the device. Nothing in here
-// is private: the device must stay a standard-layout type, it is found by its slot.
+// QueuedDevice: as long as one is on its way the memory is kept, so that no other
+// object gets that address. This is rare. Nothing in here is private: the device
+// must stay a standard-layout type, it is found by its slot.
 struct KeptAddresses {
    struct Block { Block *next; };
 
@@ -109,15 +109,24 @@ struct KeptAddresses {
    Block *first = nullptr;
 
    KeptAddresses() = default;
-   ~KeptAddresses()
+   ~KeptAddresses() { release(); }
+   KeptAddresses(const KeptAddresses &) = delete;
+   KeptAddresses &operator=(const KeptAddresses &) = delete;
+
+   void release()
    {
       while (Block *const block = first) {
          first = block->next;
          ::operator delete(block);
       }
    }
-   KeptAddresses(const KeptAddresses &) = delete;
-   KeptAddresses &operator=(const KeptAddresses &) = delete;
+   // Whether the object with this handle is one of those which have gone.
+   bool has(HANDLE handle) const
+   {
+      for (const Block *block = first; block; block = block->next)
+         if (block == handle) return true;
+      return false;
+   }
 
    template<typename Object> void destroy(Object *object)
    {
@@ -256,7 +265,6 @@ struct QueuedSurface {
    UINT locks = 0;         // Outstanding ones.
    bool waiting = false;   // There is one, and it went into the queue.
    UINT stores = 0;        // Of a buffer, beyond the first.
-   const UINT number = next_number(); // No other has it, also not one which comes to the same address later.
    BYTE *newest = nullptr; // The one which it will have when the queue is empty.
    BYTE *spare = nullptr;  // Unused ones. Each begins with the address of the next.
    char apartToo[64];
@@ -268,11 +276,6 @@ struct QueuedSurface {
    QueuedSurface &operator=(const QueuedSurface &) = delete;
 
    static size_t bytes(UINT width) { return std::max<size_t>(width, sizeof(BYTE *)); }
-   static UINT next_number()
-   {
-      static std::atomic<UINT> last{0};
-      return last.fetch_add(1, std::memory_order_relaxed) + 1;
-   }
    void give_back(BYTE *store)
    {
       BYTE *next = returned.load(std::memory_order_relaxed);

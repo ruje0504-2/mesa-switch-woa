@@ -41,16 +41,22 @@ HRESULT check_fill(const Surface *res, const D3DDDIARG_COLORFILL *args);
  * thread, after finish() (see CallQueue) or on the way through it. Therefore
  * nothing is taken for granted here which was found out before record() or
  * finish() and may be different after a call from there. A surface may even be
- * gone, or another one have its address: it is looked up again. And what is
- * bound is taken from the driver after a call which did not wait.
+ * gone: it is looked up again. And what is bound is taken from the driver after
+ * a call which did not wait.
+ *
+ * All that the call on whose way this happens knows of an object is its handle,
+ * and so do those which wait: that is an address. What goes from the inside of
+ * another call keeps its memory until nothing is on its way any more, so no
+ * other object gets that address (KeptAddresses). The driver finds nothing
+ * there and refuses the call.
  *
  * If something goes or gets bound from the inside of a call that has waited,
  * that comes between calls which are written down already. No call waits after
- * that. Those which still do have handles of what is gone. No other object gets
- * such an address as long as they wait (KeptAddresses), so the driver finds
- * nothing there and refuses them. But one which was to bind it binds nothing,
- * and a draw which would now read memory of the application beside what it took
- * along is not made. The runtime hears of that as of any other late failure.
+ * that. Of those which still do, one which was to bind what is gone binds
+ * nothing, and a draw which would now read memory of the application beside what
+ * it took along is not made. The runtime hears of that as of any other late
+ * failure. A draw from there does not read such memory either: the application
+ * may have bound something else by now, which waits, and released that.
  *
  * What creates, destroys or locks something should only come that way on the
  * application's thread. As long as the worker makes calls the runtime merely
@@ -111,6 +117,7 @@ private:
    const void *vertices = nullptr, *userIndices = nullptr;
    UINT stride = 0, userIndexSize = 0;
    bool told = true;
+   std::atomic<bool> kept{false}; // There are addresses which no other object gets, see Caller::goes().
    uint32_t special = 0;
    UINT lockedBuffers = 0, lockedSurfaces = 0;
    size_t storeBytes = 0;
@@ -149,6 +156,7 @@ private:
       }
       ~Caller()
       {
+         if (m_first && __builtin_expect(q.kept.load(std::memory_order_relaxed), false)) q.release_addresses();
          if (m_by) q.mutex.leave(m_by);
          if (m_section) LeaveCriticalSection(&q.mutex.section);
       }
@@ -177,8 +185,14 @@ private:
          if (!result) q.calls.give_up();
          return result;
       }
-      /* Before something goes that a call may name. */
-      void goes() { q.device->addresses.keep = !keep_track(); }
+      /* Before something goes. Those which wait may name it, and so may the
+       * call from whose inside this one comes. */
+      void goes()
+      {
+         const bool named = !keep_track() || !m_first;
+         q.device->addresses.keep = named;
+         if (named) q.kept.store(true, std::memory_order_relaxed);
+      }
       /* Instead of finish(), before the driver binds something. True: what it
        * has afterwards, whoever may come in between, is what is bound. */
       bool settle()
@@ -200,6 +214,15 @@ private:
       DeviceDdiMutex::Grant *m_by = nullptr;
       bool m_first = false, m_section = false;
    };
+
+   /* At the end of a call which did not come from the inside of another one:
+    * if nothing waits nobody is left who could name what has gone. */
+   __attribute__((noinline)) void release_addresses()
+   {
+      if (!calls.idle()) return;
+      kept.store(false, std::memory_order_relaxed);
+      device->addresses.release();
+   }
 
    /* For the worker. When this returns the application's threads are outside
     * of all functions here, or the one inside waits for the turn and looks at
@@ -254,18 +277,19 @@ private:
    /* Whether what a call was to bind, which has waited and was refused, is gone.
     * For the runtime it was bound when it went, so now nothing is: what was there
     * before must not come back for the draws behind, which may have been written
-    * down without it. */
-   bool gone(HRESULT hr) const { return __builtin_expect(FAILED(hr), false) && calls.given_up(); }
-   template<typename Args> static constexpr bool binds = std::is_same_v<Args, D3DDDIARG_SETSTREAMSOURCE> || std::is_same_v<Args, D3DDDIARG_SETINDICES>;
-   void bind_nothing(const D3DDDIARG_SETSTREAMSOURCE &args)
+    * down without it. If it was refused for any other reason that stays, as it
+    * does without a queue. */
+   bool gone(HRESULT hr, HANDLE object) const { return __builtin_expect(FAILED(hr), false) && device->addresses.has(object); }
+   template<typename Args> void bind_nothing(HRESULT, const Args &) {}
+   void bind_nothing(HRESULT hr, const D3DDDIARG_SETSTREAMSOURCE &args)
    {
       const D3DDDIARG_SETSTREAMSOURCE nothing{args.Stream, nullptr, 0, 0};
-      direct.pfnSetStreamSource(device, &nothing);
+      if (gone(hr, args.hVertexBuffer)) direct.pfnSetStreamSource(device, &nothing);
    }
-   void bind_nothing(const D3DDDIARG_SETINDICES &)
+   void bind_nothing(HRESULT hr, const D3DDDIARG_SETINDICES &args)
    {
       const D3DDDIARG_SETINDICES nothing{nullptr, 0};
-      direct.pfnSetIndices(device, &nothing);
+      if (gone(hr, args.hIndexBuffer)) direct.pfnSetIndices(device, &nothing);
    }
 
    /* Calls which do not wait. */
@@ -314,9 +338,7 @@ private:
       {
          auto *q = static_cast<QueuedDevice *>(context);
          const auto &call = *static_cast<const Args *>(args);
-         [[maybe_unused]] const HRESULT hr = (q->direct.*member)(q->device, &call);
-         if constexpr (binds<Args>)
-            if (q->gone(hr)) q->bind_nothing(call);
+         q->bind_nothing((q->direct.*member)(q->device, &call), call);
       }
       static bool record(QueuedDevice *q, const Args *args)
       {
@@ -350,8 +372,9 @@ private:
       static void make(void *context, void *args)
       {
          auto *q = static_cast<QueuedDevice *>(context);
-         const HRESULT hr = (q->direct.*member)(q->device, *static_cast<const HANDLE *>(args));
-         if (q->gone(hr)) (q->direct.*member)(q->device, nullptr);
+         const HANDLE object = *static_cast<const HANDLE *>(args);
+         const HRESULT hr = (q->direct.*member)(q->device, object);
+         if (q->gone(hr, object)) (q->direct.*member)(q->device, nullptr);
       }
       static bool record(QueuedDevice *q, HANDLE object)
       {
@@ -437,8 +460,7 @@ private:
       auto *q = static_cast<QueuedDevice *>(context);
       const auto &call = *static_cast<const Texture *>(args);
       const HRESULT hr = q->direct.pfnSetTexture(q->device, call.stage, call.handle);
-      // Some it refuses for what they are. Those leave the former one.
-      if (q->gone(hr) && !find_surface(q->device, call.handle)) q->direct.pfnSetTexture(q->device, call.stage, nullptr);
+      if (q->gone(hr, call.handle)) q->direct.pfnSetTexture(q->device, call.stage, nullptr);
    }
    static HRESULT APIENTRY set_texture(HANDLE h, UINT stage, HANDLE handle)
    {
@@ -739,10 +761,14 @@ private:
    /* Whether a draw would read memory of the application as the driver has it
     * now, except for the vertices of the streams in `own`. It did not when it was
     * written down, but something may have been bound since from the inside of a
-    * call before it. Nobody knows whether that memory is still there. */
-   __attribute__((noinline)) bool reads_outside(bool indexed, uint32_t own = 0) const
+    * call before it. Nobody knows whether that memory is still there. That of a
+    * buffer is, but what it holds may have changed after the draw was written
+    * down: `buffers` is for that. */
+   __attribute__((noinline)) bool reads_outside(bool indexed, uint32_t own = 0, bool buffers = true) const
    {
-      const auto outside = [](const Surface *buffer, const BoundMemory &memory) { return memory.data || (buffer && buffer->external); };
+      const auto outside = [buffers](const Surface *buffer, const BoundMemory &memory) {
+         return memory.data || (buffers && buffer && buffer->external);
+      };
       if (indexed && outside(device->indexStream, bound_indices(device))) return true;
       for (uint32_t mask = bound_declaration(device).mask & ~own; mask; mask &= mask - 1) {
          const UINT stream = __builtin_ctz(mask);
@@ -787,6 +813,7 @@ private:
          }
          caller.finish();
          if (caller.settled()) q->tell_bindings();
+         else if (q->reads_outside(indexed, 0, false)) return q->result(D3DERR_INVALIDCALL);
          return q->result((q->direct.*member)(q->device, args, rest...));
       }
    };
@@ -1016,7 +1043,6 @@ private:
       }
       q->direct.pfnLock(q->device, &call.args);
    }
-   static Surface *numbered(Surface *surface, UINT number) { return surface && surface->queued.number == number ? surface : nullptr; }
    /* What a lock which went into the queue gets, and that there is one. */
    void lock_newest(QueuedSurface &buffer, D3DDDIARG_LOCK *args, UINT start)
    {
@@ -1033,7 +1059,7 @@ private:
       D3DDDI_LOCKFLAGS allowed{};
       allowed.RangeValid = allowed.WriteOnly = allowed.NoOverwrite = allowed.Discard = allowed.DoNotWait = 1;
       allowed.MightDrawFromLocked = res->mightDrawLocked;
-      const UINT width = res->queued.width, number = res->queued.number;
+      const UINT width = res->queued.width;
       if (!width || res->queued.locks || args->SubResourceIndex ||
           (flags.Value & ~allowed.Value) || flags.NoOverwrite == flags.Discard) return false;
       const UINT start = flags.RangeValid ? args->Range.Offset : 0, bytes = flags.RangeValid ? args->Range.Size : 0;
@@ -1042,9 +1068,9 @@ private:
       if (flags.Discard && !calls.idle() && !(store = take_store(res))) return false;
       auto *const lock = static_cast<Lock *>(calls.record(make_lock, sizeof(Lock)));
       if (!lock) {
-         // What the runtime did on the way through that is not known here.
+         // The runtime may have destroyed it on the way through that.
          if (!store) return false;
-         if (Surface *const still = numbered(find(args->hResource), number)) still->queued.keep(store);
+         if (find(args->hResource)) res->queued.keep(store);
          else delete[] store;
          return false;
       }
@@ -1238,6 +1264,7 @@ private:
          caller.finish();
          q->trace_counters();
          hr = q->direct.pfnDestroyDevice(q->device);
+         q->kept.store(false, std::memory_order_relaxed); // All of that was the device's.
       }
       q->calls.close(); // Which may be the end of `q`.
       return hr;
