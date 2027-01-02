@@ -526,6 +526,7 @@ mod tests {
     use std::panic::catch_unwind;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Barrier, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
 
     /// What the pools have from the process's heap, and whether it has more.
     pub(super) static BLOCKS_IN_USE: AtomicUsize = AtomicUsize::new(0);
@@ -762,6 +763,16 @@ mod tests {
     /// ThreadSanitizer sees if that is not enough.
     #[test]
     fn a_pool_goes_from_thread_to_thread() {
+        /// The turn of nobody: one of them has failed, so the other leaves.
+        const OVER: usize = usize::MAX;
+        struct Failure<'a>(&'a AtomicUsize);
+        impl Drop for Failure<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(OVER, Ordering::Relaxed);
+                }
+            }
+        }
         let Some(_alone) = alone() else { return };
         trim();
         let before = blocks_in_use();
@@ -772,11 +783,20 @@ mod tests {
             for own in 0..2 {
                 let (turn, pool) = (&turn, pool as usize);
                 threads.spawn(move || {
+                    let _failure = Failure(turn);
                     for round in (own..1000).step_by(2) {
-                        while turn.load(Ordering::Relaxed) != round
-                            || SPARE.load(Ordering::Relaxed).is_null()
-                        {
-                            std::hint::spin_loop();
+                        let begin = Instant::now();
+                        loop {
+                            let now = turn.load(Ordering::Relaxed);
+                            if now == OVER {
+                                return;
+                            }
+                            let spare = SPARE.load(Ordering::Relaxed);
+                            if now == round && !spare.is_null() {
+                                break;
+                            }
+                            assert!(begin.elapsed() < Duration::from_secs(60));
+                            std::thread::yield_now();
                         }
                         let scope = enter();
                         assert!(CURRENT.get() as usize == pool);
@@ -1049,18 +1069,33 @@ mod tests {
         assert!(pooled() && CURRENT.get() == pool);
     }
 
-    /// Whether there are pools or not.
+    /// Whether there are pools or not. If not, no other test has to wait.
     #[test]
     fn scopes_change_nothing() {
-        let scope = enter();
+        let _alone = alone();
+        let before = kept();
+        let outer = enter();
+        let inner = enter();
         let mut list = vec![1u8; 100];
-        let text = scope.outside(|| {
+        let text = outer.outside(|| {
             list.extend_from_slice(&[1; 100]);
-            String::from("text")
+            inner.outside(|| String::from("text"))
         });
-        drop(scope);
-        assert!(text == "text" && list.iter().all(|v| *v == 1));
-        assert!(list.len() == 200 && (!NO_SEGMENT || kept() == 0));
+        assert!(list.len() == 200 && list.iter().all(|v| *v == 1));
+        // The outer one ends first, and the next begins before the inner one
+        // is over.
+        let next = inner.outside(|| {
+            drop(list);
+            drop(outer);
+            enter()
+        });
+        let other = vec![2u8; 100];
+        drop(inner);
+        assert!(other.iter().all(|v| *v == 2));
+        drop(other);
+        drop(next);
+        assert!(text == "text" && kept() == before);
+        assert!(!NO_SEGMENT || before == 0);
     }
 
     #[test]
