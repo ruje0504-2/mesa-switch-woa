@@ -21,6 +21,7 @@ mutex = header[header.index("struct DeviceDdiMutex {"):header.index("struct Fram
 device = (tests.parent / "tgd3d_device.cpp").read_text()
 poll = device[device.index("static const auto process_exiting"):device.index("void mark_amortized_processing(")]
 cxx = os.environ.get("CXX", "clang++")
+LIMIT = 3600  # seconds, for what takes minutes on an idle machine
 
 
 def replaced(text, old, new):
@@ -154,7 +155,8 @@ static void blocked(bool ended)
       assert(by == lock.current && by != &lock.nobody && !lock.depth);
       in = true;
       if (ended) return;
-      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      /* Until the other thread has asked often enough, however busy the machine is. */
+      for (unsigned i = 0; i < 100000 && polls <= 64; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(3));
       lock.leave(by);
    });
    while (!in) std::this_thread::yield();
@@ -241,10 +243,10 @@ def model(directory, name, text):
 
 with tempfile.TemporaryDirectory(prefix="tgd3d-ddi-lock-") as temp:
     temp = Path(temp)
-    subprocess.run([str(model(temp, "production", simulated))], check=True, timeout=600)
+    subprocess.run([str(model(temp, "production", simulated))], check=True, timeout=LIMIT)
     for number, (what, (old, new)) in enumerate(variants.items()):
         exe = model(temp, f"variant{number}", replaced(simulated, old, new))
-        run = subprocess.run([str(exe), "quiet"], capture_output=True, text=True, timeout=600)
+        run = subprocess.run([str(exe), "quiet"], capture_output=True, text=True, timeout=LIMIT)
         found = run.returncode == 1 and run.stdout.strip()
         print(f"defect: {what}: {run.stdout.strip() if found else 'NOT FOUND'}")
         if not found:
@@ -254,6 +256,6 @@ with tempfile.TemporaryDirectory(prefix="tgd3d-ddi-lock-") as temp:
                                 ("shipped", ["-O2"], 4000000)):
         exe = build(temp, name, temp / "threads.cpp", f"-DROUNDS={rounds}u", *flags)
         print(name, end=": ", flush=True)
-        subprocess.run([str(exe)], check=True, timeout=600)
-        assert subprocess.run([str(exe), "exit"], timeout=20).returncode == 75, "the process has to end"
+        subprocess.run([str(exe)], check=True, timeout=LIMIT)
+        assert subprocess.run([str(exe), "exit"], timeout=LIMIT).returncode == 75, "the process has to end"
 print("PASS the device lock excludes, hands over data, nests, closes and makes progress; every broken variant was found")

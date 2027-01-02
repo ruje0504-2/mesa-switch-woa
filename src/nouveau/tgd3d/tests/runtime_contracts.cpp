@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 using namespace tgd3d;
+int program_fail_new_after(int count); /* contracts.cpp */
+long program_own_allocations();
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 
 static BYTE metadata[72], bytes[8192];
@@ -1025,6 +1027,28 @@ static UINT tiledErrors, tiledImages;
 static HRESULT tiledError;
 static PFN_vkAllocateMemory tiledImportBase;
 
+/* Makes or opens a resource with less memory each time than it needs, and then
+ * with enough. Without, it is an error of the call and nothing else. */
+template<typename Call, typename Gone>
+static void each_allocation(const Device &dev, Call &&call, Gone &&gone)
+{
+   /* Entries for what waits to be destroyed are kept for the next time. */
+   const auto live = [&] { return program_own_allocations() - long(dev.freeDeferred.size()); };
+   for (int count = 0;; ++count) {
+      const long before = live();
+      const unsigned held = allocations - deallocations;
+      bool escaped = false; tiledErrors = 0;
+      program_fail_new_after(count);
+      try { call(); } catch (const std::bad_alloc &) { escaped = true; }
+      const int left = program_fail_new_after(-1);
+      CHECK(!escaped && SUCCEEDED(dev.lost));
+      if (!tiledErrors) { CHECK(count); break; }
+      CHECK(tiledErrors == 1 && tiledError == E_OUTOFMEMORY && !left);
+      CHECK(!dev.resources && live() == before);
+      gone(held - (allocations - deallocations)); // the handles it has given back beyond those it has got
+   }
+}
+
 static void shared_tiled_contracts()
 {
    for (bool legacy9 : {false, true})
@@ -1103,7 +1127,9 @@ static void shared_tiled_contracts()
          CHECK(index(d) == 0 && a->hResource == rt_resource(0) && a->NumAllocations == 1);
          CHECK(a->PrivateDriverDataSize == 152 && a->pAllocationInfo2->PrivateDriverDataSize == sizeof(tiledAllocation));
          const auto data = (const BYTE *)a->pPrivateDriverData;
+         const int failing = program_fail_new_after(-1); // what is kept here is not the driver's
          tiledMetadata.assign(data, data + a->PrivateDriverDataSize);
+         program_fail_new_after(failing);
          memcpy(&tiledAllocation, a->pAllocationInfo2->pPrivateDriverData, sizeof(tiledAllocation));
          CHECK(tiledAllocation.version == TG_GPU_ALLOCATION_ABI &&
                tiledAllocation.flags == TG_GPU_ALLOCATION_CPU_VISIBLE && tiledAllocation.bytes == sizeof(bytes));
@@ -1121,7 +1147,8 @@ static void shared_tiled_contracts()
       if (displayable) desc.MiscFlags |= D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE;
       desc.BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE;
       desc.Format = format; desc.MipLevels = desc.SampleDesc.Count = 1; desc.ArraySize = 2;
-      table.pfnCreateResource({&producer}, &desc, {p}, {rt_resource(0)});
+      each_allocation(producer, [&] { table.pfnCreateResource({&producer}, &desc, {p}, {rt_resource(0)}); },
+                      [](unsigned closed) { CHECK(!closed && !owners[0] && !tiledImages && !tiledMapped[0]); });
       CHECK(!tiledErrors && p->tiledShared && p->arraySize == 2 && !p->pitch &&
             p->storage.externalShared && !p->storage.layoutReady && !p->storage.preinitialized);
       CHECK(p->storage.writtenAllocation == (displayable ? 0x160u : 0u));
@@ -1154,7 +1181,8 @@ static void shared_tiled_contracts()
       tiledMismatch = tiledFailBind = false; tiledErrors = 0;
       for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = (BYTE)(i * 29 + i / 17);
       std::vector<BYTE> expected(bytes, bytes + sizeof(bytes));
-      table.pfnOpenResource({&consumer}, &open, {c}, {rt_resource(1)});
+      each_allocation(consumer, [&] { table.pfnOpenResource({&consumer}, &open, {c}, {rt_resource(1)}); },
+                      [](unsigned closed) { CHECK(closed <= 1 && !owners[1] && tiledImages == 1 && !tiledMapped[1]); });
       CHECK(!tiledErrors && allocations == beforeAllocations && tiledImages == 2);
       CHECK(c->arraySize == 2 && c->maps.size() == 2 && c->format == format && !c->pitch &&
             c->storage.externalShared && c->storage.layoutReady && !c->storage.preinitialized);

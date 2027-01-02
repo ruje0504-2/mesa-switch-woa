@@ -647,11 +647,21 @@ void count_interfaces(const VkDeviceCreateInfo *info)
 
 /* ------------------------------------------------------------------ */
 
+/* A function from here, which the driver calls. */
+template<typename F, F function> struct Ours;
+template<typename R, typename... A, R (VKAPI_PTR *function)(A...)> struct Ours<R (VKAPI_PTR *)(A...), function> {
+   static R VKAPI_PTR call(A... a)
+   {
+      const Outside here;
+      return function(a...);
+   }
+};
+
 PFN_vkVoidFunction VKAPI_PTR get_device_proc_addr(VkDevice device, const char *name)
 {
 #define REPLACE(n, function) \
    if (!strcmp(name, "vk" #n)) \
-      return counted(name, reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_vk##n>(function)))
+      return counted(name, reinterpret_cast<PFN_vkVoidFunction>(Ours<PFN_vk##n, function>::call))
    REPLACE(CreateSemaphore, create_semaphore);
    REPLACE(DestroySemaphore, destroy_semaphore);
    REPLACE(ImportSemaphoreWin32HandleKHR, import_semaphore);
@@ -798,7 +808,7 @@ PFN_vkVoidFunction VKAPI_PTR get_instance_proc_addr(VkInstance i, const char *na
 {
 #define REPLACE(n, function) \
    if (!strcmp(name, "vk" #n)) \
-      return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_vk##n>(function))
+      return reinterpret_cast<PFN_vkVoidFunction>(Ours<PFN_vk##n, function>::call)
    REPLACE(CreateInstance, create_instance);
    REPLACE(EnumerateDeviceExtensionProperties, enumerate_extensions);
    REPLACE(GetPhysicalDeviceProperties2, get_properties);

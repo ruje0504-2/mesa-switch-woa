@@ -903,6 +903,7 @@ struct Fixture {
    }
    ~Fixture()
    {
+      queries_destroy(&dev);
       cmd_destroy(&dev);
       CHECK(!dev.native.next && !dev.native.end && !dev.gmWriter.cursor && !dev.commands.next); /* That memory is gone. */
       driver = nullptr;
@@ -2254,6 +2255,42 @@ void levels()
    }
    texture.imageType = VK_IMAGE_TYPE_2D;
    blit_destroy(&dev);
+}
+
+/* The application does not learn that there is no memory for the view of a
+ * level, and would go on with levels which nobody has made. So the device goes,
+ * which it is told of once. */
+void levels_without_memory()
+{
+   static HRESULT told;
+   static unsigned times;
+   for (const bool memory : {true, false}) {
+      Fixture f([](Device &dev) { dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { told = hr; ++times; }; });
+      Device &dev = f.dev;
+      dev.currentChunk = &f.uploads;
+      Image texture(f, 0, 16, 16, 3, 2);
+      View view;
+      view.dev = &dev; view.res = &texture;
+      view.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      view.formatFlags = format_info(view.format)->flags;
+      view.info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+      view.info.format = VK_FORMAT_R8G8B8A8_UNORM;
+      view.info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 3, 0, 2};
+      D3D10DDI_DEVICEFUNCS table = {};
+      resource_fill_table(&table);
+      times = 0;
+      f.nvk.no_view = !memory;
+      for (unsigned i = memory; i < 2; ++i) table.pfnGenMips(f.h, {&view});
+      if (memory) {
+         CHECK(!times && dev.stats.nativeBlits == 2 && SUCCEEDED(dev.lost));
+      } else {
+         CHECK(times == 1 && told == D3DDDIERR_DEVICEREMOVED && dev.lost == told && !dev.stats.nativeBlits && !dev.stats.otherBlits);
+         dev.lost = S_OK; /* as far as this fixture is concerned */
+      }
+      const Steps steps = f.nvk.run();
+      CHECK(!contains(steps, "CmdBlitImage") && contains(steps, draw(3, 2, 4 * 1)) == memory);
+      blit_destroy(&dev);
+   }
 }
 
 /* The draw behind a blit has all that it would have without: registers, what
@@ -4236,6 +4273,7 @@ void native_contracts()
       rectangles();
       blits();
       levels();
+      levels_without_memory();
       state_after_blits();
       refused_blits();
       queries();

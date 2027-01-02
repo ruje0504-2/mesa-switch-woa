@@ -107,6 +107,7 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    callbacks.pfnSetAsyncCallbacksCb = [](HANDLE h, BOOL allow) APIENTRY -> HRESULT { return static_cast<Device9 *>(h)->async.set(allow); };
    callbacks.pfnPresentCb = [](HANDLE h, D3DDDICB_PRESENT *args) APIENTRY -> HRESULT {
       auto *const device = static_cast<Device9 *>(h);
+      const Outside here;
       HOST_CHECK(args->hContext && !args->hSrcAllocation && !args->hDstAllocation);
       kernel_moment();
       context_runtime(args->hContext);
@@ -123,7 +124,11 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    args.pCallbacks = &callbacks;
    args.pDeviceFuncs = &ddi;
    args.Flags.AllowMultithreading = threads;
-   const HRESULT hr = tgd3d::legacy9_create_device(&adapter.state, &args);
+   HRESULT hr;
+   {
+      const Inside here;
+      hr = tgd3d::legacy9_create_device(&adapter.state, &args);
+   }
    if (FAILED(hr)) kernel_check_device(this);
    created(hr, "CreateDevice");
    handle = args.hDevice;
@@ -133,6 +138,7 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
    tgd3d::legacy9::install_query_functions(&plain);
    has_queue_ = ddi.pfnCreateQuery != plain.pfnCreateQuery;
 #endif
+   living_device = state();
    if (how) watch(*how);
    try {
       initialize();
@@ -144,7 +150,12 @@ Device9::Device9(Adapter &adapter, bool threads, const Watch *how)
 Device9::~Device9() { destroy(); }
 void Device9::destroy()
 {
-   const HRESULT hr = ddi.pfnDestroyDevice(handle);
+   living_device = nullptr;
+   HRESULT hr;
+   {
+      const Inside here;
+      hr = ddi.pfnDestroyDevice(handle);
+   }
    if (!trouble() || !removal(hr)) check(hr, "DestroyDevice");
    kernel_check_device(this);
 }
@@ -451,6 +462,7 @@ struct Device9::Watched<member, draw> {
 /* This never gets to the driver, and nothing else here makes such a call. */
 HRESULT APIENTRY Device9::waited(HANDLE h, const D3DDDIARG_WINFO *args)
 {
+   const Outside here;
    std::function<void()> *what = nullptr;
    memcpy(&what, args, sizeof(what));
    const std::unique_ptr<std::function<void()>> owner(what);

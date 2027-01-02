@@ -56,10 +56,15 @@ static bool failNextNew, countNewAfterSubmit;
 static unsigned newAfterSubmit;
 static bool countTextureAllocations;
 static unsigned textureAllocations;
-static thread_local int programFailNewAfter = -1;
+/* Compilers may take it that operator new looks at nothing. */
+static thread_local volatile int programFailNewAfter = -1;
 int program_fail_new_after(int count) { const int before = programFailNewAfter; programFailNewAfter = count; return before; }
 static std::atomic<long> liveAllocations;
 long program_live_allocations() { return liveAllocations; }
+/* The same for this thread alone. A thread which an earlier contract has done
+ * with may still be about to leave, and release something meanwhile. */
+static thread_local volatile long ownAllocations;
+long program_own_allocations() { return ownAllocations; }
 /* When this block is released the next one of that size comes to its place, as
  * any allocator may have it. That goes for this thread, and ends with null. */
 static thread_local struct { void *block; size_t bytes; bool left; } handedOn;
@@ -80,7 +85,7 @@ size_t program_block_bytes(void *block)
 }
 static void *hand_out(void *block, size_t bytes)
 {
-   ++liveAllocations;
+   ++liveAllocations; ownAllocations = ownAllocations + 1;
    handedOut.last[handedOut.next++ % std::size(handedOut.last)] = {block, bytes};
    return block;
 }
@@ -88,7 +93,7 @@ void shader_cache_fail_next_new() { failNextNew = true; }
 void *operator new(size_t bytes)
 {
    if (programFailNewAfter == 0) throw std::bad_alloc();
-   if (programFailNewAfter > 0) --programFailNewAfter;
+   if (programFailNewAfter > 0) programFailNewAfter = programFailNewAfter - 1;
    if (failNextNew) { failNextNew = false; throw std::bad_alloc(); }
    if (countNewAfterSubmit) ++newAfterSubmit;
    if (countTextureAllocations) ++textureAllocations;
@@ -118,7 +123,7 @@ void operator delete(void *p) noexcept
          ++shaderAllocationFrees;
       }
    }
-   if (p) --liveAllocations;
+   if (p) { --liveAllocations; ownAllocations = ownAllocations - 1; }
    if (p && p == handedOn.block && !handedOn.left) {
       handedOn.left = true;
       return;
@@ -253,8 +258,10 @@ static void displayable_write_batches()
       res.storage.writtenAllocation = 200 + i;
       auto &view = views[i]; view.dev = &dev; view.res = &res; view.type = ViewType::RTV;
       view.width = view.height = 32; view.layers = 1;
-      dev.pendingClears.push_back({&view, {}, VK_IMAGE_ASPECT_COLOR_BIT});
+      clear_view(&dev, &view, VK_IMAGE_ASPECT_COLOR_BIT, {});
    }
+   /* There is room for 32 of them. */
+   CHECK(dev.pendingClears.size() == 1 && dev.pendingClears[0].view == &views[32]);
    CHECK(flush(&dev, false) == S_OK && dev.pendingClears.empty() && !dev.writtenCount);
    CHECK(writtenBatches.size() == 3 && submissions == 3 && !cpuSignals && !cpuWaits);
    CHECK(writtenBatches[0].size() == 16 && writtenBatches[1].size() == 16 && writtenBatches[2].size() == 1);
@@ -1765,6 +1772,274 @@ static void retirement_oom_contract()
       cmd_destroy(&dev);
    }
    std::puts("PASS: retirement OOM reservation/fallback preserves ownership, seq/slice refs, retirement order and no DDI exception escape (CPU controls)");
+}
+
+/* An allocation of the driver which fails is an error of the call and never an
+ * exception: what has called cannot catch any. Each one of these fails once
+ * while resources, their views and those of Vulkan come into being. */
+static void memory_failure_contract()
+{
+   static struct { int images, buffers, memories, views, bufferViews, pools; uintptr_t serial; VkDeviceSize bytes; } alive;
+   const auto memory_device = [](Device &dev, Adapter &adapter) {
+      reset(); init_device(dev, &adapter); alive = {};
+      adapter.vk.caps.compute = true;
+      adapter.vk.caps.storageTexelAlignment = adapter.vk.caps.uniformTexelAlignment = adapter.vk.caps.counterAlignment = 16;
+      adapter.vk.caps.maxTexelBufferElements = 65536;
+      adapter.vk.vk.GetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties *out) VKAPI_CALL { *out = {~0u, ~0u, ~0u}; };
+      auto &memory = adapter.vk.caps.memory;
+      memory.memoryTypeCount = 1;
+      memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+#define OBJECT(name, type, count) \
+      dev.vk.Create##name = [](VkDevice, const Vk##name##CreateInfo *, const VkAllocationCallbacks *, type *out) VKAPI_CALL { \
+         ++alive.count; *out = handle<type>(0x1000 + ++alive.serial); return VK_SUCCESS; \
+      }; \
+      dev.vk.Destroy##name = [](VkDevice, type object, const VkAllocationCallbacks *) VKAPI_CALL { CHECK(object); --alive.count; }
+      OBJECT(Image, VkImage, images); OBJECT(ImageView, VkImageView, views); OBJECT(BufferView, VkBufferView, bufferViews);
+      OBJECT(DescriptorPool, VkDescriptorPool, pools); OBJECT(Buffer, VkBuffer, buffers);
+#undef OBJECT
+      dev.vk.CreateBuffer = [](VkDevice, const VkBufferCreateInfo *info, const VkAllocationCallbacks *, VkBuffer *out) VKAPI_CALL {
+         ++alive.buffers; alive.bytes = info->size; *out = handle<VkBuffer>(0x1000 + ++alive.serial); return VK_SUCCESS;
+      };
+      dev.vk.GetBufferMemoryRequirements = [](VkDevice, VkBuffer, VkMemoryRequirements *out) VKAPI_CALL { *out = {alive.bytes, 256, 1}; };
+      dev.vk.GetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements *out) VKAPI_CALL { *out = {65536, 256, 1}; };
+      /* Not from where the driver gets its own. */
+      dev.vk.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *, VkDeviceMemory *out) VKAPI_CALL {
+         void *bytes = std::calloc(1, size_t(info->allocationSize)); CHECK(bytes);
+         ++alive.memories; *out = handle<VkDeviceMemory>(uintptr_t(bytes)); return VK_SUCCESS;
+      };
+      dev.vk.MapMemory = [](VkDevice, VkDeviceMemory memory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void **out) VKAPI_CALL {
+         *out = (void *)(uintptr_t)memory; return VK_SUCCESS;
+      };
+      dev.vk.FreeMemory = [](VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks *) VKAPI_CALL {
+         CHECK(memory); --alive.memories; std::free((void *)(uintptr_t)memory);
+      };
+   };
+   const auto nothing_left = [] {
+      return !alive.images && !alive.buffers && !alive.memories && !alive.views && !alive.bufferViews && !alive.pools;
+   };
+   /* Whether an exception came out of the driver. `left` allocations work, after
+    * that none does; what is left of them afterwards. */
+   const auto escapes = [](int &left, auto &&call) {
+      bool escaped = false;
+      program_fail_new_after(left);
+      try { call(); } catch (const std::bad_alloc &) { escaped = true; }
+      left = program_fail_new_after(-1);
+      return escaped;
+   };
+
+   struct Kind {
+      D3D10DDIRESOURCE_TYPE dimension; UINT usage, bind, cpu, misc; DXGI_FORMAT format;
+      UINT width, mips, layers, stride; bool filled;
+      DXGI_FORMAT read, unordered, target, depth; /* of the views it gets, one for each way to bind it */
+   };
+   constexpr DXGI_FORMAT none = DXGI_FORMAT_UNKNOWN;
+   static const Kind kinds[] = {
+      {D3D10DDIRESOURCE_BUFFER, D3D10_DDI_USAGE_DYNAMIC, D3D10_DDI_BIND_CONSTANT_BUFFER, D3D10_DDI_CPU_ACCESS_WRITE, 0, none,
+       256, 1, 1, 0, false, none, none, none, none},
+      {D3D10DDIRESOURCE_BUFFER, D3D10_DDI_USAGE_DEFAULT, D3D10_DDI_BIND_SHADER_RESOURCE | D3D11_DDI_BIND_UNORDERED_ACCESS, 0, 0, none,
+       4096, 1, 1, 0, true, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, none, none},
+      {D3D10DDIRESOURCE_BUFFER, D3D10_DDI_USAGE_DEFAULT, D3D10_DDI_BIND_SHADER_RESOURCE | D3D11_DDI_BIND_UNORDERED_ACCESS, 0,
+       D3D11_DDI_RESOURCE_MISC_BUFFER_STRUCTURED, none, 4096, 1, 1, 16, false, none, none, none, none},
+      {D3D10DDIRESOURCE_TEXTURE2D, D3D10_DDI_USAGE_STAGING, 0, D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE, 0,
+       DXGI_FORMAT_R8G8B8A8_UNORM, 64, 3, 2, 0, true, none, none, none, none},
+      {D3D10DDIRESOURCE_TEXTURE2D, D3D10_DDI_USAGE_DEFAULT,
+       D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE | D3D11_DDI_BIND_UNORDERED_ACCESS, 0, 0,
+       DXGI_FORMAT_R8G8B8A8_TYPELESS, 64, 3, 2, 0, false, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM,
+       DXGI_FORMAT_R8G8B8A8_UNORM, none},
+      {D3D10DDIRESOURCE_TEXTURE2D, D3D10_DDI_USAGE_DEFAULT, D3D10_DDI_BIND_DEPTH_STENCIL | D3D10_DDI_BIND_SHADER_RESOURCE, 0, 0,
+       DXGI_FORMAT_R32_TYPELESS, 64, 1, 1, 0, false, DXGI_FORMAT_R32_FLOAT, none, none, DXGI_FORMAT_D32_FLOAT},
+      {D3D10DDIRESOURCE_TEXTURE2D, D3D10_DDI_USAGE_DEFAULT, D3D10_DDI_BIND_SHADER_RESOURCE, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM,
+       64, 3, 2, 0, true, DXGI_FORMAT_R8G8B8A8_UNORM, none, none, none},
+      {D3D10DDIRESOURCE_TEXTURE2D, D3D10_DDI_USAGE_STAGING, 0, D3D10_DDI_CPU_ACCESS_READ | D3D10_DDI_CPU_ACCESS_WRITE, 0,
+       DXGI_FORMAT_NV12, 32, 1, 2, 0, true, none, none, none, none},
+   };
+   static BYTE texels[64 * 64 * 4];
+   unsigned failures = 0, kind_failures[std::size(kinds)] = {};
+   for (const Kind &kind : kinds) for (int allocations = 0;; ++allocations) {
+      const long before = program_own_allocations();
+      int left = allocations;
+      {
+         Adapter adapter; Device dev; memory_device(dev, adapter);
+         if (kind.format == DXGI_FORMAT_NV12) {
+            adapter.videoEnabled = true; adapter.videoFirmware.resize(128000);
+            dev.interfaceVersion = D3D11_1_DDI_INTERFACE_VERSION;
+         }
+         D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+         const D3D10DDI_HDEVICE h = {&dev};
+         /* One call. If it has to fail nothing but the error is left of it, and
+          * it works as soon as there is memory. */
+         const auto make = [&](auto &&create) {
+            Resource *const resources = dev.resources; const size_t views = dev.views.size();
+            const auto made = alive;
+            CHECK(!escapes(left, create) && SUCCEEDED(dev.lost));
+            if (!setErrorCalls) return;
+            CHECK(setErrorCalls == 1 && lastError == E_OUTOFMEMORY && !left);
+            CHECK(dev.resources == resources && dev.views.size() == views && alive.images == made.images &&
+                  alive.views == made.views && alive.bufferViews == made.bufferViews);
+            setErrorCalls = 0; left = -1;
+            ++failures; ++kind_failures[&kind - kinds];
+            create();
+            CHECK(!setErrorCalls && SUCCEEDED(dev.lost));
+         };
+         D3D10DDI_MIPINFO mips[3];
+         const bool buffer = kind.dimension == D3D10DDIRESOURCE_BUFFER;
+         for (UINT i = 0; i < 3; ++i) {
+            const UINT size = kind.width >> i, height = buffer ? 1 : size;
+            mips[i] = {size, height, 1, size, height, 1};
+         }
+         D3D10_DDIARG_SUBRESOURCE_UP data[6];
+         for (auto &one : data) one = {texels, 64 * 4, sizeof(texels)};
+         D3D11DDIARG_CREATERESOURCE desc = {};
+         desc.pMipInfoList = mips; desc.ResourceDimension = kind.dimension; desc.Usage = kind.usage; desc.BindFlags = kind.bind;
+         desc.MapFlags = kind.cpu; desc.MiscFlags = kind.misc; desc.Format = kind.format; desc.SampleDesc.Count = 1;
+         desc.MipLevels = kind.mips; desc.ArraySize = kind.layers; desc.ByteStride = kind.stride;
+         desc.pInitialDataUP = kind.filled ? data : nullptr;
+         alignas(Resource) BYTE resource[sizeof(Resource)];
+         alignas(View) BYTE views[4][sizeof(View)];
+         const D3D10DDI_HRESOURCE target = {resource};
+         make([&] { table.pfnCreateResource(h, &desc, target, {}); });
+         const bool has[] = {(kind.bind & D3D10_DDI_BIND_SHADER_RESOURCE) != 0, (kind.bind & D3D11_DDI_BIND_UNORDERED_ACCESS) != 0,
+                             (kind.bind & D3D10_DDI_BIND_RENDER_TARGET) != 0, (kind.bind & D3D10_DDI_BIND_DEPTH_STENCIL) != 0};
+         const UINT elements = kind.width / (kind.stride ? kind.stride : 4);
+         if (has[0]) {
+            D3D11DDIARG_CREATESHADERRESOURCEVIEW view = {};
+            view.hDrvResource = target; view.Format = kind.read; view.ResourceDimension = kind.dimension;
+            if (buffer) view.Buffer.NumElements = elements; else view.Tex2D = {0, 0, kind.mips, kind.layers};
+            make([&] { table.pfnCreateShaderResourceView(h, &view, {views[0]}, {}); });
+         }
+         if (has[1]) {
+            D3D11DDIARG_CREATEUNORDEREDACCESSVIEW view = {};
+            view.hDrvResource = target; view.Format = kind.unordered; view.ResourceDimension = kind.dimension;
+            if (buffer) view.Buffer = {0, elements, kind.stride ? UINT(D3D11_DDI_BUFFER_UAV_FLAG_COUNTER) : 0};
+            else view.Tex2D = {0, 0, kind.layers};
+            make([&] { table.pfnCreateUnorderedAccessView(h, &view, {views[1]}, {}); });
+         }
+         if (has[2]) {
+            D3D10DDIARG_CREATERENDERTARGETVIEW view = {};
+            view.hDrvResource = target; view.Format = kind.target; view.ResourceDimension = kind.dimension;
+            view.Tex2D = {1, 0, kind.layers};
+            make([&] { table.pfnCreateRenderTargetView(h, &view, {views[2]}, {}); });
+         }
+         if (has[3]) {
+            D3D11DDIARG_CREATEDEPTHSTENCILVIEW view = {};
+            view.hDrvResource = target; view.Format = kind.depth; view.ResourceDimension = kind.dimension;
+            view.Tex2D = {0, 0, kind.layers};
+            make([&] { table.pfnCreateDepthStencilView(h, &view, {views[3]}, {}); });
+         }
+         for (unsigned i = 0; i < 4; ++i)
+            if (has[i] && !buffer) make([&] { view_get(reinterpret_cast<View *>(views[i])); });
+         CHECK(dev.views.size() == unsigned(has[0] + has[1] + has[2] + has[3]) && dev.resources);
+         CHECK(buffer || alive.views == int(dev.views.size()));
+         /* They go without any. */
+         int no = 0;
+         CHECK(!escapes(no, [&] {
+            if (has[0]) table.pfnDestroyShaderResourceView(h, {views[0]});
+            if (has[1]) table.pfnDestroyUnorderedAccessView(h, {views[1]});
+            if (has[2]) table.pfnDestroyRenderTargetView(h, {views[2]});
+            if (has[3]) table.pfnDestroyDepthStencilView(h, {views[3]});
+            table.pfnDestroyResource(h, target);
+         }));
+         CHECK(!setErrorCalls && SUCCEEDED(dev.lost) && dev.views.empty() && !dev.resources);
+         completedValue = dev.recordingSeq(); retire(&dev, true);
+         upload_destroy(&dev); cmd_destroy(&dev);
+         CHECK(nothing_left());
+      }
+      CHECK(program_own_allocations() == before);
+      if (left > 0) break; /* more than all of them need */
+   }
+   for (const unsigned one : kind_failures) CHECK(one);
+
+   /* Clears wait for the next pass of their view without any memory. */
+   static struct { unsigned passes; VkImageView view[40]; VkClearValue value[40]; bool depth[40]; } seen;
+   for (const bool memory : {true, false}) {
+      Adapter adapter; Device dev; memory_device(dev, adapter); seen = {};
+      D3D11_1DDI_DEVICEFUNCS table = {}; device_fill_table11(&table);
+      const D3D10DDI_HDEVICE h = {&dev};
+      dev.vk.CreateImageView = [](VkDevice, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *, VkImageView *out) VKAPI_CALL -> VkResult {
+         *out = (VkImageView)info->image; return VK_SUCCESS;
+      };
+      dev.vk.CmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo *info) VKAPI_CALL {
+         CHECK(seen.passes < 40);
+         const auto *color = info->colorAttachmentCount ? info->pColorAttachments : nullptr;
+         const auto &one = color && color->imageView ? *color : *info->pDepthAttachment;
+         CHECK(one.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+         seen.depth[seen.passes] = &one != color; seen.view[seen.passes] = one.imageView; seen.value[seen.passes++] = one.clearValue;
+      };
+      enum { COUNT = PendingClears::ROOM + 1 };
+      Resource resources[COUNT]; View views[COUNT];
+      for (unsigned i = 0; i < COUNT; ++i) {
+         auto &res = resources[i]; res.dev = &dev; res.kind = ResKind::Image; res.imageType = VK_IMAGE_TYPE_2D;
+         res.storage.image = handle<VkImage>(0x2000 + i); res.storage.layoutReady = true;
+         auto &view = views[i]; view.dev = &dev; view.res = &res; view.width = view.height = 32; view.layers = 1;
+         const bool depth = i % 4 == 3;
+         view.type = depth ? ViewType::DSV : ViewType::RTV;
+         view.format = depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+         view.formatFlags = format_info(view.format)->flags;
+         view.info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+         view.info.format = depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+         view.info.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
+      }
+      const auto clear = [&](unsigned i) {
+         const float value = float(i) / 64;
+         FLOAT color[4] = {value, 0, 0, 1};
+         const RECT around[] = {{0, 0, 32, 32}};
+         switch (i % 4) {
+         case 0: table.pfnClearRenderTargetView(h, {&views[i]}, color); break;
+         case 1: table.pfnClearView(h, D3D10DDI_HT_RENDERTARGETVIEW, &views[i], color, nullptr, 0); break;
+         case 2: table.pfnClearView(h, D3D10DDI_HT_RENDERTARGETVIEW, &views[i], color, around, 1); break;
+         case 3: table.pfnClearDepthStencilView(h, {&views[i]}, D3D10_DDI_CLEAR_DEPTH, value, 0); break;
+         }
+      };
+      int no = 0;
+      CHECK(!escapes(no, [&] { for (unsigned i = 0; i + 1 < COUNT; ++i) clear(i); }));
+      CHECK(!setErrorCalls && dev.pendingClears.size() == COUNT - 1 && dev.pendingClears.full() && !dev.cmdHasWork && !seen.passes);
+      /* There is no more room. They happen now, or the device is gone. */
+      no = memory ? -1 : 0;
+      CHECK(!escapes(no, [&] { clear(COUNT - 1); }));
+      if (memory) {
+         CHECK(!setErrorCalls && dev.pendingClears.size() == 1 && seen.passes == COUNT - 1);
+         flush_pending_clears(&dev, nullptr);
+         CHECK(!setErrorCalls && dev.pendingClears.empty() && seen.passes == COUNT);
+         for (unsigned i = 0; i < COUNT; ++i) {
+            const bool depth = i % 4 == 3; const float value = float(i) / 64;
+            CHECK(seen.view[i] == (VkImageView)resources[i].storage.image && seen.depth[i] == depth &&
+                  (depth ? seen.value[i].depthStencil.depth : seen.value[i].color.float32[0]) == value);
+         }
+      } else {
+         CHECK(setErrorCalls && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && !seen.passes);
+      }
+      for (auto &res : resources) res.storage = {};
+      for (auto &view : views) for (auto &entry : view.cache) entry = {};
+      dev.pendingClears.clear();
+      completedValue = dev.recordingSeq(); retire(&dev, true); cmd_destroy(&dev);
+   }
+
+   /* A descriptor pool which cannot be noted goes again. */
+   {
+      Adapter adapter; Device dev; memory_device(dev, adapter);
+      int no = 0; VkDescriptorSet set = handle<VkDescriptorSet>(1);
+      CHECK(!escapes(no, [&] { set = descriptor_set_alloc(&dev, 0); }));
+      CHECK(!set && setErrorCalls == 1 && lastError == E_OUTOFMEMORY && SUCCEEDED(dev.lost) && dev.framePools.empty() && nothing_left());
+      dev.vk.AllocateDescriptorSets = [](VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *out) VKAPI_CALL {
+         *out = handle<VkDescriptorSet>(300); return VK_SUCCESS;
+      };
+      CHECK(descriptor_set_alloc(&dev, 0) == handle<VkDescriptorSet>(300) && setErrorCalls == 1 && dev.framePools.size() == 1 && alive.pools == 1);
+      cmd_destroy(&dev);
+      CHECK(nothing_left());
+   }
+
+   /* So does a command buffer which Vulkan has no memory to begin. */
+   {
+      Adapter adapter; Device dev; memory_device(dev, adapter);
+      dev.vk.BeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo *) VKAPI_CALL { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+      int no = 0; bool began = true;
+      CHECK(!escapes(no, [&] { began = cmd_begin(&dev); }));
+      CHECK(!began && !dev.cmd && setErrorCalls == 1 && lastError == D3DDDIERR_DEVICEREMOVED && FAILED(dev.lost) && dev.freeCommands.empty());
+      cmd_destroy(&dev);
+   }
+   std::printf("PASS: %u allocations fail once while buffers, textures and their views are made: no exception, one error, nothing left, and then it works; "
+               "%u clears wait without any (CPU control)\n", failures, unsigned(PendingClears::ROOM));
 }
 
 static void recording_and_frame_boundaries()
@@ -7245,6 +7520,7 @@ int main(int argc, char **argv)
    clear_view_contract();
    device_error_contract();
    device_creation_contract();
+   memory_failure_contract();
    rotated_views(); lost_rotation_contract(); view_lifetime_contract(); bound_views_contract(); graphics_storage_layout(); state_rebind_contract(); descriptor_contract(); descriptor_scratch_contract(); direct_binding_contract(); gm20b_draw_contract(); gm20b_request::contract(); native_contracts(); repeated_draw_contract(); input_buffers_contract(); draw_error_contract(); empty_box_contract();
    packed_raster_contract(); immutable_raster_contract(); immutable_depth_contract(); immutable_blend_contract(); packed_additional_contract(); indirect_draw_contract(); readonly_depth_contract(); readonly_depth_contract(true); sampled_depth_contract(); sampled_depth_contract(true);
    color_tir_contract();

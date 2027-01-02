@@ -10,20 +10,32 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <tuple>
 #include <utility>
 
-/* See memory_fail(). */
+/* See memory_fail(). With std::nothrow only the driver allocates something.
+ * Of the others those are its which it makes itself: not in what it calls, nor
+ * in a library, like NVK with what stands for its kernel. */
+extern "C" const char __executable_start, etext;
+static void *allocate(size_t bytes, const void *caller)
+{
+   const auto at = static_cast<const char *>(caller);
+   if (at >= &__executable_start && at < &etext && host::in_driver() && host::memory_moment()) throw std::bad_alloc();
+   if (void *const memory = malloc(bytes ? bytes : 1)) return memory;
+   throw std::bad_alloc();
+}
+void *operator new(size_t bytes) { return allocate(bytes, __builtin_return_address(0)); }
+void *operator new[](size_t bytes) { return allocate(bytes, __builtin_return_address(0)); }
 void *operator new(size_t bytes, const std::nothrow_t &) noexcept
 {
-   if (host::memory_moment()) return nullptr;
-   try { return ::operator new(bytes); } catch (const std::bad_alloc &) { return nullptr; }
+   return host::memory_moment() ? nullptr : malloc(bytes ? bytes : 1);
 }
-void *operator new[](size_t bytes, const std::nothrow_t &) noexcept
-{
-   if (host::memory_moment()) return nullptr;
-   try { return ::operator new[](bytes); } catch (const std::bad_alloc &) { return nullptr; }
-}
+void *operator new[](size_t bytes, const std::nothrow_t &none) noexcept { return ::operator new(bytes, none); }
+void operator delete(void *memory) noexcept { free(memory); }
+void operator delete(void *memory, size_t) noexcept { free(memory); }
+void operator delete[](void *memory) noexcept { free(memory); }
+void operator delete[](void *memory, size_t) noexcept { free(memory); }
 
 namespace host {
 
@@ -97,10 +109,11 @@ StreamCheck::found(const char *format, va_list args)
 {
    if (failed_.exchange(true))
       return;
-   char text[500];
-   const int prefix = snprintf(text, sizeof(text), "seed %u%s%s, draw %" PRIu64 " (of %u recorded): ", seed_,
-                               flushing_ ? " flushing" : "", kernel_gone() ? " without a GPU" : "", executed_.load(),
-                               draws_.load());
+   char text[500], shortage[40] = "";
+   if (shortage_now_) snprintf(shortage, sizeof(shortage), ", shortage %" PRIu64, shortage_now_);
+   const int prefix = snprintf(text, sizeof(text), "seed %u%s%s%s, draw %" PRIu64 " (of %u recorded): ", seed_,
+                               flushing_ ? " flushing" : "", kernel_gone() ? " without a GPU" : "", shortage,
+                               executed_.load(), draws_.load());
    vsnprintf(text + prefix, sizeof(text) - prefix, format, args);
    error_ = text;
 }
@@ -144,6 +157,7 @@ StreamCheck::log(const char *format, ...)
 void
 StreamCheck::exec(void *data, uint32_t, const nvk_stream_push *pushes, uint32_t count)
 {
+   const Outside here;
    auto *self = static_cast<StreamCheck *>(data);
    /* The kernel copies the stream when it is submitted. Only data the driver
     * marks for a late fetch is still read from its memory. */
@@ -1339,7 +1353,8 @@ StreamCheck::lose_passes(unsigned seed, const std::function<void()> &pass)
    KernelCounters kernel = kernel_counters;
    losing_ = true;
    for (const bool flushing : {false, true}) {
-      uint64_t moments = 0, asked = 0;
+      uint64_t moments = 0;
+      std::vector<uint32_t> places;
       const auto run = [&] {
          begin_pass(seed, flushing);
          refused_ = kernel_counters.refused;
@@ -1350,24 +1365,34 @@ StreamCheck::lose_passes(unsigned seed, const std::function<void()> &pass)
          }
          shortage_.all += memory_failed();
          moments = kernel_moments();
-         asked = memory_moments();
          kernel_return();
          end_pass();
       };
       const uint64_t removals = (uint64_t(removals_) + !flushing) / 2, shortages = (uint64_t(shortages_) + !flushing) / 2;
       if (!(removals + shortages) || failed())
          continue;
+      memory_places = &places;
       run(); /* there are as many as in this one, if nothing happens */
-      const auto again = [&](uint64_t runs, uint64_t all, void (*happens)(uint64_t after)) {
-         const uint64_t wanted = std::min(runs, all), step = wanted ? all / wanted : 1;
-         for (uint64_t i = 0; i < wanted && !failed(); i++) {
-            happens(i * all / wanted + seed * 7919 % step);
-            run();
-         }
-      };
-      const uint64_t allocations = asked;
-      again(removals, moments, kernel_remove);
-      again(shortages, allocations, memory_fail);
+      memory_places = nullptr;
+      const uint64_t wanted = std::min(removals, moments), step = wanted ? moments / wanted : 1, all = moments;
+      for (uint64_t i = 0; i < wanted && !failed(); i++) {
+         kernel_remove(i * all / wanted + seed * 7919 % step);
+         run();
+      }
+      /* Each time it is another function which gets no memory: most allocations
+       * are the compiler's, and they would hide those which are made rarely. */
+      std::map<uint32_t, std::vector<uint32_t>> from;
+      for (uint32_t i = 0; i < places.size(); i++) from[places[i]].push_back(i);
+      std::vector<const std::vector<uint32_t> *> asking;
+      for (const auto &f : from) asking.push_back(&f.second);
+      for (uint64_t i = 0; i < std::min<uint64_t>(shortages, places.size()) && !failed(); i++) {
+         if (++shortages_made_ < first_shortage_) continue;
+         const auto &asked = *asking[(seed * shortages + i) % asking.size()];
+         shortage_now_ = shortages_made_;
+         memory_fail(asked[(seed * 7919 + i * 104729) % asked.size()]);
+         run();
+      }
+      shortage_now_ = 0;
    }
    losing_ = false;
    /* What main() demands at the end is meant for the other passes. */
@@ -1418,13 +1443,13 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    unsigned first = 1, last = 10, operations = 1000;
    if (argc < 3 || (argc > 3 && !positive(argv[3], last)) || (argc > 4 && !positive(argv[4], operations))) {
       fprintf(stderr, "usage: %s <driver> <log> [last-seed] [operations] [from:SEED] [without-queries] [with-threads] "
-              "[with-worker] [with-removal[:N]] [with-shortage[:N]] [bind:N|constant:N|state:N]\n",
+              "[with-worker] [with-removal[:N]] [with-shortage[:N]] [from-shortage:NUMBER] [bind:N|constant:N|state:N]\n",
               argv[0]);
       return 2;
    }
    StreamFault fault;
    bool queries = true, have_first = false;
-   unsigned removals = 0, shortages = 0;
+   unsigned removals = 0, shortages = 0, first_shortage = 1;
    for (int i = 5; i < argc; i++) {
       if (!strcmp(argv[i], "without-queries")) {
          queries = false;
@@ -1440,6 +1465,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
       } else if (!strcmp(argv[i], "with-shortage")) {
          shortages = 20;
       } else if (!strncmp(argv[i], "with-shortage:", 14) && positive(argv[i] + 14, shortages)) {
+      } else if (!strncmp(argv[i], "from-shortage:", 14) && positive(argv[i] + 14, first_shortage)) {
       } else if (!strncmp(argv[i], "from:", 5)) {
          if (have_first || !positive(argv[i] + 5, first) || first > last) {
             fprintf(stderr, "expected one starting seed in [1, %u], got %s\n", last, argv[i]);
@@ -1456,13 +1482,31 @@ StreamCheck::main(int argc, char **argv, const Create &create)
    config.library = argv[1];
    config.listings = config.objects = true;
    vulkan_configure(config);
-   Adapter adapter;
+   std::optional<Adapter> adapter;
    const auto check = create(argv[2], fault);
    check->with_queries_ = queries;
    check->removals_ = removals;
    check->shortages_ = shortages;
+   check->first_shortage_ = first_shortage;
+   /* What calls the driver has no C++ exceptions. */
+   static StreamCheck *at_work;
+   at_work = check.get();
+   std::set_terminate([] {
+      const char *what = "an exception which nobody expects";
+      try {
+         if (const auto thrown = std::current_exception()) std::rethrow_exception(thrown);
+      } catch (const std::bad_alloc &) {
+         what = "std::bad_alloc leaves the driver";
+      } catch (...) {
+      }
+      at_work->wrong("%s", what);
+      fprintf(stderr, "FAIL: %s\n", at_work->error_.c_str());
+      abort();
+   });
+   const unsigned openings = shortages ? Adapter::without_memory() : 0;
+   adapter.emplace();
    for (uint64_t seed = first; seed <= last && !check->failed(); seed++)
-      check->run(adapter, unsigned(seed), operations);
+      check->run(*adapter, unsigned(seed), operations);
 
    if (!check->failed())
       check->finish();
@@ -1509,7 +1553,7 @@ StreamCheck::main(int argc, char **argv, const Create &create)
              check->removed_, check->early_, kernel_counters.refused);
    if (shortages)
       printf("there was no memory for the driver %" PRIu64 " times: it gave up the device %" PRIu64 " times, and had a call fail %" PRIu64
-             " times\n", check->shortage_.all, check->shortage_.lost, check->shortage_.denied);
+             " times; an adapter needs some %u times\n", check->shortage_.all, check->shortage_.lost, check->shortage_.denied, openings);
    printf("shaders of draws with direct bindings %" PRIu64 ", without a handle %" PRIu64 "; of UAM %" PRIu64 ", without a handle %" PRIu64
           "\n", check->shaders_[0].all, check->shaders_[0].bare, check->shaders_[1].all, check->shaders_[1].bare);
    printf("fault points: bind %" PRIu64 ", constant %" PRIu64 ", state %" PRIu64 "\n",

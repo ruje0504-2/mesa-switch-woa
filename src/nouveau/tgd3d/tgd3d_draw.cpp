@@ -202,7 +202,12 @@ VkDescriptorSet alloc_descriptor_snapshot(Device *dev, VkDescriptorSetLayout lay
             return VK_NULL_HANDLE;
          }
       }
-      dev->framePools.push_back(pool);
+      try {
+         dev->framePools.push_back(pool);
+      } catch (const std::bad_alloc &) {
+         dev->vk.DestroyDescriptorPool(dev->vkdev, pool, nullptr);
+         break;
+      }
    }
    TG_ERROR(dev, E_OUTOFMEMORY);
    return VK_NULL_HANDLE;
@@ -932,7 +937,7 @@ static bool begin_rendering(Device *dev, bool hasStorageOutput)
          info->clearValue = clear.value;
          clear.aspects &= ~aspect;
          if (!clear.aspects)
-            dev->pendingClears.erase(dev->pendingClears.begin() + c);
+            dev->pendingClears.erase(&clear);
          return;
       }
    };
@@ -2075,6 +2080,8 @@ void clear_view(Device *dev, View *view, VkImageAspectFlags aspects, const VkCle
          break;
       }
    }
+   if (dev->pendingClears.full())
+      flush_pending_clears(dev, nullptr);
    dev->pendingClears.push_back({view, value, aspects});
 }
 

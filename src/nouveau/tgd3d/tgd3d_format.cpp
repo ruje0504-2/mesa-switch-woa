@@ -11,7 +11,7 @@ namespace tgd3d {
 
 #define U VK_FORMAT_UNDEFINED
 #define T FMT_TYPELESS
-static const struct { DXGI_FORMAT dxgi; FormatInfo info; } table[] = {
+static constexpr struct { DXGI_FORMAT dxgi; FormatInfo info; } table[] = {
    {DXGI_FORMAT_NV12, {U, U, 1, FMT_NO_VIEW | FMT_NV12, 0}},
    {DXGI_FORMAT_R32G32B32A32_TYPELESS, {VK_FORMAT_R32G32B32A32_SFLOAT, U, 16, T, 1}},
    {DXGI_FORMAT_R32G32B32A32_FLOAT, {VK_FORMAT_R32G32B32A32_SFLOAT, U, 16, 0, 1}},
@@ -107,6 +107,18 @@ static const struct { DXGI_FORMAT dxgi; FormatInfo info; } table[] = {
 };
 #undef U
 #undef T
+
+static constexpr unsigned largest_family()
+{
+   unsigned most = 0;
+   for (const auto &entry : table) {
+      unsigned members = 0;
+      for (const auto &other : table) members += other.info.family == entry.info.family;
+      if (entry.info.family && members > most) most = members;
+   }
+   return most;
+}
+static_assert(largest_family() <= FAMILY_FORMATS);
 
 const FormatInfo *format_info(DXGI_FORMAT format)
 {

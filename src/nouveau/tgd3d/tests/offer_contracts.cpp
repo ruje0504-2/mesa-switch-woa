@@ -410,7 +410,7 @@ static void residency_use_contracts()
       }
       dev.lost = S_OK; dev.submitted = s.render; retire(&dev, true);
       CHECK(!dev.usedAbsent && !dev.resources && s.allocations.empty() && s.memory.empty() && !s.renderWaits);
-      cmd_destroy(&dev); runtime_device_destroy(&dev);
+      upload_destroy(&dev); cmd_destroy(&dev); runtime_device_destroy(&dev);
    }
    std::puts("PASS: a submission restores exactly the evicted allocations it uses, including replaced ones, and fails on offered or unrestorable backing (CPU control)");
 }

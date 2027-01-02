@@ -3,10 +3,13 @@
 # tgd3d: Direct3D 10 WDDM user-mode driver on Vulkan (NVK, Tegra GM20B).
 # No Gallium, Zink or software rasterizer is linked.
 
+# With C++ exceptions, which its own default is against: when there is no memory
+# it stops in the middle of a shader, and tgd3d catches that. In code for 32-bit
+# Windows they could not even pass through it without the tables.
 dxbc_spv = subproject(
   'dxbc-spirv',
   default_options : ['enable_sm3=true', 'enable_tests=false', 'enable_tools=false',
-                     'warning_level=1'],
+                     'warning_level=1', 'cpp_eh=default'],
 )
 dep_dxbc_spv = dxbc_spv.get_variable('dxbc_spv_dep')
 if not dxbc_spv.get_variable('dxbc_spv_args').contains('-DDXBC_SPV_ENABLE_SM3')

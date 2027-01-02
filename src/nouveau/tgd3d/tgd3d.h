@@ -25,6 +25,7 @@
 #include "vulkan/util/vk_wsi_win32_runtime.h"
 
 #include <atomic>
+#include <cassert>
 #include <list>
 #include <memory>
 #include <new>
@@ -105,6 +106,9 @@ struct FormatInfo {
    uint16_t flags;
    uint8_t family;        /* typeless family id; views must stay inside it */
 };
+
+/* So many formats a family has at most. */
+enum { FAMILY_FORMATS = 8 };
 
 const FormatInfo *format_info(DXGI_FORMAT format);
 /* Resource image format for a D3D resource format and bind flags. */
@@ -660,6 +664,45 @@ struct PendingClear {
    VkImageAspectFlags aspects;
 };
 
+/* Those which wait for the render pass of their view. There is always room for
+ * a few of them: a call which clears something cannot fail for want of memory,
+ * except by giving up the device. */
+class PendingClears {
+public:
+   enum { ROOM = 32 };
+
+   PendingClears() = default;
+   PendingClears(const PendingClears &other) : m_count(other.m_count)
+   {
+      for (uint32_t i = 0; i < m_count; i++) m_clears[i] = other.m_clears[i];
+   }
+   PendingClears &operator=(const PendingClears &) = delete;
+
+   PendingClear *begin() { return m_clears; }
+   PendingClear *end() { return m_clears + m_count; }
+   const PendingClear *begin() const { return m_clears; }
+   const PendingClear *end() const { return m_clears + m_count; }
+   PendingClear &operator[](size_t i) { return m_clears[i]; }
+   size_t size() const { return m_count; }
+   bool empty() const { return !m_count; }
+   bool full() const { return m_count == ROOM; }
+
+   void push_back(const PendingClear &clear)
+   {
+      assert(!full());
+      m_clears[m_count++] = clear;
+   }
+   void erase(PendingClear *at)
+   {
+      for (m_count--; at < end(); at++) *at = at[1];
+   }
+   void clear() { m_count = 0; }
+
+private:
+   uint32_t m_count = 0;
+   PendingClear m_clears[ROOM];
+};
+
 enum class DeferredType : uint8_t {
    Image, Memory, ImageView, BufferView, Sampler, Shader, QueryPool, Runtime, PipelineLayout, SetLayout,
 };
@@ -1152,7 +1195,7 @@ struct Device : DeviceSlot {
    VkSampleCountFlagBits renderSamples = VK_SAMPLE_COUNT_1_BIT;
    bool renderCenteredSamples = false;
    VkDescriptorSet textureSet = VK_NULL_HANDLE, texelBufferSet = VK_NULL_HANDLE;
-   std::vector<PendingClear> pendingClears;
+   PendingClears pendingClears;
    QueryCounter queries[QUERY_TYPES];
    VkSampler defaultSampler = VK_NULL_HANDLE;
    uint32_t defaultSamplerHandle = 0;
