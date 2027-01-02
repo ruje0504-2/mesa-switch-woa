@@ -34,6 +34,7 @@ void trace_control(uint8_t level, uint64_t keyword);
 using namespace tgd3d;
 int program_fail_new_after(int count);
 long program_live_allocations();
+long program_own_allocations();
 static std::atomic<unsigned> checks, creates, imports, destroys;
 static VkResult backendResult = VK_SUCCESS, exportResult = VK_SUCCESS;
 static uint64_t completed;
@@ -932,6 +933,56 @@ static void program_ddi_compute()
    CHECK(finish_shader_program(&f.dev, other, &handle) == VK_SUCCESS && backend.did() == 3); f.release(other);
 }
 
+/* Each allocation which a shader of the runtime takes fails once, those of the
+ * translator as well, which is a library with exceptions of its own. They end
+ * in the driver: an error of this creation, nothing stays of the shader, and
+ * the next one is as good as any. */
+static void program_ddi_memory()
+{
+   static unsigned errors; static HRESULT lastError;
+   static const UINT compute[] = {0x00050050, 7, 0x0400009b, 4, 1, 1, 0x0100003e}; // cs_5_0, dcl_thread_group 4, 1, 1, ret
+   const VertexShader vs;
+   unsigned failures[2] = {};
+   for (const unsigned stage : {0u, 1u}) for (const unsigned limit : {0u, 1u}) {
+      Threads f(limit);
+      f.adapter.vk.caps.compute = true;
+      f.dev.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER, HRESULT hr) APIENTRY { ++errors; lastError = hr; };
+      D3D10DDI_DEVICEFUNCS graphics{}; shader_fill_table(&graphics);
+      D3D11_1DDI_DEVICEFUNCS table{}; device_fill_table11(&table);
+      alignas(Shader) BYTE storage[sizeof(Shader)];
+      const auto create = [&] {
+         if (stage) table.pfnCreateComputeShader({&f.dev}, compute, {storage}, {});
+         else graphics.pfnCreateVertexShader({&f.dev}, vs.tokens.data(), {storage}, {}, &vs.sig);
+      };
+      const auto destroy = [&] {
+         CHECK(!errors && shader_variant(reinterpret_cast<Shader *>(storage), 0));
+         table.pfnDestroyShader({&f.dev}, {storage});
+         f.until([&] { return f.resting(limit); }); f.drain();
+         CHECK(f.dev.shaderPrograms.empty() && backend.layouts.empty());
+      };
+      errors = 0; create(); destroy(); // With a thread, and what is made only once.
+      for (int count = 0;; ++count) {
+         const auto live = [&] { return program_own_allocations() - long(f.dev.freeDeferred.size()); };
+         const long before = live();
+         bool escaped = false; errors = 0;
+         program_fail_new_after(count);
+         try { create(); } catch (const std::bad_alloc &) { escaped = true; }
+         const int left = program_fail_new_after(-1);
+         CHECK(!escaped && SUCCEEDED(f.dev.lost));
+         if (!errors) {
+            destroy();
+            if (left > 0) break;
+            continue;
+         }
+         CHECK(errors == 1 && lastError == E_OUTOFMEMORY && !left); ++failures[stage];
+         CHECK(f.dev.shaderPrograms.empty() && backend.layouts.empty() && live() == before);
+      }
+   }
+   CHECK(failures[0] > 50 && failures[1] > 50);
+   std::printf("PASS: %u allocations of a vertex shader and %u of a compute shader fail once, in the translator or around it: "
+               "an error of the creation, no exception, nothing left behind\n", failures[0], failures[1]);
+}
+
 /* The cache gets the code and the record of the shader from the thread. */
 static void program_threads_cache()
 {
@@ -997,6 +1048,7 @@ void shader_program_contracts()
    }
    std::puts("PASS: shaders of the runtime get their code from threads, at first use, or a second attempt, "
              "and keep what that takes; nothing left behind");
+   program_ddi_memory();
    program_threads_cache();
 #ifdef __linux__
    program_threads_exit();

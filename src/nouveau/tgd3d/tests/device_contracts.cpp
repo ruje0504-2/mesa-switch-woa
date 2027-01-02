@@ -14,6 +14,7 @@
 
 using namespace tgd3d;
 int program_fail_new_after(int count);
+long program_own_allocations();
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%u: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
 namespace {
 template<typename T> T H(uintptr_t v) { return (T)v; }
@@ -1021,10 +1022,79 @@ static void legacy9_worker_contract()
    std::puts("PASS: D3D9 devices whose calls a thread of the driver makes: setting, runtime, processors, memory (CPU substitutes)");
 }
 
+/* There may be no memory for any part of a device. The runtime hears of it
+ * from the result and gets nothing else, and nobody finds an exception. */
+static void creation_failure_contract()
+{
+   enum { LEGACY, DDI11, MODERN, KINDS };
+   unsigned failures[KINDS] = {};
+   for (unsigned kind = LEGACY; kind < KINDS; ++kind) for (int allocations = 0;; ++allocations) {
+      const long before = program_own_allocations();
+      int left;
+      {
+         Adapter adapter;
+         D3DDDI_DEVICECALLBACKS callbacks = {};
+         D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS core = {};
+         s = {}; s.modern = kind == MODERN;
+         init(&adapter, &callbacks, &core);
+         /* So many extensions that their list grows more than once. */
+         auto &caps = adapter.vk.caps;
+         caps.instanceDivisor = caps.sampleLocations = caps.maintenance5 = caps.nonSeamlessCubeMap = true;
+         D3D11DDI_CORELAYER_DEVICECALLBACKS core11 = {};
+         core11.pfnSetErrorCb = core.pfnSetErrorCb;
+         D3DDDI_DEVICEFUNCS table9 = {}; D3D11_1DDI_DEVICEFUNCS table11 = {}; D3DWDDM2_0DDI_DEVICEFUNCS table20 = {};
+         DXGI1_2_DDI_BASE_FUNCTIONS dxgi12 = {}; DXGI1_4_DDI_BASE_FUNCTIONS dxgi14 = {};
+         PFND3D10DDI_RETRIEVESUBOBJECT subobject = nullptr;
+         alignas(DeviceSlot) BYTE storage[sizeof(DeviceSlot)] = {};
+         D3DDDIARG_CREATEDEVICE legacy = {};
+         legacy.hDevice = H<HANDLE>(0x500); legacy.Interface = D3D9_RUNTIME_INTERFACE; legacy.Version = 0x10000;
+         legacy.pDeviceFuncs = &table9; legacy.pCallbacks = &callbacks;
+         D3D10DDIARG_CREATEDEVICE args = {};
+         args.hDrvDevice = {storage}; args.hRTDevice = {H<HANDLE>(0x500)}; args.hRTCoreLayer = {H<HANDLE>(0x300)};
+         args.pKTCallbacks = &callbacks; args.ppfnRetrieveSubObject = &subobject;
+         if (kind == DDI11) {
+            args.Interface = D3D11_1_DDI_INTERFACE_VERSION;
+            args.p11UMCallbacks = &core11; args.p11_1DeviceFuncs = &table11; args.DXGIBaseDDI.pDXGIDDIBaseFunctions3 = &dxgi12;
+         } else {
+            args.Interface = D3DWDDM2_0_DDI_INTERFACE_VERSION; args.Version = D3DWDDM2_0_DDI_BUILD_VERSION << 16;
+            args.pWDDM2_0UMCallbacks = &core; args.pWDDM2_0DeviceFuncs = &table20; args.DXGIBaseDDI.pDXGIDDIBaseFunctions5 = &dxgi14;
+         }
+         HRESULT hr = S_OK; bool escaped = false;
+         program_fail_new_after(allocations);
+         try {
+            hr = kind == LEGACY ? legacy9_create_device(&adapter, &legacy) : CreateDevice({&adapter}, &args);
+         } catch (const std::bad_alloc &) {
+            escaped = true;
+         }
+         left = program_fail_new_after(-1);
+         CHECK(!escaped && (hr == S_OK || (hr == E_OUTOFMEMORY && !left)));
+         const bool filled = table9.pfnSetRenderState || table11.pfnDraw || table20.pfnDraw || dxgi12.pfnPresent || dxgi14.pfnPresent || subobject;
+         CHECK(filled == (hr == S_OK));
+         if (hr != S_OK) {
+            ++failures[kind];
+            CHECK(legacy.hDevice == H<HANDLE>(0x500));
+         } else if (kind == LEGACY) {
+            CHECK(legacy.hDevice != H<HANDLE>(0x500) && table9.pfnDestroyDevice(legacy.hDevice) == S_OK);
+         } else if (kind == DDI11) {
+            table11.pfnDestroyDevice(args.hDrvDevice);
+         } else {
+            table20.pfnDestroyDevice(args.hDrvDevice);
+         }
+         CHECK(s.contexts == s.deadContexts && s.queues == s.deadQueues && s.devices == s.deadDevices && s.objects == s.deadObjects && !s.errors);
+      }
+      CHECK(program_own_allocations() == before);
+      if (left > 0) break;
+   }
+   for (const unsigned one : failures) CHECK(one > 2);
+   std::printf("PASS: %u, %u and %u allocations of a Direct3D 9, 11.1 and WDDM 2.0 device fail once: an error, no exception, nothing left (CPU substitutes)\n",
+               failures[LEGACY], failures[DDI11], failures[MODERN]);
+}
+
 void device_contracts()
 {
    legacy9_initialization_contract();
    legacy9_worker_contract();
+   creation_failure_contract();
    for (bool withVideo : {false, true}) {
       Adapter adapter; D3DDDI_DEVICECALLBACKS kt = {};
       D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS oldCore = {};

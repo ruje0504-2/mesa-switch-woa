@@ -4,7 +4,7 @@
  *
  * Usage: tgd3d-stream-check9 <libvulkan_nouveau.so> <log> [seeds] [operations]
  *                            [with-worker] [with-removal[:N]] [with-shortage[:N]]
- *                            [bind:N|constant:N|state:N]
+ *                            [from-shortage:NUMBER] [bind:N|constant:N|state:N]
  *
  * Runs randomized but reproducible Direct3D 9 workloads through the device
  * function table of the shipped tgd3d sources and the NVK build of the same
@@ -31,8 +31,8 @@
  * gets to it. The log has to be the same as without. In some phases the
  * program does only what a queue has not to be emptied for.
  *
- * With removal the GPU goes away in the middle of the same workload first, as
- * in the check for Direct3D 11.
+ * With removal the GPU goes away in the middle of the same workload first, and
+ * with shortage the memory, as in the check for Direct3D 11.
  *
  * A pixel shader may follow its vertex shader as it was created or as a version
  * for that vertex shader. The check finds out whether the first is allowed and

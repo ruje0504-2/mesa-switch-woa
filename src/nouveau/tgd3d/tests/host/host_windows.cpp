@@ -33,6 +33,24 @@ unsigned processors = getenv("HOST_PROCESSORS") ? strtoul(getenv("HOST_PROCESSOR
 std::atomic<int> driver_threads, thread_handles, module_references, thread_budget{INT_MAX};
 std::atomic<unsigned> late_wakes;
 thread_local bool driver_thread;
+thread_local volatile unsigned Outside::depth, Inside::depth;
+const tgd3d::Device *living_device;
+static thread_local unsigned sections_held; /* only the driver has any */
+
+/* Older drivers have another lock, and no test in which their memory fails. */
+template<typename Device> static auto locked_here(const Device *dev, int) -> decltype(dev->ddiMutex.current.load() != nullptr)
+{
+   const auto *const by = dev->ddiMutex.current.load(std::memory_order_relaxed);
+   return by->thread.load(std::memory_order_relaxed) == NtCurrentTeb() &&
+          by->inside.load(std::memory_order_relaxed) != decltype(dev->ddiMutex)::OUTSIDE;
+}
+template<typename Device> static bool locked_here(const Device *, long) { return false; }
+
+bool in_driver()
+{
+   if (Outside::depth) return false;
+   return Inside::depth || driver_thread || sections_held || (living_device && locked_here(living_device, 0));
+}
 
 static PENABLECALLBACK trace_callback;
 static void *trace_context;
@@ -96,12 +114,14 @@ BOOL TryEnterCriticalSection(CRITICAL_SECTION *s)
       __atomic_store_n(&s->OwningThread, self, __ATOMIC_RELAXED);
       s->RecursionCount = 1;
       ++section_entries;
+      ++sections_held;
       return TRUE;
    }
    if (__atomic_load_n(&s->OwningThread, __ATOMIC_RELAXED) == self) {
       __atomic_fetch_add(&s->LockCount, 1, __ATOMIC_RELAXED);
       ++s->RecursionCount;
       ++section_entries;
+      ++sections_held;
       return TRUE;
    }
    return FALSE;
@@ -116,6 +136,7 @@ void EnterCriticalSection(CRITICAL_SECTION *s)
 void LeaveCriticalSection(CRITICAL_SECTION *s)
 {
    HOST_CHECK(s->OwningThread == GetCurrentThreadId() && s->RecursionCount > 0);
+   --sections_held;
    if (--s->RecursionCount == 0)
       __atomic_store_n(&s->OwningThread, 0, __ATOMIC_RELAXED);
    __atomic_fetch_sub(&s->LockCount, 1, __ATOMIC_RELEASE);
@@ -288,14 +309,22 @@ BOOL CreateDirectoryW(LPCWSTR name, SECURITY_ATTRIBUTES *)
    return !mkdir(path, 0700);
 }
 
+/* There may be no memory for one. */
+static Object *new_object()
+{
+   auto *const object = new (std::nothrow) Object;
+   if (!object) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+   return object;
+}
 HANDLE CreateEventW(SECURITY_ATTRIBUTES *, BOOL manual, BOOL initial, LPCWSTR)
 {
-   auto *object = new Object;
+   auto *const object = new_object();
+   if (!object) return nullptr;
    object->manual = manual;
    object->signaled = initial;
    return object;
 }
-HANDLE CreateWaitableTimerExW(void *, LPCWSTR, DWORD, DWORD) { return new Object; }
+HANDLE CreateWaitableTimerExW(void *, LPCWSTR, DWORD, DWORD) { return new_object(); }
 BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *due, LONG, void *, void *, BOOL)
 {
    HOST_CHECK(due->QuadPart <= 0);
@@ -451,6 +480,7 @@ int GetThreadPriority(HANDLE handle)
 }
 BOOL SetThreadPriority(HANDLE handle, int priority)
 {
+   const Outside here;
    const std::lock_guard<std::mutex> lock(priority_lock);
    if (priority) priorities[number_of(handle)] = priority;
    else priorities.erase(number_of(handle));
@@ -596,6 +626,7 @@ ULONG EventWrite(REGHANDLE, const EVENT_DESCRIPTOR *d, ULONG parts, EVENT_DATA_D
    ++trace_writes;
    HOST_CHECK(d->Id < ARRAYSIZE(trace_events));
    ++trace_events[d->Id];
+   const Outside here;
    if (trace_seen && parts) trace_seen(d->Id, reinterpret_cast<const void *>(uintptr_t(data->Ptr)), data->Size);
    return 0;
 }

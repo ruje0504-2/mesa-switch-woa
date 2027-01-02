@@ -490,7 +490,8 @@ static const FormatInfo *format_info(DXGI_FORMAT fmt) {
    static const FormatInfo rgba{VK_FORMAT_R8G8B8A8_UNORM, 0, 7};
    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? &rgba : nullptr;
 }
-static bool family_formats(Device *, DXGI_FORMAT, std::vector<VkFormat> *) { return false; }
+enum { FAMILY_FORMATS = 8 };
+static uint32_t family_formats(DXGI_FORMAT, VkFormat (&)[FAMILY_FORMATS]) { return 0; }
 static VkImageViewType arrayed_type(VkImageViewType t, bool) { return t; }
 
 ''' + h_chunk_slice + r'''

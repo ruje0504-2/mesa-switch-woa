@@ -3,7 +3,7 @@
  * Does the GPU see what Direct3D asked for?
  *
  * Usage: tgd3d-stream-check <libvulkan_nouveau.so> <log> [seeds] [operations]
- *                           [with-removal[:N]] [with-shortage[:N]]
+ *                           [with-removal[:N]] [with-shortage[:N]] [from-shortage:NUMBER]
  *                           [bind:N|constant:N|state:N]
  *
  * Runs randomized but reproducible Direct3D 11 workloads through the device
@@ -34,6 +34,12 @@
  * times for each seed. The driver has to say so and nothing else, whatever it is
  * asked for afterwards, and to give everything back; the runs which follow in
  * the same process have to leave the same logs as without.
+ *
+ * With shortage there is no memory for one allocation of the driver's instead,
+ * those included which throw an exception and those of its shader compiler.
+ * The call may fail or the device may be given up, but nothing may leave the
+ * driver. That ends the program and the message has a number, behind which
+ * from-shortage goes on.
  *
  * The last argument makes the model lose the Nth write of a kind, to see
  * whether the checks would notice.

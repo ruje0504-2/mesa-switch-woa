@@ -47,6 +47,24 @@ extern unsigned processors;
 extern std::atomic<int> driver_threads, thread_handles, module_references, thread_budget;
 extern std::atomic<unsigned> late_wakes; /* so many waits run out just when somebody ends them */
 extern thread_local bool driver_thread; /* is this one of them? */
+/* Around what the driver calls, and around those of its functions which make a
+ * device or have one go. Compilers take it that operator new looks at nothing,
+ * GCC since 15, and would not write the depth of a function which only makes
+ * an object. */
+struct Outside {
+   Outside() { depth = depth + 1; }
+   ~Outside() { depth = depth - 1; }
+   static thread_local volatile unsigned depth;
+};
+struct Inside {
+   Inside() { depth = depth + 1; }
+   ~Inside() { depth = depth - 1; }
+   static thread_local volatile unsigned depth;
+};
+/* Whether this thread is in the driver, and not in anything which that has
+ * called. All other functions take the lock of `living_device`. */
+bool in_driver();
+extern const tgd3d::Device *living_device;
 
 /* ------------------------------------------------------------------ */
 /* host_vulkan.cpp                                                      */
@@ -211,12 +229,14 @@ bool kernel_gone();
 /* There is a GPU again, for the devices which are made from now on. */
 void kernel_return();
 /* The memory of the CPU has an end as well. One allocation of the driver's fails,
- * after so many others: of those with std::nothrow, in a program where these ask
- * for it, see host_stream.cpp. The driver may do without, have the call fail or
- * give up the device. But whatever it does goes for all of it, and the GPU, which
- * is still there, never gets only a part of something. */
+ * after so many others, in a program where these ask for it, see host_stream.cpp.
+ * The driver may do without, have the call fail or give up the device. But
+ * whatever it does goes for all of it: the GPU, which is still there, never gets
+ * only a part of something, and no exception leaves the driver. */
 void memory_fail(uint64_t after);
 bool memory_moment();      /* is it this one? */
+/* Notes from where the driver asks each time, as long as there is such a list. */
+extern std::vector<uint32_t> *memory_places;
 uint64_t memory_moments(); /* since the last kernel_return() too, after which there is enough again */
 bool memory_failed();
 /* Only the call in which that happens may say so. A program tells this whenever
@@ -279,6 +299,9 @@ struct Adapter {
    tgd3d::Adapter state;
    Adapter();
    ~Adapter();
+   /* Opens one again and again, and each time there is no memory for another
+    * thing which that takes. How many are there? */
+   static unsigned without_memory();
 };
 
 /* A Direct3D 11.1 device over the shipped DDI table. Gone is thrown if there

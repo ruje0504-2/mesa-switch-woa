@@ -122,7 +122,7 @@ def main():
         for n in names:
             obj = objects / ('dxbc_' + n.replace('/', '_') + '.o')
             dxbc_objects.append(obj)
-            jobs.append([args.cxx, '-std=c++17', '-O2', '-DNDEBUG', '-fno-exceptions', '-fPIC', *dxbc_defs,
+            jobs.append([args.cxx, '-std=c++17', '-O2', '-DNDEBUG', '-fPIC', *dxbc_defs,
                          f'-I{dxbc_src}', '-c', str(dxbc_src / f'{n}.cpp'), '-o', str(obj)])
 
     def run(cmd):

@@ -26,6 +26,7 @@
 void shader_cache_fail_next_new();
 int program_fail_new_after(int count);
 long program_live_allocations();
+long program_own_allocations();
 void program_hand_on(void *block, size_t bytes);
 size_t program_block_bytes(void *block);
 
@@ -7871,6 +7872,57 @@ void native_sampler_slots()
 #include "legacy9_call_queue.inc"
 }
 
+// Each allocation which a shader of Direct3D 9 takes when it is created fails
+// once, those of the translator as well. That is an error of the call and no
+// exception. Nothing is left of the shader, and there is one the next time.
+void shader_memory_failures()
+{
+   Fixture f;
+   auto &t = f.table;
+   HANDLE device = &f.legacy;
+   f.device.hRTCoreLayer = {&f.legacy};
+   f.device.um.pfnSetErrorCb = [](D3D10DDI_HRTCORELAYER layer, HRESULT hr) APIENTRY { static_cast<LegacyDevice *>(layer.handle)->error = hr; };
+   // Position and a constant go through; a sampled texture times a constant.
+   const UINT vs[]{0xfffe0300,
+      0x0200001f, 0x80000000, 0x900f0000,
+      0x0200001f, 0x80000000, 0xe00f0000, 0x0200001f, 0x80000005, 0xe00f0001,
+      0x02000001, 0xe00f0000, 0x90e40000, 0x02000001, 0xe00f0001, 0xa0e40000, 0xffff};
+   const UINT ps[]{0xffff0300,
+      0x0200001f, 0x80000005, 0x900f0000, 0x0200001f, 0x90000000, 0xa00f0800,
+      0x03000042, 0x800f0000, 0x90e40000, 0xa0e40800,
+      0x03000005, 0x800f0800, 0x80e40000, 0xa0e40000, 0xffff};
+   unsigned failures[2] = {};
+   for (const unsigned round : {0u, 1u}) for (const bool pixel : {false, true}) for (int count = 0;; ++count) {
+      D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs)};
+      D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps)};
+      const auto live = [&] { return program_own_allocations() - long(f.device.freeDeferred.size()); };
+      const long before = live();
+      HRESULT hr = S_OK;
+      bool escaped = false;
+      program_fail_new_after(count);
+      try {
+         hr = pixel ? t.pfnCreatePixelShader(device, &p, ps) : t.pfnCreateVertexShaderFunc(device, &v, vs);
+      } catch (const std::bad_alloc &) {
+         escaped = true;
+      }
+      const int left = program_fail_new_after(-1);
+      CHECK(!escaped && SUCCEEDED(f.device.lost));
+      if (hr == S_OK) {
+         CHECK((pixel ? t.pfnDeletePixelShader(device, p.ShaderHandle) : t.pfnDeleteVertexShaderFunc(device, v.ShaderHandle)) == S_OK);
+         retire(&f.device, true);
+         if (left > 0) break;
+         continue;
+      }
+      CHECK(hr == E_OUTOFMEMORY && !left && !v.ShaderHandle && !p.ShaderHandle);
+      retire(&f.device, true); // If it was there already its code waits for the GPU, as ever.
+      if (round) CHECK(live() == before); // The tables of a device, which stay, are there now.
+      ++failures[pixel];
+   }
+   CHECK(failures[0] > 100 && failures[1] > 100);
+   std::printf("%u times an allocation of a vertex shader fails and %u times one of a pixel shader: an error, no exception, nothing left\n",
+               failures[0], failures[1]);
+}
+
 void legacy9_shader_ddi_contracts()
 {
    creates = destroys = attempts = 0;
@@ -7937,6 +7989,8 @@ void legacy9_shader_ddi_contracts()
       retire(&f.device);
       CHECK(destroys == creates);
    }
+   CHECK(destroys == creates);
+   shader_memory_failures();
    CHECK(destroys == creates);
    native_draw_controls();
    native_index_pool();

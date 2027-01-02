@@ -21,6 +21,27 @@ Adapter::~Adapter()
    HOST_CHECK(!state.undrainedDevices);
    state.vk.close();
 }
+unsigned Adapter::without_memory()
+{
+   for (unsigned n = 0;; n++) {
+      tgd3d::Adapter state;
+      state.luid = adapter_luid;
+      memory_fail(n);
+      HRESULT hr;
+      {
+         const Inside here;
+         hr = state.vk.open(adapter_luid);
+      }
+      const bool failed = memory_failed();
+      kernel_return();
+      HOST_CHECK(hr == (failed ? E_OUTOFMEMORY : S_OK));
+      if (!failed) {
+         state.vk.close();
+         return n;
+      }
+      HOST_CHECK(!state.vk.module && !state.vk.instance && !state.vk.pdev && !state.vk.shaderCache && state.vk.failure[0]);
+   }
+}
 
 static void APIENTRY set_error(D3D10DDI_HRTCORELAYER layer, HRESULT hr)
 {
@@ -49,7 +70,11 @@ Device11::Device11(Adapter &adapter, bool threads)
    args.p11UMCallbacks = &core;
    args.Flags = 2u << 4 | (threads ? 0 : D3D10DDI_CREATEDEVICE_FLAG_DISABLE_EXTRA_THREAD_CREATION);
    args.ppfnRetrieveSubObject = &retrieve;
-   const HRESULT hr = tgd3d::CreateDevice({&adapter.state}, &args);
+   HRESULT hr;
+   {
+      const Inside here;
+      hr = tgd3d::CreateDevice({&adapter.state}, &args);
+   }
    if (not_made(hr) && trouble()) {
       HOST_CHECK(!slot.state);
       kernel_check_device(this);
@@ -60,6 +85,7 @@ Device11::Device11(Adapter &adapter, bool threads)
       abort();
    }
    handle.pDrvPrivate = &slot;
+   living_device = slot.state;
 }
 void Device11::flush()
 {
@@ -68,7 +94,11 @@ void Device11::flush()
 }
 Device11::~Device11()
 {
-   ddi.pfnDestroyDevice(handle);
+   living_device = nullptr;
+   {
+      const Inside here;
+      ddi.pfnDestroyDevice(handle);
+   }
    HOST_CHECK(!slot.state);
    kernel_check_device(this);
 }

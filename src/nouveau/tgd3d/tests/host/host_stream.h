@@ -137,13 +137,13 @@ public:
 
    /* The program around it. Usage:
     * <program> <driver> <log> [seeds] [operations] [without-queries] [with-threads] [with-worker]
-    *           [with-removal[:N]] [with-shortage[:N]] [bind:N|constant:N|state:N]
+    *           [with-removal[:N]] [with-shortage[:N]] [from-shortage:NUMBER] [bind:N|constant:N|state:N]
     * A driver may end a render pass for a query, or only for some. Drivers
     * whose logs shall be compared have to run without queries.
     * With removal the GPU goes away so many times before the other runs of
     * each seed, which must not notice: the log is the same as without. With
     * shortage the CPU runs out of memory for the driver instead, each time for
-    * one of its allocations. */
+    * one of its allocations: the first NUMBER - 1 of these can be left out. */
    using Create = std::function<std::unique_ptr<StreamCheck>(const char *log, StreamFault fault)>;
    static int main(int argc, char **argv, const Create &create);
 
@@ -349,6 +349,7 @@ private:
 
    FILE *log_[2];
    unsigned removals_ = 0, shortages_ = 0; /* for each seed */
+   uint64_t shortage_now_ = 0, shortages_made_ = 0, first_shortage_ = 1; /* their numbers, from one on, in the whole run */
    uint64_t removed_ = 0, early_ = 0; /* so many were, and so many before the first draw was made */
    struct { uint64_t all, lost, denied; } shortage_ = {}; /* so many were, and so many of these which the driver has told in each way */
    unsigned flushes_ = 0;            /* in this run */

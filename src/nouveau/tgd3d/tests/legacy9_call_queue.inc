@@ -37,6 +37,7 @@ struct QueueFixture : TriangleFixture {
    std::vector<FLOAT> expected; // Of the next draw: the positions.
    struct Read { uint64_t seq; const Resource *buffer; size_t at; std::vector<BYTE> bytes; };
    std::vector<Read> reads;     // Of draws which the GPU has yet to make.
+   const void *last = nullptr;  // The addresses which the device kept in the end.
    decltype(D3D10DDI_DEVICEFUNCS::pfnDestroyResource) destroyCommon;
 
    // The rest is the application's.
@@ -62,6 +63,7 @@ struct QueueFixture : TriangleFixture {
          // Nothing is left out, and the worker does not come back.
          CHECK(h == &current->legacy && !current->announced && !current->ended && current->made == current->recorded);
          current->ended = true;
+         current->last = current->legacy.addresses.first;
          return S_OK;
       };
       legacy.queued = true;
@@ -106,13 +108,17 @@ struct QueueFixture : TriangleFixture {
    }
    ~QueueFixture()
    {
-      // Whatever waits is made before the end. The queue is gone after that,
-      // or as soon as the worker has left it.
-      CHECK(front.pfnDestroyDevice(handle) == S_OK && ended);
+      if (!ended) end();
       legacy.graphics.pfnDestroyResource = destroyCommon;
       completed = completedBefore;
       device.submitted = 0;
       current = nullptr;
+   }
+   // Whatever waits is made before the end. The queue is gone after that, or as
+   // soon as the worker has left it. What the device has kept is not its own.
+   void end()
+   {
+      CHECK(front.pfnDestroyDevice(handle) == S_OK && ended && legacy.addresses.first == last);
    }
 
    static HRESULT APIENTRY announce(HANDLE h, BOOL enable)
@@ -1798,6 +1804,75 @@ void queued_addresses(bool granted)
          // That call is over, nothing waits: the memory is free.
          CHECK(!kept() && replace(one, bytes) && !kept());
          if (kind == Question) drop_query(f, one);
+      }
+      nothing_left(allocations);
+   }
+}
+
+// The application may ask for a query while the worker still makes the calls in
+// front of its end, and hears at once that there is no result yet. Something has
+// gone from the inside of one of those, and others behind it still name that.
+void queued_question(bool granted)
+{
+   const long allocations = allocations_before();
+   {
+      QueueFixture f(granted);
+      stand_in_queries(f.legacy.graphics);
+      const HANDLE asked = make_query(f);
+      Surface *const buffer = f.buffer(QueueFixture::triangle);
+      f.finish();
+      const auto &calls = f.queue->calls;
+      std::atomic<UINT> stage{0};
+      f.hold();
+      f.then([&] {
+         CHECK(calls.on_worker());
+         f.destroy(buffer);
+         stage = 1;
+         CallQueueTest::wait_until([&] { return stage.load() == 2; });
+      });
+      D3DDDIARG_ISSUEQUERY end{asked, {}};
+      end.Flags.End = 1;
+      CHECK(f.set_stream(buffer) == S_OK && f.front.pfnIssueQuery(f.handle, &end) == S_OK);
+      f.released = true;
+      CHECK(f.queue->calls.push());
+      CallQueueTest::wait_until([&] { return stage.load() == 1; });
+      DWORD pixels = 0;
+      const D3DDDIARG_GETQUERYDATA question{asked, &pixels};
+      CHECK(f.front.pfnGetQueryData(f.handle, &question) == S_FALSE && !calls.idle() && !calls.open());
+      CHECK(f.legacy.addresses.has(buffer));
+      stage = 2;
+      f.finish();
+      CHECK(!f.legacy.addresses.first && !f.legacy.vertexStreams[0]);
+      drop_query(f, asked);
+   }
+   nothing_left(allocations);
+}
+
+// The last call of all is that for the device. The runtime may come back while
+// it empties the queue, and one more object goes. The device keeps the address,
+// and frees it when it goes itself. Nobody looks there any more after that.
+void queued_last_address(bool granted)
+{
+   enum : UINT { Worker, Finish, Returns, places };
+   const long allocations = allocations_before();
+   for (UINT place = 0; place < places; ++place) {
+      {
+         QueueFixture f(granted);
+         Surface *const buffer = f.buffer(QueueFixture::triangle);
+         f.finish();
+         UINT visits = 0;
+         const auto visit = [&] {
+            CHECK(f.queue->calls.on_worker() == (place == Worker));
+            f.destroy(buffer);
+            CHECK(f.legacy.addresses.has(buffer));
+            ++visits;
+         };
+         f.hold();
+         if (place == Returns) f.returning = visit;
+         else f.then(visit);
+         if (place == Worker) f.let_go();
+         f.end();
+         CHECK(visits == 1 && f.last && f.legacy.addresses.has(buffer));
       }
       nothing_left(allocations);
    }
@@ -3596,6 +3671,8 @@ void queued_device_contracts()
       queued_successors(granted);
       queued_strangers(granted);
       queued_addresses(granted);
+      queued_question(granted);
+      queued_last_address(granted);
       queued_unbound(granted);
       queued_gone(granted);
       queued_foreign(granted);

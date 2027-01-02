@@ -287,7 +287,7 @@ static bool begin_nvk(Device *dev)
    VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
    if (dev->vk.BeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
-      dev->freeCommands.push_back(cmd);
+      /* It goes with its pool: keeping it could fail as well. */
       TG_ERROR(dev, DXGI_ERROR_DEVICE_REMOVED);
       return false;
    }
@@ -610,8 +610,8 @@ void flush_pending_clears(Device *dev, const View *except_bound)
 {
    if (dev->pendingClears.empty())
       return;
-   std::vector<PendingClear> clears;
-   clears.swap(dev->pendingClears);
+   const PendingClears clears = dev->pendingClears;
+   dev->pendingClears.clear();
    for (const auto &clear : clears) {
       if (except_bound) {
          if (next_pass_covers(dev, clear.view)) {

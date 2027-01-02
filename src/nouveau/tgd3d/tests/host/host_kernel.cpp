@@ -17,9 +17,13 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <sys/mman.h>
 #include <unordered_map>
+#include <unwind.h>
 #include <vector>
+
+extern "C" const char __executable_start, etext;
 
 namespace host {
 
@@ -455,8 +459,31 @@ void kernel_return()
 }
 
 void memory_fail(uint64_t after) { last_asked = asked + after; }
+std::vector<uint32_t> *memory_places;
+static std::mutex places_lock;
+/* The few functions of the program which the innermost calls come from, as one
+ * number. It is the same in each run: where the libraries are is not. */
+static uint32_t memory_place()
+{
+   struct Walk { uint32_t place = 0; unsigned frames = 0; } walk;
+   _Unwind_Backtrace([](_Unwind_Context *context, void *data) -> _Unwind_Reason_Code {
+      auto &walk = *static_cast<Walk *>(data);
+      const uintptr_t at = _Unwind_GetIP(context), start = uintptr_t(&__executable_start);
+      if (at < start || at >= uintptr_t(&etext)) return _URC_NO_REASON;
+      if (walk.frames++ > 2) /* these are here */
+         walk.place = (walk.place ^ uint32_t(at - start)) * 0x9e3779b1u;
+      return walk.frames < 9 ? _URC_NO_REASON : _URC_END_OF_STACK;
+   }, &walk);
+   return walk.place;
+}
 bool memory_moment()
 {
+   if (__builtin_expect(memory_places != nullptr, false)) {
+      const Outside here;
+      const uint32_t place = memory_place();
+      const std::lock_guard<std::mutex> lock(places_lock);
+      memory_places->push_back(place);
+   }
    if (asked++ != last_asked) return false;
    return missing = recent = true;
 }
@@ -505,6 +532,7 @@ HRESULT AsyncCallbacks::set(BOOL allow)
 {
    HOST_CHECK(NtCurrentTeb() == m_owner && !m_inside && m_allowed != bool(allow));
    if (allow && FAILED(refusal)) return refusal;
+   const Outside here;
    ++(allow ? allowed : ended);
    m_allowed = allow;
    if (changed) changed(allow);
@@ -534,6 +562,7 @@ public:
    ~FromDriver() { if (m_rules) m_rules->leave(); }
 
 private:
+   const Outside m_outside;
    AsyncCallbacks *m_rules = nullptr;
 };
 

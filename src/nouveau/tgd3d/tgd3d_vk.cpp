@@ -174,7 +174,7 @@ void VulkanAdapter::close()
 #define FAIL(hr, ...) do { snprintf(failure, sizeof(failure), __VA_ARGS__); close(); return hr; } while (0)
 
 HRESULT VulkanAdapter::open(uint64_t luid)
-{
+try {
    module = load_driver(&gipa, &nvk);
    if (!module)
       FAIL(DXGI_ERROR_UNSUPPORTED, "Vulkan driver not loadable (error %lu)", GetLastError());
@@ -465,13 +465,15 @@ HRESULT VulkanAdapter::open(uint64_t luid)
    shaderThreads = threads(L"TGD3D_SHADER_THREADS", ShaderThreads::Allowed);
    callThread = threads(L"TGD3D_D3D9_WORKER", ShaderThreads::Never);
    return S_OK;
+} catch (const std::bad_alloc &) {
+   FAIL(E_OUTOFMEMORY, "no memory for the lists of the Vulkan driver");
 }
 
 #undef FAIL
 
 VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue *queue,
                                      const wsi_win32_runtime *runtime) const
-{
+try {
    FeatureChain have, want;
    have.link(caps.instanceDivisor, caps.formatA4B4G4R4, caps.transformFeedback, caps.maintenance5,
              caps.nonSeamlessCubeMap, caps.exactUnormDepthBias, caps.bresenhamLines);
@@ -721,6 +723,8 @@ VkResult VulkanAdapter::createDevice(VkDevice *device, VkDeviceApi *api, VkQueue
       api->NativeBlits = gm20b_requested(L"TGD3D_GM20B_BLITS");
    }
    return VK_SUCCESS;
+} catch (const std::bad_alloc &) {
+   return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
 }

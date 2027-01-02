@@ -62,11 +62,14 @@ static VkImageAspectFlags copy_aspect(const Resource *res)
 /* ------------------------------------------------------------------ */
 /* Image storage                                                       */
 
-static bool family_formats(const Device *dev, DXGI_FORMAT format, std::vector<VkFormat> *list)
+/* The formats of the views which such an image may have: how many, if it is not
+ * only its own. */
+static uint32_t family_formats(DXGI_FORMAT format, VkFormat (&list)[FAMILY_FORMATS])
 {
    const FormatInfo *info = format_info(format);
    if (!info || !info->family)
-      return false;
+      return 0;
+   uint32_t count = 0;
    for (unsigned f = 1; f < 100; f++) {
       const FormatInfo *other = format_info((DXGI_FORMAT)f);
       if (!other || other->family != info->family || other->vk == VK_FORMAT_UNDEFINED ||
@@ -76,14 +79,10 @@ static bool family_formats(const Device *dev, DXGI_FORMAT format, std::vector<Vk
       if (!(info->flags & FMT_TYPELESS) && other->vk != info->vk &&
           !((other->flags ^ info->flags) & FMT_SRGB))
          continue;
-      bool seen = false;
-      for (VkFormat v : *list)
-         seen |= v == other->vk;
-      if (!seen)
-         list->push_back(other->vk);
+      if (std::find(list, list + count, other->vk) == list + count)
+         list[count++] = other->vk;
    }
-   (void)dev;
-   return list->size() > 1;
+   return count > 1 ? count : 0;
 }
 
 VkSampleCountFlags resource_sample_counts(Device *dev, DXGI_FORMAT format, UINT bind)
@@ -174,16 +173,16 @@ HRESULT image_create(Device *dev, Resource *res)
    if (res->imageType == VK_IMAGE_TYPE_3D && (res->bind & D3D10_DDI_BIND_RENDER_TARGET))
       ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
 
-   std::vector<VkFormat> formats;
+   VkFormat formats[FAMILY_FORMATS];
    VkImageFormatListCreateInfo list = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
    const bool reinterpretable = !depth &&
       ((info->flags & FMT_TYPELESS) ||
        ((res->bind & (D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT)) &&
         (info->family == 7 || info->family == 19 || info->family == 20)));
-   if (reinterpretable && family_formats(dev, res->format, &formats)) {
+   if (const uint32_t count = reinterpretable ? family_formats(res->format, formats) : 0) {
       ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-      list.viewFormatCount = (uint32_t)formats.size();
-      list.pViewFormats = formats.data();
+      list.viewFormatCount = count;
+      list.pViewFormats = formats;
       ici.pNext = &list;
    }
 
@@ -472,10 +471,22 @@ static HRESULT upload_texels(Device *dev, Resource *res, UINT sub, const D3D10_D
    return S_OK;
 }
 
+/* Room for what is known of each subresource. */
+static bool keep_subresources(Resource *res, bool staging)
+{
+   try {
+      res->maps.resize(res->subresources());
+      if (staging)
+         res->layout.resize(res->subresources());
+   } catch (const std::bad_alloc &) {
+      return false;
+   }
+   return true;
+}
+
 static void staging_layout(Resource *res, const FormatInfo *info)
 {
    VkDeviceSize offset = 0;
-   res->layout.resize(res->subresources());
    for (UINT layer = 0; layer < res->arraySize; layer++) {
       for (UINT mip = 0; mip < res->mips; mip++) {
          SubLayout &l = res->layout[mip + layer * res->mips];
@@ -662,7 +673,8 @@ static HRESULT create_resource(Device *dev, const D3D10DDIARG_CREATERESOURCE *de
            res->usage != D3D10_DDI_USAGE_DEFAULT || res->bind != D3D11_DDI_BIND_DECODER || res->mapFlags))
          return DXGI_ERROR_UNSUPPORTED;
       res->kind = ResKind::Staging;
-      res->maps.resize(res->arraySize);
+      if (!keep_subresources(res, true))
+         return E_OUTOFMEMORY;
       staging_layout(res, info);
       hr = process_slice_alloc(dev, res->size, &res->slice);
       if (FAILED(hr)) return hr;
@@ -691,10 +703,12 @@ static HRESULT create_resource(Device *dev, const D3D10DDIARG_CREATERESOURCE *de
       hr = runtime_shared_tiled_validate(dev, res);
       if (FAILED(hr)) return hr;
    }
-   res->maps.resize(res->subresources());
+   const bool staging = res->usage == D3D10_DDI_USAGE_STAGING && !desc->pPrimaryDesc &&
+      !(res->misc & D3D10_DDI_RESOURCE_MISC_SHARED);
+   if (!keep_subresources(res, staging))
+      return E_OUTOFMEMORY;
 
-   if (res->usage == D3D10_DDI_USAGE_STAGING && !desc->pPrimaryDesc &&
-       !(res->misc & D3D10_DDI_RESOURCE_MISC_SHARED)) {
+   if (staging) {
       res->kind = ResKind::Staging;
       staging_layout(res, info);
       hr = resource_slice_alloc(res, &res->slice);
@@ -808,8 +822,7 @@ static void APIENTRY OpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OP
       res->pitch = d.pitch;
       res->tiledShared = runtime_is_tiled_shared(res->storage.runtime);
       res->arraySize = runtime_shared_layers(res->storage.runtime);
-      res->maps.resize(res->arraySize);
-      hr = init_image_fields(dev, res);
+      hr = keep_subresources(res, false) ? init_image_fields(dev, res) : E_OUTOFMEMORY;
    }
    if (SUCCEEDED(hr))
       hr = image_create(dev, res);
@@ -1032,8 +1045,16 @@ bool view_find_handle(View *view, uint8_t kind, uint32_t *handle)
    return *handle != 0;
 }
 
+/* Null, and the call has failed, if there is no memory for that. The runtime
+ * does not destroy such a view. */
 static View *view_init(Device *dev, void *memory, Resource *res, ViewType type, DXGI_FORMAT format)
 {
+   try {
+      dev->views.push_back(static_cast<View *>(memory));
+   } catch (const std::bad_alloc &) {
+      TG_ERROR(dev, E_OUTOFMEMORY);
+      return nullptr;
+   }
    View *view = new (memory) View();
    view->dev = dev;
    view->res = res;
@@ -1043,8 +1064,7 @@ static View *view_init(Device *dev, void *memory, Resource *res, ViewType type, 
    view->formatFlags = info ? info->flags : 0;
    view->next = res->views;
    res->views = view;
-   view->index = uint32_t(dev->views.size());
-   dev->views.push_back(view);
+   view->index = uint32_t(dev->views.size() - 1);
    return view;
 }
 
@@ -1220,6 +1240,8 @@ void create_buffer_srv11(Device *dev, Resource *res, void *memory, UINT first, U
    if (!res || res->dev != dev || !memory || !(res->bind & D3D10_DDI_BIND_SHADER_RESOURCE) ||
        (flags & ~D3D11_DDI_BUFFEREX_SRV_FLAG_RAW)) { TG_ERROR(dev, E_INVALIDARG); return; }
    View *view = view_init(dev, memory, res, ViewType::SRV, format);
+   if (!view)
+      return;
    HRESULT hr = buffer_view(dev, view, first, count, flags & D3D11_DDI_BUFFEREX_SRV_FLAG_RAW);
    if (FAILED(hr)) { view_destroy(dev, view); TG_ERROR(dev, hr); }
 }
@@ -1233,6 +1255,8 @@ void APIENTRY CreateUav11(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREATEUNORDEREDA
       TG_ERROR(dev, E_INVALIDARG); return;
    }
    View *v = view_init(dev, out.pDrvPrivate, res, ViewType::UAV, in->Format);
+   if (!v)
+      return;
    HRESULT hr = E_INVALIDARG;
    if (in->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
       const UINT flags = in->Buffer.Flags;
@@ -1290,6 +1314,8 @@ static void APIENTRY CreateShaderResourceView(D3D10DDI_HDEVICE hDevice,
    Device *dev = D(hDevice);
    Resource *res = R(args->hDrvResource);
    View *view = view_init(dev, hView.pDrvPrivate, res, ViewType::SRV, args->Format);
+   if (!view)
+      return;
    bool ok = false;
    switch (args->ResourceDimension) {
    case D3D10DDIRESOURCE_BUFFER: {
@@ -1347,6 +1373,8 @@ static void APIENTRY CreateRenderTargetView(D3D10DDI_HDEVICE hDevice,
    Device *dev = D(hDevice);
    Resource *res = R(args->hDrvResource);
    View *view = view_init(dev, hView.pDrvPrivate, res, ViewType::RTV, args->Format);
+   if (!view)
+      return;
    bool ok = false;
    switch (args->ResourceDimension) {
    case D3D10DDIRESOURCE_TEXTURE1D:
@@ -1404,6 +1432,8 @@ void create_depth_stencil_view(Device *dev, const D3D10DDIARG_CREATEDEPTHSTENCIL
    Resource *res = R(args->hDrvResource);
    if (!memory || !res || res->dev != dev) { TG_ERROR(dev, E_INVALIDARG); return; }
    View *view = view_init(dev, memory, res, ViewType::DSV, args->Format);
+   if (!view)
+      return;
    view->dsvFlags = flags;
    bool ok = false;
    switch (args->ResourceDimension) {
@@ -2183,16 +2213,21 @@ static void APIENTRY ResourceResolveSubresource(D3D10DDI_HDEVICE hDevice, D3D10D
 static void APIENTRY GenMips(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hView)
 {
    Device *dev = D(hDevice);
+   RemovalOnlyErrorScope errors(dev);
    View *view = V(hView.pDrvPrivate);
    Resource *res = view->res;
-   if (res->kind != ResKind::Image)
+   if (FAILED(dev->lost) || res->kind != ResKind::Image)
       return;
    const VkImageSubresourceRange range = view->info.subresourceRange;
    if (range.levelCount < 2)
       return;
    for (uint32_t mip = range.baseMipLevel + 1; mip < range.baseMipLevel + range.levelCount; mip++)
       dev->stats.copyBytes += (uint64_t)res->mipWidth(mip) * res->mipHeight(mip) * 4;
-   if (native_mips(dev, view) != S_FALSE) return;
+   if (const HRESULT hr = native_mips(dev, view); hr != S_FALSE) {
+      /* The levels are not what the application has asked for. */
+      if (FAILED(hr) && SUCCEEDED(dev->lost)) TG_ERROR(dev, hr);
+      return;
+   }
    if (!cmd_begin(dev, &res->storage)) return;
    image_use(dev, res->storage, true);
    if (FAILED(dev->lost)) return;
