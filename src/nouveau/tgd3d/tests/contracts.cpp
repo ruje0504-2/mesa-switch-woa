@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <d3dcompiler.h>
 #include "submodules/spirv_headers/include/spirv/unified1/spirv.h"
 #include "gallium/targets/d3d10umd/tests/tri_vs_4_0.h"
@@ -59,6 +60,30 @@ static thread_local int programFailNewAfter = -1;
 int program_fail_new_after(int count) { const int before = programFailNewAfter; programFailNewAfter = count; return before; }
 static std::atomic<long> liveAllocations;
 long program_live_allocations() { return liveAllocations; }
+/* When this block is released the next one of that size comes to its place, as
+ * any allocator may have it. That goes for this thread, and ends with null. */
+static thread_local struct { void *block; size_t bytes; bool left; } handedOn;
+void program_hand_on(void *block, size_t bytes)
+{
+   if (handedOn.left) std::free(handedOn.block);
+   handedOn = {block, bytes, false};
+}
+/* The size of a block which this thread has got not long ago, or zero. */
+static thread_local struct { struct { void *block; size_t bytes; } last[1024]; unsigned next; } handedOut;
+size_t program_block_bytes(void *block)
+{
+   for (unsigned i = 1; i <= std::size(handedOut.last); ++i) {
+      const auto &one = handedOut.last[(handedOut.next - i) % std::size(handedOut.last)];
+      if (one.block == block) return one.bytes;
+   }
+   return 0;
+}
+static void *hand_out(void *block, size_t bytes)
+{
+   ++liveAllocations;
+   handedOut.last[handedOut.next++ % std::size(handedOut.last)] = {block, bytes};
+   return block;
+}
 void shader_cache_fail_next_new() { failNextNew = true; }
 void *operator new(size_t bytes)
 {
@@ -67,7 +92,11 @@ void *operator new(size_t bytes)
    if (failNextNew) { failNextNew = false; throw std::bad_alloc(); }
    if (countNewAfterSubmit) ++newAfterSubmit;
    if (countTextureAllocations) ++textureAllocations;
-   if (void *p = std::malloc(bytes ? bytes : 1)) { ++liveAllocations; return p; }
+   if (handedOn.left && handedOn.bytes == bytes) {
+      handedOn.left = false;
+      return hand_out(std::exchange(handedOn.block, nullptr), bytes);
+   }
+   if (void *p = std::malloc(bytes ? bytes : 1)) return hand_out(p, bytes);
    throw std::bad_alloc();
 }
 
@@ -90,6 +119,10 @@ void operator delete(void *p) noexcept
       }
    }
    if (p) --liveAllocations;
+   if (p && p == handedOn.block && !handedOn.left) {
+      handedOn.left = true;
+      return;
+   }
    std::free(p);
 }
 

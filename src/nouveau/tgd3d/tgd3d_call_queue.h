@@ -157,13 +157,22 @@ public:
    /* From either thread. Stop accepting new records, including the
     * unused part of the current batch. Already written records drain. */
    void give_up() { m_given_up.store(true, std::memory_order_relaxed); }
+   /* For whoever makes the calls which are left. */
+   bool given_up() const { return m_given_up.load(std::memory_order_relaxed); }
 
    /* Is it the worker who asks? It may, from the inside of a call. */
    bool on_worker() const { return m_worker.load(std::memory_order_relaxed) == NtCurrentTeb(); }
 
    /* For the worker, there: whether the application's thread waits for the
-    * turn. If so, that does nothing else before the worker's call is over. */
-   bool wanted() const { return m_wanted.load(); }
+    * turn. If so, that does nothing else before the worker's call is over, and
+    * what it has done until then can be seen. */
+   bool wanted() const
+   {
+      if (!m_wanted.load(std::memory_order_acquire))
+         return false;
+      fence();
+      return true;
+   }
 
    struct Counters {
       uint32_t offers = 0;  /* of the turn */

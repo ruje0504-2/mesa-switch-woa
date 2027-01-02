@@ -1022,7 +1022,7 @@ HRESULT APIENTRY destroy_query(HANDLE h, HANDLE handle)
    if (!query) return E_INVALIDARG;
    dev->graphics.pfnDestroyQuery(dev->handle(), query->handle());
    dev->queries.erase(query);
-   delete query;
+   dev->addresses.destroy(query);
    return S_OK; // Destruction remains legal after device loss.
 }
 
@@ -1286,7 +1286,7 @@ HRESULT APIENTRY tgd3d::legacy9::destroy_resource(HANDLE h, HANDLE resource)
       *std::find(dev->late.begin(), last, res) = *last;
    }
    unregister_surface(dev, res);
-   delete res;
+   dev->addresses.destroy(res);
    return dev->error;
 }
 

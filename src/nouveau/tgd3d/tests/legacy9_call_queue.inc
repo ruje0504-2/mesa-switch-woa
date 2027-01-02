@@ -252,9 +252,9 @@ struct QueueFixture : TriangleFixture {
       });
    }
 
-   HANDLE declare(UINT stream)
+   HANDLE declare(UINT stream, UINT offset = 0)
    {
-      const D3DDDIVERTEXELEMENT element{WORD(stream), 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+      const D3DDDIVERTEXELEMENT element{WORD(stream), WORD(offset), D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
       D3DDDIARG_CREATEVERTEXSHADERDECL args{};
       args.NumVertexElements = 1;
       CHECK(front.pfnCreateVertexShaderDecl(handle, &args, &element) == S_OK);
@@ -282,7 +282,36 @@ struct QueueFixture : TriangleFixture {
       widths[made] = bytes;
       return made;
    }
+   static constexpr UINT size = 8; // Of the first of their two levels.
+   Surface *surface(bool target, bool system)
+   {
+      D3DDDI_SURFACEINFO levels[2]{};
+      for (UINT i = 0; i < 2; ++i) {
+         levels[i].Width = levels[i].Height = size >> i;
+         levels[i].Depth = 1;
+      }
+      D3DDDIARG_CREATERESOURCE2 args{};
+      args.Format = D3DDDIFMT_A8R8G8B8;
+      args.Pool = system ? D3DDDIPOOL_SYSTEMMEM : D3DDDIPOOL_VIDEOMEMORY;
+      args.pSurfList = levels;
+      args.SurfCount = args.MipLevels = 2;
+      args.Flags.Texture = 1;
+      args.Flags.RenderTarget = target;
+      CHECK(front.pfnCreateResource2(handle, &args) == S_OK);
+      return static_cast<Surface *>(args.hResource);
+   }
    void destroy(Surface *surface) { CHECK(front.pfnDestroyResource(handle, surface) == S_OK); }
+   // It goes, and another one like it is made. That one comes to its address if
+   // the program does not keep it.
+   Surface *replace(Surface *one)
+   {
+      const UINT bytes = one->isBuffer() ? one->width : 0, indexSize = one->indexSize;
+      program_hand_on(one, sizeof(Surface));
+      destroy(one);
+      auto *const next = bytes ? buffer(bytes, true, indexSize) : surface(true, false);
+      program_hand_on(nullptr, 0);
+      return next;
+   }
 
    BYTE *lock(Surface *buffer, UINT first, UINT bytes, Kind kind, bool drawn = false)
    {
@@ -1198,7 +1227,7 @@ void queued_decl_at_return(bool granted)
 }
 
 // The same from the inside of an earlier call, while the one which binds the
-// declaration waits already. The driver will refuse that.
+// declaration waits already. To the runtime it was bound when it went.
 void queued_decl_in_between(bool granted)
 {
    const auto corners = QueueFixture::corners(5);
@@ -1214,9 +1243,11 @@ void queued_decl_in_between(bool granted)
       CHECK(f.front.pfnSetVertexShaderDecl(f.handle, other) == S_OK && f.held.load());
       if (worker) f.let_go();
       f.finish();
-      // Stream zero is still the one which counts, and it belongs to the caller.
+      // So none is, as if it had been bound without a queue.
+      CHECK(!f.queue->calls.open() && f.draw(0) == D3DERR_INVALIDCALL && !f.draws);
+      CHECK(f.front.pfnSetVertexShaderDecl(f.handle, f.declaration) == S_OK);
       f.show(0, 5);
-      CHECK(f.queue->calls.idle() && f.draws == 1 && !f.queue->calls.open());
+      CHECK(f.queue->calls.idle() && f.draws == 1);
    }
 }
 
@@ -1298,7 +1329,9 @@ void queued_vanishing(bool granted)
    const long allocations = allocations_before();
    for (UINT all = 0; all < occasions * kinds; ++all) {
       const UINT occasion = all / kinds, kind = all % kinds;
-      if ((occasion < inRecord && kind >= records) || (occasion == After && kind >= Destroy)) continue;
+      // To ask has the worker begin, too, if the end of the query waits.
+      const bool begins = occasion == Begins && kind == Ask;
+      if ((occasion < inRecord && kind >= records && !begins) || (occasion == After && kind >= Destroy)) continue;
       const bool query = kind == Issue || kind == Ask || kind == DropQuery, declaration = kind == Declare || kind == DropDeclaration;
       {
          QueueFixture f(granted);
@@ -1306,6 +1339,15 @@ void queued_vanishing(bool granted)
          stand_in_queries(f.legacy.graphics);
          auto *const buffer = kind == Order ? f.buffer(6, true, 2) : f.buffer(triangle);
          const HANDLE asked = make_query(f), declared = f.declare(1);
+         // What is bound until then is in memory of the application.
+         Corners outside = QueueFixture::corners(5);
+         std::array<uint16_t, 3> order{0, 1, 2};
+         auto *const vertices = f.buffer(triangle, kind == Order, 0, false, kind == Order ? nullptr : outside.data());
+         if (kind == Order) {
+            f.put(f.lock(vertices, 0, triangle, QueueFixture::Renew), 5);
+            f.unlock(vertices);
+         }
+         CHECK(f.set_stream(vertices) == S_OK && f.set_indices(f.buffer(6, false, 2, false, order.data())) == S_OK);
          if (kind == Waiting || kind == Locked) {
             f.lock(buffer, 0, triangle, kind == Waiting ? QueueFixture::Promise : QueueFixture::Plain);
             CHECK(buffer->queued.waiting == (kind == Waiting));
@@ -1322,7 +1364,14 @@ void queued_vanishing(bool granted)
          calls.batchBytes = calls.wakeBytes = 1;
          std::atomic<bool> inside{false};
          switch (occasion) {
-         case Begins: f.beginning = vanish; f.expect(1); break;
+         case Begins: {
+            D3DDDIARG_ISSUEQUERY args{asked, {}};
+            args.Flags.End = 1;
+            f.beginning = vanish;
+            if (begins) CHECK(f.front.pfnIssueQuery(f.handle, &args) == S_OK && !calls.idle());
+            else f.expect(1);
+            break;
+         }
          case Restarts: case Closed: f.expect(1); CHECK(calls.push()); f.returning = vanish; break;
          case Earlier: case EarlierClosed: f.then(vanish); break;
          case Behind: case BehindClosed:
@@ -1358,7 +1407,7 @@ void queued_vanishing(bool granted)
             break;
          case Stream:
             Visited<&D3DDDI_DEVICEFUNCS::pfnSetStreamSource>::install(direct);
-            hr = f.set_stream(buffer, 0, 12, 1);
+            hr = f.set_stream(buffer);
             break;
          case Order:
             Visited<&D3DDDI_DEVICEFUNCS::pfnSetIndices>::install(direct);
@@ -1403,12 +1452,23 @@ void queued_vanishing(bool granted)
          // No call waits any more if one which had waited has brought that about.
          const bool late = occasion == Earlier || occasion == Behind || occasion == EarlierClosed || occasion == BehindClosed;
          CHECK(calls.open() == !late);
+         // What the driver has refused leaves what was bound before, and the
+         // next draw reads that before it returns. What it had bound and lost
+         // is nothing.
+         const bool nothing = occasion == After && (kind == Order || kind == Stream || kind == Declare);
+         f.expect(5);
+         const HRESULT drawn = kind == Order ? f.draw_indexed(0) : f.draw(0);
+         CHECK(nothing || (drawn == S_OK && calls.idle()));
+         outside.fill(0);
+         order.fill(0);
+         f.finish();
+         CHECK(f.draws == !nothing && nothing == (FAILED(drawn) || FAILED(f.failure())));
          // Nothing counts as locked: a draw takes along what it reads.
          CHECK(f.front.pfnSetVertexShaderDecl(f.handle, f.declaration) == S_OK && f.set_memory(memory.data()) == S_OK);
          f.show(0, 7);
          CHECK(calls.idle() == late);
          f.finish();
-         CHECK(f.draws == 1);
+         CHECK(f.draws == 1u + !nothing);
          if (!query) drop_query(f, asked);
       }
       nothing_left(allocations);
@@ -1420,9 +1480,8 @@ void queued_vanishing(bool granted)
 void queued_orphans(bool granted)
 {
    constexpr UINT triangle = QueueFixture::triangle;
-   UINT places = 0;
    const long allocations = allocations_before();
-   for (UINT all = 0; all < 20; ++all) {
+   for (UINT all = 0; all < 4; ++all) {
       const bool worker = all & 1, replaced = all & 2;
       {
          QueueFixture f(granted);
@@ -1431,8 +1490,8 @@ void queued_orphans(bool granted)
          f.hold();
          f.then([&] {
             CHECK(f.queue->calls.on_worker() == worker);
-            f.destroy(buffer);
-            if (replaced) next = f.buffer(triangle);
+            if (replaced) next = f.replace(buffer);
+            else f.destroy(buffer);
          });
          // Locked and unlocked again and again, each time with memory of its own.
          for (UINT i = 0; i < 3; ++i) {
@@ -1444,8 +1503,6 @@ void queued_orphans(bool granted)
          f.finish();
          CHECK(!f.queue->calls.open());
          if (next) {
-            // What comes to the same place gets the calls for the handle, but not the memory.
-            places += next == buffer;
             CHECK(!next->locked && !next->queued.stores && next->queued.newest == next->bufferData());
             for (UINT i = 0; i < triangle; ++i) CHECK(!next->bufferData()[i]);
          }
@@ -1457,7 +1514,497 @@ void queued_orphans(bool granted)
       }
       nothing_left(allocations);
    }
-   std::printf("a buffer came to the place of another one %u times\n", places);
+}
+
+// A call before them destroys a buffer while its locks and their ends wait, and
+// makes another one. They are not for that one: it does not get locked, and if
+// it has a lock of its own that goes on.
+void queued_successors(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle;
+   enum : UINT { Promised, Renewed, Pairs, End, kinds }; // What waits.
+   const long allocations = allocations_before();
+   for (UINT all = 0; all < 4 * kinds; ++all) {
+      const bool worker = all & 1, locked = all & 2;
+      const UINT kind = all / 4;
+      {
+         QueueFixture f(granted);
+         auto *const buffer = f.buffer(triangle);
+         f.put(f.lock(buffer, 0, triangle, QueueFixture::Promise), 1); // From here on it is known.
+         if (kind != End) f.unlock(buffer);
+         f.finish();
+         Surface *next = nullptr;
+         BYTE *own = nullptr;
+         f.hold();
+         f.then([&] {
+            CHECK(f.queue->calls.on_worker() == worker);
+            next = f.replace(buffer);
+            if (locked) own = f.lock(next, 0, triangle, QueueFixture::Plain);
+         });
+         switch (kind) {
+         case Promised: f.lock(buffer, 0, triangle, QueueFixture::Promise); break;
+         case Renewed: f.lock(buffer, 0, triangle, QueueFixture::Renew); break;
+         case Pairs:
+            for (const auto how : {QueueFixture::Promise, QueueFixture::Renew, QueueFixture::Promise}) {
+               f.put(f.lock(buffer, 0, triangle, how), 2);
+               f.unlock(buffer);
+            }
+            break;
+         case End: f.unlock(buffer); break;
+         }
+         CHECK(f.held.load());
+         if (worker) f.let_go();
+         f.finish();
+         CHECK(!f.queue->calls.open());
+         CHECK(next->locked == locked && !next->furtherLocks && next->queued.locks == UINT(locked) && !next->queued.waiting);
+         // Nor does it get their memory.
+         CHECK(!next->queued.stores && next->queued.newest == next->bufferData());
+         for (UINT i = 0; i < triangle; ++i) CHECK(!next->bufferData()[i]);
+         if (!locked) {
+            CHECK(f.try_unlock(next) == E_INVALIDARG);
+            own = f.lock(next, 0, triangle, QueueFixture::Promise);
+         }
+         f.put(own, 5);
+         f.unlock(next);
+         CHECK(!next->locked && !next->queued.locks && f.set_stream(next) == S_OK);
+         f.show(0, 5);
+         CHECK(f.draws == 1);
+      }
+      nothing_left(allocations);
+   }
+}
+
+// The same with fills and copies of a surface, and with the end of a query.
+void queued_strangers(bool granted)
+{
+   enum : UINT { Fill, From, To, Issue, kinds };
+   for (UINT all = 0; all < 2 * kinds; ++all) {
+      const bool worker = all & 1;
+      const UINT kind = all / 2;
+      QueueFixture f(granted);
+      stand_in_queries(f.legacy.graphics);
+      static UINT copies;
+      copies = 0;
+      f.queue->direct.pfnColorFill = [](HANDLE h, const D3DDDIARG_COLORFILL *args) APIENTRY -> HRESULT {
+         copies += find_surface(static_cast<LegacyDevice *>(h), args->hResource) != nullptr;
+         return find_surface(static_cast<LegacyDevice *>(h), args->hResource) ? S_OK : E_INVALIDARG;
+      };
+      f.queue->direct.pfnBlt = [](HANDLE h, const D3DDDIARG_BLT *args) APIENTRY -> HRESULT {
+         auto *const dev = static_cast<LegacyDevice *>(h);
+         const bool there = find_surface(dev, args->hSrcResource) && find_surface(dev, args->hDstResource);
+         copies += there;
+         return there ? S_OK : E_INVALIDARG;
+      };
+      Surface *const other = f.surface(true, false);
+      const HANDLE one = kind == Issue ? make_query(f) : f.surface(true, false);
+      const auto call = [&](HANDLE object, bool begin = false) {
+         const RECT all{0, 0, LONG(QueueFixture::size), LONG(QueueFixture::size)};
+         D3DDDIARG_COLORFILL fill{};
+         D3DDDIARG_BLT copy{};
+         D3DDDIARG_ISSUEQUERY issue{object, {}};
+         fill.hResource = object;
+         copy.hSrcResource = kind == From ? object : other;
+         copy.hDstResource = kind == From ? other : object;
+         fill.DstRect = copy.SrcRect = copy.DstRect = all;
+         issue.Flags.Begin = begin;
+         issue.Flags.End = !begin;
+         return kind == Fill ? f.front.pfnColorFill(f.handle, &fill) : kind == Issue ? f.front.pfnIssueQuery(f.handle, &issue) :
+            f.front.pfnBlt(f.handle, &copy);
+      };
+      const auto active = [](HANDLE query) { return static_cast<LegacyQuery *>(query)->common()->state == QueryState::Active; };
+      // As long as nothing comes in between they are made.
+      f.finish();
+      f.hold();
+      CHECK(call(one, true) == S_OK && f.held.load());
+      f.finish();
+      CHECK(kind == Issue ? active(one) : copies == 1);
+      HANDLE next = nullptr;
+      f.hold();
+      f.then([&] {
+         CHECK(f.queue->calls.on_worker() == worker);
+         if (kind != Issue) {
+            next = f.replace(static_cast<Surface *>(one));
+            return;
+         }
+         program_hand_on(one, sizeof(LegacyQuery));
+         drop_query(f, one);
+         next = make_query(f);
+         program_hand_on(nullptr, 0);
+         CHECK(call(next, true) == S_OK);
+      });
+      CHECK(call(one) == S_OK && f.held.load());
+      if (worker) f.let_go();
+      f.finish();
+      CHECK(!f.queue->calls.open());
+      if (kind == Issue) {
+         CHECK(active(next) && f.failure() == S_OK);
+      } else {
+         // It fails as it would if it had not waited.
+         CHECK(copies == 1 && f.failure() == E_INVALIDARG && f.failure() == S_OK);
+      }
+      CHECK(call(next) == S_OK && (kind == Issue ? !active(next) : copies == 2));
+      if (kind == Issue) drop_query(f, next);
+   }
+}
+
+// What goes from the inside of a call that has waited keeps its address, which
+// the others know it by, until the device is gone. Otherwise the next one that
+// is made may have it.
+void queued_addresses(bool granted)
+{
+   enum : UINT { Buffer, Texture, Declaration, VertexShader, PixelShader, Question, kinds };
+   enum : UINT { Worker, Finish, Nobody, from };
+   const long allocations = allocations_before();
+   for (UINT all = 0; all < from * kinds; ++all) {
+      const UINT kind = all / from, who = all % from;
+      {
+         QueueFixture f(granted);
+         stand_in_queries(f.legacy.graphics);
+         const auto make = [&]() -> HANDLE {
+            const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff};
+            const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+            D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs), nullptr};
+            D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps), nullptr};
+            switch (kind) {
+            case Buffer: return f.buffer(QueueFixture::triangle);
+            case Texture: return f.surface(true, false);
+            case Declaration: return f.declare(1);
+            case VertexShader: CHECK(f.front.pfnCreateVertexShaderFunc(f.handle, &v, vs) == S_OK); return v.ShaderHandle;
+            case PixelShader: CHECK(f.front.pfnCreatePixelShader(f.handle, &p, ps) == S_OK); return p.ShaderHandle;
+            default: return make_query(f);
+            }
+         };
+         // Another one, and whether it has the same address.
+         const auto replace = [&](HANDLE &one, size_t bytes) {
+            const HANDLE former = one;
+            program_hand_on(one, bytes);
+            switch (kind) {
+            case Buffer: case Texture: f.destroy(static_cast<Surface *>(one)); break;
+            case Declaration: CHECK(f.front.pfnDeleteVertexShaderDecl(f.handle, one) == S_OK); break;
+            case VertexShader: CHECK(f.front.pfnDeleteVertexShaderFunc(f.handle, one) == S_OK); break;
+            case PixelShader: CHECK(f.front.pfnDeletePixelShader(f.handle, one) == S_OK); break;
+            default: drop_query(f, one); break;
+            }
+            one = make();
+            program_hand_on(nullptr, 0);
+            return one == former;
+         };
+         HANDLE one = make();
+         const size_t bytes = program_block_bytes(one);
+         CHECK(bytes);
+         bool same = false;
+         f.finish();
+         if (who != Nobody) {
+            f.hold();
+            f.then([&] {
+               CHECK(f.queue->calls.on_worker() == (who == Worker));
+               same = replace(one, bytes) || replace(one, bytes);
+            });
+            if (who == Worker) f.let_go();
+            f.finish();
+         }
+         CHECK(!same && f.queue->calls.open() == (who == Nobody) && replace(one, bytes));
+         if (kind == Question) drop_query(f, one);
+      }
+      nothing_left(allocations);
+   }
+}
+
+// A texture or a shader goes, or another one comes after it, before the call
+// which binds it is made. Then none is bound, as if it had not waited. One which
+// the driver refuses for another reason leaves what was there.
+void queued_unbound(bool granted)
+{
+   enum : UINT { Texture, VertexShader, PixelShader, Refused, kinds };
+   for (UINT all = 0; all < 4 * kinds; ++all) {
+      const bool worker = all & 1, replaced = all & 2;
+      const UINT kind = all / 4, stage = D3DVERTEXTEXTURESAMPLER0;
+      QueueFixture f(granted);
+      const auto shader = [&](bool vertex) -> HANDLE {
+         const UINT vs[]{0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000, 0xffff};
+         const UINT ps[]{0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
+         D3DDDIARG_CREATEVERTEXSHADERFUNC v{sizeof(vs), nullptr};
+         D3DDDIARG_CREATEPIXELSHADER p{sizeof(ps), nullptr};
+         CHECK((vertex ? f.front.pfnCreateVertexShaderFunc(f.handle, &v, vs) : f.front.pfnCreatePixelShader(f.handle, &p, ps)) == S_OK);
+         return vertex ? v.ShaderHandle : p.ShaderHandle;
+      };
+      const auto make = [&]() -> HANDLE {
+         return kind == Texture || kind == Refused ? f.surface(false, kind == Refused) : shader(kind == VertexShader);
+      };
+      const auto bind = [&](HANDLE object) {
+         return kind == VertexShader ? f.front.pfnSetVertexShaderFunc(f.handle, object) :
+            kind == PixelShader ? f.front.pfnSetPixelShader(f.handle, object) : f.front.pfnSetTexture(f.handle, stage, object);
+      };
+      Surface *const former = f.surface(false, false);
+      const HANDLE one = make();
+      const size_t bytes = program_block_bytes(one);
+      CHECK(bytes && f.front.pfnSetTexture(f.handle, stage, former) == S_OK);
+      f.finish();
+      const auto &bound = f.legacy.sampled[legacy_sampler_index(stage)];
+      CHECK(bound == former && programmable_shader_mask(&f.legacy) == 3);
+      f.hold();
+      f.then([&] {
+         CHECK(f.queue->calls.on_worker() == worker);
+         if (kind == Refused) {
+            f.destroy(f.surface(false, false)); // After that the others look closer, too.
+            return;
+         }
+         program_hand_on(one, bytes);
+         if (kind == Texture) f.destroy(static_cast<Surface *>(one));
+         else CHECK((kind == VertexShader ? f.front.pfnDeleteVertexShaderFunc(f.handle, one) : f.front.pfnDeletePixelShader(f.handle, one)) == S_OK);
+         if (replaced) make();
+         program_hand_on(nullptr, 0);
+      });
+      CHECK(bind(one) == S_OK && f.held.load());
+      if (worker) f.let_go();
+      f.finish();
+      CHECK(!f.queue->calls.open() && f.failure() == S_OK);
+      CHECK(bound == (kind == Texture ? nullptr : former));
+      CHECK(programmable_shader_mask(&f.legacy) == (kind == VertexShader ? 2u : kind == PixelShader ? 1u : 3u));
+   }
+}
+
+// What a call would bind that waits is destroyed by one before it, and draws
+// wait behind that already. What was bound before does not come back for them:
+// it is memory which the application has released by now. The runtime hears
+// that they are not made.
+void queued_gone(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle, wide = 24;
+   enum : UINT { Declare, Stream, Order, Copied, kinds };
+   const long allocations = allocations_before();
+   for (UINT all = 0; all < 2 * kinds; ++all) {
+      const bool worker = all & 1;
+      const UINT kind = all / 2;
+      {
+         QueueFixture f(granted);
+         const uint16_t straight[]{0, 1, 2};
+         const auto vertices = [&](UINT number) {
+            auto *const made = f.buffer(triangle);
+            f.put(f.lock(made, 0, triangle, QueueFixture::Renew), number);
+            f.unlock(made);
+            return made;
+         };
+         auto *const own = vertices(1), *const order = f.buffer(6, true, 2), *const spare = vertices(2);
+         std::memcpy(f.lock(order, 0, 6, QueueFixture::Renew), straight, 6);
+         f.unlock(order);
+         // The former declaration reads more of a vertex than the next one, or
+         // the same of another stream.
+         const HANDLE former = kind == Copied ? f.declare(0, 12) : f.declaration, next = f.declare(kind == Declare);
+         const UINT stride = kind == Copied ? wide : 12;
+         std::unique_ptr<BYTE[]> memory(new BYTE[3 * wide]());
+         const Corners c = QueueFixture::corners(7);
+         for (UINT i = 0; i < 3; ++i) std::memcpy(&memory[i * stride + stride - 12], &c[3 * i], 12);
+         if (kind == Order) std::memcpy(memory.get(), straight, 6);
+         CHECK(f.front.pfnSetVertexShaderDecl(f.handle, former) == S_OK && f.set_stream(own, 0, 12, 1) == S_OK);
+         CHECK(f.set_stream(own) == S_OK && f.set_indices(order) == S_OK);
+         CHECK((kind == Order ? f.front.pfnSetIndicesUm(f.handle, 2, memory.get()) : f.set_memory(memory.get(), stride)) == S_OK);
+         const auto draw = [&] { return kind == Order ? f.draw_indexed(0) : f.draw(0); };
+         // The driver knows of it after a draw which is made at once.
+         f.lock(spare, 0, 0, QueueFixture::Plain);
+         f.expect(kind == Order ? 1 : 7);
+         CHECK(draw() == S_OK && f.queue->calls.idle() && f.draws == 1);
+         f.unlock(spare);
+
+         f.hold();
+         f.then([&] {
+            CHECK(f.queue->calls.on_worker() == worker);
+            if (kind == Stream) f.destroy(own);
+            else if (kind == Order) f.destroy(order);
+            else CHECK(f.front.pfnDeleteVertexShaderDecl(f.handle, next) == S_OK);
+         });
+         CHECK((kind == Stream ? f.set_stream(own) : kind == Order ? f.set_indices(order) :
+                f.front.pfnSetVertexShaderDecl(f.handle, next)) == S_OK);
+         f.expect(1);
+         CHECK(draw() == S_OK && f.held.load());
+         memory.reset();
+         if (worker) f.let_go();
+         f.finish();
+         CHECK(f.draws == 1 && !f.queue->calls.open() && f.failure() == D3DERR_INVALIDCALL && f.failure() == S_OK);
+         // Nor is one which goes to the driver at once.
+         CHECK(draw() == D3DERR_INVALIDCALL && f.draws == 1);
+         CHECK(f.front.pfnSetVertexShaderDecl(f.handle, f.declaration) == S_OK && f.set_stream(spare) == S_OK);
+         f.show(0, 2);
+         CHECK(f.draws == 2);
+      }
+      nothing_left(allocations);
+   }
+}
+
+// A call from the inside of another one changes what is bound while draws wait
+// behind that. They are made with it, unless it is memory of the application:
+// nobody knows whether that is still there.
+void queued_foreign(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle, wide = 24;
+   enum : UINT { Own, Declared, Ordered, External, Memory, ExternalOrder, OrderInMemory, Outside, // Before a draw from buffers,
+                 Copied, Larger, Elsewhere, Farther, kinds }; // and before one which takes its vertices along.
+   for (UINT all = 0; all < 2 * kinds; ++all) {
+      const bool worker = all & 1;
+      const UINT kind = all / 2;
+      QueueFixture f(granted);
+      const uint16_t low[]{0, 1, 2}, high[]{3, 4, 5};
+      Corners outside = QueueFixture::corners(8);
+      const auto vertices = [&](UINT number) {
+         auto *const made = f.buffer(2 * triangle);
+         BYTE *const at = f.lock(made, 0, 2 * triangle, QueueFixture::Renew);
+         f.put(at, number);
+         f.put(at + triangle, number + 1);
+         f.unlock(made);
+         return made;
+      };
+      const auto indices = [&](const uint16_t *values) {
+         auto *const made = f.buffer(6, true, 2);
+         std::memcpy(f.lock(made, 0, 6, QueueFixture::Renew), values, 6);
+         f.unlock(made);
+         return made;
+      };
+      auto *const own = vertices(1), *const another = vertices(3), *const order = indices(low), *const otherOrder = indices(high);
+      auto *const external = f.buffer(triangle, false, 0, false, outside.data()), *const externalOrder = f.buffer(6, false, 2, false, low);
+      // Streams one and two are for other declarations.
+      const HANDLE beside = f.declare(1), farther = f.declare(2), larger = f.declare(0, 12);
+      std::unique_ptr<BYTE[]> memory(new BYTE[3 * wide]());
+      const Corners c = QueueFixture::corners(7);
+      for (UINT i = 0; i < 3; ++i) std::memcpy(&memory[i * wide], &c[3 * i], 12);
+      CHECK(f.set_stream(own) == S_OK && f.set_stream(another, 0, 12, 1) == S_OK && f.set_indices(order) == S_OK);
+      CHECK(f.set_memory(outside.data(), 12, 2) == S_OK);
+      f.finish();
+
+      f.hold();
+      f.then([&] {
+         CHECK(f.queue->calls.on_worker() == worker);
+         const Corners inside = QueueFixture::corners(9); // Which is gone when this returns.
+         const std::array<uint16_t, 3> insideOrder{0, 1, 2};
+         switch (kind) {
+         case Own: CHECK(f.set_stream(another) == S_OK); break;
+         case Declared: case Elsewhere: CHECK(f.front.pfnSetVertexShaderDecl(f.handle, beside) == S_OK); break;
+         case Ordered: CHECK(f.set_indices(otherOrder) == S_OK); break;
+         case External: CHECK(f.set_stream(external) == S_OK); break;
+         case Memory: CHECK(f.set_memory(inside.data()) == S_OK); break;
+         case ExternalOrder: CHECK(f.set_indices(externalOrder) == S_OK); break;
+         case OrderInMemory: CHECK(f.front.pfnSetIndicesUm(f.handle, 2, insideOrder.data()) == S_OK); break;
+         case Outside: case Farther: CHECK(f.front.pfnSetVertexShaderDecl(f.handle, farther) == S_OK); break;
+         case Copied: break;
+         case Larger: CHECK(f.front.pfnSetVertexShaderDecl(f.handle, larger) == S_OK); break;
+         }
+      });
+      const bool indexed = kind == Ordered || kind == ExternalOrder || kind == OrderInMemory;
+      const bool made = kind == Own || kind == Declared || kind == Ordered || kind == Copied || kind == Elsewhere;
+      if (kind >= Copied) CHECK(f.set_memory(memory.get(), wide) == S_OK);
+      f.expect(kind == Ordered ? 2 : kind == Copied ? 7 : 3);
+      CHECK((indexed ? f.draw_indexed(0) : f.draw(0)) == S_OK && f.held.load());
+      // The next draw has other memory.
+      memory.reset();
+      outside.fill(0);
+      if (worker) f.let_go();
+      f.finish();
+      CHECK(f.queue->calls.open() == (kind == Copied) && f.draws == made);
+      CHECK(f.failure() == (made ? S_OK : D3DERR_INVALIDCALL) && f.failure() == S_OK);
+      CHECK(f.front.pfnSetVertexShaderDecl(f.handle, f.declaration) == S_OK && f.set_stream(own) == S_OK && f.set_indices(order) == S_OK);
+      f.show(0, 1);
+      f.expect(1);
+      CHECK(f.draw_indexed(0) == S_OK);
+      f.finish();
+      CHECK(f.draws == 2u + made);
+   }
+
+   // What the application has bound counts again behind them, and the copy of a
+   // draw is for nobody else.
+   for (const bool worker : {true, false}) {
+      QueueFixture f(granted);
+      auto *const own = f.buffer(triangle);
+      f.put(f.lock(own, 0, triangle, QueueFixture::Renew), 1);
+      f.unlock(own);
+      Corners memory = QueueFixture::corners(5);
+      CHECK(f.set_memory(memory.data()) == S_OK);
+      f.finish();
+      f.hold();
+      f.show(0, 5);
+      f.then([&] {
+         const UINT draws = f.draws;
+         CHECK(f.queue->calls.on_worker() == worker && f.draw(0) == D3DERR_INVALIDCALL && f.draws == draws);
+         CHECK(f.set_stream(own) == S_OK);
+      });
+      memory = QueueFixture::corners(6);
+      f.show(0, 6);
+      CHECK(f.held.load());
+      memory = QueueFixture::corners(7);
+      if (worker) f.let_go();
+      f.finish();
+      CHECK(f.draws == 2 && !f.queue->calls.open());
+      f.show(0, 7);
+      CHECK(f.draws == 3 && f.failure() == S_OK);
+   }
+}
+
+// The runtime binds something else from the inside of a call which binds
+// something, before the driver looks at that, or when it has done so. The next
+// draw has what the driver has in the end, whether it has refused one or not.
+void queued_overtaken(bool granted)
+{
+   constexpr UINT triangle = QueueFixture::triangle;
+   enum : UINT { Stream, Order, Declare, kinds };
+   enum : UINT { Own, External, Memory, sources, Unknown = sources }; // And what the driver refuses.
+   for (UINT all = 0; all < 2 * kinds * (sources + 1) * sources; ++all) {
+      const bool after = all & 1;
+      const UINT kind = all / 2 % kinds, outer = all / 2 / kinds % (sources + 1), inner = all / 2 / kinds / (sources + 1);
+      QueueFixture f(granted);
+      // Each source of vertices has other ones, and each of indices takes others.
+      std::array<BYTE, 3 * triangle> vertices[2];
+      std::array<uint16_t, 3> order[2];
+      const auto fill = [&](BYTE *at, UINT number) { for (UINT i = 0; i < 3; ++i) f.put(at + i * triangle, number + i); };
+      const auto count = [&](void *at, UINT first) {
+         const uint16_t values[]{uint16_t(3 * first), uint16_t(3 * first + 1), uint16_t(3 * first + 2)};
+         std::memcpy(at, values, 6);
+      };
+      auto *const own = f.buffer(3 * triangle), *const ownOrder = f.buffer(6, true, 2);
+      fill(f.lock(own, 0, 3 * triangle, QueueFixture::Renew), 10 * (1 + Own));
+      f.unlock(own);
+      count(f.lock(ownOrder, 0, 6, QueueFixture::Renew), Own);
+      f.unlock(ownOrder);
+      for (const UINT i : {External, Memory}) {
+         fill(vertices[i - 1].data(), 10 * (1 + i));
+         count(order[i - 1].data(), i);
+      }
+      auto *const external = f.buffer(3 * triangle, false, 0, false, vertices[0].data());
+      auto *const externalOrder = f.buffer(6, false, 2, false, order[0].data());
+      UINT unknown = 0;
+      const auto stream = [&](UINT source, UINT at) {
+         return source == Memory ? f.set_memory(vertices[1].data(), 12, at) :
+            f.set_stream(source == Own ? HANDLE(own) : source == External ? HANDLE(external) : &unknown, 0, 12, at);
+      };
+      const HANDLE declarations[]{f.declaration, f.declare(1), f.declare(2), &unknown};
+      if (kind == Declare) for (const UINT i : {Own, External, Memory}) CHECK(stream(i, i) == S_OK);
+      else CHECK(stream(Own, 0) == S_OK);
+      CHECK(f.set_indices(ownOrder) == S_OK);
+      const auto bind = [&](UINT source) {
+         if (kind == Stream) return stream(source, 0);
+         if (kind == Declare) return f.front.pfnSetVertexShaderDecl(f.handle, declarations[source]);
+         return source == Memory ? f.front.pfnSetIndicesUm(f.handle, 2, order[1].data()) :
+            f.set_indices(source == Own ? HANDLE(ownOrder) : source == External ? HANDLE(externalOrder) : &unknown);
+      };
+      f.finish();
+      CallQueue &calls = f.queue->calls;
+      calls.open(false);
+      auto &direct = f.queue->direct;
+      Visited<&D3DDDI_DEVICEFUNCS::pfnSetStreamSource>::install(direct);
+      Visited<&D3DDDI_DEVICEFUNCS::pfnSetStreamSourceUm>::install(direct);
+      Visited<&D3DDDI_DEVICEFUNCS::pfnSetIndices>::install(direct);
+      Visited<&D3DDDI_DEVICEFUNCS::pfnSetIndicesUm>::install(direct);
+      Visited<&D3DDDI_DEVICEFUNCS::pfnSetVertexShaderDecl>::install(direct);
+      (after ? visitAfter : visitBefore) = [&] { CHECK(bind(inner) == S_OK); };
+      CHECK(bind(outer) == (outer == Unknown ? E_INVALIDARG : S_OK) && !visitBefore && !visitAfter && calls.idle());
+      calls.open(true);
+      CHECK(calls.open());
+      const UINT last = after || outer == Unknown ? inner : outer;
+      f.expect(kind == Order ? 10 * (1 + Own) + last : 10 * (1 + last));
+      CHECK((kind == Order ? f.draw_indexed(0) : f.draw(0)) == S_OK);
+      // Only now the application changes what it has.
+      for (auto &one : vertices) one.fill(0xee);
+      for (auto &one : order) one.fill(0);
+      f.finish();
+      CHECK(f.draws == 1 && f.failure() == S_OK);
+   }
 }
 
 // What creates, destroys or locks something has to wait, if it comes from the
@@ -2045,30 +2592,14 @@ void queued_arguments(bool granted, uint32_t seed)
 void queued_surfaces(bool granted)
 {
    using F = D3DDDI_DEVICEFUNCS;
-   constexpr UINT triangle = QueueFixture::triangle, size = 8;
+   constexpr UINT triangle = QueueFixture::triangle, size = QueueFixture::size;
    QueueFixture f(granted);
    auto *buffer = f.buffer(triangle);
    f.put(f.lock(buffer, 0, triangle, QueueFixture::Renew), 1);
    f.unlock(buffer);
    CHECK(f.set_stream(buffer) == S_OK);
-   const auto surface = [&](bool target, bool system) {
-      D3DDDI_SURFACEINFO levels[2]{};
-      for (UINT i = 0; i < 2; ++i) {
-         levels[i].Width = levels[i].Height = size >> i;
-         levels[i].Depth = 1;
-      }
-      D3DDDIARG_CREATERESOURCE2 args{};
-      args.Format = D3DDDIFMT_A8R8G8B8;
-      args.Pool = system ? D3DDDIPOOL_SYSTEMMEM : D3DDDIPOOL_VIDEOMEMORY;
-      args.pSurfList = levels;
-      args.SurfCount = args.MipLevels = 2;
-      args.Flags.Texture = 1;
-      args.Flags.RenderTarget = target;
-      CHECK(f.front.pfnCreateResource2(f.handle, &args) == S_OK);
-      return static_cast<Surface *>(args.hResource);
-   };
-   Surface *const first = surface(true, false), *const second = surface(true, false), *const plain = surface(false, false),
-           *const system = surface(false, true);
+   Surface *const first = f.surface(true, false), *const second = f.surface(true, false), *const plain = f.surface(false, false),
+           *const system = f.surface(false, true);
    f.finish();
    const F driver = f.queue->direct;
    Travel::arrived.clear();
@@ -2612,6 +3143,14 @@ void queued_queries(bool granted)
       // Others are asked for at once: they are older.
       CHECK(f.held.load() && ask(queries[0]) == S_OK && !f.held.load() && ask(queries[1]) == S_OK);
    }
+   // All calls are made while the runtime hears that the worker begins. Then
+   // there is a result.
+   f.finish();
+   pixels = 0;
+   f.beginning = [&] { CHECK(f.front.pfnFlush1(f.handle, 0) == S_OK); };
+   CHECK(issue(queries[0], true) == S_OK && issue(queries[0], false) == S_OK && !f.queue->calls.idle());
+   CHECK(ask(queries[0]) == S_OK && pixels == 77);
+   f.beginning = nullptr;
    UINT unknown = 0;
    f.hold();
    CHECK(FAILED(issue(&unknown, true)) && !f.held.load());
@@ -2817,6 +3356,13 @@ void queued_device_contracts()
       queued_decl_in_between(granted);
       queued_vanishing(granted);
       queued_orphans(granted);
+      queued_successors(granted);
+      queued_strangers(granted);
+      queued_addresses(granted);
+      queued_unbound(granted);
+      queued_gone(granted);
+      queued_foreign(granted);
+      queued_overtaken(granted);
       queued_alone(granted);
       for (uint32_t seed = 1; seed <= 3; ++seed) queued_visits(granted, seed);
       queued_refusals(granted);
