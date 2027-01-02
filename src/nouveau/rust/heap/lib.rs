@@ -15,7 +15,8 @@
 //! What has to live longer is to be allocated in [`Scope::outside`]. If
 //! something else is left when a scope ends, its memory stays where it is for
 //! good. So nothing goes wrong with it, but the memory is lost: [`kept`] tells
-//! how often that happened. Until then no other thread may free it.
+//! how often that happened. Until the end no other thread may free or resize
+//! it, which is what makes [`Scope::enter`] unsafe.
 //!
 //! This is the global allocator of every static library which has this crate in
 //! it. When several of those end up in one binary the linker takes the
@@ -79,7 +80,9 @@ impl Block {
         if tests::NO_MORE_BLOCKS.load(Ordering::Relaxed) {
             return None;
         }
-        let start = unsafe { System.alloc(block_layout(bytes)) };
+        // Twice as much as before may be more than there can be at all.
+        let layout = Layout::from_size_align(bytes, ALIGN).ok()?;
+        let start = unsafe { System.alloc(layout) };
         if start.is_null() {
             return None;
         }
@@ -89,7 +92,11 @@ impl Block {
     }
 
     unsafe fn free(self) {
-        unsafe { System.dealloc(self.start, block_layout(self.bytes)) };
+        unsafe {
+            // new() has made the same one.
+            let layout = Layout::from_size_align_unchecked(self.bytes, ALIGN);
+            System.dealloc(self.start, layout);
+        }
         #[cfg(test)]
         tests::BLOCKS_IN_USE.fetch_sub(1, Ordering::Relaxed);
     }
@@ -111,13 +118,6 @@ struct Pool {
 
 const _: () = assert!(size_of::<Pool>() <= FIRST_BLOCK / 16);
 const _: () = assert!(align_of::<Pool>() <= ALIGN);
-
-const fn block_layout(bytes: usize) -> Layout {
-    match Layout::from_size_align(bytes, ALIGN) {
-        Ok(layout) => layout,
-        Err(_) => panic!("Block sizes are powers of two"),
-    }
-}
 
 impl Pool {
     fn new() -> *mut Pool {
@@ -195,8 +195,7 @@ impl Pool {
     fn bytes(&self) -> usize {
         self.blocks[..self.block_count]
             .iter()
-            .map(|b| b.bytes)
-            .sum()
+            .fold(0, |sum, b| sum.saturating_add(b.bytes))
     }
 
     /// Whether this is memory which alloc() has given out.
@@ -282,10 +281,28 @@ impl Pool {
 }
 
 thread_local! {
-    /// What this thread allocates from. As long as this needs neither an
-    /// initializer nor a destructor the target puts it into the thread's own
-    /// segment, and looking at it does not allocate.
+    /// The pool of this thread, plus PAUSED if it is not to allocate from it
+    /// now. As long as this needs neither an initializer nor a destructor the
+    /// target puts it into the thread's own segment, and looking at it does
+    /// not allocate.
     static CURRENT: Cell<*mut Pool> = const { Cell::new(null_mut()) };
+}
+
+/// What belongs to the pool is still given back to it. Pools are aligned to
+/// more than this.
+const PAUSED: usize = 1;
+const _: () = assert!(PAUSED < ALIGN);
+
+#[inline]
+fn is_paused(pool: *mut Pool) -> bool {
+    pool as usize & PAUSED != 0
+}
+
+#[inline]
+fn without_pause(pool: *mut Pool) -> *mut Pool {
+    pool.cast::<u8>()
+        .wrapping_sub(pool as usize & PAUSED)
+        .cast()
 }
 
 /// Older versions of Rust have no such segment for windows-gnu. The allocator
@@ -293,13 +310,23 @@ thread_local! {
 const NO_SEGMENT: bool =
     cfg!(all(windows, target_env = "gnu", not(target_abi = "llvm")));
 
-/// What the allocator takes for this thread.
+/// Where new memory for this thread comes from.
 #[inline]
 fn current() -> *mut Pool {
-    if NO_SEGMENT {
+    if NO_SEGMENT || is_paused(CURRENT.get()) {
         null_mut()
     } else {
         CURRENT.get()
+    }
+}
+
+/// What the memory which it frees may belong to.
+#[inline]
+fn owner() -> *mut Pool {
+    if NO_SEGMENT {
+        null_mut()
+    } else {
+        without_pause(CURRENT.get())
     }
 }
 
@@ -355,7 +382,12 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub fn enter() -> Scope {
+    /// # Safety
+    ///
+    /// As long as the scope is there, no other thread may free or resize
+    /// anything that has been allocated in it. That thread would take it for
+    /// memory of the process's heap.
+    pub unsafe fn enter() -> Scope {
         if NO_SEGMENT || !CURRENT.get().is_null() {
             return Scope { pool: null_mut() };
         }
@@ -364,16 +396,22 @@ impl Scope {
         Scope { pool }
     }
 
-    /// Whatever `f` allocates may outlive the scope. It must not free anything
-    /// that has been allocated in the scope.
+    /// Whatever `f` allocates may outlive the scope, and so may what it makes
+    /// larger or smaller. What belongs to the scope can be freed there, too.
     pub fn outside<T>(&self, f: impl FnOnce() -> T) -> T {
-        struct Resume(*mut Pool);
+        struct Resume;
         impl Drop for Resume {
             fn drop(&mut self) {
-                CURRENT.set(self.0);
+                // `f` may have ended the scope around this one, and may even
+                // have begun another.
+                CURRENT.set(without_pause(CURRENT.get()));
             }
         }
-        let _resume = Resume(CURRENT.replace(null_mut()));
+        if NO_SEGMENT || current().is_null() {
+            return f();
+        }
+        CURRENT.set(current().cast::<u8>().wrapping_add(PAUSED).cast());
+        let _resume = Resume;
         f()
     }
 }
@@ -415,7 +453,7 @@ unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if !is_special(layout) {
-            if let Some(pool) = unsafe { current().as_mut() } {
+            if let Some(pool) = unsafe { owner().as_mut() } {
                 if pool.owns(ptr) {
                     return pool.dealloc(ptr, class_of(layout.size()));
                 }
@@ -449,7 +487,7 @@ unsafe impl GlobalAlloc for Heap {
         new_size: usize,
     ) -> *mut u8 {
         // What the process's heap has stays there.
-        let mut pool = unsafe { current().as_mut() };
+        let mut pool = unsafe { owner().as_mut() };
         if let Some(pool_ref) = &pool {
             if is_special(layout) || !pool_ref.owns(ptr) {
                 pool = None;
@@ -463,7 +501,8 @@ unsafe impl GlobalAlloc for Heap {
             Layout::from_size_align_unchecked(new_size, layout.align())
         };
         if let Some(pool) = pool {
-            if !is_special(new) {
+            // Outside of the scope it has to leave the pool.
+            if !is_special(new) && !current().is_null() {
                 let (from, to) = (class_of(layout.size()), class_of(new_size));
                 if from == to || pool.resize_last(ptr, from, to) {
                     return ptr;
@@ -497,13 +536,21 @@ mod tests {
     }
 
     /// One test after the other, each from the beginning: they count what is
-    /// there.
-    fn alone() -> MutexGuard<'static, ()> {
+    /// there. None if this target has no pools at all.
+    fn alone() -> Option<MutexGuard<'static, ()>> {
         static ALONE: Mutex<()> = Mutex::new(());
+        if NO_SEGMENT {
+            return None;
+        }
         let guard = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         trim();
         FIRST_SIZE.store(FIRST_BLOCK, Ordering::Relaxed);
-        guard
+        Some(guard)
+    }
+
+    /// No test gives other threads anything before the scope is over.
+    fn enter() -> Scope {
+        unsafe { Scope::enter() }
     }
 
     struct Random(u32);
@@ -527,7 +574,11 @@ mod tests {
     }
 
     fn in_pool(ptr: *mut u8) -> bool {
-        unsafe { CURRENT.get().as_ref() }.is_some_and(|p| p.owns(ptr))
+        unsafe { owner().as_ref() }.is_some_and(|p| p.owns(ptr))
+    }
+
+    fn live() -> usize {
+        unsafe { owner().as_ref() }.unwrap().live
     }
 
     #[test]
@@ -573,8 +624,7 @@ mod tests {
             };
             assert!(!ptr.is_null() && ptr as usize % align == 0);
             assert!(
-                in_pool(ptr)
-                    == !(is_special(layout) || CURRENT.get().is_null())
+                in_pool(ptr) == !(is_special(layout) || current().is_null())
             );
             let mut item = Item { ptr, layout, value };
             if zeroed {
@@ -601,11 +651,18 @@ mod tests {
 
         fn resize(&mut self, size: usize) {
             let old = self.layout.size();
+            let was_in_pool = in_pool(self.ptr);
             self.ptr = unsafe { HEAP.realloc(self.ptr, self.layout, size) };
             assert!(!self.ptr.is_null());
             assert!(self.ptr as usize % self.layout.align() == 0);
             self.layout =
                 Layout::from_size_align(size, self.layout.align()).unwrap();
+            assert!(
+                in_pool(self.ptr)
+                    == (was_in_pool
+                        && !is_special(self.layout)
+                        && !current().is_null())
+            );
             let value = self.value;
             assert!(self.bytes()[..old.min(size)].iter().all(|b| *b == value));
             self.write(old.min(size));
@@ -624,7 +681,7 @@ mod tests {
             outside.push(Item::new(&mut random, i));
         }
         for round in 0..20 {
-            let scope = Scope::enter();
+            let scope = enter();
             let mut items: Vec<Item> = Vec::new();
             let most = 1 + random.next(300);
             for i in 0..2000 {
@@ -633,17 +690,26 @@ mod tests {
                         items.push(Item::new(&mut random, i as u8));
                     }
                     2 if !items.is_empty() => {
-                        let at = random.next(items.len());
-                        items.swap_remove(at).free();
+                        let item = items.swap_remove(random.next(items.len()));
+                        if random.next(8) == 0 {
+                            scope.outside(|| item.free());
+                        } else {
+                            item.free();
+                        }
                     }
                     3 if !items.is_empty() => {
                         let at = random.next(items.len());
                         let size = items[at].layout.size();
-                        items[at].resize(match random.next(4) {
+                        let size = match random.next(4) {
                             0 => random.size(),
                             1 => size.div_ceil(2),
                             _ => size * 2,
-                        });
+                        };
+                        if random.next(8) == 0 {
+                            scope.outside(|| items[at].resize(size));
+                        } else {
+                            items[at].resize(size);
+                        }
                     }
                     4 if random.next(10) == 0 => {
                         // The scope may well free or resize what is older.
@@ -659,10 +725,9 @@ mod tests {
                     _ => {}
                 }
             }
-            let live = unsafe { CURRENT.get().as_ref() }.unwrap().live;
             let pooled = items.iter().filter(|i| in_pool(i.ptr)).count();
             // The list of items itself is one more, unless it is empty.
-            assert!(live == pooled + (items.capacity() != 0) as usize);
+            assert!(live() == pooled + (items.capacity() != 0) as usize);
             for item in items {
                 item.free();
             }
@@ -676,7 +741,7 @@ mod tests {
 
     #[test]
     fn random_use() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let before = (kept(), blocks_in_use());
         for seed in 1..30 {
             work(seed);
@@ -692,11 +757,53 @@ mod tests {
         assert!((kept(), blocks_in_use()) == before);
     }
 
+    /// Two threads take turns with the same pool. Nothing but the pool itself
+    /// tells one of them that the other has finished with the memory, so that
+    /// ThreadSanitizer sees if that is not enough.
+    #[test]
+    fn a_pool_goes_from_thread_to_thread() {
+        let Some(_alone) = alone() else { return };
+        trim();
+        let before = blocks_in_use();
+        drop(enter());
+        let (turn, pool) = (AtomicUsize::new(0), SPARE.load(Ordering::Relaxed));
+        assert!(!pool.is_null());
+        std::thread::scope(|threads| {
+            for own in 0..2 {
+                let (turn, pool) = (&turn, pool as usize);
+                threads.spawn(move || {
+                    for round in (own..1000).step_by(2) {
+                        while turn.load(Ordering::Relaxed) != round
+                            || SPARE.load(Ordering::Relaxed).is_null()
+                        {
+                            std::hint::spin_loop();
+                        }
+                        let scope = enter();
+                        assert!(CURRENT.get() as usize == pool);
+                        let mut list: Vec<usize> = Vec::new();
+                        for i in 0..100 {
+                            list.push(round + i);
+                        }
+                        assert!(in_pool(list.as_mut_ptr().cast()));
+                        assert!(
+                            list.iter().sum::<usize>() == 100 * round + 4950
+                        );
+                        drop(list);
+                        drop(scope);
+                        turn.store(round + 1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        trim();
+        assert!(blocks_in_use() == before);
+    }
+
     #[test]
     fn blocks_are_used_to_the_end() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let mut items = Vec::with_capacity(4 * FIRST_BLOCK / ALIGN);
-        let _scope = Scope::enter();
+        let _scope = enter();
         let pool = || unsafe { CURRENT.get().as_ref() }.unwrap();
         let layout = Layout::from_size_align(ALIGN, ALIGN).unwrap();
         for count in 1..4 {
@@ -725,14 +832,14 @@ mod tests {
 
     #[test]
     fn everything_is_given_back() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let before = blocks_in_use();
         // Of two pools at the same time one waits for the next scope.
         let both = Barrier::new(2);
         std::thread::scope(|threads| {
             for _ in 0..2 {
                 threads.spawn(|| {
-                    let _scope = Scope::enter();
+                    let _scope = enter();
                     drop(vec![1u8; 100]);
                     both.wait();
                 });
@@ -743,7 +850,7 @@ mod tests {
         assert!(blocks_in_use() == before);
         // One which has got several blocks does not.
         {
-            let _scope = Scope::enter();
+            let _scope = enter();
             drop((0..100).map(|i| vec![i; 50000]).collect::<Vec<Vec<u8>>>());
             assert!(blocks_in_use() > before + 2);
         }
@@ -752,8 +859,12 @@ mod tests {
 
     #[test]
     fn goes_on_without_memory() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let before = (kept(), blocks_in_use());
+        // No layout may be as large as this.
+        for bytes in [usize::MAX, 1 << (usize::BITS - 1), isize::MAX as usize] {
+            assert!(Block::new(bytes).is_none());
+        }
         // Nobody has all of the address space.
         let large = 1 << (usize::BITS - 2);
         let blocks: Vec<_> = (0..4).map_while(|_| Block::new(large)).collect();
@@ -763,14 +874,14 @@ mod tests {
         }
         NO_MORE_BLOCKS.store(true, Ordering::Relaxed);
         {
-            let scope = Scope::enter();
+            let scope = enter();
             assert!(CURRENT.get().is_null());
             let list = vec![1u8; 1000];
             assert!(scope.outside(|| list.len()) == 1000);
         }
         NO_MORE_BLOCKS.store(false, Ordering::Relaxed);
         {
-            let _scope = Scope::enter();
+            let _scope = enter();
             NO_MORE_BLOCKS.store(true, Ordering::Relaxed);
             let mut lists: Vec<_> = (0..100).map(|i| vec![i; 2000]).collect();
             let pooled = |list: &&Vec<u8>| in_pool(list.as_ptr() as *mut u8);
@@ -788,8 +899,8 @@ mod tests {
 
     #[test]
     fn memory_is_used_again() {
-        let _alone = alone();
-        let _scope = Scope::enter();
+        let Some(_alone) = alone() else { return };
+        let _scope = enter();
         let layout = |bytes| Layout::from_size_align(bytes, 4).unwrap();
         unsafe {
             let first = HEAP.alloc(layout(32));
@@ -819,18 +930,18 @@ mod tests {
 
     #[test]
     fn next_scope_needs_one_block() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let pool = || unsafe { CURRENT.get().as_ref() }.unwrap();
         let fill = |n| (0..n).map(|i| vec![i as u8; 5000]).collect::<Vec<_>>();
         // Very much memory is not kept, however.
         for items in [100, 1000] {
-            let _scope = Scope::enter();
+            let _scope = enter();
             drop(fill(items));
             assert!(pool().block_count > 1);
         }
         let mut unused = 0;
         for round in 0..3 {
-            let _scope = Scope::enter();
+            let _scope = enter();
             assert!(pool().bytes() <= MOST_SPARE);
             assert!(round == 0 || pool().left == unused);
             unused = pool().left;
@@ -841,12 +952,12 @@ mod tests {
 
     #[test]
     fn inner_scopes_belong_to_the_outer_one() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let before = kept();
-        let outer = Scope::enter();
+        let outer = enter();
         let pool = CURRENT.get();
         let text = {
-            let inner = Scope::enter();
+            let inner = enter();
             assert!(CURRENT.get() == pool);
             let text = String::from("made in the inner scope");
             let owned = inner.outside(|| text.clone());
@@ -860,17 +971,110 @@ mod tests {
     }
 
     #[test]
+    fn outside_the_memory_of_the_scope_can_go() {
+        let Some(_alone) = alone() else { return };
+        let before = (kept(), blocks_in_use());
+        let of = |list: &Vec<u8>| in_pool(list.as_ptr() as *mut u8);
+        {
+            let scope = enter();
+            let freed = vec![1u8; 64];
+            let mut lists = vec![vec![2u8; 64]; 3];
+            assert!(of(&freed) && lists.iter().all(of) && live() == 5);
+            scope.outside(|| drop(freed));
+            assert!(live() == 4);
+            // Larger, smaller, and as it is: all leave the pool if they are
+            // touched, and not only if they no longer fit.
+            scope.outside(|| {
+                lists[0].extend_from_slice(&[2; 200]);
+                lists[1].truncate(5);
+                lists[1].shrink_to_fit();
+                lists[2].reserve_exact(1);
+            });
+            assert!(!lists.iter().any(of) && live() == 1);
+            assert!(lists.iter().flatten().all(|v| *v == 2));
+            assert!(lists.iter().flatten().count() == 264 + 5 + 64);
+            // Which stays so in the scope.
+            lists[1].extend_from_slice(&[2; 300]);
+            assert!(!of(&lists[1]) && of(&vec![3u8; 64]));
+        }
+        trim();
+        assert!((kept(), blocks_in_use()) == before);
+    }
+
+    #[test]
+    fn a_scope_can_end_outside_of_an_inner_one() {
+        let Some(_alone) = alone() else { return };
+        let before = (kept(), blocks_in_use());
+        for another in [false, true] {
+            let outer = enter();
+            let inner = enter();
+            let text = String::from("made in the outer scope");
+            let next = inner.outside(|| {
+                drop(text);
+                drop(outer); // Its memory is gone, or waits for another one.
+                trim();
+                assert!(CURRENT.get().is_null());
+                another.then(enter)
+            });
+            // What comes now is from the pool of the new one, or from none.
+            assert!(CURRENT.get().is_null() != another);
+            let item = Box::new(5u64);
+            assert!(in_pool(&*item as *const u64 as *mut u8) == another);
+            drop(item);
+            drop(inner);
+            drop(next);
+            assert!(CURRENT.get().is_null());
+        }
+        trim();
+        assert!((kept(), blocks_in_use()) == before);
+    }
+
+    #[test]
+    fn outside_twice_is_outside() {
+        let Some(_alone) = alone() else { return };
+        let outer = enter();
+        let pool = CURRENT.get();
+        let inner = enter();
+        let pooled = || in_pool(vec![1u8; 10].as_ptr() as *mut u8);
+        outer.outside(|| {
+            assert!(!pooled());
+            inner.outside(|| assert!(!pooled()));
+            assert!(!pooled());
+            let scope = enter();
+            assert!(!pooled() && scope.pool.is_null());
+            scope.outside(|| assert!(!pooled()));
+            drop(scope);
+            assert!(!pooled());
+        });
+        assert!(pooled() && CURRENT.get() == pool);
+    }
+
+    /// Whether there are pools or not.
+    #[test]
+    fn scopes_change_nothing() {
+        let scope = enter();
+        let mut list = vec![1u8; 100];
+        let text = scope.outside(|| {
+            list.extend_from_slice(&[1; 100]);
+            String::from("text")
+        });
+        drop(scope);
+        assert!(text == "text" && list.iter().all(|v| *v == 1));
+        assert!(list.len() == 200 && (!NO_SEGMENT || kept() == 0));
+    }
+
+    #[test]
     fn what_is_left_stays_valid() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let before = kept();
         let leave = || {
-            let _scope = Scope::enter();
+            let _scope = enter();
             (vec![7u32; 1000], Box::new(5u64))
         };
         let left = [leave(), leave()];
         assert!(kept() == before + 2);
         for _ in 0..3 {
-            let _scope = Scope::enter();
+            let _scope = enter();
             let other = vec![8u32; 1000];
             for (list, small) in &left {
                 assert!(list.iter().all(|v| *v == 7) && **small == 5);
@@ -887,12 +1091,12 @@ mod tests {
 
     #[test]
     fn panics() {
-        let _alone = alone();
+        let Some(_alone) = alone() else { return };
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         for outside in [false, true] {
             let result = catch_unwind(|| {
-                let scope = Scope::enter();
+                let scope = enter();
                 let item = vec![String::from("dropped by the panic"); 10];
                 if outside {
                     scope.outside(|| panic!("{}", item[0].clone() + "!"));
